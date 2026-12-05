@@ -16,7 +16,12 @@ from pydantic import BaseModel
 from db import get_connection, init_db
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv
-from stats import analyze_run_shots, compute_latency_stats
+from stats import (
+    analyze_run_shots,
+    compute_latency_stats,
+    compute_project_omnibus,
+    compute_run_consistency,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -475,6 +480,63 @@ def list_test_cases(project_id: int) -> list[dict[str, Any]]:
         return result
 
 
+@app.get("/api/projects/{project_id}/stats")
+def get_project_stats(project_id: int) -> dict[str, Any]:
+    with get_connection() as conn:
+        proj = conn.execute(
+            "SELECT target_runs_per_case FROM project WHERE id = ?;", (project_id,)
+        ).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+        tc_rows = conn.execute(
+            "SELECT id FROM test_case WHERE project_id = ? ORDER BY id ASC;",
+            (project_id,),
+        ).fetchall()
+
+        case_groups: list[dict[str, Any]] = []
+        for tc in tc_rows:
+            tc_id = tc["id"]
+            run_rows = conn.execute(
+                "SELECT id FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
+                (tc_id,),
+            ).fetchall()
+
+            shots: list[float] = []
+            run_medians: list[float] = []
+            for rr in run_rows:
+                vals = [
+                    float(r["total_system_input_lag_ms"])
+                    for r in conn.execute(
+                        """
+                        SELECT total_system_input_lag_ms
+                        FROM latency_measurement
+                        WHERE test_run_id = ? AND is_excluded = 0;
+                        """,
+                        (rr["id"],),
+                    ).fetchall()
+                ]
+                if vals:
+                    shots.extend(vals)
+                    run_medians.append(float(compute_latency_stats(vals)["median"]))
+
+            if shots:
+                case_groups.append(
+                    {
+                        "test_case_id": tc_id,
+                        "run_count": len(run_rows),
+                        "shots": shots,
+                        "run_medians": run_medians,
+                    }
+                )
+
+        return compute_project_omnibus(
+            case_groups,
+            target_runs_per_case=int(proj["target_runs_per_case"]),
+        )
+
+
+
 @app.post("/api/test-cases")
 def create_test_case(payload: TestCaseCreate) -> dict[str, Any]:
     with get_connection() as conn:
@@ -660,6 +722,7 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
         return {
             "runs": runs,
             "aggregate_stats": compute_latency_stats(all_valid_totals),
+            "run_consistency": compute_run_consistency(runs),
         }
 
 

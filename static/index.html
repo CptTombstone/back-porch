@@ -61,6 +61,7 @@
             <div class="space-y-1">
               <h3 id="projectChartTitle" class="text-sm font-semibold text-slate-200">End-to-End Latency Comparison (Geomean ± StdDev)</h3>
               <div id="projectChartCommonPills" class="flex flex-wrap items-center gap-1.5"></div>
+              <div id="projectStatsBar" class="flex flex-wrap items-center gap-2 pt-1"></div>
             </div>
             <span class="text-[11px] text-slate-500">milliseconds · lower is better</span>
           </div>
@@ -153,6 +154,9 @@
 
           <!-- Run Distribution Box Plot -->
           <div id="runsBoxChart" class="w-full h-64"></div>
+
+          <!-- Run-to-Run Consistency (Kruskal-Wallis + Pairwise Mann-Whitney U) -->
+          <div id="runsConsistencyPanel" class="hidden bg-slate-950/70 border border-slate-800 rounded-lg p-3.5 space-y-2.5"></div>
 
           <!-- Runs List -->
           <div id="runsList" class="space-y-4"></div>

@@ -22,6 +22,12 @@ function fmt(val, digits = 2) {
   return val === null || val === undefined ? "—" : Number(val).toFixed(digits);
 }
 
+function fmtP(p) {
+  if (p === null || p === undefined) return "—";
+  if (p < 0.0001) return "< 0.0001";
+  return p.toFixed(4);
+}
+
 function openModal(id) { document.getElementById(id).classList.remove("hidden"); }
 function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
 
@@ -451,9 +457,51 @@ function renderTestCasesTable() {
   }
 }
 
+function renderProjectStats(stats) {
+  const el = document.getElementById("projectStatsBar");
+  if (!el) return;
+  if (!stats || stats.cases_with_data < 2) {
+    el.innerHTML = "";
+    return;
+  }
+
+  const shotP = stats.shot_level?.p_value;
+  const runP = stats.run_level?.p_value;
+
+  const pillClass = (p) => {
+    if (p === null || p === undefined) return "bg-slate-800 text-slate-400 border-slate-700";
+    if (p < 0.05) return "bg-emerald-950/80 text-emerald-300 border-emerald-700/70";
+    return "bg-amber-950/80 text-amber-300 border-amber-700/70";
+  };
+
+  const parts = [
+    `<span class="inline-block px-2 py-0.5 rounded border font-mono text-[11px] ${pillClass(shotP)}" title="Kruskal-Wallis across all valid shots per test case">
+      Project KW (shots): p = ${fmtP(shotP)}
+    </span>`,
+  ];
+
+  if (runP !== null && runP !== undefined) {
+    parts.push(
+      `<span class="inline-block px-2 py-0.5 rounded border font-mono text-[11px] ${pillClass(runP)}" title="Stricter Kruskal-Wallis across per-run medians (accounts for run-to-run variance)">
+        Run-Median KW: p = ${fmtP(runP)}
+      </span>`
+    );
+  }
+
+  if (stats.advisory) {
+    parts.push(`<span class="text-[11px] text-amber-300/90">${stats.advisory}</span>`);
+  }
+
+  el.innerHTML = parts.join("");
+}
+
 async function loadTestCases() {
   if (!currentProject) return;
-  currentCases = await api(`/api/projects/${currentProject.id}/test-cases`);
+  const [cases, projStats] = await Promise.all([
+    api(`/api/projects/${currentProject.id}/test-cases`),
+    api(`/api/projects/${currentProject.id}/stats`),
+  ]);
+  currentCases = cases;
   if (!lastUsedCaseTemplate && currentCases.length) {
     lastUsedCaseTemplate = { ...currentCases[currentCases.length - 1] };
   }
@@ -461,6 +509,7 @@ async function loadTestCases() {
   updateSortIndicators();
   renderTestCasesTable();
   renderProjectChart();
+  renderProjectStats(projStats);
 }
 
 function getBarColorForCase(tc) {
@@ -689,6 +738,7 @@ async function openRunsPanel(testCaseId) {
     `Combined (${agg.count} valid shots): Geomean ${fmt(agg.geomean)} ms · Median ${fmt(agg.median)} ms · StdDev ${fmt(agg.stddev)} ms · P95 ${fmt(agg.p95)} ms`;
 
   renderRunsBoxChart(data.runs);
+  renderRunConsistency(data.run_consistency, data.runs);
   renderRunsList(data.runs);
 }
 
@@ -731,6 +781,56 @@ function renderRunsBoxChart(runs) {
     yaxis: { title: "Input Lag (ms)", gridcolor: "#1e293b" },
     showlegend: false,
   }, { responsive: true });
+}
+
+function renderRunConsistency(consistency, runs) {
+  const el = document.getElementById("runsConsistencyPanel");
+  if (!el) return;
+
+  if (!consistency || consistency.run_count < 2) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+
+  const labelById = {};
+  runs.forEach((r, idx) => { labelById[r.id] = formatShortRunLabel(r, idx); });
+
+  const badge = consistency.is_consistent
+    ? `<span class="text-xs font-mono px-2 py-0.5 rounded border bg-emerald-950/80 text-emerald-300 border-emerald-700/70">✓ Runs consistent · KW p = ${fmtP(consistency.omnibus_p)}</span>`
+    : `<span class="text-xs font-mono px-2 py-0.5 rounded border bg-amber-950/80 text-amber-300 border-amber-700/70">⚠ Run-to-run variance detected · KW p = ${fmtP(consistency.omnibus_p)}</span>`;
+
+  const pairCards = (consistency.pairwise || []).map(p => {
+    const a = labelById[p.run_a_id] || p.run_a_title;
+    const b = labelById[p.run_b_id] || p.run_b_title;
+    const diffStr = `${p.median_diff_ms >= 0 ? "+" : ""}${p.median_diff_ms.toFixed(2)} ms`;
+    const cls = p.significant
+      ? "bg-amber-950/50 border-amber-700/70 text-amber-200"
+      : "bg-slate-900/80 border-slate-800 text-slate-300";
+
+    return `
+      <div class="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded border text-xs font-mono ${cls}"
+           title="Raw Mann-Whitney U p = ${fmtP(p.p_raw)} | Holm-adjusted p = ${fmtP(p.p_adj)}">
+        <span class="truncate">${a} vs ${b}</span>
+        <span class="shrink-0 space-x-2">
+          <span class="text-slate-400">Δ ${diffStr}</span>
+          <span class="${p.significant ? "text-amber-300 font-semibold" : "text-emerald-400"}">p = ${fmtP(p.p_adj)}</span>
+        </span>
+      </div>`;
+  }).join("");
+
+  el.classList.remove("hidden");
+  el.innerHTML = `
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2 flex-wrap">
+        <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Run-to-Run Consistency</span>
+        ${badge}
+      </div>
+      <span class="text-[11px] text-slate-500">Pairwise Mann-Whitney U (Holm-adjusted)</span>
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+      ${pairCards}
+    </div>`;
 }
 
 function renderRunsList(runs) {

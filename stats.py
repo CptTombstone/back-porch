@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 from scipy.stats import gmean
+from scipy.stats import gmean, kruskal, mannwhitneyu
 
 
 def compute_latency_stats(values: list[float]) -> dict[str, Any]:
@@ -183,4 +184,155 @@ def analyze_run_shots(
         "outlier_shot_ids": outlier_shot_ids,
         "upper_fence_ms": upper_fence,
         "skew_gap_pct": skew_gap_pct,
+    }
+
+def compute_project_omnibus(
+    case_groups: list[dict[str, Any]],
+    target_runs_per_case: int = 3,
+) -> dict[str, Any]:
+    """
+    Compute project-wide Kruskal-Wallis p-values:
+      - shot_level: across all valid shots per test case
+      - run_level: across per-run medians per test case (accounts for run-to-run variance)
+    """
+    shot_arrays = [
+        np.asarray(g["shots"], dtype=float)
+        for g in case_groups
+        if len(g.get("shots", [])) >= 2
+    ]
+    run_median_arrays = [
+        np.asarray(g["run_medians"], dtype=float)
+        for g in case_groups
+        if len(g.get("run_medians", [])) >= 2
+    ]
+
+    shot_p: float | None = None
+    shot_h: float | None = None
+    if len(shot_arrays) >= 2:
+        try:
+            h_stat, p_val = kruskal(*shot_arrays)
+            if np.isfinite(p_val):
+                shot_h = float(h_stat)
+                shot_p = float(p_val)
+        except ValueError:
+            pass
+
+    run_p: float | None = None
+    run_h: float | None = None
+    if len(run_median_arrays) >= 2:
+        try:
+            h_stat, p_val = kruskal(*run_median_arrays)
+            if np.isfinite(p_val):
+                run_h = float(h_stat)
+                run_p = float(p_val)
+        except ValueError:
+            pass
+
+    under_target = sum(1 for g in case_groups if g.get("run_count", 0) < target_runs_per_case)
+    advisory: str | None = None
+    if len(shot_arrays) < 2:
+        advisory = "Need at least 2 test cases with data to compute project-wide significance."
+    elif run_p is not None and run_p >= 0.05 and shot_p is not None and shot_p < 0.05:
+        advisory = (
+            "Shot-level p < 0.05, but run-level medians are not yet significant (p >= 0.05) — "
+            "run-to-run variance is high; consider collecting additional runs."
+        )
+    elif shot_p is not None and shot_p >= 0.05:
+        if under_target > 0:
+            advisory = (
+                f"Not yet significant at α = 0.05 ({under_target} case(s) still below "
+                f"{target_runs_per_case} runs). Collect more runs before concluding."
+            )
+        else:
+            advisory = (
+                "Not significant at α = 0.05 — configurations are very close relative to noise; "
+                "more runs per case are needed to resolve small differences."
+            )
+    elif under_target > 0:
+        advisory = f"{under_target} measured case(s) still below target ({target_runs_per_case} runs)."
+
+    return {
+        "cases_with_data": len(shot_arrays),
+        "cases_with_multi_runs": len(run_median_arrays),
+        "shot_level": {"h_stat": shot_h, "p_value": shot_p},
+        "run_level": {"h_stat": run_h, "p_value": run_p},
+        "advisory": advisory,
+    }
+
+
+def compute_run_consistency(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Evaluate run-to-run consistency within a single test case:
+      - Omnibus Kruskal-Wallis across runs
+      - Pairwise Mann-Whitney U (two-sided) with Holm-Bonferroni adjustment
+    """
+    valid_runs: list[tuple[dict[str, Any], np.ndarray]] = []
+    for r in runs:
+        vals = [
+            float(m["total_system_input_lag_ms"])
+            for m in r.get("measurements", [])
+            if not m.get("is_excluded")
+        ]
+        if len(vals) >= 2:
+            valid_runs.append((r, np.asarray(vals, dtype=float)))
+
+    if len(valid_runs) < 2:
+        return {
+            "run_count": len(valid_runs),
+            "omnibus_p": None,
+            "is_consistent": True,
+            "pairwise": [],
+        }
+
+    omnibus_p: float | None = None
+    try:
+        _, p_val = kruskal(*(arr for _, arr in valid_runs))
+        if np.isfinite(p_val):
+            omnibus_p = float(p_val)
+    except ValueError:
+        pass
+
+    raw_pairs: list[dict[str, Any]] = []
+    for i in range(len(valid_runs)):
+        r_a, arr_a = valid_runs[i]
+        med_a = float(np.median(arr_a))
+        for j in range(i + 1, len(valid_runs)):
+            r_b, arr_b = valid_runs[j]
+            med_b = float(np.median(arr_b))
+            try:
+                _, p_raw = mannwhitneyu(arr_a, arr_b, alternative="two-sided")
+                p_raw_val = float(p_raw) if np.isfinite(p_raw) else 1.0
+            except ValueError:
+                p_raw_val = 1.0
+
+            raw_pairs.append(
+                {
+                    "run_a_id": r_a["id"],
+                    "run_b_id": r_b["id"],
+                    "run_a_title": r_a["title"],
+                    "run_b_title": r_b["title"],
+                    "median_diff_ms": med_b - med_a,
+                    "p_raw": p_raw_val,
+                }
+            )
+
+    # Holm-Bonferroni step-down adjustment
+    m = len(raw_pairs)
+    order = sorted(range(m), key=lambda k: raw_pairs[k]["p_raw"])
+    running_max = 0.0
+    for rank, idx in enumerate(order):
+        adj = min(1.0, raw_pairs[idx]["p_raw"] * (m - rank))
+        running_max = max(running_max, adj)
+        raw_pairs[idx]["p_adj"] = running_max
+        raw_pairs[idx]["significant"] = running_max < 0.05
+
+    is_consistent = (omnibus_p is None or omnibus_p >= 0.05) and not any(
+        p["significant"] for p in raw_pairs
+    )
+
+    return {
+        "run_count": len(valid_runs),
+        "omnibus_p": omnibus_p,
+        "is_consistent": is_consistent,
+        "pairwise": raw_pairs,
     }
