@@ -42,12 +42,20 @@ def parse_osltt_csv(content: bytes, filename: str) -> dict[str, Any]:
     measurements = []
     for row in reader:
         shot_raw = row[col_map[required["shot"]]]
-        if not shot_raw or not shot_raw.strip():
+        if not shot_raw:
+            continue
+        shot_str = shot_raw.strip()
+        if not shot_str:
+            continue
+        try:
+            shot_number = int(shot_str)
+        except ValueError:
+            # Skip OSLTT footer/summary rows like AVERAGE, MINIMUM, MAXIMUM
             continue
 
         measurements.append(
             {
-                "shot_number": int(shot_raw.strip()),
+                "shot_number": shot_number,
                 "click_time_ms": float(row[col_map[required["click"]]]),
                 "processing_latency_ms": float(row[col_map[required["proc"]]]),
                 "display_latency_ms": float(row[col_map[required["disp"]]]),
