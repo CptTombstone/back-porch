@@ -228,28 +228,22 @@ def compute_project_omnibus(
         except ValueError:
             pass
 
-    under_target = sum(1 for g in case_groups if g.get("run_count", 0) < target_runs_per_case)
+    below_target = sum(1 for g in case_groups if g["run_count"] < target_runs_per_case)
     advisory: str | None = None
-    if len(shot_arrays) < 2:
-        advisory = "Need at least 2 test cases with data to compute project-wide significance."
-    elif run_p is not None and run_p >= 0.05 and shot_p is not None and shot_p < 0.05:
-        advisory = (
-            "Shot-level p < 0.05, but run-level medians are not yet significant (p >= 0.05) — "
-            "run-to-run variance is high; consider collecting additional runs."
-        )
-    elif shot_p is not None and shot_p >= 0.05:
-        if under_target > 0:
+
+    if shot_p is not None and shot_p < 0.05 and (run_p is None or run_p >= 0.05):
+        if below_target > 0:
             advisory = (
-                f"Not yet significant at α = 0.05 ({under_target} case(s) still below "
-                f"{target_runs_per_case} runs). Collect more runs before concluding."
+                f"{below_target} case(s) below target ({target_runs_per_case} runs) — "
+                f"run-level KW is underpowered; collect remaining runs to confirm."
             )
         else:
             advisory = (
-                "Not significant at α = 0.05 — configurations are very close relative to noise; "
-                "more runs per case are needed to resolve small differences."
+                "Shot-level p < 0.05, but run-level medians are not significant (p >= 0.05) — "
+                "run-to-run variance is high; check individual run consistency."
             )
-    elif under_target > 0:
-        advisory = f"{under_target} measured case(s) still below target ({target_runs_per_case} runs)."
+    elif below_target > 0:
+        advisory = f"{below_target} measured case(s) still below target ({target_runs_per_case} runs)."
 
     return {
         "cases_with_data": len(shot_arrays),

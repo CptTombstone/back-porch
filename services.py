@@ -624,7 +624,8 @@ def import_osltt_bytes(
 
 
 def import_capframex_bytes(run_id: int, raw_bytes: bytes, filename: str) -> None:
-    summary = parse_capframex_json(raw_bytes)
+    parsed = parse_capframex_json(raw_bytes, filename)
+    summary = parsed["metrics"]
     capture_hash = hashlib.sha256(raw_bytes).hexdigest()
 
     with get_connection() as conn:

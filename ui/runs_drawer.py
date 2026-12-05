@@ -9,6 +9,9 @@ from ui.charts import render_runs_box_plot
 from ui.helpers import build_osltt_label, fmt, fmt_p, short_run_label
 
 
+_OPEN_SHOT_INSPECTORS: set[int] = set()
+
+
 async def _read_upload_bytes(e: Any) -> tuple[bytes, str]:
     """Read uploaded bytes compatibly across NiceGUI 2.x and 3.x."""
     if hasattr(e, "content"):
@@ -230,9 +233,17 @@ def render_runs_drawer(
                                 ui.label(label).classes("text-slate-500 text-[11px]")
                                 ui.label(val).classes(f"font-mono {val_cls}")
 
+                def on_inspector_toggle(e: Any, rid: int = r["id"]) -> None:
+                    if e.value:
+                        _OPEN_SHOT_INSPECTORS.add(rid)
+                    else:
+                        _OPEN_SHOT_INSPECTORS.discard(rid)
+
                 # Expandable Multi-Column Shot Grid (auto-flows 1 -> 2 -> 3 -> 4 columns by width)
                 with ui.expansion(
-                    f"Inspect {len(r['measurements'])} shots ({r['stats']['count']} included)"
+                    f"Inspect {len(r['measurements'])} shots ({r['stats']['count']} included)",
+                    value=r["id"] in _OPEN_SHOT_INSPECTORS,
+                    on_value_change=on_inspector_toggle,
                 ).props("dense").classes("w-full text-xs text-slate-400"):
                     ui.label("Columns: # · Click · Proc · Display · Total (ms) · Exclude").classes(
                         "text-[11px] font-mono text-slate-500 pb-1.5"
