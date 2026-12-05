@@ -1,0 +1,692 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from db import get_connection
+from parsers.capframex import parse_capframex_json
+from parsers.osltt import parse_osltt_csv
+from stats import (
+    analyze_run_shots,
+    compute_latency_stats,
+    compute_project_omnibus,
+    compute_run_consistency,
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _touch_project(conn: sqlite3.Connection, project_id: int) -> None:
+    conn.execute(
+        "UPDATE project SET ts_last_modified = ? WHERE id = ?;",
+        (_now_iso(), project_id),
+    )
+
+
+# --- Reference Data ---
+
+
+def get_reference_data() -> dict[str, list[dict[str, Any]]]:
+    with get_connection() as conn:
+        return {
+            "operating_systems": [
+                dict(r) for r in conn.execute("SELECT * FROM operating_system ORDER BY id DESC;")
+            ],
+            "system_profiles": [
+                dict(r) for r in conn.execute("SELECT * FROM system_profile ORDER BY id DESC;")
+            ],
+            "displays": [
+                dict(r) for r in conn.execute("SELECT * FROM display ORDER BY id DESC;")
+            ],
+            "peripherals": [
+                dict(r) for r in conn.execute("SELECT * FROM peripheral ORDER BY id DESC;")
+            ],
+            "frame_gen_technologies": [
+                dict(r) for r in conn.execute("SELECT * FROM frame_gen_technology ORDER BY name ASC;")
+            ],
+            "frame_gen_configs": [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT fgc.*, fgt.name AS technology_name
+                    FROM frame_gen_config fgc
+                    JOIN frame_gen_technology fgt ON fgt.id = fgc.technology_id
+                    ORDER BY fgc.id DESC;
+                    """
+                )
+            ],
+        }
+
+
+def save_operating_system(data: dict[str, Any], item_id: int | None = None) -> int:
+    with get_connection() as conn:
+        if item_id:
+            conn.execute(
+                "UPDATE operating_system SET type = ?, distro = ?, version = ? WHERE id = ?;",
+                (data["type"], data.get("distro") or None, data["version"], item_id),
+            )
+            return item_id
+        cur = conn.execute(
+            "INSERT INTO operating_system (type, distro, version) VALUES (?, ?, ?);",
+            (data["type"], data.get("distro") or None, data["version"]),
+        )
+        return int(cur.lastrowid)
+
+
+def save_system_profile(data: dict[str, Any], item_id: int | None = None) -> int:
+    with get_connection() as conn:
+        if item_id:
+            conn.execute(
+                "UPDATE system_profile SET cpu = ?, gpu = ?, gpu_driver = ? WHERE id = ?;",
+                (data["cpu"], data["gpu"], data["gpu_driver"], item_id),
+            )
+            return item_id
+        cur = conn.execute(
+            "INSERT INTO system_profile (cpu, gpu, gpu_driver) VALUES (?, ?, ?);",
+            (data["cpu"], data["gpu"], data["gpu_driver"]),
+        )
+        return int(cur.lastrowid)
+
+
+def save_display(data: dict[str, Any], item_id: int | None = None) -> int:
+    with get_connection() as conn:
+        params = (
+            data["model"],
+            data["display_panel_type"],
+            float(data["max_refresh_rate"]),
+            int(data["max_resolution_w"]),
+            int(data["max_resolution_h"]),
+            data["vrr_type"],
+            float(data["vrr_min_hz"]) if data.get("vrr_min_hz") not in (None, "") else None,
+        )
+        if item_id:
+            conn.execute(
+                """
+                UPDATE display
+                SET model = ?, display_panel_type = ?, max_refresh_rate = ?,
+                    max_resolution_w = ?, max_resolution_h = ?, vrr_type = ?, vrr_min_hz = ?
+                WHERE id = ?;
+                """,
+                (*params, item_id),
+            )
+            return item_id
+        cur = conn.execute(
+            """
+            INSERT INTO display (
+                model, display_panel_type, max_refresh_rate,
+                max_resolution_w, max_resolution_h, vrr_type, vrr_min_hz
+            ) VALUES (?, ?, ?, ?, ?, ?, ?);
+            """,
+            params,
+        )
+        return int(cur.lastrowid)
+
+
+def save_peripheral(data: dict[str, Any], item_id: int | None = None) -> int:
+    with get_connection() as conn:
+        poll = int(data["polling_rate_hz"]) if data.get("polling_rate_hz") not in (None, "") else None
+        params = (data["model"], data["type"], poll, data["connection_method"])
+        if item_id:
+            conn.execute(
+                """
+                UPDATE peripheral
+                SET model = ?, type = ?, polling_rate_hz = ?, connection_method = ?
+                WHERE id = ?;
+                """,
+                (*params, item_id),
+            )
+            return item_id
+        cur = conn.execute(
+            """
+            INSERT INTO peripheral (model, type, polling_rate_hz, connection_method)
+            VALUES (?, ?, ?, ?);
+            """,
+            params,
+        )
+        return int(cur.lastrowid)
+
+
+def save_fg_config(data: dict[str, Any], item_id: int | None = None) -> int:
+    extra = data.get("extra_params")
+    if isinstance(extra, dict):
+        extra_str = json.dumps(extra) if extra else None
+    elif isinstance(extra, str):
+        extra_str = extra.strip() or None
+    else:
+        extra_str = None
+
+    params = (
+        int(data["technology_id"]),
+        data.get("app_version") or None,
+        data.get("model_version") or None,
+        data.get("quality_preset") or None,
+        data["mode"],
+        float(data["multiplier"]) if data.get("multiplier") not in (None, "") else None,
+        int(data["target_fps"]) if data.get("target_fps") not in (None, "") else None,
+        extra_str,
+    )
+    with get_connection() as conn:
+        if item_id:
+            conn.execute(
+                """
+                UPDATE frame_gen_config
+                SET technology_id = ?, app_version = ?, model_version = ?, quality_preset = ?,
+                    mode = ?, multiplier = ?, target_fps = ?, extra_params = ?
+                WHERE id = ?;
+                """,
+                (*params, item_id),
+            )
+            return item_id
+        cur = conn.execute(
+            """
+            INSERT INTO frame_gen_config (
+                technology_id, app_version, model_version, quality_preset,
+                mode, multiplier, target_fps, extra_params
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            params,
+        )
+        return int(cur.lastrowid)
+
+
+def delete_reference_item(table: str, item_id: int) -> None:
+    allowed = {
+        "operating_system",
+        "system_profile",
+        "display",
+        "peripheral",
+        "frame_gen_config",
+    }
+    if table not in allowed:
+        raise ValueError(f"Unsupported reference table: {table}")
+    with get_connection() as conn:
+        conn.execute(f"DELETE FROM {table} WHERE id = ?;", (item_id,))
+
+
+# --- Projects ---
+
+
+def list_projects() -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT p.*,
+                   (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id) AS test_case_count
+            FROM project p
+            ORDER BY p.ts_last_modified DESC, p.id DESC;
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def create_project(
+    name: str,
+    description: str | None = None,
+    target_runs_per_case: int = 3,
+    min_valid_shots_per_run: int = 30,
+) -> int:
+    now = _now_iso()
+    with get_connection() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO project (
+                name, description, target_runs_per_case,
+                min_valid_shots_per_run, ts_created, ts_last_modified
+            ) VALUES (?, ?, ?, ?, ?, ?);
+            """,
+            (
+                name.strip(),
+                (description or "").strip() or None,
+                int(target_runs_per_case),
+                int(min_valid_shots_per_run),
+                now,
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def delete_project(project_id: int) -> None:
+    with get_connection() as conn:
+        conn.execute("DELETE FROM project WHERE id = ?;", (project_id,))
+
+
+# --- Test Cases & Project Stats ---
+
+
+def list_test_cases_with_stats(
+    project_id: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    with get_connection() as conn:
+        proj = conn.execute(
+            "SELECT target_runs_per_case FROM project WHERE id = ?;", (project_id,)
+        ).fetchone()
+        target_runs = int(proj["target_runs_per_case"]) if proj else 3
+
+        rows = conn.execute(
+            """
+            SELECT tc.*,
+                   d.model AS display_model,
+                   fgt.name AS fg_technology,
+                   fgc.app_version AS fg_app_version,
+                   fgc.model_version AS fg_model_version,
+                   fgc.mode AS fg_mode,
+                   fgc.multiplier AS fg_multiplier,
+                   fgc.target_fps AS fg_target_fps,
+                   fgc.quality_preset AS fg_quality_preset,
+                   fgc.extra_params AS fg_extra_params,
+                   (SELECT COUNT(*) FROM test_run tr WHERE tr.test_case_id = tc.id) AS run_count,
+                   (
+                       SELECT AVG(pc.avg_ms_between_display_change)
+                       FROM performance_capture pc
+                       JOIN test_run tr ON tr.id = pc.test_run_id
+                       WHERE tr.test_case_id = tc.id AND pc.avg_ms_between_display_change > 0
+                   ) AS avg_disp_ms,
+                   (
+                       SELECT AVG(pc.avg_ms_between_presents)
+                       FROM performance_capture pc
+                       JOIN test_run tr ON tr.id = pc.test_run_id
+                       WHERE tr.test_case_id = tc.id AND pc.avg_ms_between_presents > 0
+                   ) AS avg_present_ms
+            FROM test_case tc
+            JOIN display d ON d.id = tc.display_id
+            LEFT JOIN frame_gen_config fgc ON fgc.id = tc.frame_gen_config_id
+            LEFT JOIN frame_gen_technology fgt ON fgt.id = fgc.technology_id
+            WHERE tc.project_id = ?
+            ORDER BY tc.id ASC;
+            """,
+            (project_id,),
+        ).fetchall()
+
+        cases: list[dict[str, Any]] = []
+        omnibus_groups: list[dict[str, Any]] = []
+
+        for r in rows:
+            tc = dict(r)
+            run_rows = conn.execute(
+                "SELECT id FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
+                (tc["id"],),
+            ).fetchall()
+
+            all_shots: list[float] = []
+            run_medians: list[float] = []
+            for rr in run_rows:
+                vals = [
+                    float(m["total_system_input_lag_ms"])
+                    for m in conn.execute(
+                        """
+                        SELECT total_system_input_lag_ms
+                        FROM latency_measurement
+                        WHERE test_run_id = ? AND is_excluded = 0;
+                        """,
+                        (rr["id"],),
+                    ).fetchall()
+                ]
+                if vals:
+                    all_shots.extend(vals)
+                    run_medians.append(float(compute_latency_stats(vals)["median"]))
+
+            tc["stats"] = compute_latency_stats(all_shots)
+            cases.append(tc)
+
+            if all_shots:
+                omnibus_groups.append(
+                    {
+                        "test_case_id": tc["id"],
+                        "run_count": len(run_rows),
+                        "shots": all_shots,
+                        "run_medians": run_medians,
+                    }
+                )
+
+    omnibus = compute_project_omnibus(omnibus_groups, target_runs_per_case=target_runs)
+    return cases, omnibus
+
+
+def _assert_not_duplicate_test_case(
+    conn: sqlite3.Connection,
+    data: dict[str, Any],
+    exclude_id: int | None = None,
+) -> None:
+    sql = """
+        SELECT id FROM test_case
+        WHERE project_id = ?
+          AND operating_system_id IS ?
+          AND system_profile_id IS ?
+          AND display_id = ?
+          AND peripheral_id IS ?
+          AND frame_gen_config_id IS ?
+          AND LOWER(TRIM(tested_app)) = LOWER(TRIM(?))
+          AND tested_resolution_w IS ?
+          AND tested_resolution_h IS ?
+          AND tested_refresh_rate_hz = ?
+          AND tested_v_sync_condition = ?
+          AND tested_v_sync_provider IS ?
+          AND tested_vrr_condition = ?
+          AND tested_latency_reduction_tech IS ?
+          AND tested_framerate_cap IS ?
+          AND tested_framerate_cap_provider IS ?
+    """
+    params: list[Any] = [
+        data["project_id"],
+        data.get("operating_system_id"),
+        data.get("system_profile_id"),
+        data["display_id"],
+        data.get("peripheral_id"),
+        data.get("frame_gen_config_id"),
+        data["tested_app"],
+        data.get("tested_resolution_w"),
+        data.get("tested_resolution_h"),
+        float(data["tested_refresh_rate_hz"]),
+        data["tested_v_sync_condition"],
+        data.get("tested_v_sync_provider"),
+        int(bool(data["tested_vrr_condition"])),
+        data.get("tested_latency_reduction_tech"),
+        data.get("tested_framerate_cap"),
+        data.get("tested_framerate_cap_provider"),
+    ]
+    if exclude_id is not None:
+        sql += " AND id != ?"
+        params.append(exclude_id)
+    sql += " LIMIT 1;"
+
+    dup = conn.execute(sql, params).fetchone()
+    if dup:
+        raise ValueError(
+            f"An identical test case already exists in this project (Test Case #{dup['id']})."
+        )
+
+
+def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int:
+    with get_connection() as conn:
+        _assert_not_duplicate_test_case(conn, data, exclude_id=test_case_id)
+        params = (
+            int(data["project_id"]),
+            data.get("operating_system_id"),
+            data.get("system_profile_id"),
+            int(data["display_id"]),
+            data.get("peripheral_id"),
+            data.get("frame_gen_config_id"),
+            data["tested_app"].strip(),
+            data.get("tested_resolution_w"),
+            data.get("tested_resolution_h"),
+            float(data["tested_refresh_rate_hz"]),
+            data["tested_v_sync_condition"],
+            data.get("tested_v_sync_provider"),
+            int(bool(data["tested_vrr_condition"])),
+            data.get("tested_latency_reduction_tech"),
+            data.get("tested_framerate_cap"),
+            data.get("tested_framerate_cap_provider"),
+            data.get("status", "PLANNED"),
+        )
+        if test_case_id:
+            conn.execute(
+                """
+                UPDATE test_case
+                SET project_id = ?, operating_system_id = ?, system_profile_id = ?,
+                    display_id = ?, peripheral_id = ?, frame_gen_config_id = ?,
+                    tested_app = ?, tested_resolution_w = ?, tested_resolution_h = ?,
+                    tested_refresh_rate_hz = ?, tested_v_sync_condition = ?,
+                    tested_v_sync_provider = ?, tested_vrr_condition = ?,
+                    tested_latency_reduction_tech = ?, tested_framerate_cap = ?,
+                    tested_framerate_cap_provider = ?, status = ?
+                WHERE id = ?;
+                """,
+                (*params, test_case_id),
+            )
+            _touch_project(conn, int(data["project_id"]))
+            return test_case_id
+
+        cur = conn.execute(
+            """
+            INSERT INTO test_case (
+                project_id, operating_system_id, system_profile_id, display_id,
+                peripheral_id, frame_gen_config_id, tested_app, tested_resolution_w,
+                tested_resolution_h, tested_refresh_rate_hz, tested_v_sync_condition,
+                tested_v_sync_provider, tested_vrr_condition, tested_latency_reduction_tech,
+                tested_framerate_cap, tested_framerate_cap_provider, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            params,
+        )
+        _touch_project(conn, int(data["project_id"]))
+        return int(cur.lastrowid)
+
+
+def update_test_case_status(test_case_id: int, status: str) -> None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT project_id FROM test_case WHERE id = ?;", (test_case_id,)
+        ).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE test_case SET status = ? WHERE id = ?;", (status, test_case_id)
+            )
+            _touch_project(conn, int(row["project_id"]))
+
+
+def delete_test_case(test_case_id: int) -> None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT project_id FROM test_case WHERE id = ?;", (test_case_id,)
+        ).fetchone()
+        conn.execute("DELETE FROM test_case WHERE id = ?;", (test_case_id,))
+        if row:
+            _touch_project(conn, int(row["project_id"]))
+
+
+# --- Runs, Measurements & Imports ---
+
+
+def list_test_runs(test_case_id: int) -> dict[str, Any]:
+    with get_connection() as conn:
+        tc_row = conn.execute(
+            """
+            SELECT tc.*, fgt.name AS fg_technology, fgc.multiplier AS fg_multiplier
+            FROM test_case tc
+            LEFT JOIN frame_gen_config fgc ON fgc.id = tc.frame_gen_config_id
+            LEFT JOIN frame_gen_technology fgt ON fgt.id = fgc.technology_id
+            WHERE tc.id = ?;
+            """,
+            (test_case_id,),
+        ).fetchone()
+        tc_dict = dict(tc_row) if tc_row else None
+
+        run_rows = conn.execute(
+            "SELECT * FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
+            (test_case_id,),
+        ).fetchall()
+
+        runs: list[dict[str, Any]] = []
+        all_valid_totals: list[float] = []
+        run_medians: list[tuple[int, float]] = []
+
+        for rr in run_rows:
+            run = dict(rr)
+            m_rows = conn.execute(
+                "SELECT * FROM latency_measurement WHERE test_run_id = ? ORDER BY shot_number ASC, id ASC;",
+                (run["id"],),
+            ).fetchall()
+            measurements = [dict(m) for m in m_rows]
+            valid_totals = [
+                float(m["total_system_input_lag_ms"])
+                for m in measurements
+                if not m["is_excluded"]
+            ]
+            all_valid_totals.extend(valid_totals)
+            run["measurements"] = measurements
+            run["stats"] = compute_latency_stats(valid_totals)
+            if run["stats"]["median"] is not None:
+                run_medians.append((run["id"], float(run["stats"]["median"])))
+
+            perf_row = conn.execute(
+                "SELECT * FROM performance_capture WHERE test_run_id = ?;",
+                (run["id"],),
+            ).fetchone()
+            run["performance_capture"] = dict(perf_row) if perf_row else None
+            run["diagnostics"] = analyze_run_shots(
+                measurements,
+                perf_capture=run["performance_capture"],
+                test_case=tc_dict,
+            )
+            run["is_anomaly"] = False
+            runs.append(run)
+
+        if len(run_medians) >= 3:
+            med_vals = np.array([m for _, m in run_medians], dtype=float)
+            q1, q3 = np.percentile(med_vals, [25, 75])
+            iqr = float(q3 - q1)
+            if iqr > 0:
+                low_fence = float(q1 - 1.5 * iqr)
+                high_fence = float(q3 + 1.5 * iqr)
+                flagged = {
+                    rid for rid, med in run_medians if med < low_fence or med > high_fence
+                }
+                for run in runs:
+                    if run["id"] in flagged:
+                        run["is_anomaly"] = True
+
+        return {
+            "runs": runs,
+            "aggregate_stats": compute_latency_stats(all_valid_totals),
+            "run_consistency": compute_run_consistency(runs),
+        }
+
+
+def import_osltt_bytes(
+    test_case_id: int,
+    raw_bytes: bytes,
+    filename: str,
+    title: str = "",
+    note: str = "",
+) -> int:
+    parsed = parse_osltt_csv(raw_bytes, filename=filename)
+    run_title = title.strip() or Path(filename).stem
+    run_note = note.strip() or None
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+    with get_connection() as conn:
+        tc_row = conn.execute(
+            "SELECT project_id FROM test_case WHERE id = ?;", (test_case_id,)
+        ).fetchone()
+        if not tc_row:
+            raise ValueError("Test case not found.")
+
+        cur = conn.execute(
+            """
+            INSERT INTO test_run (
+                test_case_id, title, file_name, file_hash, run_timestamp,
+                trigger_mode, osltt_version, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                test_case_id,
+                run_title,
+                filename,
+                file_hash,
+                _now_iso(),
+                parsed.get("trigger_mode"),
+                parsed.get("osltt_version"),
+                run_note,
+            ),
+        )
+        run_id = int(cur.lastrowid)
+
+        for m in parsed["measurements"]:
+            conn.execute(
+                """
+                INSERT INTO latency_measurement (
+                    test_run_id, shot_number, click_time_ms, processing_latency_ms,
+                    display_latency_ms, total_system_input_lag_ms, is_excluded
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    run_id,
+                    m["shot_number"],
+                    m["click_time_ms"],
+                    m["processing_latency_ms"],
+                    m["display_latency_ms"],
+                    m["total_system_input_lag_ms"],
+                    int(m["is_excluded"]),
+                ),
+            )
+
+        _touch_project(conn, int(tc_row["project_id"]))
+        return run_id
+
+
+def import_capframex_bytes(run_id: int, raw_bytes: bytes, filename: str) -> None:
+    summary = parse_capframex_json(raw_bytes)
+    capture_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+    with get_connection() as conn:
+        run_row = conn.execute(
+            "SELECT test_case_id FROM test_run WHERE id = ?;", (run_id,)
+        ).fetchone()
+        if not run_row:
+            raise ValueError("Test run not found.")
+
+        conn.execute("DELETE FROM performance_capture WHERE test_run_id = ?;", (run_id,))
+        conn.execute(
+            """
+            INSERT INTO performance_capture (
+                test_run_id, file_name, capture_hash, avg_gpu_core_load_pct, avg_gpu_active_ms,
+                avg_pc_latency_ms, avg_ms_between_presents, p99_ms_between_presents,
+                avg_ms_between_display_change, p99_ms_between_display_change,
+                avg_gpu_power_w, avg_gpu_temp_c, avg_cpu_core_max_load_pct,
+                avg_cpu_total_load_pct
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                run_id,
+                filename,
+                capture_hash,
+                summary.get("avg_gpu_core_load_pct"),
+                summary.get("avg_gpu_active_ms"),
+                summary.get("avg_pc_latency_ms"),
+                summary.get("avg_ms_between_presents"),
+                summary.get("p99_ms_between_presents"),
+                summary.get("avg_ms_between_display_change"),
+                summary.get("p99_ms_between_display_change"),
+                summary.get("avg_gpu_power_w"),
+                summary.get("avg_gpu_temp_c"),
+                summary.get("avg_cpu_core_max_load_pct"),
+                summary.get("avg_cpu_total_load_pct"),
+            ),
+        )
+        tc_row = conn.execute(
+            "SELECT project_id FROM test_case WHERE id = ?;", (run_row["test_case_id"],)
+        ).fetchone()
+        if tc_row:
+            _touch_project(conn, int(tc_row["project_id"]))
+
+
+def set_measurement_excluded(measurement_id: int, is_excluded: bool) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE latency_measurement SET is_excluded = ? WHERE id = ?;",
+            (int(is_excluded), measurement_id),
+        )
+
+
+def delete_test_run(run_id: int) -> None:
+    with get_connection() as conn:
+        run_row = conn.execute(
+            "SELECT test_case_id FROM test_run WHERE id = ?;", (run_id,)
+        ).fetchone()
+        conn.execute("DELETE FROM test_run WHERE id = ?;", (run_id,))
+        if run_row:
+            tc_row = conn.execute(
+                "SELECT project_id FROM test_case WHERE id = ?;",
+                (run_row["test_case_id"],),
+            ).fetchone()
+            if tc_row:
+                _touch_project(conn, int(tc_row["project_id"]))
