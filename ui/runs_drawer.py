@@ -89,6 +89,10 @@ def render_runs_drawer(
                     title_input.value = ""
                     note_input.value = ""
                     ui.notify(f"Imported {filename}", type="positive")
+
+                    if tc.get("status") == "PLANNED":
+                        tc["status"] = "IN-PROGRESS"
+
                     drawer_body.refresh()
                     on_data_changed()
                 except Exception as exc:
@@ -130,6 +134,26 @@ def render_runs_drawer(
                                 "text-xs font-mono px-2 py-0.5 rounded border bg-amber-950/80 text-amber-300 border-amber-700/70"
                             )
                     ui.label("Pairwise Mann-Whitney U (Holm-adjusted)").classes("text-[11px] text-slate-500")
+
+                pattern = consistency.get("pattern")
+                if pattern:
+                    is_info = pattern.get("severity") == "info"
+                    box_cls = (
+                        "bg-sky-950/35 border-sky-700/50"
+                        if is_info
+                        else "bg-amber-950/35 border-amber-700/50"
+                    )
+                    badge_cls = "text-sky-300" if is_info else "text-amber-300"
+                    icon = "ℹ" if is_info else "⚑"
+
+                    with ui.row().classes(
+                        f"w-full items-center gap-2.5 {box_cls} border rounded px-3 py-2 text-xs flex-wrap"
+                    ):
+                        ui.label(f"{icon} {pattern['badge']}").classes(
+                            f"font-semibold {badge_cls} shrink-0"
+                        )
+                        ui.label(pattern["summary"]).classes("text-slate-200")
+                        ui.label(pattern["advice"]).classes("text-slate-400 italic")
 
                 with ui.grid(columns=3).classes("w-full gap-2"):
                     for p in consistency["pairwise"]:

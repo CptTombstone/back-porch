@@ -619,6 +619,16 @@ def import_osltt_bytes(
                 ),
             )
 
+        conn.execute(
+            """
+            UPDATE test_case
+            SET status = 'IN-PROGRESS'
+            WHERE id = ? AND status = 'PLANNED';
+            """,
+            (test_case_id,),
+        )
+
+
         _touch_project(conn, int(tc_row["project_id"]))
         return run_id
 
