@@ -9,6 +9,9 @@ from ui.charts import render_runs_box_plot
 from ui.helpers import build_osltt_label, fmt, fmt_p, short_run_label
 
 
+_OPEN_SHOT_INSPECTORS: set[int] = set()
+
+
 async def _read_upload_bytes(e: Any) -> tuple[bytes, str]:
     """Read uploaded bytes compatibly across NiceGUI 2.x and 3.x."""
     if hasattr(e, "content"):
@@ -86,6 +89,10 @@ def render_runs_drawer(
                     title_input.value = ""
                     note_input.value = ""
                     ui.notify(f"Imported {filename}", type="positive")
+
+                    if tc.get("status") == "PLANNED":
+                        tc["status"] = "IN-PROGRESS"
+
                     drawer_body.refresh()
                     on_data_changed()
                 except Exception as exc:
@@ -127,6 +134,26 @@ def render_runs_drawer(
                                 "text-xs font-mono px-2 py-0.5 rounded border bg-amber-950/80 text-amber-300 border-amber-700/70"
                             )
                     ui.label("Pairwise Mann-Whitney U (Holm-adjusted)").classes("text-[11px] text-slate-500")
+
+                pattern = consistency.get("pattern")
+                if pattern:
+                    is_info = pattern.get("severity") == "info"
+                    box_cls = (
+                        "bg-sky-950/35 border-sky-700/50"
+                        if is_info
+                        else "bg-amber-950/35 border-amber-700/50"
+                    )
+                    badge_cls = "text-sky-300" if is_info else "text-amber-300"
+                    icon = "ℹ" if is_info else "⚑"
+
+                    with ui.row().classes(
+                        f"w-full items-center gap-2.5 {box_cls} border rounded px-3 py-2 text-xs flex-wrap"
+                    ):
+                        ui.label(f"{icon} {pattern['badge']}").classes(
+                            f"font-semibold {badge_cls} shrink-0"
+                        )
+                        ui.label(pattern["summary"]).classes("text-slate-200")
+                        ui.label(pattern["advice"]).classes("text-slate-400 italic")
 
                 with ui.grid(columns=3).classes("w-full gap-2"):
                     for p in consistency["pairwise"]:
@@ -230,9 +257,17 @@ def render_runs_drawer(
                                 ui.label(label).classes("text-slate-500 text-[11px]")
                                 ui.label(val).classes(f"font-mono {val_cls}")
 
+                def on_inspector_toggle(e: Any, rid: int = r["id"]) -> None:
+                    if e.value:
+                        _OPEN_SHOT_INSPECTORS.add(rid)
+                    else:
+                        _OPEN_SHOT_INSPECTORS.discard(rid)
+
                 # Expandable Multi-Column Shot Grid (auto-flows 1 -> 2 -> 3 -> 4 columns by width)
                 with ui.expansion(
-                    f"Inspect {len(r['measurements'])} shots ({r['stats']['count']} included)"
+                    f"Inspect {len(r['measurements'])} shots ({r['stats']['count']} included)",
+                    value=r["id"] in _OPEN_SHOT_INSPECTORS,
+                    on_value_change=on_inspector_toggle,
                 ).props("dense").classes("w-full text-xs text-slate-400"):
                     ui.label("Columns: # · Click · Proc · Display · Total (ms) · Exclude").classes(
                         "text-[11px] font-mono text-slate-500 pb-1.5"

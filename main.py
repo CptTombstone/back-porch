@@ -150,6 +150,8 @@ def main_page() -> None:
         project_list.refresh()
         workspace.refresh()
 
+
+
     # --- Main Workspace ---
 
     @ui.refreshable
@@ -173,6 +175,16 @@ def main_page() -> None:
         def jump_to_case(cid: int) -> None:
             state["expanded_case_id"] = cid
             workspace.refresh()
+            ui.run_javascript(
+                f"""
+                setTimeout(() => {{
+                    const el = document.getElementById('tc-row-{cid}');
+                    if (el) {{
+                        el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+                    }}
+                }}, 80);
+                """
+            )
 
         with ui.column().classes("w-full px-4 py-2 gap-5"):
             # Project Header
@@ -290,8 +302,10 @@ def main_page() -> None:
             ui.notify(f"Deleted test case #{tc['id']}", type="info")
             on_refresh()
 
-        with ui.expansion(value=is_expanded, on_value_change=on_toggle).classes(
-            "w-full bg-slate-900 border border-slate-800 rounded-lg"
+        with ui.expansion(value=is_expanded, on_value_change=on_toggle).props(
+            f'id="tc-row-{tc["id"]}"'
+        ).classes(
+            "w-full bg-slate-900 border border-slate-800 rounded-lg scroll-mt-20"
         ) as exp:
             with exp.add_slot("header"):
                 with ui.row().classes("w-full items-center justify-between gap-4 pr-2 flex-nowrap"):
