@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from itertools import pairwise
 import math
 from typing import Any
 
@@ -9,27 +8,37 @@ from scipy.stats import gmean, kruskal, mannwhitneyu, spearmanr
 
 
 def compute_latency_stats(values: list[float]) -> dict[str, Any]:
-    """Compute count, geomean, median, stddev, and p95 for non-empty latency values."""
-    if not values:
+    """Compute count, geomean, mean, median, min, max, stddev, and p95 for finite latency values."""
+    arr = np.asarray(values, dtype=float) if values else np.array([], dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
         return {
             "count": 0,
             "geomean": None,
+            "mean": None,
             "median": None,
+            "min": None,
+            "max": None,
             "stddev": None,
             "p95": None,
         }
 
-    arr = np.asarray(values, dtype=float)
     pos = arr[arr > 0]
     geomean_val = float(gmean(pos)) if pos.size > 0 else float(np.mean(arr))
+    mean_val = float(np.mean(arr))
     median_val = float(np.median(arr))
+    min_val = float(np.min(arr))
+    max_val = float(np.max(arr))
     stddev_val = float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0
     p95_val = float(np.percentile(arr, 95))
 
     return {
         "count": int(arr.size),
         "geomean": geomean_val,
+        "mean": mean_val,
         "median": median_val,
+        "min": min_val,
+        "max": max_val,
         "stddev": stddev_val,
         "p95": p95_val,
     }
@@ -77,8 +86,6 @@ def _check_low_sample_guardrail(
     }
 
 
-
-
 def _classify_run_variance(
     run_medians: list[dict[str, Any]],
     pairwise: list[dict[str, Any]],
@@ -95,13 +102,19 @@ def _classify_run_variance(
     if not sig_pairs:
         return None
 
-    # 1. Check for a Single Outlier Run
+    # 1. Check for a Single Outlier Run:
+    #    The candidate must account for ALL significant pairs AND differ significantly
+    #    from at least half of the other runs (minimum 2, so 3-run gradients aren't mislabeled).
+    min_outlier_links = max(2, math.ceil((n - 1) / 2))
     for candidate in run_medians:
         cid = candidate["id"]
+        cand_sig = [
+            p for p in sig_pairs if p["run_a_id"] == cid or p["run_b_id"] == cid
+        ]
         other_sig = [
             p for p in sig_pairs if p["run_a_id"] != cid and p["run_b_id"] != cid
         ]
-        if not other_sig:
+        if not other_sig and len(cand_sig) >= min_outlier_links:
             others_med = float(
                 np.median([r["median"] for r in run_medians if r["id"] != cid])
             )
@@ -194,7 +207,6 @@ def _classify_run_variance(
     }
 
 
-
 def _mad_sigma(arr: np.ndarray) -> float:
     if arr.size < 2:
         return 0.0
@@ -252,6 +264,7 @@ def analyze_run_shots(
     click_sigma = _mad_sigma(clicks)
 
     # 2. Per-shot outliers & component anomalies
+    all_high_fence = True
     for idx, m in enumerate(active):
         val = float(totals[idx])
         clk = float(clicks[idx])
@@ -272,13 +285,17 @@ def analyze_run_shots(
         )
 
         if is_fence_outlier or is_robust_outlier or is_click_outlier or bad_component:
+            if not is_fence_outlier:
+                all_high_fence = False
             if "id" in m:
                 outlier_shot_ids.append(m["id"])
 
-    if len(outlier_shot_ids) >= 2:
-        flags.append(f"{len(outlier_shot_ids)} outlier/anomalous shots (>{upper_fence:.1f} ms)")
-    elif len(outlier_shot_ids) == 1:
-        flags.append(f"1 outlier/anomalous shot (>{upper_fence:.1f} ms)")
+    if outlier_shot_ids:
+        noun = "outlier/anomalous shot" if len(outlier_shot_ids) == 1 else "outlier/anomalous shots"
+        if all_high_fence:
+            flags.append(f"{len(outlier_shot_ids)} {noun} (>{upper_fence:.1f} ms)")
+        else:
+            flags.append(f"{len(outlier_shot_ids)} {noun}")
 
     if any(float(m.get("display_latency_ms", 1.0)) <= 0 or float(m.get("total_system_input_lag_ms", 1.0)) <= 0 for m in active):
         flags.append("Zero/negative display or total latency detected")
@@ -316,7 +333,7 @@ def analyze_run_shots(
             direction = "upward" if drift_diff > 0 else "downward"
             flags.append(f"Sequence drift ({direction} {drift_diff:+.1f} ms: {first_mean:.1f} -> {last_mean:.1f} ms)")
 
-    # 7. CapFrameX vs. OSLTT sanity check (noting external FG tools like LSFG may not be captured on screen)
+    # 7. CapFrameX vs. OSLTT sanity check
     if perf_capture:
         disp_ms = perf_capture.get("avg_ms_between_display_change") or perf_capture.get("avg_ms_between_presents")
         pc_lat = perf_capture.get("avg_pc_latency_ms")
@@ -327,14 +344,22 @@ def analyze_run_shots(
             fg_tech = (test_case.get("fg_technology") or "").upper() if test_case else ""
 
             if cap_fps and float(cap_fps) > 0:
-                # Account for fixed multiplier when present
+                base_fps = float(cap_fps)
                 mult = float(test_case.get("fg_multiplier") or 1.0) if test_case else 1.0
-                expected_fps = float(cap_fps) * (mult if "LSFG" not in fg_tech else 1.0)
-                if abs(cfx_fps - expected_fps) / max(expected_fps, 1.0) > 0.25:
-                    note = " (external FG may bypass CapFrameX)" if fg_tech else ""
-                    flags.append(
-                        f"CapFrameX FPS ({cfx_fps:.0f}) vs cap ({expected_fps:.0f}){note}"
-                    )
+                if "LSFG" in fg_tech and mult > 1.0:
+                    # CapFrameX may capture either the base game or Lossless Scaling's output swapchain
+                    candidates = [base_fps, base_fps * mult]
+                    if all(abs(cfx_fps - target) / max(target, 1.0) > 0.25 for target in candidates):
+                        flags.append(
+                            f"CapFrameX FPS ({cfx_fps:.0f}) vs expected ({base_fps:.0f} base / {base_fps * mult:.0f} FG)"
+                        )
+                else:
+                    expected_fps = base_fps * mult
+                    if abs(cfx_fps - expected_fps) / max(expected_fps, 1.0) > 0.25:
+                        note = " (external FG may bypass CapFrameX)" if fg_tech else ""
+                        flags.append(
+                            f"CapFrameX FPS ({cfx_fps:.0f}) vs cap ({expected_fps:.0f}){note}"
+                        )
 
         if pc_lat and float(pc_lat) > 0 and float(pc_lat) > median * 1.15:
             flags.append(f"CapFrameX PC latency ({float(pc_lat):.1f} ms) exceeds OSLTT median ({median:.1f} ms)")
@@ -345,6 +370,7 @@ def analyze_run_shots(
         "upper_fence_ms": upper_fence,
         "skew_gap_pct": skew_gap_pct,
     }
+
 
 def compute_project_omnibus(
     case_groups: list[dict[str, Any]],
@@ -436,6 +462,7 @@ def compute_run_consistency(runs: list[dict[str, Any]]) -> dict[str, Any]:
             "omnibus_p": None,
             "is_consistent": True,
             "pairwise": [],
+            "pattern": None,
         }
 
     omnibus_p: float | None = None

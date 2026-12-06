@@ -23,21 +23,27 @@ def parse_extra(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
     except (TypeError, json.JSONDecodeError):
         return {}
 
 
 def short_run_label(run: dict[str, Any], index: int) -> str:
     title = (run.get("title") or "").strip()
-    match = re.search(r"(?:LIGHT|AUDIO|ELECTRICAL|GPIO)[-_]?\d+", title, re.IGNORECASE)
-    if match:
-        return match.group(0).upper()
+    matches = re.findall(
+        r"(?<![A-Z0-9])(?:LIGHT|AUDIO|ELECTRICAL|GPIO)[-_]?\d+",
+        title,
+        re.IGNORECASE,
+    )
+    if matches:
+        return matches[-1].upper()
     return title if 0 < len(title) <= 20 else f"Run {index + 1}"
 
 
 def _slug(val: Any) -> str:
-    s = re.sub(r"[^A-Z0-9.]+", "-", str(val or "").strip().upper())
+    raw = "" if val is None else str(val)
+    s = re.sub(r"[^A-Z0-9.]+", "-", raw.strip().upper())
     return s.strip("-")
 
 
@@ -61,15 +67,6 @@ def format_fg_version_tag(
             parts.append(str(app_ver).strip())
         if model_ver:
             parts.append(str(model_ver).strip())
-    return "-".join(parts) if parts else None
-
-
-def format_ls_version_tag(app_ver: str | None, model_ver: str | None) -> str | None:
-    parts = []
-    if app_ver:
-        parts.append(f"LS-{str(app_ver).strip()}")
-    if model_ver:
-        parts.append(f"LSFG-{str(model_ver).strip()}")
     return "-".join(parts) if parts else None
 
 
@@ -124,11 +121,13 @@ def build_osltt_label(tc: dict[str, Any]) -> str:
     else:
         factor = mode or ""
 
-    ver_tag = _slug(format_fg_version_tag(
-        tc.get("fg_technology"),
-        tc.get("fg_app_version"),
-        tc.get("fg_model_version")
-    ))
+    ver_tag = _slug(
+        format_fg_version_tag(
+            tc.get("fg_technology"),
+            tc.get("fg_app_version"),
+            tc.get("fg_model_version"),
+        )
+    )
     preset = _slug(tc.get("fg_quality_preset"))
     ex = parse_extra(tc.get("fg_extra_params"))
 
@@ -257,16 +256,22 @@ def render_fg_pills(tc: dict[str, Any]) -> None:
                 neutral_pill(api_val)
 
         if ex.get("queue_target") not in (None, ""):
-            qt = float(ex["queue_target"])
-            ui.label(f"QT={ex['queue_target']}").classes(
-                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-            ).style(_heat_style(qt / 2.0))
+            try:
+                qt = float(ex["queue_target"])
+                ui.label(f"QT={ex['queue_target']}").classes(
+                    "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
+                ).style(_heat_style(qt / 2.0))
+            except (TypeError, ValueError):
+                neutral_pill(f"QT={ex['queue_target']}")
 
         if ex.get("flow_scale") not in (None, ""):
-            fs = float(ex["flow_scale"])
-            ui.label(f"FS={ex['flow_scale']}%").classes(
-                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-            ).style(_heat_style(1.0 - fs / 100.0))
+            try:
+                fs = float(ex["flow_scale"])
+                ui.label(f"FS={ex['flow_scale']}%").classes(
+                    "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
+                ).style(_heat_style(1.0 - fs / 100.0))
+            except (TypeError, ValueError):
+                neutral_pill(f"FS={ex['flow_scale']}%")
 
         for k, v in ex.items():
             if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, ""):

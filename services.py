@@ -245,8 +245,8 @@ def create_project(
             (
                 name.strip(),
                 (description or "").strip() or None,
-                int(target_runs_per_case),
-                int(min_valid_shots_per_run),
+                max(1, int(target_runs_per_case)),
+                max(1, int(min_valid_shots_per_run)),
                 now,
                 now,
             ),
@@ -335,17 +335,18 @@ def list_test_cases_with_stats(
                     run_medians.append(float(compute_latency_stats(vals)["median"]))
 
             tc["stats"] = compute_latency_stats(all_shots)
-            cases.append(tc)
-
             if all_shots:
-                omnibus_groups.append(
-                    {
-                        "test_case_id": tc["id"],
-                        "run_count": len(run_rows),
-                        "shots": all_shots,
-                        "run_medians": run_medians,
-                    }
-                )
+                group = {
+                    "test_case_id": tc["id"],
+                    "run_count": len(run_rows),
+                    "shots": all_shots,
+                    "run_medians": run_medians,
+                }
+                tc["_omnibus_group"] = group
+                omnibus_groups.append(group)
+            else:
+                tc["_omnibus_group"] = None
+            cases.append(tc)
 
     omnibus = compute_project_omnibus(omnibus_groups, target_runs_per_case=target_runs)
     return cases, omnibus
@@ -571,7 +572,7 @@ def import_osltt_bytes(
     parsed = parse_osltt_csv(raw_bytes, filename=filename)
     run_title = title.strip() or Path(filename).stem
     run_note = note.strip() or None
-    file_hash = hashlib.sha256(raw_bytes).hexdigest()
+    file_hash = parsed.get("file_hash") or hashlib.sha256(raw_bytes).hexdigest()
 
     with get_connection() as conn:
         tc_row = conn.execute(
@@ -628,7 +629,6 @@ def import_osltt_bytes(
             (test_case_id,),
         )
 
-
         _touch_project(conn, int(tc_row["project_id"]))
         return run_id
 
@@ -636,7 +636,7 @@ def import_osltt_bytes(
 def import_capframex_bytes(run_id: int, raw_bytes: bytes, filename: str) -> None:
     parsed = parse_capframex_json(raw_bytes, filename)
     summary = parsed["metrics"]
-    capture_hash = hashlib.sha256(raw_bytes).hexdigest()
+    capture_hash = summary.get("capture_hash") or hashlib.sha256(raw_bytes).hexdigest()
 
     with get_connection() as conn:
         run_row = conn.execute(
@@ -686,6 +686,18 @@ def set_measurement_excluded(measurement_id: int, is_excluded: bool) -> None:
             "UPDATE latency_measurement SET is_excluded = ? WHERE id = ?;",
             (int(is_excluded), measurement_id),
         )
+        proj_row = conn.execute(
+            """
+            SELECT tc.project_id
+            FROM latency_measurement lm
+            JOIN test_run tr ON tr.id = lm.test_run_id
+            JOIN test_case tc ON tc.id = tr.test_case_id
+            WHERE lm.id = ?;
+            """,
+            (measurement_id,),
+        ).fetchone()
+        if proj_row:
+            _touch_project(conn, int(proj_row["project_id"]))
 
 
 def delete_test_run(run_id: int) -> None:

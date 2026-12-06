@@ -32,12 +32,13 @@ def _get_common_project_props(
         return f"{tc['display_model']} · {res}{tc['tested_refresh_rate_hz']:g}Hz"
 
     def _vsync(tc: dict[str, Any]) -> str:
+        cond = tc["tested_v_sync_condition"]
         prov = tc.get("tested_v_sync_provider")
-        return f"{tc['tested_v_sync_condition']} ({prov})" if prov else tc["tested_v_sync_condition"]
+        return f"{cond} ({prov})" if (prov and cond != "OFF") else cond
 
     def _cap(tc: dict[str, Any]) -> str:
         cap = tc.get("tested_framerate_cap")
-        if not cap:
+        if not cap or cap <= 0:
             return "Uncapped"
         prov = tc.get("tested_framerate_cap_provider")
         return f"{cap} FPS ({prov})" if prov else f"{cap} FPS"
@@ -177,7 +178,7 @@ def render_project_comparison_chart(
                             neutral_pill(f"{round(1000.0 / ms)} FPS")
                         if "lat_tech" not in common_set and tc.get("tested_latency_reduction_tech"):
                             neutral_pill(tc["tested_latency_reduction_tech"])
-                        if "cap" not in common_set and tc.get("tested_framerate_cap"):
+                        if "cap" not in common_set and tc.get("tested_framerate_cap") and tc["tested_framerate_cap"] > 0:
                             prov = tc.get("tested_framerate_cap_provider")
                             neutral_pill(f"Cap {tc['tested_framerate_cap']}" + (f" {prov}" if prov else ""))
                         if "vsync" not in common_set and tc.get("tested_v_sync_condition") != "OFF":

@@ -44,6 +44,12 @@ def open_case_dialog(
         periph_opts[p["id"]] = f"{p['model']} ({p['type']}, {p['connection_method']})"
 
     default_disp = src.get("display_id") if src.get("display_id") in disp_opts else next(iter(disp_opts))
+    init_vsync = src.get("tested_v_sync_condition") or "OFF"
+    init_vsync_prov = None if init_vsync == "OFF" else src.get("tested_v_sync_provider")
+    init_cap = src.get("tested_framerate_cap")
+    if init_cap is not None and init_cap <= 0:
+        init_cap = None
+    init_cap_prov = None if init_cap is None else src.get("tested_framerate_cap_provider")
 
     with ui.dialog() as dialog, ui.card().classes(
         "bg-slate-900 border border-slate-700 p-5 gap-4"
@@ -53,27 +59,31 @@ def open_case_dialog(
                 "text-lg font-bold text-slate-100"
             )
             if not is_edit and template_case:
-                hint = f"Copied from #{template_case['id']} {template_case['tested_app']}" if template_case.get("id") else "Pre-filled from last case"
+                hint = (
+                    f"Copied from #{template_case['id']} {template_case['tested_app']}"
+                    if template_case.get("id")
+                    else "Pre-filled from last case"
+                )
                 ui.label(hint).classes("text-xs text-emerald-400")
 
         with ui.column().classes("w-full overflow-y-auto max-h-[72vh] pr-2"):
             with ui.grid(columns=2).classes("w-full gap-3"):
                 app_in = ui.input("Tested App *", value=src.get("tested_app") or "", placeholder="e.g. Cyberpunk 2077").props("dense outlined")
                 disp_sel = ui.select(disp_opts, value=default_disp, label="Display *").props("dense outlined")
-                hz_in = ui.number("Refresh Rate (Hz) *", value=src.get("tested_refresh_rate_hz", 240), step=0.01).props("dense outlined")
+                hz_in = ui.number("Refresh Rate (Hz) *", value=src.get("tested_refresh_rate_hz", 240), min=1, step=0.01).props("dense outlined")
 
                 with ui.row().classes("w-full gap-2"):
-                    res_w = ui.number("Res W", value=src.get("tested_resolution_w", 3840)).props("dense outlined").classes("flex-1")
-                    res_h = ui.number("Res H", value=src.get("tested_resolution_h", 2160)).props("dense outlined").classes("flex-1")
+                    res_w = ui.number("Res W", value=src.get("tested_resolution_w", 3840), min=1).props("dense outlined").classes("flex-1")
+                    res_h = ui.number("Res H", value=src.get("tested_resolution_h", 2160), min=1).props("dense outlined").classes("flex-1")
 
                 vsync_sel = ui.select(
                     ["OFF", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX"],
-                    value=src.get("tested_v_sync_condition") or "OFF",
+                    value=init_vsync,
                     label="V-Sync Condition *",
                 ).props("dense outlined")
                 vsync_prov = ui.select(
                     {None: "None", "APP": "APP", "DRIVER": "DRIVER"},
-                    value=src.get("tested_v_sync_provider"),
+                    value=init_vsync_prov,
                     label="V-Sync Provider",
                 ).props("dense outlined")
 
@@ -96,10 +106,10 @@ def open_case_dialog(
                     label="Latency Reduction Tech",
                 ).props("dense outlined")
 
-                cap_in = ui.number("Framerate Cap", value=src.get("tested_framerate_cap"), placeholder="Uncapped").props("dense outlined")
+                cap_in = ui.number("Framerate Cap", value=init_cap, min=1, placeholder="Uncapped").props("dense outlined")
                 cap_prov = ui.select(
                     {None: "None", "APP": "APP", "DRIVER": "DRIVER", "RTSS": "RTSS", "SPECIALK": "SPECIALK"},
-                    value=src.get("tested_framerate_cap_provider"),
+                    value=init_cap_prov,
                     label="Cap Provider",
                 ).props("dense outlined")
 
@@ -130,10 +140,39 @@ def open_case_dialog(
                     label="Status",
                 ).props("dense outlined")
 
+        def sync_providers() -> None:
+            if vsync_sel.value == "OFF":
+                vsync_prov.value = None
+                vsync_prov.disable()
+            else:
+                vsync_prov.enable()
+
+            has_cap = cap_in.value is not None and float(cap_in.value) > 0
+            if not has_cap:
+                cap_prov.value = None
+                cap_prov.disable()
+            else:
+                cap_prov.enable()
+
+        vsync_sel.on_value_change(lambda _: sync_providers())
+        cap_in.on_value_change(lambda _: sync_providers())
+        sync_providers()
+
         def save() -> None:
-            if not app_in.value.strip() or hz_in.value is None or not disp_sel.value:
-                ui.notify("App, Display, and Refresh Rate are required.", type="warning")
+            app_name = (app_in.value or "").strip()
+            if not app_name or hz_in.value is None or float(hz_in.value) <= 0 or not disp_sel.value:
+                ui.notify("App, Display, and a positive Refresh Rate are required.", type="warning")
                 return
+
+            if (res_w.value is not None and float(res_w.value) <= 0) or (
+                res_h.value is not None and float(res_h.value) <= 0
+            ):
+                ui.notify("Resolution width and height must be positive numbers.", type="warning")
+                return
+
+            cap_val = int(cap_in.value) if (cap_in.value is not None and float(cap_in.value) > 0) else None
+            vsync_prov_val = None if vsync_sel.value == "OFF" else vsync_prov.value
+            cap_prov_val = None if cap_val is None else cap_prov.value
 
             payload = {
                 "project_id": project_id,
@@ -142,16 +181,16 @@ def open_case_dialog(
                 "system_profile_id": sys_sel.value,
                 "peripheral_id": periph_sel.value,
                 "frame_gen_config_id": fg_sel.value,
-                "tested_app": app_in.value.strip(),
+                "tested_app": app_name,
                 "tested_resolution_w": int(res_w.value) if res_w.value is not None else None,
                 "tested_resolution_h": int(res_h.value) if res_h.value is not None else None,
                 "tested_refresh_rate_hz": float(hz_in.value),
                 "tested_v_sync_condition": vsync_sel.value,
-                "tested_v_sync_provider": vsync_prov.value,
+                "tested_v_sync_provider": vsync_prov_val,
                 "tested_vrr_condition": bool(vrr_sel.value),
                 "tested_latency_reduction_tech": lat_tech.value,
-                "tested_framerate_cap": int(cap_in.value) if cap_in.value is not None else None,
-                "tested_framerate_cap_provider": cap_prov.value,
+                "tested_framerate_cap": cap_val,
+                "tested_framerate_cap_provider": cap_prov_val,
                 "status": status_sel.value,
             }
 

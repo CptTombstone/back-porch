@@ -1,16 +1,29 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
 import sqlite3
 from pathlib import Path
+from typing import Iterator
+from collections.abc import Generator
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "latency_lab.db"
 SCHEMA_PATH = BASE_DIR / "schema.sql"
 
 
-def get_connection(db_path: Path = DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+@contextmanager
+def get_connection(db_path: Path = DB_PATH) -> Generator[sqlite3.Connection, None, None]:
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db(db_path: Path = DB_PATH) -> None:

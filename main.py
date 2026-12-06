@@ -7,6 +7,7 @@ from nicegui import ui
 import services
 from db import init_db
 from ui.case_dialog import open_case_dialog
+from ui.chart_studio import open_chart_studio
 from ui.charts import render_project_comparison_chart
 from ui.helpers import (
     build_osltt_label,
@@ -17,8 +18,6 @@ from ui.helpers import (
 )
 from ui.refs_dialog import open_refs_dialog
 from ui.runs_drawer import render_runs_drawer
-
-from ui.chart_studio import open_chart_studio
 
 
 @ui.page("/")
@@ -31,7 +30,7 @@ def main_page() -> None:
         "project_id": None,
         "sort_by": "id",
         "sort_asc": True,
-        "expanded_case_id": None,
+        "expanded_case_ids": set(),
         "last_template": None,
     }
     if state["projects"]:
@@ -49,14 +48,15 @@ def main_page() -> None:
                 shots_in = ui.number("Min Valid Shots / Run", value=30, min=1).props("dense outlined").classes("flex-1")
 
             def create() -> None:
-                if not name_in.value.strip():
+                name_val = (name_in.value or "").strip()
+                if not name_val:
                     ui.notify("Project name is required", type="warning")
                     return
                 pid = services.create_project(
-                    name=name_in.value.strip(),
+                    name=name_val,
                     description=desc_in.value,
-                    target_runs_per_case=int(runs_in.value or 3),
-                    min_valid_shots_per_run=int(shots_in.value or 30),
+                    target_runs_per_case=max(1, int(runs_in.value or 3)),
+                    min_valid_shots_per_run=max(1, int(shots_in.value or 30)),
                 )
                 dlg.close()
                 state["projects"] = services.list_projects()
@@ -77,7 +77,7 @@ def main_page() -> None:
                 dlg.close()
                 state["projects"] = services.list_projects()
                 state["project_id"] = state["projects"][0]["id"] if state["projects"] else None
-                state["expanded_case_id"] = None
+                state["expanded_case_ids"].clear()
                 project_list.refresh()
                 workspace.refresh()
 
@@ -132,7 +132,7 @@ def main_page() -> None:
 
     def select_project(pid: int) -> None:
         state["project_id"] = pid
-        state["expanded_case_id"] = None
+        state["expanded_case_ids"].clear()
         state["last_template"] = None
         project_list.refresh()
         workspace.refresh()
@@ -149,8 +149,6 @@ def main_page() -> None:
         state["projects"] = services.list_projects()
         project_list.refresh()
         workspace.refresh()
-
-
 
     # --- Main Workspace ---
 
@@ -173,7 +171,7 @@ def main_page() -> None:
             refresh_all()
 
         def jump_to_case(cid: int) -> None:
-            state["expanded_case_id"] = cid
+            state["expanded_case_ids"].add(cid)
             workspace.refresh()
             ui.run_javascript(
                 f"""
@@ -213,7 +211,6 @@ def main_page() -> None:
                         icon="bar_chart",
                         on_click=lambda: open_chart_studio(proj, cases, ref_data, omnibus=omnibus),
                     ).props("outline no-caps").classes("text-xs text-sky-300 border-sky-700 bg-sky-950/50")
-
 
                     ui.button(
                         "Delete Project",
@@ -273,7 +270,7 @@ def main_page() -> None:
         on_case_saved: Any,
         on_refresh: Any,
     ) -> None:
-        is_expanded = state["expanded_case_id"] == tc["id"]
+        is_expanded = tc["id"] in state["expanded_case_ids"]
         osltt_label = build_osltt_label(tc)
         loaded = {"done": False}
         drawer_holder: ui.column | None = None
@@ -286,21 +283,33 @@ def main_page() -> None:
 
         def on_toggle(e: Any) -> None:
             if e.value:
-                state["expanded_case_id"] = tc["id"]
+                state["expanded_case_ids"].add(tc["id"])
                 load_drawer()
-            elif state["expanded_case_id"] == tc["id"]:
-                state["expanded_case_id"] = None
+            else:
+                state["expanded_case_ids"].discard(tc["id"])
 
         def copy_label() -> None:
             ui.clipboard.write(osltt_label)
             ui.notify(f"Copied {osltt_label}", type="positive")
 
-        def delete_case() -> None:
-            services.delete_test_case(tc["id"])
-            if state["expanded_case_id"] == tc["id"]:
-                state["expanded_case_id"] = None
-            ui.notify(f"Deleted test case #{tc['id']}", type="info")
-            on_refresh()
+        def confirm_delete_case() -> None:
+            with ui.dialog() as dlg, ui.card().classes("bg-slate-900 border border-slate-700 p-5 gap-4"):
+                ui.label(
+                    f'Delete test case #{tc["id"]} ({tc["tested_app"]} · {fg_title(tc)}) and all its runs?'
+                ).classes("text-sm text-slate-200")
+
+                def do_delete() -> None:
+                    services.delete_test_case(tc["id"])
+                    state["expanded_case_ids"].discard(tc["id"])
+                    dlg.close()
+                    ui.notify(f"Deleted test case #{tc['id']}", type="info")
+                    on_refresh()
+
+                with ui.row().classes("w-full justify-end gap-2"):
+                    ui.button("Cancel", on_click=dlg.close).props("flat no-caps").classes("text-slate-400")
+                    ui.button("Delete", on_click=do_delete).props("no-caps").classes("bg-rose-700 text-white")
+
+            dlg.open()
 
         with ui.expansion(value=is_expanded, on_value_change=on_toggle).props(
             f'id="tc-row-{tc["id"]}"'
@@ -317,7 +326,7 @@ def main_page() -> None:
                             cap_str = (
                                 f"Cap: {tc['tested_framerate_cap']}"
                                 + (f" ({tc['tested_framerate_cap_provider']})" if tc.get("tested_framerate_cap_provider") else "")
-                                if tc.get("tested_framerate_cap")
+                                if tc.get("tested_framerate_cap") and tc["tested_framerate_cap"] > 0
                                 else "Uncapped"
                             )
                             ui.label(f"{tc.get('tested_latency_reduction_tech') or 'No Lat-Tech'} · {cap_str}").classes(
@@ -360,7 +369,7 @@ def main_page() -> None:
                                     proj["id"], ref_data, on_saved=on_case_saved, editing_case=tc
                                 ),
                             ).props("flat dense no-caps").classes("text-xs text-sky-400")
-                            ui.button("Delete", on_click=delete_case).props("flat dense no-caps").classes(
+                            ui.button("Delete", on_click=confirm_delete_case).props("flat dense no-caps").classes(
                                 "text-xs text-rose-400"
                             )
 

@@ -13,7 +13,7 @@ _OPEN_SHOT_INSPECTORS: set[int] = set()
 
 
 async def _read_upload_bytes(e: Any) -> tuple[bytes, str]:
-    """Read uploaded bytes compatibly across NiceGUI 2.x and 3.x."""
+    """Read uploaded bytes compatibly across NiceGUI 2.x, 3.x, and 4.x."""
     if hasattr(e, "content"):
         return e.content.read(), e.name
     return await e.file.read(), e.file.name
@@ -25,6 +25,23 @@ def render_runs_drawer(
     on_data_changed: Callable[[], None],
 ) -> None:
     """Render the inline expandable runs inspector for a single test case."""
+
+    def confirm_delete_run(rid: int, run_title: str) -> None:
+        with ui.dialog() as dlg, ui.card().classes("bg-slate-900 border border-slate-700 p-5 gap-4"):
+            ui.label(f'Delete test run "{run_title}" and its measurements?').classes("text-sm text-slate-200")
+
+            def do_delete() -> None:
+                services.delete_test_run(rid)
+                _OPEN_SHOT_INSPECTORS.discard(rid)
+                dlg.close()
+                ui.notify("Deleted test run", type="info")
+                on_data_changed()
+
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel", on_click=dlg.close).props("flat no-caps").classes("text-slate-400")
+                ui.button("Delete", on_click=do_delete).props("no-caps").classes("bg-rose-700 text-white")
+
+        dlg.open()
 
     @ui.refreshable
     def drawer_body() -> None:
@@ -93,10 +110,14 @@ def render_runs_drawer(
                     if tc.get("status") == "PLANNED":
                         tc["status"] = "IN-PROGRESS"
 
-                    drawer_body.refresh()
                     on_data_changed()
                 except Exception as exc:
                     ui.notify(f"Import failed: {exc}", type="negative")
+                finally:
+                    try:
+                        osltt_uploader.reset()
+                    except Exception:
+                        pass
 
             osltt_uploader = ui.upload(
                 auto_upload=True,
@@ -207,20 +228,28 @@ def render_runs_drawer(
                         ui.label(f"Geomean: {fmt(r['stats']['geomean'])} ms").classes("font-mono text-emerald-400")
                         ui.label(f"StdDev: {fmt(r['stats']['stddev'])} ms").classes("font-mono text-slate-400")
 
-                        async def handle_cfx(e: Any, rid: int = r["id"]) -> None:
+                        cfx_uploader_ref: list[Any] = []
+
+                        async def handle_cfx(e: Any, rid: int = r["id"], uref: list[Any] = cfx_uploader_ref) -> None:
                             try:
                                 raw_bytes, filename = await _read_upload_bytes(e)
                                 services.import_capframex_bytes(rid, raw_bytes, filename)
                                 ui.notify(f"Attached {filename}", type="positive")
-                                drawer_body.refresh()
                                 on_data_changed()
                             except Exception as exc:
                                 ui.notify(f"CapFrameX import failed: {exc}", type="negative")
+                            finally:
+                                if uref:
+                                    try:
+                                        uref[0].reset()
+                                    except Exception:
+                                        pass
 
                         cfx_uploader = ui.upload(
                             auto_upload=True,
                             on_upload=handle_cfx,
                         ).props('accept=".json"').classes("hidden")
+                        cfx_uploader_ref.append(cfx_uploader)
 
                         ui.button(
                             "Replace CapFrameX" if perf else "+ CapFrameX JSON",
@@ -229,15 +258,13 @@ def render_runs_drawer(
                             "text-xs text-sky-300 border-sky-800 bg-sky-950/60 px-2"
                         )
 
-                        def handle_delete_run(rid: int = r["id"]) -> None:
-                            services.delete_test_run(rid)
-                            ui.notify("Deleted test run", type="info")
-                            drawer_body.refresh()
-                            on_data_changed()
+                        ui.button(
+                            "Delete",
+                            on_click=lambda rid=r["id"], rtitle=r["title"]: confirm_delete_run(rid, rtitle),
+                        ).props("dense flat no-caps").classes("text-xs text-rose-400")
 
-                        ui.button("Delete", on_click=handle_delete_run).props("dense flat no-caps").classes(
-                            "text-xs text-rose-400"
-                        )
+                if r.get("note"):
+                    ui.label(f"Note: {r['note']}").classes("text-xs text-slate-400 italic")
 
                 # CapFrameX Telemetry Grid
                 if perf:
@@ -288,7 +315,6 @@ def render_runs_drawer(
 
                             def on_excl_change(e: Any, mid: int = m["id"]) -> None:
                                 services.set_measurement_excluded(mid, bool(e.value))
-                                drawer_body.refresh()
                                 on_data_changed()
 
                             with ui.row().classes(

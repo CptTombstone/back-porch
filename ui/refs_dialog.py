@@ -161,8 +161,8 @@ def _render_fg_tab(
                 model_ver = ui.input("Model Version", value=(item or {}).get("model_version") or "", placeholder="e.g. 3.1").props("dense outlined")
                 preset = ui.input("Quality Preset", value=(item or {}).get("quality_preset") or "", placeholder="e.g. Performance").props("dense outlined")
                 mode_sel = ui.select(["FIXED", "ADAPTIVE", "DYNAMIC"], value=default_mode, label="Mode").props("dense outlined")
-                mult_in = ui.number("Multiplier", value=(item or {}).get("multiplier"), step=0.5, placeholder="e.g. 2").props("dense outlined")
-                target_in = ui.number("Target FPS", value=(item or {}).get("target_fps"), placeholder="e.g. 144").props("dense outlined")
+                mult_in = ui.number("Multiplier", value=(item or {}).get("multiplier"), min=0.5, step=0.5, placeholder="e.g. 2").props("dense outlined")
+                target_in = ui.number("Target FPS", value=(item or {}).get("target_fps"), min=1, placeholder="e.g. 144").props("dense outlined")
 
             with ui.grid(columns=3).classes("w-full gap-2.5 bg-slate-900/60 border border-slate-800 rounded p-2.5") as lsfg_box:
                 api_sel = ui.select({"": "None", "DXGI": "DXGI", "WGC": "WGC"}, value=extra.get("capture_api") or "", label="Capture API").props("dense outlined")
@@ -182,36 +182,46 @@ def _render_fg_tab(
                 if not tech_sel.value:
                     ui.notify("Select a technology", type="warning")
                     return
+                if mode_sel.value == "FIXED" and mult_in.value is not None and float(mult_in.value) <= 0:
+                    ui.notify("Multiplier must be positive", type="warning")
+                    return
+                if mode_sel.value == "ADAPTIVE" and target_in.value is not None and float(target_in.value) <= 0:
+                    ui.notify("Target FPS must be positive", type="warning")
+                    return
+
                 extra_params = None
                 if tech_names.get(tech_sel.value) == "LSFG":
                     ep: dict[str, Any] = {}
                     if api_sel.value:
                         ep["capture_api"] = api_sel.value
-                    if qt_sel.value != "":
+                    if qt_sel.value not in ("", None):
                         ep["queue_target"] = int(qt_sel.value)
                     if flow_in.value is not None:
                         ep["flow_scale"] = int(flow_in.value)
                     if ep:
                         extra_params = ep
 
-                services.save_fg_config(
-                    {
-                        "technology_id": tech_sel.value,
-                        "app_version": app_ver.value.strip() or None,
-                        "model_version": model_ver.value.strip() or None,
-                        "quality_preset": preset.value.strip() or None,
-                        "mode": mode_sel.value,
-                        "multiplier": mult_in.value if mode_sel.value == "FIXED" else None,
-                        "target_fps": int(target_in.value) if (mode_sel.value == "ADAPTIVE" and target_in.value is not None) else None,
-                        "extra_params": extra_params,
-                    },
-                    item_id=state["editing_id"],
-                )
-                state["editing_id"] = None
-                state["cloning_item"] = None
-                ui.notify("Saved Frame Gen Config", type="positive")
-                refresh_modal()
-                on_changed()
+                try:
+                    services.save_fg_config(
+                        {
+                            "technology_id": tech_sel.value,
+                            "app_version": (app_ver.value or "").strip() or None,
+                            "model_version": (model_ver.value or "").strip() or None,
+                            "quality_preset": (preset.value or "").strip() or None,
+                            "mode": mode_sel.value,
+                            "multiplier": mult_in.value if mode_sel.value == "FIXED" else None,
+                            "target_fps": int(target_in.value) if (mode_sel.value == "ADAPTIVE" and target_in.value is not None) else None,
+                            "extra_params": extra_params,
+                        },
+                        item_id=state["editing_id"],
+                    )
+                    state["editing_id"] = None
+                    state["cloning_item"] = None
+                    ui.notify("Saved Frame Gen Config", type="positive")
+                    refresh_modal()
+                    on_changed()
+                except Exception as exc:
+                    ui.notify(f"Save failed: {exc}", type="negative")
 
             ui.button("Update FG Config" if state["editing_id"] else "Add FG Config", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
@@ -269,34 +279,47 @@ def _render_display_tab(
         item = get_source("displays")
         with ui.card().classes("w-full bg-slate-950/60 border border-slate-800 p-4 gap-3 shrink-0"):
             _form_header("Display", state, cancel_edit)
-            with ui.grid(columns=3).classes("w-full gap-2.5"):
-                model_in = ui.input("Model *", value=(item or {}).get("model") or "").props("dense outlined")
+            with ui.grid(columns=4).classes("w-full gap-2.5"):
+                model_in = ui.input("Model *", value=(item or {}).get("model") or "").props("dense outlined").classes("col-span-2")
                 panel_sel = ui.select(["OLED", "LCD", "LCD-with-FALD", "CRT"], value=(item or {}).get("display_panel_type") or "OLED", label="Panel").props("dense outlined")
-                hz_in = ui.number("Max Hz *", value=(item or {}).get("max_refresh_rate"), step=0.01).props("dense outlined")
-                w_in = ui.number("Max Width *", value=(item or {}).get("max_resolution_w")).props("dense outlined")
-                h_in = ui.number("Max Height *", value=(item or {}).get("max_resolution_h")).props("dense outlined")
+                hz_in = ui.number("Max Hz *", value=(item or {}).get("max_refresh_rate"), min=1, step=0.01).props("dense outlined")
+                w_in = ui.number("Max Width *", value=(item or {}).get("max_resolution_w"), min=1).props("dense outlined")
+                h_in = ui.number("Max Height *", value=(item or {}).get("max_resolution_h"), min=1).props("dense outlined")
                 vrr_sel = ui.select(["G-sync-compatible/Freesync", "G-sync-Module", "No-VRR"], value=(item or {}).get("vrr_type") or "G-sync-compatible/Freesync", label="VRR Type").props("dense outlined")
+                vrr_min_in = ui.number("VRR Min Hz", value=(item or {}).get("vrr_min_hz"), min=1, step=1, placeholder="Optional").props("dense outlined")
 
             def save() -> None:
-                if not model_in.value.strip() or hz_in.value is None or w_in.value is None or h_in.value is None:
+                model_val = (model_in.value or "").strip()
+                if not model_val or hz_in.value is None or w_in.value is None or h_in.value is None:
                     ui.notify("Fill in all required display fields", type="warning")
                     return
-                services.save_display(
-                    {
-                        "model": model_in.value.strip(),
-                        "display_panel_type": panel_sel.value,
-                        "max_refresh_rate": float(hz_in.value),
-                        "max_resolution_w": int(w_in.value),
-                        "max_resolution_h": int(h_in.value),
-                        "vrr_type": vrr_sel.value,
-                    },
-                    item_id=state["editing_id"],
-                )
-                state["editing_id"] = None
-                state["cloning_item"] = None
-                ui.notify("Saved Display", type="positive")
-                refresh_modal()
-                on_changed()
+                if float(hz_in.value) <= 0 or float(w_in.value) <= 0 or float(h_in.value) <= 0:
+                    ui.notify("Refresh rate and resolution must be positive", type="warning")
+                    return
+                if vrr_min_in.value is not None and float(vrr_min_in.value) <= 0:
+                    ui.notify("VRR Min Hz must be positive", type="warning")
+                    return
+
+                try:
+                    services.save_display(
+                        {
+                            "model": model_val,
+                            "display_panel_type": panel_sel.value,
+                            "max_refresh_rate": float(hz_in.value),
+                            "max_resolution_w": int(w_in.value),
+                            "max_resolution_h": int(h_in.value),
+                            "vrr_type": vrr_sel.value,
+                            "vrr_min_hz": float(vrr_min_in.value) if vrr_min_in.value is not None else None,
+                        },
+                        item_id=state["editing_id"],
+                    )
+                    state["editing_id"] = None
+                    state["cloning_item"] = None
+                    ui.notify("Saved Display", type="positive")
+                    refresh_modal()
+                    on_changed()
+                except Exception as exc:
+                    ui.notify(f"Save failed: {exc}", type="negative")
 
             ui.button("Update Display" if state["editing_id"] else "Add Display", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
@@ -311,10 +334,15 @@ def _render_display_tab(
             ui.label("Panel").classes("w-28")
             ui.label("Resolution").classes("w-28")
             ui.label("Max Hz").classes("w-20")
-            ui.label("VRR").classes("w-44")
+            ui.label("VRR").classes("w-48")
             ui.label("Actions").classes("w-28 text-right")
 
         for d in ref_data["displays"]:
+            vrr_text = (
+                f"{d['vrr_type']} ({d['vrr_min_hz']:g}+ Hz)"
+                if d.get("vrr_min_hz") is not None
+                else d["vrr_type"]
+            )
             with ui.row().classes("w-full items-center text-xs px-3 py-2 border-t border-slate-800 cursor-pointer hover:bg-slate-800/50").on(
                 "click", lambda _e, did=d["id"]: start_clone(did)
             ):
@@ -322,7 +350,7 @@ def _render_display_tab(
                 ui.label(d["display_panel_type"]).classes("w-28")
                 ui.label(f"{d['max_resolution_w']}x{d['max_resolution_h']}").classes("w-28 font-mono")
                 ui.label(f"{d['max_refresh_rate']:g}").classes("w-20 font-mono")
-                ui.label(d["vrr_type"]).classes("w-44 text-slate-400 truncate")
+                ui.label(vrr_text).classes("w-48 text-slate-400 truncate")
                 with ui.row().classes("w-28 justify-end gap-2").on("click.stop", lambda: None):
                     ui.button("Edit", on_click=lambda did=d["id"]: start_edit(did)).props("flat dense no-caps").classes("text-xs text-sky-400")
                     ui.button("Delete", on_click=lambda did=d["id"]: on_delete("display", did)).props("flat dense no-caps").classes("text-xs text-rose-400")
@@ -350,18 +378,24 @@ def _render_system_tab(
                 drv_in = ui.input("GPU Driver *", value=(item or {}).get("gpu_driver") or "").props("dense outlined")
 
             def save() -> None:
-                if not cpu_in.value.strip() or not gpu_in.value.strip() or not drv_in.value.strip():
+                cpu_val = (cpu_in.value or "").strip()
+                gpu_val = (gpu_in.value or "").strip()
+                drv_val = (drv_in.value or "").strip()
+                if not cpu_val or not gpu_val or not drv_val:
                     ui.notify("Fill in CPU, GPU, and Driver", type="warning")
                     return
-                services.save_system_profile(
-                    {"cpu": cpu_in.value.strip(), "gpu": gpu_in.value.strip(), "gpu_driver": drv_in.value.strip()},
-                    item_id=state["editing_id"],
-                )
-                state["editing_id"] = None
-                state["cloning_item"] = None
-                ui.notify("Saved System Profile", type="positive")
-                refresh_modal()
-                on_changed()
+                try:
+                    services.save_system_profile(
+                        {"cpu": cpu_val, "gpu": gpu_val, "gpu_driver": drv_val},
+                        item_id=state["editing_id"],
+                    )
+                    state["editing_id"] = None
+                    state["cloning_item"] = None
+                    ui.notify("Saved System Profile", type="positive")
+                    refresh_modal()
+                    on_changed()
+                except Exception as exc:
+                    ui.notify(f"Save failed: {exc}", type="negative")
 
             ui.button("Update Profile" if state["editing_id"] else "Add Profile", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
@@ -411,18 +445,22 @@ def _render_os_tab(
                 ver_in = ui.input("Version *", value=(item or {}).get("version") or "").props("dense outlined")
 
             def save() -> None:
-                if not ver_in.value.strip():
+                ver_val = (ver_in.value or "").strip()
+                if not ver_val:
                     ui.notify("Enter OS version", type="warning")
                     return
-                services.save_operating_system(
-                    {"type": type_sel.value, "distro": distro_in.value.strip() or None, "version": ver_in.value.strip()},
-                    item_id=state["editing_id"],
-                )
-                state["editing_id"] = None
-                state["cloning_item"] = None
-                ui.notify("Saved OS", type="positive")
-                refresh_modal()
-                on_changed()
+                try:
+                    services.save_operating_system(
+                        {"type": type_sel.value, "distro": (distro_in.value or "").strip() or None, "version": ver_val},
+                        item_id=state["editing_id"],
+                    )
+                    state["editing_id"] = None
+                    state["cloning_item"] = None
+                    ui.notify("Saved OS", type="positive")
+                    refresh_modal()
+                    on_changed()
+                except Exception as exc:
+                    ui.notify(f"Save failed: {exc}", type="negative")
 
             ui.button("Update OS" if state["editing_id"] else "Add OS", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
@@ -470,26 +508,33 @@ def _render_peripheral_tab(
                 model_in = ui.input("Model *", value=(item or {}).get("model") or "").props("dense outlined")
                 type_sel = ui.select(["MOUSE", "KEYBOARD", "CONTROLLER"], value=(item or {}).get("type") or "MOUSE", label="Type").props("dense outlined")
                 conn_sel = ui.select(["WIRED", "RADIO", "BLUETOOTH"], value=(item or {}).get("connection_method") or "WIRED", label="Connection").props("dense outlined")
-                poll_in = ui.number("Polling (Hz)", value=(item or {}).get("polling_rate_hz")).props("dense outlined")
+                poll_in = ui.number("Polling (Hz)", value=(item or {}).get("polling_rate_hz"), min=1).props("dense outlined")
 
             def save() -> None:
-                if not model_in.value.strip():
+                model_val = (model_in.value or "").strip()
+                if not model_val:
                     ui.notify("Enter peripheral model", type="warning")
                     return
-                services.save_peripheral(
-                    {
-                        "model": model_in.value.strip(),
-                        "type": type_sel.value,
-                        "connection_method": conn_sel.value,
-                        "polling_rate_hz": int(poll_in.value) if poll_in.value is not None else None,
-                    },
-                    item_id=state["editing_id"],
-                )
-                state["editing_id"] = None
-                state["cloning_item"] = None
-                ui.notify("Saved Peripheral", type="positive")
-                refresh_modal()
-                on_changed()
+                if poll_in.value is not None and float(poll_in.value) <= 0:
+                    ui.notify("Polling rate must be positive", type="warning")
+                    return
+                try:
+                    services.save_peripheral(
+                        {
+                            "model": model_val,
+                            "type": type_sel.value,
+                            "connection_method": conn_sel.value,
+                            "polling_rate_hz": int(poll_in.value) if poll_in.value is not None else None,
+                        },
+                        item_id=state["editing_id"],
+                    )
+                    state["editing_id"] = None
+                    state["cloning_item"] = None
+                    ui.notify("Saved Peripheral", type="positive")
+                    refresh_modal()
+                    on_changed()
+                except Exception as exc:
+                    ui.notify(f"Save failed: {exc}", type="negative")
 
             ui.button("Update Peripheral" if state["editing_id"] else "Add Peripheral", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"

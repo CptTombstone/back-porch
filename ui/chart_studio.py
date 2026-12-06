@@ -7,10 +7,11 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 from nicegui import ui
 
+from stats import compute_project_omnibus
 from ui.charts import _get_common_project_props
 from ui.helpers import (
     bar_color_for_case,
@@ -86,7 +87,7 @@ def _case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
 
     if "lat_tech" not in common_set and tc.get("tested_latency_reduction_tech"):
         lines.append(str(tc["tested_latency_reduction_tech"]))
-    if "cap" not in common_set and tc.get("tested_framerate_cap"):
+    if "cap" not in common_set and tc.get("tested_framerate_cap") and tc["tested_framerate_cap"] > 0:
         prov = tc.get("tested_framerate_cap_provider")
         lines.append(f"Cap {tc['tested_framerate_cap']}" + (f" ({prov})" if prov else ""))
     if "tested_app" not in common_set:
@@ -199,7 +200,7 @@ def _draw_horizontal_bars(
     title: str,
     subtitle: str,
     subtitle_mode: str,
-    auto_pills: list[str]
+    auto_pills: list[str | tuple[str, dict[str, str]]],
 ) -> None:
     fig.clear()
     fig.patch.set_facecolor("#2b2b2b")
@@ -250,18 +251,25 @@ def _draw_horizontal_bars(
         zorder=4,
     )
 
-    max_x = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.12
+    max_x = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.15
     ax.set_xlim(0, max_x)
 
     for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
-        text_x = max(val - sd - max_x * 0.015, max_x * 0.02)
-        text_color = "#ffffff" if _is_dark_hex(fc) else "#111827"
+        inside_x = val - sd - max_x * 0.015
+        if inside_x >= max_x * 0.10:
+            text_x = inside_x
+            ha = "right"
+            text_color = "#ffffff" if _is_dark_hex(fc) else "#111827"
+        else:
+            text_x = val + sd + max_x * 0.015
+            ha = "left"
+            text_color = "#f8fafc"
         ax.text(
             text_x,
             bar.get_y() + bar.get_height() / 2.0,
             f"{val:.2f}",
             va="center",
-            ha="right",
+            ha=ha,
             color=text_color,
             fontsize=10,
             fontweight="bold",
@@ -303,7 +311,7 @@ def _draw_battlenonsense_range(
     title: str,
     subtitle: str,
     subtitle_mode: str,
-    auto_pills: list[str],
+    auto_pills: list[str | tuple[str, dict[str, str]]],
 ) -> None:
     fig.clear()
     fig.patch.set_facecolor("#2f3337")
@@ -332,7 +340,7 @@ def _draw_battlenonsense_range(
     ax.scatter(x_pos, plus_sd, color="#facc15", marker="_", s=90, linewidths=2.0, zorder=4)
     ax.scatter(x_pos, minus_sd, color="#facc15", marker="_", s=90, linewidths=2.0, zorder=4)
 
-    y_max = max(maxs, default=10.0) * 1.15
+    y_max = max(maxs + plus_sd, default=10.0) * 1.15
     ax.set_ylim(0, y_max)
     ax.set_xlim(-0.7, max(len(cases) - 0.3, 0.7))
 
@@ -476,13 +484,12 @@ def open_chart_studio(
         "sort_order": "asc",
         "bar_style": "vendor",
         "title": f"{proj['name']} — End-to-End Latency",
+        "subtitle_mode": "auto",
         "subtitle": " · ".join(header_labels),
         "filters": {key: set() for key, _ in facet_specs},
         "excluded_ids": set(),
         "custom_labels": {},
         "custom_colors": {c["id"]: bar_color_for_case(c) for c in measured},
-        "subtitle_mode": "auto",
-        "subtitle": " · ".join(header_labels),
     }
 
     def get_filtered_cases() -> list[dict[str, Any]]:
@@ -506,11 +513,24 @@ def open_chart_studio(
             return sorted(chosen, key=lambda c: _metric_value(c, state["metric"]), reverse=True)
         return sorted(chosen, key=lambda c: c["id"])
 
+    def _compute_subset_omnibus(chosen: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if len(chosen) < 2:
+            return None
+        groups = [c["_omnibus_group"] for c in chosen if c.get("_omnibus_group")]
+        if len(groups) >= 2:
+            return compute_project_omnibus(
+                groups, target_runs_per_case=int(proj.get("target_runs_per_case") or 3)
+            )
+        if omnibus and len(chosen) == len(measured):
+            return omnibus
+        return None
+
     def draw_into(fig: Figure, chosen: list[dict[str, Any]]) -> None:
         c_set, common_pills = _get_common_project_props(chosen, ref_data)
         auto_pills: list[str | tuple[str, dict[str, str]]] = list(common_pills)
 
-        if omnibus and omnibus.get("cases_with_data", 0) >= 2:
+        subset_omnibus = _compute_subset_omnibus(chosen)
+        if subset_omnibus and subset_omnibus.get("cases_with_data", 0) >= 2:
             def _p_style(p: float | None) -> dict[str, str]:
                 if p is None:
                     return {"fc": "#1e293b", "ec": "#475569", "color": "#94a3b8"}
@@ -518,12 +538,14 @@ def open_chart_studio(
                     return {"fc": "#022c22", "ec": "#047857", "color": "#6ee7b7"}
                 return {"fc": "#451a03", "ec": "#b45309", "color": "#fcd34d"}
 
-            shot_p = omnibus["shot_level"]["p_value"]
-            auto_pills.append((f"Project KW (shots): p = {fmt_p(shot_p)}", _p_style(shot_p)))
+            kw_prefix = "Subset KW" if len(chosen) < len(measured) else "Project KW"
+            shot_p = subset_omnibus["shot_level"]["p_value"]
+            auto_pills.append((f"{kw_prefix} (shots): p = {fmt_p(shot_p)}", _p_style(shot_p)))
 
-            run_p = omnibus["run_level"]["p_value"]
+            run_p = subset_omnibus["run_level"]["p_value"]
             if run_p is not None:
                 auto_pills.append((f"Run-Median KW: p = {fmt_p(run_p)}", _p_style(run_p)))
+
         if state["chart_type"] == "range":
             _draw_battlenonsense_range(
                 fig,
@@ -717,6 +739,7 @@ def open_chart_studio(
                         ui.label(f"MATCHING CASES ({len(active_cases)}/{len(filtered)})").classes(
                             "text-xs font-semibold tracking-wider text-slate-400"
                         )
+
                         def reset_labels() -> None:
                             state["custom_labels"].clear()
                             cases_editor.refresh()
@@ -746,7 +769,7 @@ def open_chart_studio(
                                             state["excluded_ids"].discard(case_id)
                                         else:
                                             state["excluded_ids"].add(case_id)
-                                        preview.refresh()
+                                        _sync_after_selection_change()
 
                                     ui.checkbox(
                                         f"#{cid} {fg_title(tc)} ({tc['stats']['geomean']:.2f} ms)",
@@ -776,9 +799,18 @@ def open_chart_studio(
 
                 cases_editor()
 
+        def _sync_after_selection_change() -> None:
+            chosen = get_ordered_cases()
+            if chosen and state["subtitle_mode"] == "auto":
+                _, new_headers = _get_common_project_props(chosen, ref_data)
+                state["subtitle"] = " · ".join(new_headers)
+                subtitle_in.value = state["subtitle"]
+            cases_editor.refresh()
+            preview.refresh()
+
         def _sync_after_filter_change() -> None:
             chosen = get_ordered_cases()
-            if chosen:
+            if chosen and state["subtitle_mode"] == "auto":
                 _, new_headers = _get_common_project_props(chosen, ref_data)
                 state["subtitle"] = " · ".join(new_headers)
                 subtitle_in.value = state["subtitle"]
