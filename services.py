@@ -31,6 +31,25 @@ def _touch_project(conn: sqlite3.Connection, project_id: int) -> None:
     )
 
 
+def _insert_cloned_row(
+    conn: sqlite3.Connection,
+    table: str,
+    source_row: sqlite3.Row,
+    overrides: dict[str, Any],
+) -> int:
+    data = dict(source_row)
+    data.pop("id", None)
+    data.update(overrides)
+    cols = list(data.keys())
+    placeholders = ", ".join("?" for _ in cols)
+    col_sql = ", ".join(cols)
+    cur = conn.execute(
+        f"INSERT INTO {table} ({col_sql}) VALUES ({placeholders});",
+        [data[c] for c in cols],
+    )
+    return int(cur.lastrowid)
+
+
 # --- Reference Data ---
 
 
@@ -295,7 +314,36 @@ def list_test_cases_with_stats(
                        FROM performance_capture pc
                        JOIN test_run tr ON tr.id = pc.test_run_id
                        WHERE tr.test_case_id = tc.id AND pc.avg_ms_between_presents > 0
-                   ) AS avg_present_ms
+                   ) AS avg_present_ms,
+                   (
+                       SELECT AVG(pc.avg_gpu_core_load_pct)
+                       FROM performance_capture pc
+                       JOIN test_run tr ON tr.id = pc.test_run_id
+                       WHERE tr.test_case_id = tc.id AND pc.avg_gpu_core_load_pct IS NOT NULL
+                   ) AS avg_gpu_load_pct,
+                   (
+                       SELECT AVG(pc.avg_gpu_power_w)
+                       FROM performance_capture pc
+                       JOIN test_run tr ON tr.id = pc.test_run_id
+                       WHERE tr.test_case_id = tc.id AND pc.avg_gpu_power_w > 0
+                   ) AS avg_gpu_power_w,
+                   (
+                       SELECT AVG(pc.avg_gpu_active_ms)
+                       FROM performance_capture pc
+                       JOIN test_run tr ON tr.id = pc.test_run_id
+                       WHERE tr.test_case_id = tc.id AND pc.avg_gpu_active_ms > 0
+                   ) AS avg_gpu_active_ms,
+                   (
+                       SELECT AVG(
+                           CASE
+                               WHEN pc.avg_gpu_active_ms > 0 AND pc.avg_ms_between_presents > 0
+                               THEN (pc.avg_gpu_active_ms / pc.avg_ms_between_presents) * 100.0
+                           END
+                       )
+                       FROM performance_capture pc
+                       JOIN test_run tr ON tr.id = pc.test_run_id
+                       WHERE tr.test_case_id = tc.id
+                   ) AS avg_gpu_busy_pct
             FROM test_case tc
             JOIN display d ON d.id = tc.display_id
             LEFT JOIN frame_gen_config fgc ON fgc.id = tc.frame_gen_config_id
@@ -404,6 +452,191 @@ def _assert_not_duplicate_test_case(
         raise ValueError(
             f"An identical test case already exists in this project (Test Case #{dup['id']})."
         )
+
+
+def _find_matching_cases_with_runs(
+    conn: sqlite3.Connection,
+    tc: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Find test cases in other projects with identical settings that already have runs."""
+    existing_hashes = {
+        r["file_hash"]
+        for r in conn.execute(
+            "SELECT file_hash FROM test_run WHERE test_case_id = ? AND file_hash IS NOT NULL;",
+            (tc["id"],),
+        ).fetchall()
+    }
+
+    rows = conn.execute(
+        """
+        SELECT tc.id AS test_case_id,
+               tc.project_id,
+               p.name AS project_name,
+               COUNT(tr.id) AS total_runs,
+               MIN(tr.run_timestamp) AS first_run_ts,
+               MAX(tr.run_timestamp) AS last_run_ts
+        FROM test_case tc
+        JOIN project p ON p.id = tc.project_id
+        JOIN test_run tr ON tr.test_case_id = tc.id
+        WHERE tc.project_id != ?
+          AND tc.operating_system_id IS ?
+          AND tc.system_profile_id IS ?
+          AND tc.display_id = ?
+          AND tc.peripheral_id IS ?
+          AND tc.frame_gen_config_id IS ?
+          AND LOWER(TRIM(tc.tested_app)) = LOWER(TRIM(?))
+          AND tc.tested_resolution_w IS ?
+          AND tc.tested_resolution_h IS ?
+          AND tc.tested_refresh_rate_hz = ?
+          AND tc.tested_v_sync_condition = ?
+          AND tc.tested_v_sync_provider IS ?
+          AND tc.tested_vrr_condition = ?
+          AND tc.tested_latency_reduction_tech IS ?
+          AND tc.tested_framerate_cap IS ?
+          AND tc.tested_framerate_cap_provider IS ?
+        GROUP BY tc.id
+        ORDER BY last_run_ts DESC, tc.id DESC;
+        """,
+        (
+            tc["project_id"],
+            tc.get("operating_system_id"),
+            tc.get("system_profile_id"),
+            tc["display_id"],
+            tc.get("peripheral_id"),
+            tc.get("frame_gen_config_id"),
+            tc["tested_app"],
+            tc.get("tested_resolution_w"),
+            tc.get("tested_resolution_h"),
+            float(tc["tested_refresh_rate_hz"]),
+            tc["tested_v_sync_condition"],
+            tc.get("tested_v_sync_provider"),
+            int(bool(tc["tested_vrr_condition"])),
+            tc.get("tested_latency_reduction_tech"),
+            tc.get("tested_framerate_cap"),
+            tc.get("tested_framerate_cap_provider"),
+        ),
+    ).fetchall()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        src_runs = conn.execute(
+            """
+            SELECT tr.id,
+                   tr.file_hash,
+                   EXISTS(
+                       SELECT 1 FROM performance_capture pc WHERE pc.test_run_id = tr.id
+                   ) AS has_cfx
+            FROM test_run tr
+            WHERE tr.test_case_id = ?;
+            """,
+            (row["test_case_id"],),
+        ).fetchall()
+
+        new_runs = 0
+        new_cfx = 0
+        for sr in src_runs:
+            h = sr["file_hash"]
+            if h is not None and h in existing_hashes:
+                continue
+            new_runs += 1
+            if sr["has_cfx"]:
+                new_cfx += 1
+
+        results.append(
+            {
+                "test_case_id": int(row["test_case_id"]),
+                "project_id": int(row["project_id"]),
+                "project_name": str(row["project_name"]),
+                "total_runs": int(row["total_runs"]),
+                "new_runs": new_runs,
+                "new_cfx_count": new_cfx,
+                "first_run_ts": row["first_run_ts"],
+                "last_run_ts": row["last_run_ts"],
+            }
+        )
+    return results
+
+
+def copy_runs_from_case(source_case_id: int, target_case_id: int) -> dict[str, int]:
+    """Duplicate all uncopied runs, shots (with exclusions), and CapFrameX captures to target_case_id."""
+    if source_case_id == target_case_id:
+        raise ValueError("Source and target test cases must be different.")
+
+    with get_connection() as conn:
+        target_row = conn.execute(
+            "SELECT id, project_id FROM test_case WHERE id = ?;", (target_case_id,)
+        ).fetchone()
+        if not target_row:
+            raise ValueError("Target test case not found.")
+
+        existing_hashes = {
+            r["file_hash"]
+            for r in conn.execute(
+                "SELECT file_hash FROM test_run WHERE test_case_id = ? AND file_hash IS NOT NULL;",
+                (target_case_id,),
+            ).fetchall()
+        }
+
+        source_runs = conn.execute(
+            "SELECT * FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
+            (source_case_id,),
+        ).fetchall()
+
+        copied = 0
+        skipped = 0
+        for sr in source_runs:
+            fh = sr["file_hash"]
+            if fh is not None and fh in existing_hashes:
+                skipped += 1
+                continue
+
+            new_run_id = _insert_cloned_row(
+                conn,
+                "test_run",
+                sr,
+                {"test_case_id": target_case_id},
+            )
+
+            m_rows = conn.execute(
+                "SELECT * FROM latency_measurement WHERE test_run_id = ? ORDER BY shot_number ASC, id ASC;",
+                (sr["id"],),
+            ).fetchall()
+            for mr in m_rows:
+                _insert_cloned_row(
+                    conn,
+                    "latency_measurement",
+                    mr,
+                    {"test_run_id": new_run_id},
+                )
+
+            perf_rows = conn.execute(
+                "SELECT * FROM performance_capture WHERE test_run_id = ?;",
+                (sr["id"],),
+            ).fetchall()
+            for pr in perf_rows:
+                _insert_cloned_row(
+                    conn,
+                    "performance_capture",
+                    pr,
+                    {"test_run_id": new_run_id},
+                )
+
+            if fh is not None:
+                existing_hashes.add(fh)
+            copied += 1
+
+        if copied > 0:
+            conn.execute(
+                """
+                UPDATE test_case
+                SET status = 'IN-PROGRESS'
+                WHERE id = ? AND status = 'PLANNED';
+                """,
+                (target_case_id,),
+            )
+            _touch_project(conn, int(target_row["project_id"]))
+
+        return {"copied": copied, "skipped": skipped}
 
 
 def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int:
@@ -555,10 +788,13 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
                     if run["id"] in flagged:
                         run["is_anomaly"] = True
 
+        matching_sources = _find_matching_cases_with_runs(conn, tc_dict) if tc_dict else []
+
         return {
             "runs": runs,
             "aggregate_stats": compute_latency_stats(all_valid_totals),
             "run_consistency": compute_run_consistency(runs),
+            "matching_sources": matching_sources,
         }
 
 
