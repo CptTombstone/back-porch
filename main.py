@@ -34,10 +34,97 @@ _SORT_FIELDS = [
 ]
 _STATUS_RANK = {"IN-PROGRESS": 0, "PLANNED": 1, "COMPLETED": 2}
 
+_RESPONSIVE_CASE_LIST_CSS = """
+<style>
+.tc-list {
+    container-type: inline-size;
+    container-name: tc-list;
+}
+.tc-header-grid {
+    display: grid;
+    width: 100%;
+    min-width: 0;
+    align-items: center;
+    column-gap: 0.75rem;
+    row-gap: 0.45rem;
+    grid-template-columns: 2.25rem minmax(0, 1fr);
+    grid-template-areas:
+        "id app"
+        "fg fg"
+        "disp disp"
+        "label label"
+        "meta meta";
+}
+.tc-id    { grid-area: id; min-width: 0; }
+.tc-app   { grid-area: app; min-width: 0; }
+.tc-label { grid-area: label; min-width: 0; }
+.tc-disp  { grid-area: disp; min-width: 0; }
+.tc-fg    { grid-area: fg; min-width: 0; }
+.tc-meta  {
+    grid-area: meta;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
+    padding-top: 0.45rem;
+    border-top: 1px solid rgba(30, 41, 59, 0.85);
+}
+
+/* Tablet / Split-screen: 2-column info + bottom stats strip */
+@container tc-list (min-width: 600px) {
+    .tc-header-grid {
+        grid-template-columns: 2.25rem minmax(0, 1fr) minmax(0, 1fr);
+        grid-template-areas:
+            "id app fg"
+            ".  disp label"
+            "meta meta meta";
+    }
+}
+
+/* Medium desktop / Narrowed window: 2 clean aligned rows, stats on right */
+@container tc-list (min-width: 880px) {
+    .tc-header-grid {
+        grid-template-columns: 2.25rem minmax(9rem, 1fr) minmax(9rem, 1.4fr) auto;
+        grid-template-areas:
+            "id app fg meta"
+            ".  disp label label";
+    }
+    .tc-meta {
+        justify-content: flex-end;
+        flex-wrap: nowrap;
+        gap: 0.75rem;
+        padding-top: 0;
+        border-top: none;
+    }
+}
+
+/* Widescreen / Ultrawide: single tabular row scaling proportionally */
+@container tc-list (min-width: 1300px) {
+    .tc-header-grid {
+        column-gap: 0.9rem;
+        grid-template-columns:
+            2.4rem
+            minmax(9.5rem, 1.05fr)
+            minmax(13rem, 1.7fr)
+            minmax(10.5rem, 1.05fr)
+            minmax(11.5rem, 1.55fr)
+            auto;
+        grid-template-areas: "id app label disp fg meta";
+    }
+    .tc-meta {
+        gap: 1rem;
+    }
+}
+</style>
+"""
+
 
 @ui.page("/")
 def main_page() -> None:
     ui.dark_mode(True)
+    ui.add_head_html(_RESPONSIVE_CASE_LIST_CSS)
     ui.query("body").classes("bg-slate-950 text-slate-100")
 
     state: dict[str, Any] = {
@@ -92,24 +179,8 @@ def main_page() -> None:
 
         confirm_dialog(f'Delete project "{proj["name"]}" and all its test cases?', _do_delete)
 
-    # --- Top Bar ---
-    with ui.header().classes("bg-slate-900/90 border-b border-slate-800 px-6 py-3 items-center justify-between"):
-        with ui.row().classes("items-center gap-3"):
-            ui.label("Latency Lab").classes("text-lg font-bold tracking-tight text-emerald-400")
-            ui.label("OSLTT + CapFrameX").classes(
-                "text-xs text-slate-400 border border-slate-700 rounded px-2 py-0.5"
-            )
-        with ui.row().classes("items-center gap-2"):
-            ui.button(
-                "Hardware & Configs",
-                on_click=lambda: open_refs_dialog(on_changed=workspace.refresh),
-            ).props("outline no-caps").classes("text-xs text-slate-200 border-slate-700")
-            ui.button("+ New Project", on_click=open_new_project_dialog).props("no-caps").classes(
-                "text-xs bg-emerald-600 text-white"
-            )
-
     # --- Sidebar: Projects ---
-    with ui.left_drawer(value=True).classes("bg-slate-900/50 border-r border-slate-800 p-4"):
+    with ui.left_drawer(value=True).classes("bg-slate-900/50 border-r border-slate-800 p-4") as left_drawer:
         ui.label("PROJECTS").classes("text-xs font-semibold tracking-wider text-slate-400 mb-3")
 
         @ui.refreshable
@@ -132,6 +203,25 @@ def main_page() -> None:
                         ui.label(f"{p['test_case_count']} cases").classes("text-xs text-slate-400")
 
         project_list()
+
+    # --- Top Bar ---
+    with ui.header().classes("bg-slate-900/90 border-b border-slate-800 px-4 py-3 items-center justify-between"):
+        with ui.row().classes("items-center gap-3"):
+            ui.button(icon="menu", on_click=left_drawer.toggle).props("flat round dense").classes(
+                "text-slate-300"
+            ).tooltip("Toggle Projects Sidebar")
+            ui.label("Latency Lab").classes("text-lg font-bold tracking-tight text-emerald-400")
+            ui.label("OSLTT + CapFrameX").classes(
+                "text-xs text-slate-400 border border-slate-700 rounded px-2 py-0.5"
+            )
+        with ui.row().classes("items-center gap-2"):
+            ui.button(
+                "Hardware & Configs",
+                on_click=lambda: open_refs_dialog(on_changed=workspace.refresh),
+            ).props("outline no-caps").classes("text-xs text-slate-200 border-slate-700")
+            ui.button("+ New Project", on_click=open_new_project_dialog).props("no-caps").classes(
+                "text-xs bg-emerald-600 text-white"
+            )
 
     def select_project(pid: int) -> None:
         state["project_id"] = pid
@@ -216,7 +306,7 @@ def main_page() -> None:
 
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
                 ui.label("Test Cases (click any row to expand runs)").classes("text-sm font-semibold text-slate-300")
-                with ui.row().classes("gap-1.5"):
+                with ui.row().classes("gap-1.5 flex-wrap"):
                     for field, label in _SORT_FIELDS:
                         arrow = (" ▲" if state["sort_asc"] else " ▼") if state["sort_by"] == field else ""
                         ui.button(f"{label}{arrow}", on_click=lambda f=field: set_sort(f)).props(
@@ -240,7 +330,7 @@ def main_page() -> None:
                 )
                 return
 
-            with ui.column().classes("w-full gap-1.5"):
+            with ui.element("div").classes("tc-list w-full flex flex-col gap-1.5"):
                 for tc in sorted_cases:
                     _render_case_row(tc, proj, ref_data, state, on_case_saved, refresh_all)
 
@@ -286,57 +376,66 @@ def main_page() -> None:
             f'id="tc-row-{tc["id"]}"'
         ).classes("w-full bg-slate-900 border border-slate-800 rounded-lg scroll-mt-20") as exp:
             with exp.add_slot("header"):
-                with ui.row().classes("w-full items-center justify-between gap-4 pr-2 flex-nowrap"):
-                    with ui.row().classes("items-center gap-4 flex-nowrap min-w-0 flex-1"):
-                        ui.label(f"#{tc['id']}").classes("font-mono text-xs text-slate-400 w-9 shrink-0")
+                with ui.element("div").classes("tc-header-grid flex-1 pr-2"):
+                    # 1. ID
+                    ui.label(f"#{tc['id']}").classes("tc-id font-mono text-xs text-slate-400 whitespace-nowrap")
 
-                        with ui.column().classes("gap-0 w-48 shrink-0"):
-                            ui.label(tc["tested_app"]).classes("text-sm font-medium text-slate-100 truncate")
-                            cap_str = format_cap(
-                                tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"), prefix="Cap: "
+                    # 2. App + Lat-Tech / Cap
+                    cap_str = format_cap(
+                        tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"), prefix="Cap: "
+                    )
+                    app_sub = f"{tc.get('tested_latency_reduction_tech') or 'No Lat-Tech'} · {cap_str}"
+                    with ui.element("div").classes("tc-app flex flex-col gap-0"):
+                        ui.label(tc["tested_app"]).classes("text-sm font-medium text-slate-100 truncate").tooltip(tc["tested_app"])
+                        ui.label(app_sub).classes("text-[11px] text-slate-400 truncate").tooltip(app_sub)
+
+                    # 3. Copyable OSLTT Label
+                    with ui.row().classes(
+                        "tc-label w-full items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded px-2.5 py-1 flex-nowrap"
+                    ).on("click.stop", lambda: None):
+                        ui.label(osltt_label).classes("font-mono text-[11px] text-slate-300 truncate min-w-0").tooltip(osltt_label)
+                        ui.button("Copy", on_click=lambda: copy_to_clipboard(osltt_label)).props(
+                            "flat dense no-caps"
+                        ).classes("text-[11px] text-emerald-400 shrink-0")
+
+                    # 4. Display + V-Sync / VRR
+                    disp_title = f"{tc['display_model']} ({tc['tested_refresh_rate_hz']:g} Hz)"
+                    disp_sub = f"V-Sync: {tc['tested_v_sync_condition']} · VRR: {'ON' if tc['tested_vrr_condition'] else 'OFF'}"
+                    with ui.element("div").classes("tc-disp flex flex-col gap-0"):
+                        ui.label(disp_title).classes("text-xs text-slate-300 truncate").tooltip(disp_title)
+                        ui.label(disp_sub).classes("text-[11px] text-slate-500 truncate").tooltip(disp_sub)
+
+                    # 5. Frame Gen Title + Pills
+                    with ui.element("div").classes("tc-fg flex flex-col gap-1"):
+                        ui.label(fg_title(tc)).classes("text-xs font-semibold text-slate-200")
+                        render_fg_pills(tc)
+
+                    # 6. Stats, Status & Actions
+                    with ui.element("div").classes("tc-meta font-mono text-xs"):
+                        with ui.row().classes("items-center gap-3 flex-nowrap"):
+                            ui.label(f"{tc['run_count']} / {proj['target_runs_per_case']}").classes(
+                                "w-11 text-right whitespace-nowrap "
+                                + ("text-emerald-400" if tc["run_count"] >= proj["target_runs_per_case"] else "text-amber-400")
                             )
-                            ui.label(f"{tc.get('tested_latency_reduction_tech') or 'No Lat-Tech'} · {cap_str}").classes(
-                                "text-[11px] text-slate-400 truncate"
+                            ui.label(f"{fmt(tc['stats']['geomean'])} ms").classes(
+                                "text-emerald-300 w-20 text-right whitespace-nowrap"
                             )
-
-                        with ui.row().classes(
-                            "items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded px-2.5 py-1 w-72 xl:w-96 shrink-0 flex-nowrap"
-                        ).on("click.stop", lambda: None):
-                            ui.label(osltt_label).classes("font-mono text-[11px] text-slate-300 truncate").tooltip(osltt_label)
-                            ui.button("Copy", on_click=lambda: copy_to_clipboard(osltt_label)).props(
-                                "flat dense no-caps"
-                            ).classes("text-[11px] text-emerald-400 shrink-0")
-
-                        with ui.column().classes("gap-0 w-52 shrink-0"):
-                            ui.label(f"{tc['display_model']} ({tc['tested_refresh_rate_hz']:g} Hz)").classes("text-xs text-slate-300 truncate")
-                            ui.label(
-                                f"V-Sync: {tc['tested_v_sync_condition']} · VRR: {'ON' if tc['tested_vrr_condition'] else 'OFF'}"
-                            ).classes("text-[11px] text-slate-500")
-
-                        with ui.column().classes("gap-1 min-w-0 flex-1"):
-                            ui.label(fg_title(tc)).classes("text-xs font-semibold text-slate-200")
-                            render_fg_pills(tc)
-
-                    with ui.row().classes("items-center gap-5 font-mono text-xs shrink-0 flex-nowrap"):
-                        ui.label(f"{tc['run_count']} / {proj['target_runs_per_case']}").classes(
-                            "w-12 text-right "
-                            + ("text-emerald-400" if tc["run_count"] >= proj["target_runs_per_case"] else "text-amber-400")
-                        )
-                        ui.label(f"{fmt(tc['stats']['geomean'])} ms").classes("text-emerald-300 w-20 text-right")
-                        ui.label(f"±{fmt(tc['stats']['stddev'])}").classes("text-slate-400 w-16 text-right")
-                        with ui.element("div").classes("w-28 flex justify-center"):
-                            status_pill(tc["status"])
-
-                        with ui.row().classes("gap-1 shrink-0").on("click.stop", lambda: None):
-                            ui.button(
-                                "Edit",
-                                on_click=lambda: open_case_dialog(
-                                    proj["id"], ref_data, on_saved=on_case_saved, editing_case=tc
-                                ),
-                            ).props("flat dense no-caps").classes("text-xs text-sky-400")
-                            ui.button("Delete", on_click=delete_case).props("flat dense no-caps").classes(
-                                "text-xs text-rose-400"
+                            ui.label(f"±{fmt(tc['stats']['stddev'])}").classes(
+                                "text-slate-400 w-14 text-right whitespace-nowrap"
                             )
+                        with ui.row().classes("items-center gap-2 flex-nowrap"):
+                            with ui.element("div").classes("w-24 flex justify-center shrink-0"):
+                                status_pill(tc["status"])
+                            with ui.row().classes("gap-1 shrink-0 flex-nowrap").on("click.stop", lambda: None):
+                                ui.button(
+                                    "Edit",
+                                    on_click=lambda: open_case_dialog(
+                                        proj["id"], ref_data, on_saved=on_case_saved, editing_case=tc
+                                    ),
+                                ).props("flat dense no-caps").classes("text-xs text-sky-400")
+                                ui.button("Delete", on_click=delete_case).props("flat dense no-caps").classes(
+                                    "text-xs text-rose-400"
+                                )
 
             drawer_holder = ui.column().classes("w-full p-4 gap-4 bg-slate-950/50 border-t border-slate-800")
             if is_expanded:
