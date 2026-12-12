@@ -5,16 +5,21 @@ from typing import Any, Callable
 from nicegui import ui
 
 import services
-from ui.helpers import parse_extra
+from ui.helpers import fg_factor_label, parse_extra
+
+
+_TABS_CONFIG = [
+    ("fg", "Frame Gen Configs"),
+    ("display", "Displays"),
+    ("system", "System Profiles"),
+    ("os", "Operating Systems"),
+    ("peripheral", "Peripherals"),
+]
 
 
 def open_refs_dialog(on_changed: Callable[[], None]) -> None:
     """Open the tabbed Hardware & Configs management modal."""
-    state: dict[str, Any] = {
-        "tab": "fg",
-        "editing_id": None,
-        "cloning_item": None,
-    }
+    state: dict[str, Any] = {"tab": "fg", "editing_id": None, "cloning_item": None}
 
     with ui.dialog() as dialog, ui.card().classes(
         "bg-slate-900 border border-slate-700 p-5 flex flex-col flex-nowrap gap-3"
@@ -23,22 +28,12 @@ def open_refs_dialog(on_changed: Callable[[], None]) -> None:
             ui.label("Hardware & Configs").classes("text-lg font-bold text-slate-100")
             ui.button(icon="close", on_click=dialog.close).props("flat round dense").classes("text-slate-400")
 
-        tabs_config = [
-            ("fg", "Frame Gen Configs"),
-            ("display", "Displays"),
-            ("system", "System Profiles"),
-            ("os", "Operating Systems"),
-            ("peripheral", "Peripherals"),
-        ]
-
         @ui.refreshable
         def modal_content() -> None:
             ref_data = services.get_reference_data()
 
             def switch_tab(tab_id: str) -> None:
-                state["tab"] = tab_id
-                state["editing_id"] = None
-                state["cloning_item"] = None
+                state.update(tab=tab_id, editing_id=None, cloning_item=None)
                 modal_content.refresh()
 
             def get_source(collection_key: str) -> dict[str, Any] | None:
@@ -58,28 +53,25 @@ def open_refs_dialog(on_changed: Callable[[], None]) -> None:
                     ui.notify(f"Cannot delete: {exc}", type="negative")
 
             with ui.column().classes("w-full flex-nowrap gap-3").style("height: calc(82vh - 96px);"):
-                # Tab Bar
                 with ui.row().classes("w-full gap-1 border-b border-slate-800 pb-1 shrink-0"):
-                    for tid, label in tabs_config:
-                        active = state["tab"] == tid
+                    for tid, label in _TABS_CONFIG:
                         cls = (
                             "text-xs font-medium bg-slate-800 text-emerald-300 border-b-2 border-emerald-400"
-                            if active
+                            if state["tab"] == tid
                             else "text-xs text-slate-400 hover:text-slate-200"
                         )
                         ui.button(label, on_click=lambda t=tid: switch_tab(t)).props("flat dense no-caps").classes(cls)
 
-                tab = state["tab"]
-                if tab == "fg":
-                    _render_fg_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
-                elif tab == "display":
-                    _render_display_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
-                elif tab == "system":
-                    _render_system_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
-                elif tab == "os":
-                    _render_os_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
-                elif tab == "peripheral":
-                    _render_peripheral_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
+                tab_renderers = {
+                    "fg": _render_fg_tab,
+                    "display": _render_display_tab,
+                    "system": _render_system_tab,
+                    "os": _render_os_tab,
+                    "peripheral": _render_peripheral_tab,
+                }
+                tab_renderers[state["tab"]](
+                    ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed
+                )
 
         modal_content()
 
@@ -105,8 +97,6 @@ def _make_form_actions(
     state: dict[str, Any],
     refresh_form: Callable[[], None],
 ) -> tuple[Callable[[], None], Callable[[int], None], Callable[[int], None]]:
-    """Return (cancel_edit, start_edit, start_clone) callbacks that only refresh the form."""
-
     def cancel_edit() -> None:
         state["editing_id"] = None
         state["cloning_item"] = None
@@ -122,12 +112,63 @@ def _make_form_actions(
         if not src:
             return
         state["editing_id"] = None
-        cloned = dict(src)
-        cloned.pop("id", None)
-        state["cloning_item"] = cloned
+        state["cloning_item"] = {k: v for k, v in src.items() if k != "id"}
         refresh_form()
 
     return cancel_edit, start_edit, start_clone
+
+
+def _run_save(
+    save_fn: Callable[[], Any],
+    state: dict[str, Any],
+    label: str,
+    refresh_modal: Callable[[], None],
+    on_changed: Callable[[], None],
+) -> None:
+    try:
+        save_fn()
+        state["editing_id"] = None
+        state["cloning_item"] = None
+        ui.notify(f"Saved {label}", type="positive")
+        refresh_modal()
+        on_changed()
+    except Exception as exc:
+        ui.notify(f"Save failed: {exc}", type="negative")
+
+
+def _render_ref_table(
+    columns: list[tuple[str, str, Callable[[dict[str, Any]], str], str]],
+    items: list[dict[str, Any]],
+    table_name: str,
+    on_clone: Callable[[int], None],
+    on_edit: Callable[[int], None],
+    on_delete: Callable[[str, int], None],
+    row_tooltip: str | None = "Click row to copy into form",
+) -> None:
+    """Render a standardized scrollable reference table with click-to-clone and Edit/Delete actions."""
+    with ui.element("div").classes("w-full flex-1 min-h-0 border border-slate-800 rounded-lg overflow-y-auto"):
+        with ui.row().classes("w-full bg-slate-800 text-slate-400 text-xs uppercase px-3 py-2 font-semibold sticky top-0 z-10"):
+            for header, width_cls, _, _ in columns:
+                ui.label(header).classes(width_cls)
+            ui.label("Actions").classes("w-28 text-right")
+
+        for item in items:
+            iid = item["id"]
+            row = ui.row().classes(
+                "w-full items-center text-xs px-3 py-2 border-t border-slate-800 cursor-pointer hover:bg-slate-800/50"
+            ).on("click", lambda _e, xid=iid: on_clone(xid))
+            if row_tooltip:
+                row.tooltip(row_tooltip)
+            with row:
+                for _, width_cls, getter, extra_cls in columns:
+                    ui.label(getter(item)).classes(f"{width_cls} {extra_cls}".strip())
+                with ui.row().classes("w-28 justify-end gap-2").on("click.stop", lambda: None):
+                    ui.button("Edit", on_click=lambda xid=iid: on_edit(xid)).props("flat dense no-caps").classes(
+                        "text-xs text-sky-400"
+                    )
+                    ui.button("Delete", on_click=lambda xid=iid: on_delete(table_name, xid)).props(
+                        "flat dense no-caps"
+                    ).classes("text-xs text-rose-400")
 
 
 # --- 1. Frame Gen Configs ---
@@ -154,7 +195,6 @@ def _render_fg_tab(
 
         with ui.card().classes("w-full bg-slate-950/60 border border-slate-800 p-4 gap-3 shrink-0"):
             _form_header("Frame Gen Config", state, cancel_edit)
-
             with ui.grid(columns=3).classes("w-full gap-2.5"):
                 tech_sel = ui.select(tech_opts, value=default_tech, label="Technology").props("dense outlined")
                 app_ver = ui.input("App Version", value=(item or {}).get("app_version") or "", placeholder="e.g. 3.2.2").props("dense outlined")
@@ -198,30 +238,22 @@ def _render_fg_tab(
                         ep["queue_target"] = int(qt_sel.value)
                     if flow_in.value is not None:
                         ep["flow_scale"] = int(flow_in.value)
-                    if ep:
-                        extra_params = ep
+                    extra_params = ep or None
 
-                try:
-                    services.save_fg_config(
-                        {
-                            "technology_id": tech_sel.value,
-                            "app_version": (app_ver.value or "").strip() or None,
-                            "model_version": (model_ver.value or "").strip() or None,
-                            "quality_preset": (preset.value or "").strip() or None,
-                            "mode": mode_sel.value,
-                            "multiplier": mult_in.value if mode_sel.value == "FIXED" else None,
-                            "target_fps": int(target_in.value) if (mode_sel.value == "ADAPTIVE" and target_in.value is not None) else None,
-                            "extra_params": extra_params,
-                        },
-                        item_id=state["editing_id"],
-                    )
-                    state["editing_id"] = None
-                    state["cloning_item"] = None
-                    ui.notify("Saved Frame Gen Config", type="positive")
-                    refresh_modal()
-                    on_changed()
-                except Exception as exc:
-                    ui.notify(f"Save failed: {exc}", type="negative")
+                payload = {
+                    "technology_id": tech_sel.value,
+                    "app_version": (app_ver.value or "").strip() or None,
+                    "model_version": (model_ver.value or "").strip() or None,
+                    "quality_preset": (preset.value or "").strip() or None,
+                    "mode": mode_sel.value,
+                    "multiplier": mult_in.value if mode_sel.value == "FIXED" else None,
+                    "target_fps": int(target_in.value) if (mode_sel.value == "ADAPTIVE" and target_in.value is not None) else None,
+                    "extra_params": extra_params,
+                }
+                _run_save(
+                    lambda: services.save_fg_config(payload, item_id=state["editing_id"]),
+                    state, "Frame Gen Config", refresh_modal, on_changed,
+                )
 
             ui.button("Update FG Config" if state["editing_id"] else "Add FG Config", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
@@ -229,38 +261,20 @@ def _render_fg_tab(
 
     cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, "frame_gen_configs", state, form_section.refresh)
     form_section()
-
-    # List Table (stays mounted so scroll position is preserved)
-    with ui.element("div").classes("w-full flex-1 min-h-0 border border-slate-800 rounded-lg overflow-y-auto"):
-        with ui.row().classes("w-full bg-slate-800 text-slate-400 text-xs uppercase px-3 py-2 font-semibold sticky top-0 z-10"):
-            ui.label("Tech").classes("w-24")
-            ui.label("App / Model").classes("w-28")
-            ui.label("Preset").classes("w-28")
-            ui.label("Mode / Factor").classes("w-28")
-            ui.label("Extra Params").classes("flex-1")
-            ui.label("Actions").classes("w-28 text-right")
-
-        for c in ref_data["frame_gen_configs"]:
-            ex = parse_extra(c.get("extra_params"))
-            ex_text = ", ".join(f"{k}: {v}" for k, v in ex.items()) or "—"
-            factor = (
-                f"X{float(c['multiplier']):g}" if c["mode"] == "FIXED" and c.get("multiplier")
-                else f"Target {c['target_fps']}" if c["mode"] == "ADAPTIVE" and c.get("target_fps")
-                else c["mode"]
-            )
-            ver = " / ".join(p for p in (c.get("app_version"), c.get("model_version")) if p) or "—"
-
-            with ui.row().classes("w-full items-center text-xs px-3 py-2 border-t border-slate-800 cursor-pointer hover:bg-slate-800/50").on(
-                "click", lambda _e, cid=c["id"]: start_clone(cid)
-            ).tooltip("Click row to copy into form"):
-                ui.label(c["technology_name"]).classes("w-24 font-medium text-slate-200")
-                ui.label(ver).classes("w-28 text-slate-300")
-                ui.label(c.get("quality_preset") or "—").classes("w-28 text-slate-300")
-                ui.label(factor).classes("w-28 font-mono text-emerald-300")
-                ui.label(ex_text).classes("flex-1 font-mono text-slate-400 truncate")
-                with ui.row().classes("w-28 justify-end gap-2").on("click.stop", lambda: None):
-                    ui.button("Edit", on_click=lambda cid=c["id"]: start_edit(cid)).props("flat dense no-caps").classes("text-xs text-sky-400")
-                    ui.button("Delete", on_click=lambda cid=c["id"]: on_delete("frame_gen_config", cid)).props("flat dense no-caps").classes("text-xs text-rose-400")
+    _render_ref_table(
+        columns=[
+            ("Tech", "w-24", lambda c: c["technology_name"], "font-medium text-slate-200"),
+            ("App / Model", "w-28", lambda c: " / ".join(p for p in (c.get("app_version"), c.get("model_version")) if p) or "—", "text-slate-300"),
+            ("Preset", "w-28", lambda c: c.get("quality_preset") or "—", "text-slate-300"),
+            ("Mode / Factor", "w-28", lambda c: fg_factor_label(c["mode"], c.get("multiplier"), c.get("target_fps"), adaptive_prefix="Target "), "font-mono text-emerald-300"),
+            ("Extra Params", "flex-1", lambda c: ", ".join(f"{k}: {v}" for k, v in parse_extra(c.get("extra_params")).items()) or "—", "font-mono text-slate-400 truncate"),
+        ],
+        items=ref_data["frame_gen_configs"],
+        table_name="frame_gen_config",
+        on_clone=start_clone,
+        on_edit=start_edit,
+        on_delete=on_delete,
+    )
 
 
 # --- 2. Displays ---
@@ -300,26 +314,19 @@ def _render_display_tab(
                     ui.notify("VRR Min Hz must be positive", type="warning")
                     return
 
-                try:
-                    services.save_display(
-                        {
-                            "model": model_val,
-                            "display_panel_type": panel_sel.value,
-                            "max_refresh_rate": float(hz_in.value),
-                            "max_resolution_w": int(w_in.value),
-                            "max_resolution_h": int(h_in.value),
-                            "vrr_type": vrr_sel.value,
-                            "vrr_min_hz": float(vrr_min_in.value) if vrr_min_in.value is not None else None,
-                        },
-                        item_id=state["editing_id"],
-                    )
-                    state["editing_id"] = None
-                    state["cloning_item"] = None
-                    ui.notify("Saved Display", type="positive")
-                    refresh_modal()
-                    on_changed()
-                except Exception as exc:
-                    ui.notify(f"Save failed: {exc}", type="negative")
+                payload = {
+                    "model": model_val,
+                    "display_panel_type": panel_sel.value,
+                    "max_refresh_rate": float(hz_in.value),
+                    "max_resolution_w": int(w_in.value),
+                    "max_resolution_h": int(h_in.value),
+                    "vrr_type": vrr_sel.value,
+                    "vrr_min_hz": float(vrr_min_in.value) if vrr_min_in.value is not None else None,
+                }
+                _run_save(
+                    lambda: services.save_display(payload, item_id=state["editing_id"]),
+                    state, "Display", refresh_modal, on_changed,
+                )
 
             ui.button("Update Display" if state["editing_id"] else "Add Display", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
@@ -327,33 +334,20 @@ def _render_display_tab(
 
     cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, "displays", state, form_section.refresh)
     form_section()
-
-    with ui.element("div").classes("w-full flex-1 min-h-0 border border-slate-800 rounded-lg overflow-y-auto"):
-        with ui.row().classes("w-full bg-slate-800 text-slate-400 text-xs uppercase px-3 py-2 font-semibold sticky top-0 z-10"):
-            ui.label("Model").classes("flex-1")
-            ui.label("Panel").classes("w-28")
-            ui.label("Resolution").classes("w-28")
-            ui.label("Max Hz").classes("w-20")
-            ui.label("VRR").classes("w-48")
-            ui.label("Actions").classes("w-28 text-right")
-
-        for d in ref_data["displays"]:
-            vrr_text = (
-                f"{d['vrr_type']} ({d['vrr_min_hz']:g}+ Hz)"
-                if d.get("vrr_min_hz") is not None
-                else d["vrr_type"]
-            )
-            with ui.row().classes("w-full items-center text-xs px-3 py-2 border-t border-slate-800 cursor-pointer hover:bg-slate-800/50").on(
-                "click", lambda _e, did=d["id"]: start_clone(did)
-            ):
-                ui.label(d["model"]).classes("flex-1 font-medium text-slate-200")
-                ui.label(d["display_panel_type"]).classes("w-28")
-                ui.label(f"{d['max_resolution_w']}x{d['max_resolution_h']}").classes("w-28 font-mono")
-                ui.label(f"{d['max_refresh_rate']:g}").classes("w-20 font-mono")
-                ui.label(vrr_text).classes("w-48 text-slate-400 truncate")
-                with ui.row().classes("w-28 justify-end gap-2").on("click.stop", lambda: None):
-                    ui.button("Edit", on_click=lambda did=d["id"]: start_edit(did)).props("flat dense no-caps").classes("text-xs text-sky-400")
-                    ui.button("Delete", on_click=lambda did=d["id"]: on_delete("display", did)).props("flat dense no-caps").classes("text-xs text-rose-400")
+    _render_ref_table(
+        columns=[
+            ("Model", "flex-1", lambda d: d["model"], "font-medium text-slate-200"),
+            ("Panel", "w-28", lambda d: d["display_panel_type"], ""),
+            ("Resolution", "w-28", lambda d: f"{d['max_resolution_w']}x{d['max_resolution_h']}", "font-mono"),
+            ("Max Hz", "w-20", lambda d: f"{d['max_refresh_rate']:g}", "font-mono"),
+            ("VRR", "w-48", lambda d: f"{d['vrr_type']} ({d['vrr_min_hz']:g}+ Hz)" if d.get("vrr_min_hz") is not None else d["vrr_type"], "text-slate-400 truncate"),
+        ],
+        items=ref_data["displays"],
+        table_name="display",
+        on_clone=start_clone,
+        on_edit=start_edit,
+        on_delete=on_delete,
+    )
 
 
 # --- 3. System Profiles ---
@@ -378,24 +372,16 @@ def _render_system_tab(
                 drv_in = ui.input("GPU Driver *", value=(item or {}).get("gpu_driver") or "").props("dense outlined")
 
             def save() -> None:
-                cpu_val = (cpu_in.value or "").strip()
-                gpu_val = (gpu_in.value or "").strip()
-                drv_val = (drv_in.value or "").strip()
+                cpu_val, gpu_val, drv_val = (cpu_in.value or "").strip(), (gpu_in.value or "").strip(), (drv_in.value or "").strip()
                 if not cpu_val or not gpu_val or not drv_val:
                     ui.notify("Fill in CPU, GPU, and Driver", type="warning")
                     return
-                try:
-                    services.save_system_profile(
-                        {"cpu": cpu_val, "gpu": gpu_val, "gpu_driver": drv_val},
-                        item_id=state["editing_id"],
-                    )
-                    state["editing_id"] = None
-                    state["cloning_item"] = None
-                    ui.notify("Saved System Profile", type="positive")
-                    refresh_modal()
-                    on_changed()
-                except Exception as exc:
-                    ui.notify(f"Save failed: {exc}", type="negative")
+                _run_save(
+                    lambda: services.save_system_profile(
+                        {"cpu": cpu_val, "gpu": gpu_val, "gpu_driver": drv_val}, item_id=state["editing_id"]
+                    ),
+                    state, "System Profile", refresh_modal, on_changed,
+                )
 
             ui.button("Update Profile" if state["editing_id"] else "Add Profile", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
@@ -403,24 +389,18 @@ def _render_system_tab(
 
     cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, "system_profiles", state, form_section.refresh)
     form_section()
-
-    with ui.element("div").classes("w-full flex-1 min-h-0 border border-slate-800 rounded-lg overflow-y-auto"):
-        with ui.row().classes("w-full bg-slate-800 text-slate-400 text-xs uppercase px-3 py-2 font-semibold sticky top-0 z-10"):
-            ui.label("CPU").classes("flex-1")
-            ui.label("GPU").classes("flex-1")
-            ui.label("Driver").classes("w-36")
-            ui.label("Actions").classes("w-28 text-right")
-
-        for s in ref_data["system_profiles"]:
-            with ui.row().classes("w-full items-center text-xs px-3 py-2 border-t border-slate-800 cursor-pointer hover:bg-slate-800/50").on(
-                "click", lambda _e, sid=s["id"]: start_clone(sid)
-            ):
-                ui.label(s["cpu"]).classes("flex-1")
-                ui.label(s["gpu"]).classes("flex-1 font-medium text-slate-200")
-                ui.label(s["gpu_driver"]).classes("w-36 font-mono text-slate-400")
-                with ui.row().classes("w-28 justify-end gap-2").on("click.stop", lambda: None):
-                    ui.button("Edit", on_click=lambda sid=s["id"]: start_edit(sid)).props("flat dense no-caps").classes("text-xs text-sky-400")
-                    ui.button("Delete", on_click=lambda sid=s["id"]: on_delete("system_profile", sid)).props("flat dense no-caps").classes("text-xs text-rose-400")
+    _render_ref_table(
+        columns=[
+            ("CPU", "flex-1", lambda s: s["cpu"], ""),
+            ("GPU", "flex-1", lambda s: s["gpu"], "font-medium text-slate-200"),
+            ("Driver", "w-36", lambda s: s["gpu_driver"], "font-mono text-slate-400"),
+        ],
+        items=ref_data["system_profiles"],
+        table_name="system_profile",
+        on_clone=start_clone,
+        on_edit=start_edit,
+        on_delete=on_delete,
+    )
 
 
 # --- 4. Operating Systems ---
@@ -449,18 +429,13 @@ def _render_os_tab(
                 if not ver_val:
                     ui.notify("Enter OS version", type="warning")
                     return
-                try:
-                    services.save_operating_system(
+                _run_save(
+                    lambda: services.save_operating_system(
                         {"type": type_sel.value, "distro": (distro_in.value or "").strip() or None, "version": ver_val},
                         item_id=state["editing_id"],
-                    )
-                    state["editing_id"] = None
-                    state["cloning_item"] = None
-                    ui.notify("Saved OS", type="positive")
-                    refresh_modal()
-                    on_changed()
-                except Exception as exc:
-                    ui.notify(f"Save failed: {exc}", type="negative")
+                    ),
+                    state, "OS", refresh_modal, on_changed,
+                )
 
             ui.button("Update OS" if state["editing_id"] else "Add OS", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
@@ -468,24 +443,18 @@ def _render_os_tab(
 
     cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, "operating_systems", state, form_section.refresh)
     form_section()
-
-    with ui.element("div").classes("w-full flex-1 min-h-0 border border-slate-800 rounded-lg overflow-y-auto"):
-        with ui.row().classes("w-full bg-slate-800 text-slate-400 text-xs uppercase px-3 py-2 font-semibold sticky top-0 z-10"):
-            ui.label("Type").classes("w-28")
-            ui.label("Distro").classes("flex-1")
-            ui.label("Version").classes("flex-1")
-            ui.label("Actions").classes("w-28 text-right")
-
-        for o in ref_data["operating_systems"]:
-            with ui.row().classes("w-full items-center text-xs px-3 py-2 border-t border-slate-800 cursor-pointer hover:bg-slate-800/50").on(
-                "click", lambda _e, oid=o["id"]: start_clone(oid)
-            ):
-                ui.label(o["type"]).classes("w-28 font-medium text-slate-200")
-                ui.label(o.get("distro") or "—").classes("flex-1")
-                ui.label(o["version"]).classes("flex-1 font-mono text-slate-400")
-                with ui.row().classes("w-28 justify-end gap-2").on("click.stop", lambda: None):
-                    ui.button("Edit", on_click=lambda oid=o["id"]: start_edit(oid)).props("flat dense no-caps").classes("text-xs text-sky-400")
-                    ui.button("Delete", on_click=lambda oid=o["id"]: on_delete("operating_system", oid)).props("flat dense no-caps").classes("text-xs text-rose-400")
+    _render_ref_table(
+        columns=[
+            ("Type", "w-28", lambda o: o["type"], "font-medium text-slate-200"),
+            ("Distro", "flex-1", lambda o: o.get("distro") or "—", ""),
+            ("Version", "flex-1", lambda o: o["version"], "font-mono text-slate-400"),
+        ],
+        items=ref_data["operating_systems"],
+        table_name="operating_system",
+        on_clone=start_clone,
+        on_edit=start_edit,
+        on_delete=on_delete,
+    )
 
 
 # --- 5. Peripherals ---
@@ -518,8 +487,8 @@ def _render_peripheral_tab(
                 if poll_in.value is not None and float(poll_in.value) <= 0:
                     ui.notify("Polling rate must be positive", type="warning")
                     return
-                try:
-                    services.save_peripheral(
+                _run_save(
+                    lambda: services.save_peripheral(
                         {
                             "model": model_val,
                             "type": type_sel.value,
@@ -527,14 +496,9 @@ def _render_peripheral_tab(
                             "polling_rate_hz": int(poll_in.value) if poll_in.value is not None else None,
                         },
                         item_id=state["editing_id"],
-                    )
-                    state["editing_id"] = None
-                    state["cloning_item"] = None
-                    ui.notify("Saved Peripheral", type="positive")
-                    refresh_modal()
-                    on_changed()
-                except Exception as exc:
-                    ui.notify(f"Save failed: {exc}", type="negative")
+                    ),
+                    state, "Peripheral", refresh_modal, on_changed,
+                )
 
             ui.button("Update Peripheral" if state["editing_id"] else "Add Peripheral", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
@@ -542,23 +506,16 @@ def _render_peripheral_tab(
 
     cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, "peripherals", state, form_section.refresh)
     form_section()
-
-    with ui.element("div").classes("w-full flex-1 min-h-0 border border-slate-800 rounded-lg overflow-y-auto"):
-        with ui.row().classes("w-full bg-slate-800 text-slate-400 text-xs uppercase px-3 py-2 font-semibold sticky top-0 z-10"):
-            ui.label("Model").classes("flex-1")
-            ui.label("Type").classes("w-28")
-            ui.label("Connection").classes("w-28")
-            ui.label("Polling").classes("w-24")
-            ui.label("Actions").classes("w-28 text-right")
-
-        for p in ref_data["peripherals"]:
-            with ui.row().classes("w-full items-center text-xs px-3 py-2 border-t border-slate-800 cursor-pointer hover:bg-slate-800/50").on(
-                "click", lambda _e, pid=p["id"]: start_clone(pid)
-            ):
-                ui.label(p["model"]).classes("flex-1 font-medium text-slate-200")
-                ui.label(p["type"]).classes("w-28")
-                ui.label(p["connection_method"]).classes("w-28")
-                ui.label(f"{p['polling_rate_hz']} Hz" if p.get("polling_rate_hz") else "—").classes("w-24 font-mono text-slate-400")
-                with ui.row().classes("w-28 justify-end gap-2").on("click.stop", lambda: None):
-                    ui.button("Edit", on_click=lambda pid=p["id"]: start_edit(pid)).props("flat dense no-caps").classes("text-xs text-sky-400")
-                    ui.button("Delete", on_click=lambda pid=p["id"]: on_delete("peripheral", pid)).props("flat dense no-caps").classes("text-xs text-rose-400")
+    _render_ref_table(
+        columns=[
+            ("Model", "flex-1", lambda p: p["model"], "font-medium text-slate-200"),
+            ("Type", "w-28", lambda p: p["type"], ""),
+            ("Connection", "w-28", lambda p: p["connection_method"], ""),
+            ("Polling", "w-24", lambda p: f"{p['polling_rate_hz']} Hz" if p.get("polling_rate_hz") else "—", "font-mono text-slate-400"),
+        ],
+        items=ref_data["peripherals"],
+        table_name="peripheral",
+        on_clone=start_clone,
+        on_edit=start_edit,
+        on_delete=on_delete,
+    )

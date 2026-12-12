@@ -11,13 +11,28 @@ from ui.chart_studio import open_chart_studio
 from ui.charts import render_project_comparison_chart
 from ui.helpers import (
     build_osltt_label,
+    confirm_dialog,
+    copy_to_clipboard,
     fg_title,
     fmt,
+    format_cap,
     render_fg_pills,
     status_pill,
 )
 from ui.refs_dialog import open_refs_dialog
 from ui.runs_drawer import render_runs_drawer
+
+
+_SORT_FIELDS = [
+    ("id", "ID"),
+    ("app", "App"),
+    ("fg", "Frame Gen"),
+    ("runs", "Runs"),
+    ("geomean", "Geomean"),
+    ("stddev", "StdDev"),
+    ("status", "Status"),
+]
+_STATUS_RANK = {"IN-PROGRESS": 0, "PLANNED": 1, "COMPLETED": 2}
 
 
 @ui.page("/")
@@ -35,8 +50,6 @@ def main_page() -> None:
     }
     if state["projects"]:
         state["project_id"] = state["projects"][0]["id"]
-
-    # --- Project Dialogs ---
 
     def open_new_project_dialog() -> None:
         with ui.dialog() as dlg, ui.card().classes("w-full max-w-md bg-slate-900 border border-slate-700 p-5 gap-3"):
@@ -68,27 +81,18 @@ def main_page() -> None:
 
         dlg.open()
 
-    def confirm_delete_project(proj: dict[str, Any]) -> None:
-        with ui.dialog() as dlg, ui.card().classes("bg-slate-900 border border-slate-700 p-5 gap-4"):
-            ui.label(f'Delete project "{proj["name"]}" and all its test cases?').classes("text-sm text-slate-200")
+    def delete_project(proj: dict[str, Any]) -> None:
+        def _do_delete() -> None:
+            services.delete_project(proj["id"])
+            state["projects"] = services.list_projects()
+            state["project_id"] = state["projects"][0]["id"] if state["projects"] else None
+            state["expanded_case_ids"].clear()
+            project_list.refresh()
+            workspace.refresh()
 
-            def do_delete() -> None:
-                services.delete_project(proj["id"])
-                dlg.close()
-                state["projects"] = services.list_projects()
-                state["project_id"] = state["projects"][0]["id"] if state["projects"] else None
-                state["expanded_case_ids"].clear()
-                project_list.refresh()
-                workspace.refresh()
-
-            with ui.row().classes("w-full justify-end gap-2"):
-                ui.button("Cancel", on_click=dlg.close).props("flat no-caps").classes("text-slate-400")
-                ui.button("Delete", on_click=do_delete).props("no-caps").classes("bg-rose-700 text-white")
-
-        dlg.open()
+        confirm_dialog(f'Delete project "{proj["name"]}" and all its test cases?', _do_delete)
 
     # --- Top Bar ---
-
     with ui.header().classes("bg-slate-900/90 border-b border-slate-800 px-6 py-3 items-center justify-between"):
         with ui.row().classes("items-center gap-3"):
             ui.label("Latency Lab").classes("text-lg font-bold tracking-tight text-emerald-400")
@@ -105,7 +109,6 @@ def main_page() -> None:
             )
 
     # --- Sidebar: Projects ---
-
     with ui.left_drawer(value=True).classes("bg-slate-900/50 border-r border-slate-800 p-4"):
         ui.label("PROJECTS").classes("text-xs font-semibold tracking-wider text-slate-400 mb-3")
 
@@ -151,7 +154,6 @@ def main_page() -> None:
         workspace.refresh()
 
     # --- Main Workspace ---
-
     @ui.refreshable
     def workspace() -> None:
         proj = next((p for p in state["projects"] if p["id"] == state["project_id"]), None)
@@ -177,15 +179,12 @@ def main_page() -> None:
                 f"""
                 setTimeout(() => {{
                     const el = document.getElementById('tc-row-{cid}');
-                    if (el) {{
-                        el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
-                    }}
+                    if (el) el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
                 }}, 80);
                 """
             )
 
         with ui.column().classes("w-full px-4 py-2 gap-5"):
-            # Project Header
             with ui.row().classes("w-full items-start justify-between border-b border-slate-800 pb-4 flex-wrap gap-3"):
                 with ui.column().classes("gap-0.5"):
                     ui.label(proj["name"]).classes("text-2xl font-bold text-slate-100")
@@ -199,10 +198,7 @@ def main_page() -> None:
                     ui.button(
                         "+ Add Test Case",
                         on_click=lambda: open_case_dialog(
-                            proj["id"],
-                            ref_data,
-                            on_saved=on_case_saved,
-                            template_case=state["last_template"],
+                            proj["id"], ref_data, on_saved=on_case_saved, template_case=state["last_template"]
                         ),
                     ).props("no-caps").classes("text-xs bg-emerald-600 text-white")
 
@@ -213,33 +209,20 @@ def main_page() -> None:
                     ).props("outline no-caps").classes("text-xs text-sky-300 border-sky-700 bg-sky-950/50")
 
                     ui.button(
-                        "Delete Project",
-                        on_click=lambda: confirm_delete_project(proj),
+                        "Delete Project", on_click=lambda: delete_project(proj)
                     ).props("outline no-caps").classes("text-xs text-rose-300 border-rose-800 bg-rose-950/60")
 
-            # Comparison Chart
             render_project_comparison_chart(cases, omnibus, ref_data, on_case_click=jump_to_case)
 
-            # Test Cases Header & Sort Bar
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
                 ui.label("Test Cases (click any row to expand runs)").classes("text-sm font-semibold text-slate-300")
                 with ui.row().classes("gap-1.5"):
-                    for field, label in [
-                        ("id", "ID"),
-                        ("app", "App"),
-                        ("fg", "Frame Gen"),
-                        ("runs", "Runs"),
-                        ("geomean", "Geomean"),
-                        ("stddev", "StdDev"),
-                        ("status", "Status"),
-                    ]:
+                    for field, label in _SORT_FIELDS:
                         arrow = (" ▲" if state["sort_asc"] else " ▼") if state["sort_by"] == field else ""
                         ui.button(f"{label}{arrow}", on_click=lambda f=field: set_sort(f)).props(
                             "dense outline no-caps"
                         ).classes("text-xs text-slate-300 border-slate-700")
 
-            # Sort Test Cases
-            status_rank = {"IN-PROGRESS": 0, "PLANNED": 1, "COMPLETED": 2}
             key_fn = {
                 "id": lambda c: c["id"],
                 "app": lambda c: (c["tested_app"] or "").lower(),
@@ -247,7 +230,7 @@ def main_page() -> None:
                 "runs": lambda c: c["run_count"],
                 "geomean": lambda c: c["stats"]["geomean"] if c["stats"]["geomean"] is not None else 1e9,
                 "stddev": lambda c: c["stats"]["stddev"] if c["stats"]["stddev"] is not None else 1e9,
-                "status": lambda c: status_rank.get(c["status"], 99),
+                "status": lambda c: _STATUS_RANK.get(c["status"], 99),
             }[state["sort_by"]]
             sorted_cases = sorted(cases, key=key_fn, reverse=not state["sort_asc"])
 
@@ -257,7 +240,6 @@ def main_page() -> None:
                 )
                 return
 
-            # Expandable Test Case Rows
             with ui.column().classes("w-full gap-1.5"):
                 for tc in sorted_cases:
                     _render_case_row(tc, proj, ref_data, state, on_case_saved, refresh_all)
@@ -288,34 +270,21 @@ def main_page() -> None:
             else:
                 state["expanded_case_ids"].discard(tc["id"])
 
-        def copy_label() -> None:
-            ui.clipboard.write(osltt_label)
-            ui.notify(f"Copied {osltt_label}", type="positive")
+        def delete_case() -> None:
+            def _do_delete() -> None:
+                services.delete_test_case(tc["id"])
+                state["expanded_case_ids"].discard(tc["id"])
+                ui.notify(f"Deleted test case #{tc['id']}", type="info")
+                on_refresh()
 
-        def confirm_delete_case() -> None:
-            with ui.dialog() as dlg, ui.card().classes("bg-slate-900 border border-slate-700 p-5 gap-4"):
-                ui.label(
-                    f'Delete test case #{tc["id"]} ({tc["tested_app"]} · {fg_title(tc)}) and all its runs?'
-                ).classes("text-sm text-slate-200")
-
-                def do_delete() -> None:
-                    services.delete_test_case(tc["id"])
-                    state["expanded_case_ids"].discard(tc["id"])
-                    dlg.close()
-                    ui.notify(f"Deleted test case #{tc['id']}", type="info")
-                    on_refresh()
-
-                with ui.row().classes("w-full justify-end gap-2"):
-                    ui.button("Cancel", on_click=dlg.close).props("flat no-caps").classes("text-slate-400")
-                    ui.button("Delete", on_click=do_delete).props("no-caps").classes("bg-rose-700 text-white")
-
-            dlg.open()
+            confirm_dialog(
+                f'Delete test case #{tc["id"]} ({tc["tested_app"]} · {fg_title(tc)}) and all its runs?',
+                _do_delete,
+            )
 
         with ui.expansion(value=is_expanded, on_value_change=on_toggle).props(
             f'id="tc-row-{tc["id"]}"'
-        ).classes(
-            "w-full bg-slate-900 border border-slate-800 rounded-lg scroll-mt-20"
-        ) as exp:
+        ).classes("w-full bg-slate-900 border border-slate-800 rounded-lg scroll-mt-20") as exp:
             with exp.add_slot("header"):
                 with ui.row().classes("w-full items-center justify-between gap-4 pr-2 flex-nowrap"):
                     with ui.row().classes("items-center gap-4 flex-nowrap min-w-0 flex-1"):
@@ -323,24 +292,20 @@ def main_page() -> None:
 
                         with ui.column().classes("gap-0 w-48 shrink-0"):
                             ui.label(tc["tested_app"]).classes("text-sm font-medium text-slate-100 truncate")
-                            cap_str = (
-                                f"Cap: {tc['tested_framerate_cap']}"
-                                + (f" ({tc['tested_framerate_cap_provider']})" if tc.get("tested_framerate_cap_provider") else "")
-                                if tc.get("tested_framerate_cap") and tc["tested_framerate_cap"] > 0
-                                else "Uncapped"
+                            cap_str = format_cap(
+                                tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"), prefix="Cap: "
                             )
                             ui.label(f"{tc.get('tested_latency_reduction_tech') or 'No Lat-Tech'} · {cap_str}").classes(
                                 "text-[11px] text-slate-400 truncate"
                             )
 
-                        # Copyable OSLTT Label
                         with ui.row().classes(
                             "items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded px-2.5 py-1 w-72 xl:w-96 shrink-0 flex-nowrap"
                         ).on("click.stop", lambda: None):
                             ui.label(osltt_label).classes("font-mono text-[11px] text-slate-300 truncate").tooltip(osltt_label)
-                            ui.button("Copy", on_click=copy_label).props("flat dense no-caps").classes(
-                                "text-[11px] text-emerald-400 shrink-0"
-                            )
+                            ui.button("Copy", on_click=lambda: copy_to_clipboard(osltt_label)).props(
+                                "flat dense no-caps"
+                            ).classes("text-[11px] text-emerald-400 shrink-0")
 
                         with ui.column().classes("gap-0 w-52 shrink-0"):
                             ui.label(f"{tc['display_model']} ({tc['tested_refresh_rate_hz']:g} Hz)").classes("text-xs text-slate-300 truncate")
@@ -369,7 +334,7 @@ def main_page() -> None:
                                     proj["id"], ref_data, on_saved=on_case_saved, editing_case=tc
                                 ),
                             ).props("flat dense no-caps").classes("text-xs text-sky-400")
-                            ui.button("Delete", on_click=confirm_delete_case).props("flat dense no-caps").classes(
+                            ui.button("Delete", on_click=delete_case).props("flat dense no-caps").classes(
                                 "text-xs text-rose-400"
                             )
 

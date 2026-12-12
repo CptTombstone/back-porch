@@ -4,18 +4,24 @@ import csv
 import hashlib
 import io
 import math
-import re
 from pathlib import Path
+import re
 from typing import Any
 
 
-REQUIRED_COLUMNS = {
-    "shot": "shotnumber",
-    "click": "clicktime(ms)",
-    "proc": "processinglatency(ms)",
-    "disp": "displaylatency(ms)",
-    "total": "totalsysteminputlag(ms)",
-}
+_SHOT_COL_NORM = "shotnumber"
+_MEASUREMENT_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("click_time_ms", "clicktime(ms)", "Click Time (ms)"),
+    ("processing_latency_ms", "processinglatency(ms)", "Processing Latency (ms)"),
+    ("display_latency_ms", "displaylatency(ms)", "Display Latency (ms)"),
+    ("total_system_input_lag_ms", "totalsysteminputlag(ms)", "Total System Input Lag (ms)"),
+)
+_REQUIRED_NORMS = {_SHOT_COL_NORM, *(norm for _, norm, _ in _MEASUREMENT_FIELDS)}
+
+_TRIGGER_MODES = r"LIGHT|AUDIO|ELECTRICAL|GPIO"
+_TRIGGER_NUMBERED_RE = re.compile(rf"(?<![A-Z0-9])({_TRIGGER_MODES})[-_]?\d+")
+_TRIGGER_TOKEN_RE = re.compile(rf"(?<![A-Z0-9])({_TRIGGER_MODES})(?![A-Z0-9])")
+_VERSION_RE = re.compile(r"osltt\s*version\s*[,;:=\s]+([^,;\r\n]+)", re.IGNORECASE)
 
 
 def _normalize_header(name: str) -> str:
@@ -24,24 +30,20 @@ def _normalize_header(name: str) -> str:
 
 def _infer_trigger_mode(filename: str) -> str | None:
     stem = Path(filename).stem.upper()
-    # Prefer an explicit run-numbered trigger token (e.g. LIGHT-001) closest to the end
-    numbered = re.findall(r"(?<![A-Z0-9])(LIGHT|AUDIO|ELECTRICAL|GPIO)[-_]?\d+", stem)
-    if numbered:
-        return numbered[-1]
-    # Fallback: standalone trigger mode token (avoids matching substrings like FLIGHT/DYINGLIGHT)
-    tokens = re.findall(r"(?<![A-Z0-9])(LIGHT|AUDIO|ELECTRICAL|GPIO)(?![A-Z0-9])", stem)
-    if tokens:
-        return tokens[-1]
+    for pattern in (_TRIGGER_NUMBERED_RE, _TRIGGER_TOKEN_RE):
+        matches = pattern.findall(stem)
+        if matches:
+            return matches[-1]
     return None
 
 
 def _decode_csv_bytes(content: bytes) -> str:
-    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+    for encoding in ("utf-8-sig", "cp1252"):
         try:
             return content.decode(encoding)
         except UnicodeDecodeError:
             continue
-    raise ValueError("Unable to decode OSLTT CSV file as text.")
+    return content.decode("latin-1")
 
 
 def _parse_finite_float(raw: Any, field_label: str, shot_number: int, comma_decimal: bool) -> float:
@@ -61,8 +63,7 @@ def _parse_finite_float(raw: Any, field_label: str, shot_number: int, comma_deci
 
 def _extract_version_from_preamble(preamble_lines: list[str]) -> str | None:
     for line in preamble_lines:
-        m = re.search(r"osltt\s*version\s*[,;:=\s]+([^,;\r\n]+)", line, re.IGNORECASE)
-        if m:
+        if m := _VERSION_RE.search(line):
             ver = m.group(1).strip().strip('"')
             if ver:
                 return ver
@@ -70,47 +71,37 @@ def _extract_version_from_preamble(preamble_lines: list[str]) -> str | None:
 
 
 def _locate_header_and_delimiter(lines: list[str]) -> tuple[int, str, dict[str, str]]:
-    req_norms = set(REQUIRED_COLUMNS.values())
     scan_limit = min(len(lines), 25)
     for delimiter in (",", ";"):
         for idx in range(scan_limit):
             row = next(csv.reader([lines[idx]], delimiter=delimiter), [])
-            col_map = {
-                _normalize_header(h): h
-                for h in row
-                if h is not None and h.strip()
-            }
-            if req_norms.issubset(col_map.keys()):
+            col_map = {_normalize_header(h): h for h in row if h is not None and h.strip()}
+            if _REQUIRED_NORMS.issubset(col_map):
                 return idx, delimiter, col_map
 
-    # No full match found — produce diagnostic error against first non-empty line
     first_non_empty = next((ln for ln in lines if ln.strip()), "")
     found = next(csv.reader([first_non_empty]), []) if first_non_empty else []
     found_norms = {_normalize_header(h) for h in found if h is not None and h.strip()}
-    missing = [key for key, norm in REQUIRED_COLUMNS.items() if norm not in found_norms]
+    missing = sorted(_REQUIRED_NORMS - found_norms)
     raise ValueError(f"Missing expected OSLTT columns: {missing}. Found: {found}")
 
 
 def parse_osltt_csv(content: bytes, filename: str) -> dict[str, Any]:
     file_hash = hashlib.sha256(content).hexdigest()
-    text = _decode_csv_bytes(content)
-    lines = text.splitlines()
+    lines = _decode_csv_bytes(content).splitlines()
     if not any(ln.strip() for ln in lines):
         raise ValueError("CSV file is empty or missing headers.")
 
     header_idx, delimiter, col_map = _locate_header_and_delimiter(lines)
     osltt_version = _extract_version_from_preamble(lines[:header_idx])
     comma_decimal = delimiter == ";"
+    shot_col = col_map[_SHOT_COL_NORM]
 
-    body_text = "\n".join(lines[header_idx:])
-    reader = csv.DictReader(io.StringIO(body_text), delimiter=delimiter)
-
+    reader = csv.DictReader(io.StringIO("\n".join(lines[header_idx:])), delimiter=delimiter)
     measurements: list[dict[str, Any]] = []
+
     for row in reader:
-        shot_raw = row.get(col_map[REQUIRED_COLUMNS["shot"]])
-        if not shot_raw:
-            continue
-        shot_str = str(shot_raw).strip()
+        shot_str = str(row.get(shot_col) or "").strip()
         if not shot_str:
             continue
         try:
@@ -119,24 +110,10 @@ def parse_osltt_csv(content: bytes, filename: str) -> dict[str, Any]:
             # Skip OSLTT footer/summary rows like AVERAGE, MINIMUM, MAXIMUM
             continue
 
-        measurements.append(
-            {
-                "shot_number": shot_number,
-                "click_time_ms": _parse_finite_float(
-                    row.get(col_map[REQUIRED_COLUMNS["click"]]), "Click Time (ms)", shot_number, comma_decimal
-                ),
-                "processing_latency_ms": _parse_finite_float(
-                    row.get(col_map[REQUIRED_COLUMNS["proc"]]), "Processing Latency (ms)", shot_number, comma_decimal
-                ),
-                "display_latency_ms": _parse_finite_float(
-                    row.get(col_map[REQUIRED_COLUMNS["disp"]]), "Display Latency (ms)", shot_number, comma_decimal
-                ),
-                "total_system_input_lag_ms": _parse_finite_float(
-                    row.get(col_map[REQUIRED_COLUMNS["total"]]), "Total System Input Lag (ms)", shot_number, comma_decimal
-                ),
-                "is_excluded": 0,
-            }
-        )
+        entry: dict[str, Any] = {"shot_number": shot_number, "is_excluded": 0}
+        for key, norm, label in _MEASUREMENT_FIELDS:
+            entry[key] = _parse_finite_float(row.get(col_map[norm]), label, shot_number, comma_decimal)
+        measurements.append(entry)
 
     if not measurements:
         raise ValueError("No measurement rows found in CSV.")

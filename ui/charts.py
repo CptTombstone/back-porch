@@ -6,16 +6,18 @@ from nicegui import ui
 
 from ui.helpers import (
     bar_color_for_case,
+    collect_common_props,
     fg_title,
     fmt,
     fmt_p,
+    format_cap,
     neutral_pill,
     render_fg_pills,
     short_run_label,
 )
 
 
-def _get_common_project_props(
+def get_common_project_props(
     cases: list[dict[str, Any]],
     ref_data: dict[str, list[dict[str, Any]]],
 ) -> tuple[set[str], list[str]]:
@@ -36,13 +38,6 @@ def _get_common_project_props(
         prov = tc.get("tested_v_sync_provider")
         return f"{cond} ({prov})" if (prov and cond != "OFF") else cond
 
-    def _cap(tc: dict[str, Any]) -> str:
-        cap = tc.get("tested_framerate_cap")
-        if not cap or cap <= 0:
-            return "Uncapped"
-        prov = tc.get("tested_framerate_cap_provider")
-        return f"{cap} FPS ({prov})" if prov else f"{cap} FPS"
-
     def _sys(tc: dict[str, Any]) -> str | None:
         s = sys_by_id.get(tc.get("system_profile_id"))
         return f"{s['gpu']} / {s['cpu']}" if s else None
@@ -51,30 +46,21 @@ def _get_common_project_props(
         o = os_by_id.get(tc.get("operating_system_id"))
         return " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p) if o else None
 
-    specs: list[tuple[str, str, Callable[[dict[str, Any]], str | None]]] = [
+    specs: list[tuple[str, str | None, Callable[[dict[str, Any]], str | None]]] = [
         ("tested_app", "App", lambda tc: tc.get("tested_app")),
         ("display_hz", "Display", _display_hz),
         ("vsync", "V-Sync", _vsync),
         ("vrr", "VRR", lambda tc: "ON" if tc.get("tested_vrr_condition") else "OFF"),
-        ("cap", "Cap", _cap),
+        ("cap", "Cap", lambda tc: format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"), prefix="", suffix=" FPS")),
         ("lat_tech", "Lat-Tech", lambda tc: tc.get("tested_latency_reduction_tech") or "None"),
         ("sys_profile", "System", _sys),
         ("os", "OS", _os),
     ]
+    return collect_common_props(cases, specs)
 
-    common_set: set[str] = set()
-    header_labels: list[str] = []
 
-    for key, label, getter in specs:
-        vals = [getter(tc) for tc in cases]
-        non_null = [v for v in vals if v is not None]
-        if len(non_null) == len(cases) and len(non_null) > 0:
-            unique = set(non_null)
-            if len(unique) == 1:
-                common_set.add(key)
-                header_labels.append(f"{label}: {next(iter(unique))}")
-
-    return common_set, header_labels
+# Backwards-compatible alias
+_get_common_project_props = get_common_project_props
 
 
 def render_project_comparison_chart(
@@ -99,7 +85,7 @@ def render_project_comparison_chart(
             )
             return
 
-        common_set, header_labels = _get_common_project_props(with_data, ref_data)
+        common_set, header_labels = get_common_project_props(with_data, ref_data)
         total_shots = sum(c["stats"]["count"] or 0 for c in with_data)
 
         # Chart Header
@@ -164,7 +150,6 @@ def render_project_comparison_chart(
             with ui.row().classes(row_classes).on(
                 "click", lambda _e, cid=tc["id"]: on_case_click(cid) if on_case_click else None
             ):
-                # Left: ID, FG title, and varying pills
                 with ui.column().classes("w-full lg:w-[32%] xl:w-[26%] gap-1 shrink-0"):
                     with ui.row().classes("items-center gap-2"):
                         ui.label(f"#{tc['id']}").classes("font-mono text-xs text-slate-400")
@@ -179,8 +164,7 @@ def render_project_comparison_chart(
                         if "lat_tech" not in common_set and tc.get("tested_latency_reduction_tech"):
                             neutral_pill(tc["tested_latency_reduction_tech"])
                         if "cap" not in common_set and tc.get("tested_framerate_cap") and tc["tested_framerate_cap"] > 0:
-                            prov = tc.get("tested_framerate_cap_provider")
-                            neutral_pill(f"Cap {tc['tested_framerate_cap']}" + (f" {prov}" if prov else ""))
+                            neutral_pill(format_cap(tc["tested_framerate_cap"], tc.get("tested_framerate_cap_provider"), parens=False))
                         if "vsync" not in common_set and tc.get("tested_v_sync_condition") != "OFF":
                             neutral_pill(f"VSync {tc['tested_v_sync_condition']}")
                         if "vrr" not in common_set:
@@ -190,7 +174,6 @@ def render_project_comparison_chart(
                         if "tested_app" not in common_set:
                             neutral_pill(tc["tested_app"])
 
-                # Right: Bar + Red Error Whisker + Numeric Readout
                 with ui.row().classes("flex-1 items-center gap-3 min-w-[260px]"):
                     with ui.element("div").classes(
                         "relative flex-1 h-7 bg-slate-950/80 border border-slate-800/80 rounded overflow-visible"
@@ -211,7 +194,6 @@ def render_project_comparison_chart(
                         ui.label(fmt(geom)).classes("text-sm font-bold text-slate-100")
                         ui.label(f"±{fmt(sd, 1)}").classes("text-[11px] text-slate-400")
 
-        # X-Axis Scale Ticks
         with ui.row().classes("w-full justify-between text-[11px] font-mono text-slate-500 pt-1 lg:pl-[33%] xl:pl-[27%] pr-28"):
             for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
                 ui.label(f"{fmt(scale_max * frac, 0)} ms")

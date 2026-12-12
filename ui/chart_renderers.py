@@ -1,0 +1,717 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import textwrap
+from typing import Any
+
+import matplotlib.pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+import numpy as np
+
+from stats import compute_project_omnibus
+from ui.charts import get_common_project_props
+from ui.helpers import (
+    bar_color_for_case,
+    collect_common_props,
+    fg_factor_label,
+    fg_title,
+    fg_version_parts,
+    fmt_p,
+    format_cap,
+    format_fg_version_tag,
+    parse_extra,
+)
+
+
+METRIC_SPECS: dict[str, dict[str, Any]] = {
+    "geomean": {
+        "label": "Latency · Geomean (ms)",
+        "axis": "milliseconds\nlower is better",
+        "v_axis": "Milliseconds — lower is better",
+        "fmt": "{:.2f}",
+        "suffix": " ms",
+        "is_latency": True,
+    },
+    "mean": {
+        "label": "Latency · Mean (ms)",
+        "axis": "milliseconds\nlower is better",
+        "v_axis": "Milliseconds — lower is better",
+        "fmt": "{:.2f}",
+        "suffix": " ms",
+        "is_latency": True,
+    },
+    "median": {
+        "label": "Latency · Median (ms)",
+        "axis": "milliseconds\nlower is better",
+        "v_axis": "Milliseconds — lower is better",
+        "fmt": "{:.2f}",
+        "suffix": " ms",
+        "is_latency": True,
+    },
+    "gpu_power_w": {
+        "label": "GPU Power (W)",
+        "axis": "GPU Power (W)\nlower is better",
+        "v_axis": "GPU Power (W) — lower is better",
+        "fmt": "{:.0f}",
+        "suffix": " W",
+        "is_latency": False,
+    },
+    "gpu_load_pct": {
+        "label": "GPU Load (%)",
+        "axis": "GPU Load (%)\nlower is better",
+        "v_axis": "GPU Load (%) — lower is better",
+        "fmt": "{:.1f}",
+        "suffix": "%",
+        "is_latency": False,
+        "pct_scale": True,
+    },
+    "gpu_busy_pct": {
+        "label": "GPU Busy (%)",
+        "axis": "GPU Busy (%)\nlower is better",
+        "v_axis": "GPU Busy (%) — lower is better",
+        "fmt": "{:.1f}",
+        "suffix": "%",
+        "is_latency": False,
+        "pct_scale": True,
+    },
+    "presented_fps": {
+        "label": "Presented FPS",
+        "axis": "Presented FPS\nhigher is better",
+        "v_axis": "Presented FPS — higher is better",
+        "fmt": "{:.1f}",
+        "suffix": " FPS",
+        "is_latency": False,
+    },
+    "displayed_fps": {
+        "label": "Displayed FPS",
+        "axis": "Displayed FPS\nhigher is better",
+        "v_axis": "Displayed FPS — higher is better",
+        "fmt": "{:.1f}",
+        "suffix": " FPS",
+        "is_latency": False,
+    },
+}
+
+TELEMETRY_KEYS = (
+    "gpu_power_w",
+    "gpu_load_pct",
+    "gpu_busy_pct",
+    "presented_fps",
+    "displayed_fps",
+)
+
+PillItem = str | tuple[str, dict[str, str]]
+
+
+@dataclass
+class ChartConfig:
+    chart_type: str = "bars"
+    metric: str = "geomean"
+    overlay_metric: str = "none"
+    connect_overlay: bool = True
+    bar_style: str = "vendor"
+    title: str = ""
+    subtitle: str = ""
+    subtitle_mode: str = "auto"
+    custom_labels: dict[int, str] = field(default_factory=dict)
+    custom_colors: dict[int, str] = field(default_factory=dict)
+
+
+# --- Metric, Facet & Label Helpers ---
+
+
+def extract_metric(tc: dict[str, Any], metric: str) -> float | None:
+    if metric in ("geomean", "mean", "median"):
+        val = tc["stats"].get(metric)
+        if val is None:
+            val = tc["stats"].get("geomean") or tc["stats"].get("median")
+        return float(val) if val is not None else None
+    if metric == "gpu_power_w":
+        v = tc.get("avg_gpu_power_w")
+        return float(v) if v is not None and float(v) > 0 else None
+    if metric == "gpu_load_pct":
+        v = tc.get("avg_gpu_load_pct")
+        return float(v) if v is not None else None
+    if metric == "gpu_busy_pct":
+        if tc.get("avg_gpu_busy_pct") is not None:
+            return float(tc["avg_gpu_busy_pct"])
+        active, pres = tc.get("avg_gpu_active_ms"), tc.get("avg_present_ms")
+        return (float(active) / float(pres)) * 100.0 if active and pres and float(pres) > 0 else None
+    if metric == "presented_fps":
+        ms = tc.get("avg_present_ms")
+        return (1000.0 / float(ms)) if ms and float(ms) > 0 else None
+    if metric == "displayed_fps":
+        ms = tc.get("avg_disp_ms")
+        return (1000.0 / float(ms)) if ms and float(ms) > 0 else None
+    return None
+
+
+def format_metric(val: float | None, metric: str, with_suffix: bool = True) -> str:
+    if val is None:
+        return "no CFX"
+    spec = METRIC_SPECS[metric]
+    txt = spec["fmt"].format(val)
+    return f"{txt}{spec['suffix']}" if with_suffix else txt
+
+
+def case_facets(tc: dict[str, Any]) -> dict[str, str]:
+    """Extract filterable condition facets from a test case."""
+    facets: dict[str, str] = {"app": str(tc.get("tested_app") or "Unknown")}
+    if not tc.get("fg_technology"):
+        return facets
+
+    facets["fg_tech"] = str(tc["fg_technology"])
+    app_lbl, model_lbl = fg_version_parts(
+        tc.get("fg_technology"), tc.get("fg_app_version"), tc.get("fg_model_version"), sep=" "
+    )
+    if app_lbl:
+        facets["app_version"] = app_lbl
+    if model_lbl:
+        facets["model_version"] = model_lbl
+
+    factor = fg_factor_label(tc.get("fg_mode"), tc.get("fg_multiplier"), tc.get("fg_target_fps"))
+    if factor:
+        facets["factor"] = factor
+
+    ex = parse_extra(tc.get("fg_extra_params"))
+    if ex.get("capture_api"):
+        facets["capture_api"] = str(ex["capture_api"]).upper()
+    if ex.get("queue_target") not in (None, ""):
+        facets["queue_target"] = f"QT={ex['queue_target']}"
+    return facets
+
+
+def get_common_fg_props(cases: list[dict[str, Any]]) -> tuple[set[str], list[str]]:
+    """Identify FG properties shared across all non-baseline cases to hoist into the subtitle."""
+    fg_cases = [c for c in cases if c.get("fg_technology")]
+    if not fg_cases:
+        return set(), []
+
+    def _ex(tc: dict[str, Any], key: str) -> Any:
+        return parse_extra(tc.get("fg_extra_params")).get(key)
+
+    specs = [
+        ("fg_app_version", "App Ver", lambda tc: fg_version_parts(tc.get("fg_technology"), tc.get("fg_app_version"), None)[0]),
+        ("fg_model_version", "Model", lambda tc: fg_version_parts(tc.get("fg_technology"), None, tc.get("fg_model_version"))[1]),
+        ("fg_quality_preset", "Preset", lambda tc: str(tc["fg_quality_preset"]) if tc.get("fg_quality_preset") else None),
+        ("fg_capture_api", "Capture", lambda tc: str(_ex(tc, "capture_api")).upper() if _ex(tc, "capture_api") else None),
+        ("fg_queue_target", None, lambda tc: f"QT={_ex(tc, 'queue_target')}" if _ex(tc, "queue_target") not in (None, "") else None),
+        ("fg_flow_scale", None, lambda tc: f"FS={_ex(tc, 'flow_scale')}%" if _ex(tc, "flow_scale") not in (None, "") else None),
+    ]
+    return collect_common_props(fg_cases, specs)
+
+
+def get_combined_common_props(
+    cases: list[dict[str, Any]],
+    ref_data: dict[str, list[dict[str, Any]]],
+) -> tuple[set[str], list[str]]:
+    proj_set, proj_pills = get_common_project_props(cases, ref_data)
+    fg_set, fg_pills = get_common_fg_props(cases)
+    return proj_set | fg_set, proj_pills + fg_pills
+
+
+def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
+    """Build concise multi-line label for a test case using only varying properties."""
+    lines = [fg_title(tc)]
+
+    app_ver = None if "fg_app_version" in common_set else tc.get("fg_app_version")
+    model_ver = None if "fg_model_version" in common_set else tc.get("fg_model_version")
+    ver = format_fg_version_tag(tc.get("fg_technology"), app_ver, model_ver)
+    if ver:
+        lines.append(ver)
+    if "fg_quality_preset" not in common_set and tc.get("fg_quality_preset"):
+        lines.append(str(tc["fg_quality_preset"]))
+
+    ex = parse_extra(tc.get("fg_extra_params"))
+    ex_bits = []
+    if "fg_capture_api" not in common_set and ex.get("capture_api"):
+        ex_bits.append(str(ex["capture_api"]).upper())
+    if "fg_queue_target" not in common_set and ex.get("queue_target") not in (None, ""):
+        ex_bits.append(f"QT={ex['queue_target']}")
+    if "fg_flow_scale" not in common_set and ex.get("flow_scale") not in (None, ""):
+        ex_bits.append(f"FS={ex['flow_scale']}%")
+    if ex_bits:
+        lines.append(" · ".join(ex_bits))
+
+    ms = tc.get("avg_disp_ms") or tc.get("avg_present_ms")
+    if ms and ms > 0:
+        lines.append(f"{round(1000.0 / ms)} FPS")
+
+    if "lat_tech" not in common_set and tc.get("tested_latency_reduction_tech"):
+        lines.append(str(tc["tested_latency_reduction_tech"]))
+    if "cap" not in common_set and tc.get("tested_framerate_cap") and tc["tested_framerate_cap"] > 0:
+        lines.append(format_cap(tc["tested_framerate_cap"], tc.get("tested_framerate_cap_provider")))
+    if "tested_app" not in common_set:
+        lines.append(str(tc["tested_app"]))
+    return lines
+
+
+def build_omnibus_pills(
+    chosen: list[dict[str, Any]],
+    total_measured: int,
+    target_runs_per_case: int,
+    fallback_omnibus: dict[str, Any] | None = None,
+) -> list[PillItem]:
+    """Compute Kruskal-Wallis pill badges for the currently selected subset of cases."""
+    if len(chosen) < 2:
+        return []
+    groups = [c["_omnibus_group"] for c in chosen if c.get("_omnibus_group")]
+    if len(groups) >= 2:
+        om = compute_project_omnibus(groups, target_runs_per_case=target_runs_per_case)
+    elif fallback_omnibus and len(chosen) == total_measured:
+        om = fallback_omnibus
+    else:
+        return []
+
+    if om.get("cases_with_data", 0) < 2:
+        return []
+
+    def _p_style(p: float | None) -> dict[str, str]:
+        if p is None:
+            return {"fc": "#1e293b", "ec": "#475569", "color": "#94a3b8"}
+        if p < 0.05:
+            return {"fc": "#022c22", "ec": "#047857", "color": "#6ee7b7"}
+        return {"fc": "#451a03", "ec": "#b45309", "color": "#fcd34d"}
+
+    prefix = "Subset KW" if len(chosen) < total_measured else "Project KW"
+    shot_p = om["shot_level"]["p_value"]
+    pills: list[PillItem] = [(f"{prefix} (shots): p = {fmt_p(shot_p)}", _p_style(shot_p))]
+    run_p = om["run_level"]["p_value"]
+    if run_p is not None:
+        pills.append((f"Run-Median KW: p = {fmt_p(run_p)}", _p_style(run_p)))
+    return pills
+
+
+def figure_size(chart_type: str, n_cases: int) -> tuple[float, float]:
+    if chart_type in ("range", "vbars"):
+        return (max(10.5, n_cases * 1.75), 6.8)
+    return (11.5, max(5.2, n_cases * 0.78 + 2.0))
+
+
+# --- Shared Matplotlib Chrome & Drawing Primitives ---
+
+
+def _resolve_label(tc: dict[str, Any], common_set: set[str], custom_labels: dict[int, str]) -> str:
+    override = custom_labels.get(tc["id"])
+    if override is not None and override.strip():
+        return override.strip()
+    return "\n".join(case_label_lines(tc, common_set))
+
+
+def _is_dark_hex(hex_color: str) -> bool:
+    h = hex_color.lstrip("#")
+    if len(h) != 6:
+        return False
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 140
+
+
+def _bar_colors(
+    cases: list[dict[str, Any]],
+    bar_style: str,
+    custom_colors: dict[int, str],
+) -> tuple[list[str], list[str], list[float]]:
+    if bar_style == "gray_fg_border":
+        return (
+            ["#8c8c8c" for _ in cases],
+            ["#facc15" if tc.get("fg_technology") else "#d4d4d8" for tc in cases],
+            [2.2 if tc.get("fg_technology") else 1.0 for tc in cases],
+        )
+    face_colors = [
+        custom_colors.get(tc["id"], bar_color_for_case(tc)) if bar_style == "custom" else bar_color_for_case(tc)
+        for tc in cases
+    ]
+    return face_colors, ["#ffffff" for _ in cases], [0.8 for _ in cases]
+
+
+def _setup_canvas(fig: Figure, bg: str = "#2b2b2b", ax_bg: str = "#333333") -> Axes:
+    fig.clear()
+    fig.patch.set_facecolor(bg)
+    ax = fig.add_subplot(111)
+    ax.set_facecolor(ax_bg)
+    return ax
+
+
+def _draw_empty_message(fig: Figure, title: str, message: str) -> None:
+    ax = _setup_canvas(fig)
+    ax.text(0.5, 0.5, message, ha="center", va="center", color="#cbd5e1", fontsize=11)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    fig.suptitle(title, color="#f8fafc", fontsize=14, fontweight="bold", y=0.95)
+
+
+def _draw_subtitle_pills(fig: Figure, pills: list[PillItem]) -> float:
+    """Draw left-aligned, exact-width pill badges below suptitle and return top rect."""
+    if not pills:
+        return 0.92
+    if not hasattr(fig.canvas, "get_renderer"):
+        FigureCanvasAgg(fig)
+    renderer = fig.canvas.get_renderer()
+
+    fig_w, fig_h = fig.get_size_inches()
+    left_in, right_limit_in = 0.35, fig_w - 0.35
+    fontsize, pad_frac, gap_in = 8.0, 0.26, 0.10
+    bbox_pad_in = 2.0 * (pad_frac * fontsize / 72.0)
+    default_style = {"fc": "#1e293b", "ec": "#475569", "color": "#cbd5e1"}
+
+    row_step, start_y = 0.27 / fig_h, 0.905
+    x_in, row_idx = left_in, 0
+
+    for item in pills:
+        text, style = item if isinstance(item, tuple) else (item, default_style)
+        t = fig.text(
+            x_in / fig_w,
+            start_y - row_idx * row_step,
+            text,
+            ha="left",
+            va="center",
+            color=style["color"],
+            fontsize=fontsize,
+            family="monospace",
+            bbox=dict(
+                boxstyle=f"round,pad={pad_frac},rounding_size=0.20",
+                fc=style["fc"],
+                ec=style["ec"],
+                lw=0.9,
+            ),
+        )
+        pill_w_in = (t.get_window_extent(renderer=renderer).width / fig.dpi) + bbox_pad_in
+        if x_in > left_in and (x_in + pill_w_in) > right_limit_in:
+            row_idx += 1
+            x_in = left_in
+            t.set_position((x_in / fig_w, start_y - row_idx * row_step))
+        x_in += pill_w_in + gap_in
+
+    return max(0.72, start_y - (row_idx + 1) * row_step + 0.01)
+
+
+def _finalize_figure(fig: Figure, ax: Axes, cfg: ChartConfig, auto_pills: list[PillItem]) -> None:
+    fig.suptitle(cfg.title, color="#f8fafc", fontsize=14, fontweight="bold", y=0.97)
+    if cfg.subtitle_mode == "auto":
+        top_rect = _draw_subtitle_pills(fig, auto_pills)
+    else:
+        if cfg.subtitle:
+            wrapped = "\n".join(textwrap.fill(line, width=92) for line in cfg.subtitle.splitlines())
+            ax.set_title(wrapped, color="#cbd5e1", fontsize=9.2, pad=12)
+        top_rect = 0.92
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, top_rect))
+
+
+def _prepare_bar_series(
+    cases: list[dict[str, Any]], metric: str
+) -> tuple[list[dict[str, Any]], list[float], list[float]]:
+    is_lat = METRIC_SPECS[metric]["is_latency"]
+    pairs = [(tc, v) for tc in cases if (v := extract_metric(tc, metric)) is not None]
+    plot_cases = [tc for tc, _ in pairs]
+    vals = [float(v) for _, v in pairs]
+    sds = [float(tc["stats"].get("stddev") or 0.0) if is_lat else 0.0 for tc in plot_cases]
+    return plot_cases, vals, sds
+
+
+def _draw_overlay_axis(
+    ax: Axes,
+    plot_cases: list[dict[str, Any]],
+    overlay_metric: str,
+    connect_overlay: bool,
+) -> None:
+    if not overlay_metric or overlay_metric == "none" or overlay_metric not in METRIC_SPECS:
+        return
+    ov_valid = [
+        (i, float(v))
+        for i, tc in enumerate(plot_cases)
+        if (v := extract_metric(tc, overlay_metric)) is not None
+    ]
+    if not ov_valid:
+        return
+
+    ov_spec = METRIC_SPECS[overlay_metric]
+    ax2 = ax.twinx()
+    ax2.set_facecolor("none")
+    ov_xs = [i for i, _ in ov_valid]
+    ov_ys = [v for _, v in ov_valid]
+
+    ov_max = max(ov_ys, default=10.0) * 1.22
+    if ov_spec.get("pct_scale"):
+        ov_max = max(112.0, ov_max)
+    ax2.set_ylim(0, ov_max)
+
+    ax2.plot(
+        ov_xs,
+        ov_ys,
+        color="#f97316",
+        linestyle="-" if connect_overlay else "none",
+        linewidth=2.4,
+        marker="^",
+        markersize=8.5,
+        markerfacecolor="#f97316",
+        markeredgecolor="#fff7ed",
+        markeredgewidth=0.9,
+        label=ov_spec["label"],
+        zorder=6,
+    )
+    for xi, yi in ov_valid:
+        ax2.annotate(
+            format_metric(yi, overlay_metric, with_suffix=True),
+            (xi, yi),
+            xytext=(0, 9),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            color="#fff7ed",
+            fontsize=9,
+            fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.20", fc="#2b2b2b", ec="#f97316", lw=0.9, alpha=0.88),
+            zorder=7,
+        )
+
+    ax2.tick_params(axis="y", colors="#fed7aa", labelsize=9)
+    for spine in ("top", "left", "bottom"):
+        ax2.spines[spine].set_visible(False)
+    ax2.spines["right"].set_color("#f97316")
+    ax2.spines["right"].set_alpha(0.6)
+    ax2.set_ylabel(ov_spec["v_axis"], color="#fed7aa", fontsize=9.5, labelpad=10)
+    ax2.legend(
+        loc="upper left",
+        frameon=True,
+        facecolor="#2b2b2b",
+        edgecolor="#525252",
+        labelcolor="#f8fafc",
+        fontsize=8.5,
+    )
+
+
+# --- Chart Template Renderers ---
+
+
+def _draw_horizontal_bars(
+    fig: Figure,
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    auto_pills: list[PillItem],
+    cfg: ChartConfig,
+) -> None:
+    spec = METRIC_SPECS[cfg.metric]
+    plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric)
+    if not plot_cases:
+        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data.")
+        return
+
+    ax = _setup_canvas(fig)
+    y_pos = np.arange(len(plot_cases))
+    labels = [_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases]
+    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg.bar_style, cfg.custom_colors)
+
+    bars = ax.barh(
+        y_pos, vals, height=0.58, color=face_colors, edgecolor=edge_colors, linewidth=line_widths, zorder=3
+    )
+    if spec["is_latency"]:
+        ax.errorbar(
+            vals, y_pos, xerr=sds, fmt="none", ecolor="#dc2626", elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
+        )
+
+    max_x = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.15
+    if spec.get("pct_scale"):
+        max_x = max(105.0, max_x)
+    ax.set_xlim(0, max_x)
+
+    for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
+        inside_x = val - sd - max_x * 0.015
+        if inside_x >= max_x * 0.12:
+            text_x, ha, text_color = inside_x, "right", ("#ffffff" if _is_dark_hex(fc) else "#111827")
+        else:
+            text_x, ha, text_color = val + sd + max_x * 0.015, "left", "#f8fafc"
+        ax.text(
+            text_x,
+            bar.get_y() + bar.get_height() / 2.0,
+            format_metric(val, cfg.metric, with_suffix=not spec["is_latency"]),
+            va="center",
+            ha=ha,
+            color=text_color,
+            fontsize=10,
+            fontweight="bold",
+            zorder=5,
+        )
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels, color="#e5e7eb", fontsize=9)
+    ax.invert_yaxis()
+    ax.xaxis.grid(True, color="#525252", linestyle="-", linewidth=0.7, zorder=0)
+    ax.set_axisbelow(True)
+    ax.tick_params(axis="x", colors="#d4d4d8", labelsize=9)
+    ax.tick_params(axis="y", length=0, pad=8)
+    for spine in ("top", "right", "bottom"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["left"].set_color("#a3a3a3")
+    ax.set_xlabel(spec["axis"], color="#d4d4d8", fontsize=9.5, labelpad=8)
+
+    _finalize_figure(fig, ax, cfg, auto_pills)
+
+
+def _draw_vertical_bars(
+    fig: Figure,
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    auto_pills: list[PillItem],
+    cfg: ChartConfig,
+) -> None:
+    spec = METRIC_SPECS[cfg.metric]
+    plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric)
+    if not plot_cases:
+        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data.")
+        return
+
+    ax = _setup_canvas(fig)
+    x_pos = np.arange(len(plot_cases))
+    labels = [_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases]
+    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg.bar_style, cfg.custom_colors)
+
+    bars = ax.bar(
+        x_pos, vals, width=0.52, color=face_colors, edgecolor=edge_colors, linewidth=line_widths, zorder=3
+    )
+    if spec["is_latency"]:
+        ax.errorbar(
+            x_pos, vals, yerr=sds, fmt="none", ecolor="#dc2626", elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
+        )
+
+    max_y = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.18
+    if spec.get("pct_scale"):
+        max_y = max(110.0, max_y)
+    ax.set_ylim(0, max_y)
+    ax.set_xlim(-0.6, max(len(plot_cases) - 0.4, 0.6))
+
+    for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
+        cx = bar.get_x() + bar.get_width() / 2.0
+        if val >= max_y * 0.14:
+            text_y, text_color = max_y * 0.035, ("#ffffff" if _is_dark_hex(fc) else "#111827")
+        else:
+            text_y, text_color = val + sd + max_y * 0.025, "#f8fafc"
+        ax.text(
+            cx,
+            text_y,
+            format_metric(val, cfg.metric, with_suffix=True),
+            ha="center",
+            va="bottom",
+            color=text_color,
+            fontsize=9.5,
+            fontweight="bold",
+            zorder=5,
+        )
+
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(labels, color="#e5e7eb", fontsize=8.5)
+    ax.tick_params(axis="x", length=0, pad=8)
+    ax.tick_params(axis="y", colors="#d4d4d8", labelsize=9)
+    ax.yaxis.grid(True, color="#525252", linestyle="-", linewidth=0.7, zorder=0)
+    ax.set_axisbelow(True)
+    for spine in ("top", "right", "left"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["bottom"].set_color("#d4d4d8")
+    ax.set_ylabel(spec["v_axis"], color="#d4d4d8", fontsize=9.5, labelpad=8)
+
+    _draw_overlay_axis(ax, plot_cases, cfg.overlay_metric, cfg.connect_overlay)
+    _finalize_figure(fig, ax, cfg, auto_pills)
+
+
+def _draw_range_plot(
+    fig: Figure,
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    auto_pills: list[PillItem],
+    cfg: ChartConfig,
+) -> None:
+    lat_metric = cfg.metric if cfg.metric in ("geomean", "mean", "median") else "geomean"
+    ax = _setup_canvas(fig, bg="#2f3337", ax_bg="#3a3f44")
+
+    x_pos = np.arange(len(cases))
+    avgs = [float(extract_metric(tc, lat_metric) or 0.0) for tc in cases]
+    sds = [float(tc["stats"].get("stddev") or 0.0) for tc in cases]
+    mins = [
+        float(tc["stats"]["min"]) if tc["stats"].get("min") is not None else max(0.0, a - s)
+        for tc, a, s in zip(cases, avgs, sds)
+    ]
+    maxs = [
+        float(tc["stats"]["max"]) if tc["stats"].get("max") is not None else a + s
+        for tc, a, s in zip(cases, avgs, sds)
+    ]
+    plus_sd = [a + s for a, s in zip(avgs, sds)]
+    minus_sd = [max(0.0, a - s) for a, s in zip(avgs, sds)]
+
+    ax.vlines(x_pos, mins, maxs, colors="#9ca3af", linestyles="--", linewidth=1.2, zorder=2)
+    ax.scatter(x_pos, mins, color="#22c55e", s=34, zorder=4)
+    ax.scatter(x_pos, maxs, color="#ef4444", s=34, zorder=4)
+    ax.scatter(x_pos, avgs, color="#22d3ee", marker="D", s=46, zorder=5)
+    ax.scatter(x_pos, plus_sd, color="#facc15", marker="_", s=90, linewidths=2.0, zorder=4)
+    ax.scatter(x_pos, minus_sd, color="#facc15", marker="_", s=90, linewidths=2.0, zorder=4)
+
+    ax.set_ylim(0, max(maxs + plus_sd, default=10.0) * 1.15)
+    ax.set_xlim(-0.7, max(len(cases) - 0.3, 0.7))
+
+    for x, mn, mx, avg, psd, msd in zip(x_pos, mins, maxs, avgs, plus_sd, minus_sd):
+        ax.annotate(
+            f"{mx:.2f}", (x, mx), xytext=(0, 8), textcoords="offset points",
+            ha="center", va="bottom", color="#f8fafc", fontsize=8.5, fontweight="bold",
+            bbox=dict(boxstyle="square,pad=0.25", fc="#3a3f44", ec="#ef4444", lw=1.2),
+        )
+        ax.annotate(
+            f"{mn:.2f}", (x, mn), xytext=(0, -10), textcoords="offset points",
+            ha="center", va="top", color="#f8fafc", fontsize=8.5, fontweight="bold",
+            bbox=dict(boxstyle="square,pad=0.25", fc="#3a3f44", ec="#22c55e", lw=1.2),
+        )
+        ax.annotate(
+            f"{avg:.2f}", (x, avg), xytext=(10, 0), textcoords="offset points",
+            ha="left", va="center", color="#0f172a", fontsize=8.5, fontweight="bold",
+            bbox=dict(boxstyle="square,pad=0.25", fc="#22d3ee", ec="#06b6d4", lw=1.0),
+        )
+        if psd - avg > 0.01:
+            for y_sd in (psd, msd):
+                ax.annotate(
+                    f"{y_sd:.2f}", (x, y_sd), xytext=(-9, 0), textcoords="offset points",
+                    ha="right", va="center", color="#e5e7eb", fontsize=8,
+                )
+
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels([_resolve_label(tc, common_set, cfg.custom_labels) for tc in cases], color="#e5e7eb", fontsize=8.5)
+    ax.tick_params(axis="x", length=4, colors="#9ca3af", pad=6)
+    ax.tick_params(axis="y", colors="#d4d4d8", labelsize=9)
+    ax.yaxis.grid(True, color="#525860", linestyle="-", linewidth=0.7, zorder=0)
+    ax.set_axisbelow(True)
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["left"].set_color("#9ca3af")
+    ax.spines["bottom"].set_color("#9ca3af")
+
+    total_n = sum(tc["stats"].get("count") or 0 for tc in cases)
+    ax.set_ylabel(f"System Latency End-to-End (ms) · Total n = {total_n}", color="#d4d4d8", fontsize=9.5)
+
+    legend_handles = [
+        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor="#ef4444", markersize=6, label="Longest"),
+        plt.Line2D([0], [0], marker="_", color="#facc15", markersize=8, lw=2, linestyle="none", label="±Std Dev"),
+        plt.Line2D([0], [0], marker="D", color="none", markerfacecolor="#22d3ee", markersize=6, label=lat_metric.capitalize()),
+        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor="#22c55e", markersize=6, label="Shortest"),
+    ]
+    ax.legend(
+        handles=legend_handles, loc="upper right", frameon=True,
+        facecolor="#2f3337", edgecolor="#525860", labelcolor="#e5e7eb", fontsize=8.5,
+    )
+    _finalize_figure(fig, ax, cfg, auto_pills)
+
+
+def draw_chart(
+    fig: Figure,
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    auto_pills: list[PillItem],
+    cfg: ChartConfig,
+) -> None:
+    """Dispatch chart rendering based on cfg.chart_type."""
+    renderers = {
+        "bars": _draw_horizontal_bars,
+        "vbars": _draw_vertical_bars,
+        "range": _draw_range_plot,
+    }
+    renderer = renderers.get(cfg.chart_type, _draw_horizontal_bars)
+    renderer(fig, cases, common_set, auto_pills, cfg)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Callable
 
 from nicegui import ui
 
@@ -43,12 +43,40 @@ def short_run_label(run: dict[str, Any], index: int) -> str:
 
 def _slug(val: Any) -> str:
     raw = "" if val is None else str(val)
-    s = re.sub(r"[^A-Z0-9.]+", "-", raw.strip().upper())
-    return s.strip("-")
+    return re.sub(r"[^A-Z0-9.]+", "-", raw.strip().upper()).strip("-")
 
 
 def _is_lsfg(tech: str | None) -> bool:
     return str(tech or "").strip().upper() == "LSFG"
+
+
+def fg_factor_label(
+    mode: str | None,
+    multiplier: Any = None,
+    target_fps: Any = None,
+    *,
+    adaptive_prefix: str = "Adaptive ",
+) -> str:
+    """Format a frame-gen mode + multiplier/target FPS token."""
+    if mode == "FIXED" and multiplier:
+        return f"X{float(multiplier):g}"
+    if mode == "ADAPTIVE" and target_fps:
+        return f"{adaptive_prefix}{target_fps}"
+    return str(mode or "")
+
+
+def fg_version_parts(
+    tech: str | None,
+    app_ver: str | None,
+    model_ver: str | None,
+    *,
+    sep: str = " ",
+) -> tuple[str | None, str | None]:
+    """Return formatted (app_version_label, model_version_label) with LSFG prefixes when applicable."""
+    lsfg = _is_lsfg(tech)
+    app_lbl = (f"LS{sep}{str(app_ver).strip()}" if lsfg else str(app_ver).strip()) if app_ver else None
+    model_lbl = (f"LSFG{sep}{str(model_ver).strip()}" if lsfg else str(model_ver).strip()) if model_ver else None
+    return app_lbl, model_lbl
 
 
 def format_fg_version_tag(
@@ -56,41 +84,33 @@ def format_fg_version_tag(
     app_ver: str | None,
     model_ver: str | None,
 ) -> str | None:
-    parts = []
-    if _is_lsfg(tech):
-        if app_ver:
-            parts.append(f"LS-{str(app_ver).strip()}")
-        if model_ver:
-            parts.append(f"LSFG-{str(model_ver).strip()}")
-    else:
-        if app_ver:
-            parts.append(str(app_ver).strip())
-        if model_ver:
-            parts.append(str(model_ver).strip())
+    parts = [p for p in fg_version_parts(tech, app_ver, model_ver, sep="-") if p]
     return "-".join(parts) if parts else None
+
+
+def format_cap(
+    cap: Any,
+    provider: str | None = None,
+    *,
+    prefix: str = "Cap ",
+    suffix: str = "",
+    parens: bool = True,
+) -> str:
+    if not cap or int(cap) <= 0:
+        return "Uncapped"
+    prov_txt = (f" ({provider})" if parens else f" {provider}") if provider else ""
+    return f"{prefix}{int(cap)}{suffix}{prov_txt}"
 
 
 def fg_title(tc: dict[str, Any]) -> str:
     if not tc.get("fg_technology"):
         return "Baseline"
-    mode = tc.get("fg_mode")
-    if mode == "FIXED" and tc.get("fg_multiplier"):
-        factor = f"X{float(tc['fg_multiplier']):g}"
-    elif mode == "ADAPTIVE" and tc.get("fg_target_fps"):
-        factor = f"Adaptive {tc['fg_target_fps']}"
-    else:
-        factor = mode or ""
+    factor = fg_factor_label(tc.get("fg_mode"), tc.get("fg_multiplier"), tc.get("fg_target_fps"))
     return f"{tc['fg_technology']} {factor}".strip()
 
 
 def fg_config_option(cfg: dict[str, Any]) -> str:
-    mode = cfg.get("mode")
-    if mode == "FIXED" and cfg.get("multiplier"):
-        factor = f"X{float(cfg['multiplier']):g}"
-    elif mode == "ADAPTIVE" and cfg.get("target_fps"):
-        factor = f"Adaptive {cfg['target_fps']}"
-    else:
-        factor = mode or ""
+    factor = fg_factor_label(cfg.get("mode"), cfg.get("multiplier"), cfg.get("target_fps"))
     ver = format_fg_version_tag(
         cfg.get("technology_name"), cfg.get("app_version"), cfg.get("model_version")
     )
@@ -113,19 +133,12 @@ def build_osltt_label(tc: dict[str, Any]) -> str:
     if not tc.get("fg_technology"):
         return f"{prefix}_{app_part}_BASELINE"
 
-    mode = tc.get("fg_mode")
-    if mode == "FIXED" and tc.get("fg_multiplier"):
-        factor = f"X{float(tc['fg_multiplier']):g}"
-    elif mode == "ADAPTIVE" and tc.get("fg_target_fps"):
-        factor = f"FPS{tc['fg_target_fps']}"
-    else:
-        factor = mode or ""
-
+    factor = fg_factor_label(
+        tc.get("fg_mode"), tc.get("fg_multiplier"), tc.get("fg_target_fps"), adaptive_prefix="FPS"
+    )
     ver_tag = _slug(
         format_fg_version_tag(
-            tc.get("fg_technology"),
-            tc.get("fg_app_version"),
-            tc.get("fg_model_version"),
+            tc.get("fg_technology"), tc.get("fg_app_version"), tc.get("fg_model_version")
         )
     )
     preset = _slug(tc.get("fg_quality_preset"))
@@ -139,48 +152,82 @@ def build_osltt_label(tc: dict[str, Any]) -> str:
     if ex.get("flow_scale") not in (None, ""):
         extra_tokens.append(f"FS{_slug(ex['flow_scale'])}")
 
-    fg_parts = [
-        _slug(tc["fg_technology"]),
-        _slug(factor),
-        ver_tag or None,
-        preset or None,
-        *extra_tokens,
-    ]
+    fg_parts = [_slug(tc["fg_technology"]), _slug(factor), ver_tag or None, preset or None, *extra_tokens]
     return f"{prefix}_{app_part}_{'-'.join(p for p in fg_parts if p)}"
+
+
+def collect_common_props(
+    cases: list[dict[str, Any]],
+    specs: list[tuple[str, str | None, Callable[[dict[str, Any]], str | None]]],
+) -> tuple[set[str], list[str]]:
+    """Return keys and formatted labels for properties identical across all given cases."""
+    if not cases:
+        return set(), []
+    common_set: set[str] = set()
+    labels: list[str] = []
+    for key, label, getter in specs:
+        vals = [getter(tc) for tc in cases]
+        non_null = [v for v in vals if v is not None]
+        if len(non_null) == len(cases) and len(set(non_null)) == 1:
+            val = non_null[0]
+            common_set.add(key)
+            labels.append(f"{label}: {val}" if label else val)
+    return common_set, labels
 
 
 def bar_color_for_case(tc: dict[str, Any]) -> str:
     if not tc.get("fg_technology"):
         return "#e2e8f0" if tc.get("tested_latency_reduction_tech") else "#cbd5e1"
     tech = str(tc["fg_technology"]).upper()
-    if "DLSS" in tech:
-        return "#a3e635"
-    if "FSR" in tech:
-        return "#ef4444"
-    if "LSFG" in tech:
-        return "#facc15"
-    if "AFMF" in tech:
-        return "#fb923c"
-    if "XEFG" in tech:
-        return "#38bdf8"
+    for token, color in (
+        ("DLSS", "#a3e635"),
+        ("FSR", "#ef4444"),
+        ("LSFG", "#facc15"),
+        ("AFMF", "#fb923c"),
+        ("XEFG", "#38bdf8"),
+    ):
+        if token in tech:
+            return color
     return "#34d399"
 
 
-# --- Pill Badge Renderers ---
+# --- Shared UI Widgets & Pill Renderers ---
+
+
+def copy_to_clipboard(text: str) -> None:
+    ui.clipboard.write(text)
+    ui.notify(f"Copied {text}", type="positive")
+
+
+def confirm_dialog(
+    message: str,
+    on_confirm: Callable[[], None],
+    *,
+    confirm_label: str = "Delete",
+    confirm_cls: str = "bg-rose-700 text-white",
+) -> None:
+    """Open a simple confirmation modal and invoke on_confirm if accepted."""
+    with ui.dialog() as dlg, ui.card().classes("bg-slate-900 border border-slate-700 p-5 gap-4"):
+        ui.label(message).classes("text-sm text-slate-200")
+
+        def _confirm() -> None:
+            dlg.close()
+            on_confirm()
+
+        with ui.row().classes("w-full justify-end gap-2"):
+            ui.button("Cancel", on_click=dlg.close).props("flat no-caps").classes("text-slate-400")
+            ui.button(confirm_label, on_click=_confirm).props("no-caps").classes(confirm_cls)
+    dlg.open()
 
 
 def _heat_style(t: float) -> str:
     clamped = max(0.0, min(1.0, t))
     if clamped < 0.5:
         k = clamped / 0.5
-        r = round(37 + k * (245 - 37))
-        g = round(130 + k * (158 - 130))
-        b = round(246 + k * (11 - 246))
+        r, g, b = round(37 + k * 208), round(130 + k * 28), round(246 - k * 235)
     else:
         k = (clamped - 0.5) / 0.5
-        r = round(245 + k * (239 - 245))
-        g = round(158 + k * (68 - 158))
-        b = round(11 + k * (68 - 11))
+        r, g, b = round(245 - k * 6), round(158 - k * 90), round(11 + k * 57)
     return (
         f"background-color: rgba({r},{g},{b},0.18); "
         f"border-color: rgba({r},{g},{b},0.55); "
@@ -213,7 +260,7 @@ def status_pill(status: str) -> None:
         "COMPLETED": "bg-emerald-950 text-emerald-300 border-emerald-800",
     }
     ui.label(status).classes(
-        f"text-xs px-2 py-0.5 rounded border {styles.get(status, 'bg-slate-800 text-slate-300 border-slate-700')}"
+        f"text-xs px-2 py-0.5 rounded border {styles.get(status, styles['PLANNED'])}"
     )
 
 
@@ -221,22 +268,20 @@ def render_fg_pills(tc: dict[str, Any]) -> None:
     if not tc.get("fg_technology"):
         return
 
-    is_lsfg = _is_lsfg(tc.get("fg_technology"))
+    app_lbl, model_lbl = fg_version_parts(
+        tc.get("fg_technology"), tc.get("fg_app_version"), tc.get("fg_model_version"), sep=" "
+    )
 
     with ui.row().classes("gap-1 flex-wrap items-center"):
-        if tc.get("fg_app_version"):
-            v = str(tc["fg_app_version"]).strip()
-            label = f"LS {v}" if is_lsfg else v
-            ui.label(label).classes(
+        if app_lbl:
+            ui.label(app_lbl).classes(
                 "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-            ).style(_version_style(f"{tc['fg_technology']}:app:{v}", 0))
+            ).style(_version_style(f"{tc['fg_technology']}:app:{tc['fg_app_version']}", 0))
 
-        if tc.get("fg_model_version"):
-            v = str(tc["fg_model_version"]).strip()
-            label = f"LSFG {v}" if is_lsfg else v
-            ui.label(label).classes(
+        if model_lbl:
+            ui.label(model_lbl).classes(
                 "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-            ).style(_version_style(f"{tc['fg_technology']}:model:{v}", 140))
+            ).style(_version_style(f"{tc['fg_technology']}:model:{tc['fg_model_version']}", 140))
 
         if tc.get("fg_quality_preset"):
             neutral_pill(str(tc["fg_quality_preset"]))
@@ -244,13 +289,13 @@ def render_fg_pills(tc: dict[str, Any]) -> None:
         ex = parse_extra(tc.get("fg_extra_params"))
         if ex.get("capture_api"):
             api_val = str(ex["capture_api"]).upper()
-            if api_val == "DXGI":
-                ui.label("DXGI").classes(
-                    "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold bg-emerald-500/15 border-emerald-400/50 text-emerald-300"
-                )
-            elif api_val == "WGC":
-                ui.label("WGC").classes(
-                    "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold bg-fuchsia-500/15 border-fuchsia-400/50 text-fuchsia-300"
+            api_cls = {
+                "DXGI": "bg-emerald-500/15 border-emerald-400/50 text-emerald-300",
+                "WGC": "bg-fuchsia-500/15 border-fuchsia-400/50 text-fuchsia-300",
+            }.get(api_val)
+            if api_cls:
+                ui.label(api_val).classes(
+                    f"px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold {api_cls}"
                 )
             else:
                 neutral_pill(api_val)
