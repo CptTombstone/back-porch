@@ -293,16 +293,29 @@ def _render_run_card(
         if r.get("note"):
             ui.label(f"Note: {r['note']}").classes("text-xs text-slate-400 italic")
 
-        # Derived Peripheral + Display Overhead when both OSLTT and SW PC Latency exist on the same run
+        # Derived Peripheral + Display Overhead (or Frame Warp reduction) when OSLTT and SW PC Latency coexist
         if r.get("peripheral_display_overhead_ms") is not None and r.get("pc_latency_stats"):
             pc_med = r["pc_latency_stats"]["median"]
-            oh = r["peripheral_display_overhead_ms"]
+            oh = float(r["peripheral_display_overhead_ms"])
+            has_warp = any(
+                str(s.get("mechanism") or "").upper() == "REPROJECTION_WARP"
+                or "WARP" in str(s.get("technology_name") or "").upper()
+                for s in (tc.get("tech_stack") or [])
+            )
             with ui.row().classes(
                 "w-full items-center gap-3 bg-emerald-950/25 border border-emerald-800/50 rounded px-3 py-1.5 text-xs font-mono flex-wrap"
             ):
                 ui.label(f"OSLTT E2E Median: {fmt(r['stats']['median'])} ms").classes("text-emerald-300")
                 ui.label(f"{r.get('pc_latency_source') or 'PC Latency'} Median: {fmt(pc_med)} ms").classes("text-sky-300")
-                ui.label(f"Derived Peripheral + Display Overhead: {fmt(oh)} ms").classes("text-amber-300 font-semibold")
+                if oh < 0.0 and has_warp:
+                    ui.label(f"Frame Warp Savings vs SW PC: {oh:+.2f} ms").classes(
+                        "text-cyan-300 font-semibold"
+                    ).tooltip("Actual reprojection reduction is even larger because OSLTT E2E still includes display scanout + pixel response.")
+                elif oh < 0.0:
+                    delta_cls = "text-slate-300" if abs(oh) <= 2.0 else "text-amber-300 font-semibold"
+                    ui.label(f"E2E vs SW PC Delta: {oh:+.2f} ms").classes(delta_cls)
+                else:
+                    ui.label(f"Derived Peripheral + Display Overhead: {fmt(oh)} ms").classes("text-amber-300 font-semibold")
 
         # Coalesced Telemetry & Frame Time Grid
         if hw or ft:

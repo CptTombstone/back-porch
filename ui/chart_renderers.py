@@ -340,7 +340,7 @@ def build_omnibus_pills(
 def figure_size(chart_type: str, n_cases: int, waterfall_layout: str = "stepped") -> tuple[float, float]:
     if chart_type == "waterfall":
         if waterfall_layout == "stepped":
-            return (11.5, 6.0)
+            return (11.5, 6.4)
         return (11.8, max(5.4, n_cases * 0.85 + 2.4))
     if chart_type in ("range", "vbars"):
         return (max(10.5, n_cases * 1.75), 6.8)
@@ -445,7 +445,14 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem]) -> float:
     return max(0.72, start_y - (row_idx + 1) * row_step + 0.01)
 
 
-def _finalize_figure(fig: Figure, ax: Axes, cfg: ChartConfig, auto_pills: list[PillItem]) -> None:
+def _finalize_figure(
+    fig: Figure,
+    ax: Axes,
+    cfg: ChartConfig,
+    auto_pills: list[PillItem],
+    footer_note: str | None = None,
+    footer_style: dict[str, str] | None = None,
+) -> None:
     fig.suptitle(cfg.title, color="#f8fafc", fontsize=14, fontweight="bold", y=0.97)
     if cfg.subtitle_mode == "auto":
         top_rect = _draw_subtitle_pills(fig, auto_pills)
@@ -454,7 +461,26 @@ def _finalize_figure(fig: Figure, ax: Axes, cfg: ChartConfig, auto_pills: list[P
             wrapped = "\n".join(textwrap.fill(line, width=92) for line in cfg.subtitle.splitlines())
             ax.set_title(wrapped, color="#cbd5e1", fontsize=9.2, pad=12)
         top_rect = 0.92
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, top_rect))
+    bottom_rect = 0.0
+    if footer_note:
+        st = footer_style or {"fc": "#451a03", "ec": "#b45309", "color": "#fde68a"}
+        fig.text(
+            0.5,
+            0.018,
+            footer_note,
+            ha="center",
+            va="bottom",
+            color=st["color"],
+            fontsize=8.2,
+            bbox=dict(
+                boxstyle="round,pad=0.28,rounding_size=0.20",
+                fc=st["fc"],
+                ec=st["ec"],
+                lw=0.8,
+            ),
+        )
+        bottom_rect = 0.068
+    fig.tight_layout(rect=(0.0, bottom_rect, 1.0, top_rect))
 
 
 def _prepare_bar_series(
@@ -778,10 +804,26 @@ _PIPELINE_COLORS: dict[str, str] = {
     "render": "#a3e635",
     "flip_wait": "#facc15",
     "display": "#fb923c",
+    "warp_savings": "#22d3ee",
     "osltt_unsplit": "#64748b",
     "e2e_total": "#34d399",
     "pc_total": "#38bdf8",
 }
+
+_FOOTER_STYLES: dict[str, dict[str, str]] = {
+    "warp": {"fc": "#082f49", "ec": "#0284c7", "color": "#7dd3fc"},
+    "info": {"fc": "#1e293b", "ec": "#475569", "color": "#cbd5e1"},
+    "warn": {"fc": "#451a03", "ec": "#b45309", "color": "#fde68a"},
+}
+
+
+def _has_reprojection_warp(tc: dict[str, Any]) -> bool:
+    stack = tc.get("tech_stack") or []
+    return any(
+        str(s.get("mechanism") or "").upper() == "REPROJECTION_WARP"
+        or "WARP" in str(s.get("technology_name") or "").upper()
+        for s in stack
+    )
 
 
 def pick_waterfall_case(
@@ -817,12 +859,14 @@ def _draw_waterfall_stepped(
 
     bd = tc["pipeline_breakdown"]
     mode = bd["mode"]
+    has_warp = _has_reprojection_warp(tc)
 
-    # Build (label, left, width, color, is_total) rows
-    stages: list[tuple[str, float, float, str, bool]] = []
+    # Stage tuple: (label, left, width, color, kind) where kind in {'stage', 'pullback', 'total'}
+    stages: list[tuple[str, float, float, str, str]] = []
     pm_ref_x: float | None = None
     pm_ref_label: str | None = None
-    overlap_note: str | None = None
+    footer_note: str | None = None
+    footer_style: dict[str, str] | None = None
 
     if mode == "PAIRED":
         hid = max(0.0, float(bd["hid_ms"] or 0.0))
@@ -831,39 +875,58 @@ def _draw_waterfall_stepped(
         render = max(0.0, float(bd["render_ms"] or 0.0))
         flip_wait = max(0.0, float(bd["flip_wait_ms"] or 0.0))
 
-        stages.append(("HID Input\n(OSLTT)", 0.0, hid, _PIPELINE_COLORS["hid"], False))
+        stages.append(("HID Input\n(OSLTT)", 0.0, hid, _PIPELINE_COLORS["hid"], "stage"))
         cursor = hid
 
         if bd.get("os_sampling_ms") is not None and bd.get("game_cpu_ms") is not None:
             os_s = max(0.0, float(bd["os_sampling_ms"]))
             gm_c = max(0.0, float(bd["game_cpu_ms"]))
-            stages.append(("OS / Input\n(PresentMon)", cursor, os_s, _PIPELINE_COLORS["os_sampling"], False))
+            stages.append(("OS / Input\n(PresentMon)", cursor, os_s, _PIPELINE_COLORS["os_sampling"], "stage"))
             cursor += os_s
-            stages.append(("Game CPU\n(PresentMon)", cursor, gm_c, _PIPELINE_COLORS["game_cpu"], False))
+            stages.append(("Game CPU\n(PresentMon)", cursor, gm_c, _PIPELINE_COLORS["game_cpu"], "stage"))
             cursor += gm_c
         else:
             os_gm = max(0.0, float(bd["os_game_cpu_ms"] or 0.0))
-            stages.append(("OS + Game CPU\n(PresentMon)", cursor, os_gm, _PIPELINE_COLORS["game_cpu"], False))
+            stages.append(("OS + Game CPU\n(PresentMon)", cursor, os_gm, _PIPELINE_COLORS["game_cpu"], "stage"))
             cursor += os_gm
 
-        stages.append(("Render Queue + GPU\n(PresentMon)", cursor, render, _PIPELINE_COLORS["render"], False))
+        stages.append(("Render Queue + GPU\n(PresentMon)", cursor, render, _PIPELINE_COLORS["render"], "stage"))
         cursor += render
-        stages.append(("Composite / Flip Wait\n(PresentMon)", cursor, flip_wait, _PIPELINE_COLORS["flip_wait"], False))
+        stages.append(("Composite / Flip Wait\n(PresentMon)", cursor, flip_wait, _PIPELINE_COLORS["flip_wait"], "stage"))
         cursor += flip_wait
 
         pm_ref_x = hid + pm_pc
-        pm_ref_label = f"PresentMon PC Latency: {pm_pc:.2f} ms"
+        pm_ref_label = (
+            f"Unwarped PresentMon PC Latency: {pm_pc:.2f} ms"
+            if has_warp
+            else f"PresentMon PC Latency: {pm_pc:.2f} ms"
+        )
 
         disp_raw = float(bd["display_raw_ms"] or 0.0)
         if disp_raw >= 0.0:
-            stages.append(("Display\n(Derived: Scanout + Pixel)", pm_ref_x, disp_raw, _PIPELINE_COLORS["display"], False))
-        else:
-            overlap_note = (
-                f"Note: HID + PresentMon PC Latency exceeds OSLTT E2E by {abs(disp_raw):.2f} ms "
-                f"(runs are statistically aggregated, not shot-locked)"
+            stages.append(("Display\n(Derived: Scanout + Pixel)", pm_ref_x, disp_raw, _PIPELINE_COLORS["display"], "stage"))
+        elif has_warp:
+            saved = abs(disp_raw)
+            stages.append(("Frame Warp Savings\n(Reprojection)", e2e, saved, _PIPELINE_COLORS["warp_savings"], "pullback"))
+            footer_note = (
+                f"Frame Warp reduced measured E2E by {saved:.2f} ms below unwarped PresentMon PC Latency "
+                f"(true reprojection gain also offsets display scanout + pixel response)"
             )
+            footer_style = _FOOTER_STYLES["warp"]
+        elif abs(disp_raw) <= 2.0:
+            footer_note = (
+                f"HID + PresentMon PC Latency exceeds OSLTT E2E by {abs(disp_raw):.2f} ms "
+                f"(within statistical aggregation / PCL estimate variance)"
+            )
+            footer_style = _FOOTER_STYLES["info"]
+        else:
+            footer_note = (
+                f"Note: HID + PresentMon PC Latency exceeds OSLTT E2E by {abs(disp_raw):.2f} ms "
+                f"(check for untagged reprojection/warp or capture sync drift)"
+            )
+            footer_style = _FOOTER_STYLES["warn"]
 
-        stages.append(("End-to-End Total\n(OSLTT)", 0.0, e2e, _PIPELINE_COLORS["e2e_total"], True))
+        stages.append(("End-to-End Total\n(OSLTT)", 0.0, e2e, _PIPELINE_COLORS["e2e_total"], "total"))
         x_label = (
             f"Cumulative Mean Latency (ms) · {bd['paired_runs']} paired run(s) · "
             f"OSLTT n={bd['osltt_shots']} · {bd['pm_source_label']} n={bd['pm_samples']}"
@@ -878,19 +941,19 @@ def _draw_waterfall_stepped(
         if bd.get("os_sampling_ms") is not None and bd.get("game_cpu_ms") is not None:
             os_s = max(0.0, float(bd["os_sampling_ms"]))
             gm_c = max(0.0, float(bd["game_cpu_ms"]))
-            stages.append(("OS / Input\n(PresentMon)", cursor, os_s, _PIPELINE_COLORS["os_sampling"], False))
+            stages.append(("OS / Input\n(PresentMon)", cursor, os_s, _PIPELINE_COLORS["os_sampling"], "stage"))
             cursor += os_s
-            stages.append(("Game CPU\n(PresentMon)", cursor, gm_c, _PIPELINE_COLORS["game_cpu"], False))
+            stages.append(("Game CPU\n(PresentMon)", cursor, gm_c, _PIPELINE_COLORS["game_cpu"], "stage"))
             cursor += gm_c
         else:
             os_gm = max(0.0, float(bd["os_game_cpu_ms"] or 0.0))
-            stages.append(("OS + Game CPU\n(PresentMon)", cursor, os_gm, _PIPELINE_COLORS["game_cpu"], False))
+            stages.append(("OS + Game CPU\n(PresentMon)", cursor, os_gm, _PIPELINE_COLORS["game_cpu"], "stage"))
             cursor += os_gm
 
-        stages.append(("Render Queue + GPU\n(PresentMon)", cursor, render, _PIPELINE_COLORS["render"], False))
+        stages.append(("Render Queue + GPU\n(PresentMon)", cursor, render, _PIPELINE_COLORS["render"], "stage"))
         cursor += render
-        stages.append(("Composite / Flip Wait\n(PresentMon)", cursor, flip_wait, _PIPELINE_COLORS["flip_wait"], False))
-        stages.append(("PC Latency Total\n(PresentMon)", 0.0, pm_pc, _PIPELINE_COLORS["pc_total"], True))
+        stages.append(("Composite / Flip Wait\n(PresentMon)", cursor, flip_wait, _PIPELINE_COLORS["flip_wait"], "stage"))
+        stages.append(("PC Latency Total\n(PresentMon)", 0.0, pm_pc, _PIPELINE_COLORS["pc_total"], "total"))
         x_label = (
             f"Cumulative Mean Latency (ms) · PresentMon-only ({bd['total_pm_runs']} run(s), "
             f"{bd['pm_source_label']} n={bd['pm_samples']}) · Attach OSLTT for HID & Display"
@@ -899,18 +962,18 @@ def _draw_waterfall_stepped(
     else:  # OSLTT_ONLY
         hid = max(0.0, float(bd["hid_ms"] or 0.0))
         e2e = max(0.0, float(bd["e2e_ms"] or 0.0))
-        stages.append(("HID Input\n(OSLTT)", 0.0, hid, _PIPELINE_COLORS["hid"], False))
+        stages.append(("HID Input\n(OSLTT)", 0.0, hid, _PIPELINE_COLORS["hid"], "stage"))
         cursor = hid
         if bd.get("osltt_proc_ms") is not None:
             proc = max(0.0, float(bd["osltt_proc_ms"]))
-            stages.append(("Processing\n(OSLTT)", cursor, proc, _PIPELINE_COLORS["game_cpu"], False))
+            stages.append(("Processing\n(OSLTT)", cursor, proc, _PIPELINE_COLORS["game_cpu"], "stage"))
             cursor += proc
             rest = max(0.0, float(bd["osltt_rest_ms"] or 0.0))
-            stages.append(("Display + Residual\n(OSLTT)", cursor, rest, _PIPELINE_COLORS["display"], False))
+            stages.append(("Display + Residual\n(OSLTT)", cursor, rest, _PIPELINE_COLORS["display"], "stage"))
         else:
             rest = max(0.0, float(bd["osltt_rest_ms"] or 0.0))
-            stages.append(("PC + Display\n(OSLTT)", cursor, rest, _PIPELINE_COLORS["osltt_unsplit"], False))
-        stages.append(("End-to-End Total\n(OSLTT)", 0.0, e2e, _PIPELINE_COLORS["e2e_total"], True))
+            stages.append(("PC + Display\n(OSLTT)", cursor, rest, _PIPELINE_COLORS["osltt_unsplit"], "stage"))
+        stages.append(("End-to-End Total\n(OSLTT)", 0.0, e2e, _PIPELINE_COLORS["e2e_total"], "total"))
         x_label = (
             f"Cumulative Mean Latency (ms) · OSLTT-only ({bd['total_osltt_runs']} run(s), n={bd['osltt_shots']}) · "
             f"Attach PresentMon CSV to decompose PC Latency"
@@ -921,39 +984,60 @@ def _draw_waterfall_stepped(
     bar_h = 0.56
     max_x = max((left + width for _, left, width, _, _ in stages), default=10.0) * 1.16
 
-    for idx, (label, left, width, color, is_total) in enumerate(stages):
+    for idx, (label, left, width, color, kind) in enumerate(stages):
+        is_total = kind == "total"
+        is_pullback = kind == "pullback"
         ax.barh(
             idx,
             width,
             left=left,
             height=bar_h,
             color=color,
-            edgecolor="#a7f3d0" if is_total else "#ffffff",
-            linewidth=1.2 if is_total else 0.8,
+            edgecolor="#a7f3d0" if is_total else ("#cffafe" if is_pullback else "#ffffff"),
+            linewidth=1.2 if (is_total or is_pullback) else 0.8,
+            hatch="///" if is_pullback else None,
+            alpha=0.88 if is_pullback else 1.0,
             zorder=3,
         )
-        if not is_total and idx < len(stages) - 2:
-            end_x = left + width
-            ax.plot(
-                [end_x, end_x],
-                [idx + bar_h / 2.0, idx + 1 - bar_h / 2.0],
-                color="#737373",
-                linestyle="--",
-                linewidth=0.9,
-                zorder=2,
-            )
 
-        val_txt = f"{width:.2f} ms"
-        if width >= max_x * 0.11:
+        # Dashed vertical connector to next row
+        if not is_total and idx < len(stages) - 1:
+            next_kind = stages[idx + 1][4]
+            if is_pullback:
+                # Pullback bar drops from its LEFT edge (e2e) straight down onto End-to-End Total
+                conn_x = left
+                ax.plot(
+                    [conn_x, conn_x],
+                    [idx + bar_h / 2.0, idx + 1 - bar_h / 2.0],
+                    color="#22d3ee",
+                    linestyle="--",
+                    linewidth=1.1,
+                    zorder=2,
+                )
+            elif next_kind != "total":
+                conn_x = left + width
+                ax.plot(
+                    [conn_x, conn_x],
+                    [idx + bar_h / 2.0, idx + 1 - bar_h / 2.0],
+                    color="#737373",
+                    linestyle="--",
+                    linewidth=0.9,
+                    zorder=2,
+                )
+
+        val_txt = f"← -{width:.2f} ms" if is_pullback else f"{width:.2f} ms"
+        if width >= max_x * (0.16 if is_pullback else 0.11):
             txt_color = "#ffffff" if _is_dark_hex(color) else "#0f172a"
             ax.text(
                 left + width / 2.0, idx, val_txt,
                 ha="center", va="center", color=txt_color, fontsize=9.5, fontweight="bold", zorder=5,
+                bbox=dict(boxstyle="round,pad=0.14", fc=color, ec="none", alpha=0.88) if is_pullback else None,
             )
         else:
             ax.text(
                 left + width + max_x * 0.012, idx, val_txt,
-                ha="left", va="center", color="#f8fafc", fontsize=9.2, fontweight="bold", zorder=5,
+                ha="left", va="center", color="#67e8f9" if is_pullback else "#f8fafc",
+                fontsize=9.2, fontweight="bold", zorder=5,
             )
 
     ax.axhline(len(stages) - 1.5, color="#525252", linestyle="-", linewidth=1.0, zorder=1)
@@ -967,18 +1051,11 @@ def _draw_waterfall_stepped(
             ha=ha_ref, va="bottom", color="#7dd3fc", fontsize=8.5, fontweight="bold",
         )
 
-    if overlap_note:
-        ax.text(
-            0.01, -0.58, overlap_note,
-            transform=ax.get_xaxis_transform(),
-            ha="left", va="bottom", color="#fcd34d", fontsize=8.0,
-        )
-
     ax.set_yticks(y_pos)
     ax.set_yticklabels([s[0] for s in stages], color="#e5e7eb", fontsize=9)
     ax.invert_yaxis()
     ax.set_xlim(0, max_x)
-    ax.set_ylim(len(stages) - 0.35, -0.88 if (pm_ref_x is not None or overlap_note) else -0.55)
+    ax.set_ylim(len(stages) - 0.35, -0.88 if pm_ref_x is not None else -0.55)
     ax.xaxis.grid(True, color="#525252", linestyle="-", linewidth=0.7, zorder=0)
     ax.set_axisbelow(True)
     ax.tick_params(axis="x", colors="#d4d4d8", labelsize=9)
@@ -993,7 +1070,7 @@ def _draw_waterfall_stepped(
         (f"Case #{tc['id']}: {focus_summary}", {"fc": "#022c22", "ec": "#047857", "color": "#6ee7b7"}),
         *auto_pills,
     ]
-    _finalize_figure(fig, ax, cfg, wf_pills)
+    _finalize_figure(fig, ax, cfg, wf_pills, footer_note=footer_note, footer_style=footer_style)
 
 
 def _draw_waterfall_stacked(
@@ -1019,11 +1096,13 @@ def _draw_waterfall_stacked(
         ("render", "Render + GPU (PM)", _PIPELINE_COLORS["render"]),
         ("flip_wait", "Composite / Flip Wait (PM)", _PIPELINE_COLORS["flip_wait"]),
         ("display", "Display (Derived)", _PIPELINE_COLORS["display"]),
+        ("warp_savings", "Frame Warp Savings (vs Unwarped PM)", _PIPELINE_COLORS["warp_savings"]),
         ("osltt_unsplit", "PC + Display (OSLTT-only)", _PIPELINE_COLORS["osltt_unsplit"]),
     ]
 
     rows_segs: list[list[tuple[str, float, str]]] = []
     totals: list[tuple[float, str]] = []
+    warp_overlays: list[tuple[float, float] | None] = []  # (e2e_x, unwarped_end_x) when warped
     used_keys: set[str] = set()
     any_split_os = any(
         (c["pipeline_breakdown"].get("os_sampling_ms") is not None) for c in plot_cases
@@ -1032,7 +1111,10 @@ def _draw_waterfall_stacked(
     for tc in plot_cases:
         bd = tc["pipeline_breakdown"]
         mode = bd["mode"]
+        has_warp = _has_reprojection_warp(tc)
         segs: list[tuple[str, float, str]] = []
+        warp_ov: tuple[float, float] | None = None
+
         if mode == "PAIRED":
             segs.append(("hid", max(0.0, float(bd["hid_ms"] or 0.0)), _PIPELINE_COLORS["hid"]))
             if bd.get("os_sampling_ms") is not None and bd.get("game_cpu_ms") is not None:
@@ -1042,11 +1124,18 @@ def _draw_waterfall_stacked(
                 segs.append(("game_cpu", max(0.0, float(bd["os_game_cpu_ms"] or 0.0)), _PIPELINE_COLORS["game_cpu"]))
             segs.append(("render", max(0.0, float(bd["render_ms"] or 0.0)), _PIPELINE_COLORS["render"]))
             segs.append(("flip_wait", max(0.0, float(bd["flip_wait_ms"] or 0.0)), _PIPELINE_COLORS["flip_wait"]))
-            disp = max(0.0, float(bd["display_ms"] or 0.0))
-            if disp > 0:
-                segs.append(("display", disp, _PIPELINE_COLORS["display"]))
+            disp_raw = float(bd["display_raw_ms"] or 0.0)
             tot_val = float(bd["e2e_ms"] or sum(w for _, w, _ in segs))
-            totals.append((tot_val, f"{tot_val:.2f} ms"))
+            if disp_raw > 0.0:
+                segs.append(("display", disp_raw, _PIPELINE_COLORS["display"]))
+                totals.append((tot_val, f"{tot_val:.2f} ms"))
+            elif has_warp and disp_raw < 0.0:
+                unwarped_end = sum(w for _, w, _ in segs)
+                warp_ov = (tot_val, unwarped_end)
+                used_keys.add("warp_savings")
+                totals.append((unwarped_end, f"{tot_val:.2f} ms (-{abs(disp_raw):.1f} ms Warp)"))
+            else:
+                totals.append((tot_val, f"{tot_val:.2f} ms"))
         elif mode == "PM_ONLY":
             if bd.get("os_sampling_ms") is not None and bd.get("game_cpu_ms") is not None:
                 segs.append(("os_sampling", max(0.0, float(bd["os_sampling_ms"])), _PIPELINE_COLORS["os_sampling"]))
@@ -1071,14 +1160,16 @@ def _draw_waterfall_stacked(
             if w > 0.001:
                 used_keys.add(k)
         rows_segs.append(segs)
+        warp_overlays.append(warp_ov)
 
+    has_any_warp = any(w is not None for w in warp_overlays)
     max_x = max(
         (max(tot_val, sum(w for _, w, _ in segs)) for (tot_val, _), segs in zip(totals, rows_segs)),
         default=10.0,
-    ) * 1.18
+    ) * (1.30 if has_any_warp else 1.18)
 
     bar_h = 0.56
-    for idx, (segs, (tot_val, tot_txt)) in enumerate(zip(rows_segs, totals)):
+    for idx, (segs, (tot_val, tot_txt), warp_ov) in enumerate(zip(rows_segs, totals, warp_overlays)):
         left = 0.0
         for key, width, color in segs:
             if width <= 0.001:
@@ -1095,18 +1186,59 @@ def _draw_waterfall_stacked(
                 hatch=hatch,
                 zorder=3,
             )
-            if width >= max_x * 0.08:
+            seg_mid = left + width / 2.0
+            covered_by_warp = warp_ov is not None and seg_mid >= (warp_ov[0] - max_x * 0.025)
+            if width >= max_x * 0.08 and not covered_by_warp:
                 txt_color = "#ffffff" if _is_dark_hex(color) else "#0f172a"
                 ax.text(
-                    left + width / 2.0, idx, f"{width:.1f}",
+                    seg_mid, idx, f"{width:.1f}",
                     ha="center", va="center", color=txt_color, fontsize=8.5, fontweight="bold", zorder=5,
                 )
             left += width
 
+        if warp_ov is not None:
+            e2e_x, unwarped_end = warp_ov
+            saved_w = max(0.0, unwarped_end - e2e_x)
+            if saved_w > 0.05:
+                # Overlay cyan hatched pullback band on the unwarped tail eliminated by Frame Warp
+                ax.barh(
+                    idx,
+                    saved_w,
+                    left=e2e_x,
+                    height=bar_h,
+                    color="#082f49",
+                    edgecolor="#22d3ee",
+                    linewidth=1.3,
+                    hatch="///",
+                    alpha=0.68,
+                    zorder=6,
+                )
+                ax.plot(
+                    [e2e_x, e2e_x],
+                    [idx - bar_h / 2.0 - 0.07, idx + bar_h / 2.0 + 0.07],
+                    color="#34d399",
+                    linewidth=2.4,
+                    zorder=7,
+                )
+                if saved_w >= max_x * 0.12:
+                    ax.text(
+                        e2e_x + saved_w / 2.0,
+                        idx,
+                        f"← -{saved_w:.1f}",
+                        ha="center",
+                        va="center",
+                        color="#cffafe",
+                        fontsize=8.5,
+                        fontweight="bold",
+                        bbox=dict(boxstyle="round,pad=0.14", fc="#082f49", ec="none", alpha=0.88),
+                        zorder=8,
+                    )
+
         end_x = max(left, tot_val)
         ax.text(
             end_x + max_x * 0.012, idx, tot_txt,
-            ha="left", va="center", color="#f8fafc", fontsize=9.2, fontweight="bold", zorder=5,
+            ha="left", va="center", color="#67e8f9" if warp_ov is not None else "#f8fafc",
+            fontsize=9.2, fontweight="bold", zorder=7,
         )
 
     ax.set_yticks(y_pos)
@@ -1127,15 +1259,26 @@ def _draw_waterfall_stacked(
         if key not in used_keys:
             continue
         display_lbl = "Game CPU (PM)" if (key == "game_cpu" and any_split_os) else leg_lbl
-        legend_handles.append(
-            plt.Rectangle(
-                (0, 0), 1, 1,
-                facecolor=color,
-                edgecolor="#2b2b2b",
-                hatch="//" if key == "osltt_unsplit" else None,
-                label=display_lbl,
+        if key == "warp_savings":
+            legend_handles.append(
+                plt.Rectangle(
+                    (0, 0), 1, 1,
+                    facecolor="#082f49",
+                    edgecolor="#22d3ee",
+                    hatch="///",
+                    label=display_lbl,
+                )
             )
-        )
+        else:
+            legend_handles.append(
+                plt.Rectangle(
+                    (0, 0), 1, 1,
+                    facecolor=color,
+                    edgecolor="#2b2b2b",
+                    hatch="//" if key == "osltt_unsplit" else None,
+                    label=display_lbl,
+                )
+            )
     if legend_handles:
         ax.legend(
             handles=legend_handles,

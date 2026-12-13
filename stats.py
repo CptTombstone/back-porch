@@ -218,6 +218,7 @@ def analyze_run_shots(
     measurements: list[dict[str, Any]],
     frame_time: dict[str, Any] | None = None,
     test_case: dict[str, Any] | None = None,
+    hw_telemetry: dict[str, Any] | None = None,
     *,
     is_hardware: bool = True,
 ) -> dict[str, Any]:
@@ -334,6 +335,7 @@ def analyze_run_shots(
         if disp_ms and float(disp_ms) > 0:
             obs_fps = 1000.0 / float(disp_ms)
             cap_fps = test_case.get("tested_framerate_cap") if test_case else None
+            cap_provider = str((test_case.get("tested_framerate_cap_provider") or "") if test_case else "").upper()
             stack = (test_case.get("tech_stack") or []) if test_case else []
             has_external_fg = any(
                 c.get("generates_frames") and c.get("integration_layer") in ("EXTERNAL_APP", "DRIVER")
@@ -341,18 +343,39 @@ def analyze_run_shots(
             )
             eff_mult = float(test_case.get("effective_fg_multiplier") or 1.0) if test_case else 1.0
 
+            gpu_load = hw_telemetry.get("avg_gpu_load_pct") if hw_telemetry else None
+            gpu_busy_pct = frame_time.get("avg_gpu_busy_pct")
+            is_gpu_bound = (
+                (gpu_load is not None and float(gpu_load) >= 85.0)
+                or (gpu_busy_pct is not None and float(gpu_busy_pct) >= 85.0)
+            )
+
             if cap_fps and float(cap_fps) > 0:
-                base_fps = float(cap_fps)
-                if has_external_fg and eff_mult > 1.0:
-                    candidates = (base_fps, base_fps * eff_mult)
-                    if all(abs(obs_fps - t) / max(t, 1.0) > 0.25 for t in candidates):
+                cap_val = float(cap_fps)
+                # External/Driver FG (LSFG, Smooth Motion, AFMF) multiplies an upstream base cap.
+                # In-game FG (DLSS-FG/MFG, FSR-FG, XeFG) with DRIVER/RTSS/SPECIALK caps final output FPS;
+                # only an in-game (APP) limiter may cap pre-FG base FPS (engine-dependent, e.g. Cyberpunk 2077).
+                can_multiply_cap = eff_mult > 1.0 and (has_external_fg or cap_provider == "APP")
+                max_expected_fps = cap_val * eff_mult if can_multiply_cap else cap_val
+
+                if obs_fps > max_expected_fps * 1.12:
+                    if can_multiply_cap:
                         flags.append(
-                            f"Telemetry FPS ({obs_fps:.0f}) vs expected ({base_fps:.0f} base / {base_fps * eff_mult:.0f} FG)"
+                            f"Telemetry FPS ({obs_fps:.0f}) exceeds expected ceiling ({max_expected_fps:.0f})"
                         )
-                else:
-                    expected_fps = base_fps * eff_mult
-                    if abs(obs_fps - expected_fps) / max(expected_fps, 1.0) > 0.25:
-                        flags.append(f"Telemetry FPS ({obs_fps:.0f}) vs expected ({expected_fps:.0f})")
+                    else:
+                        flags.append(f"Telemetry FPS ({obs_fps:.0f}) exceeds cap ({cap_val:.0f})")
+                elif not is_gpu_bound:
+                    # Only flag under-cap FPS when clearly NOT GPU-limited
+                    if can_multiply_cap:
+                        candidates = (cap_val, cap_val * eff_mult)
+                        if all(abs(obs_fps - t) / max(t, 1.0) > 0.25 for t in candidates):
+                            flags.append(
+                                f"Telemetry FPS ({obs_fps:.0f}) vs expected ({cap_val:.0f} base / {cap_val * eff_mult:.0f} FG)"
+                            )
+                    else:
+                        if (cap_val - obs_fps) / max(cap_val, 1.0) > 0.25:
+                            flags.append(f"Telemetry FPS ({obs_fps:.0f}) well below cap ({cap_val:.0f})")
 
         pc_lat = frame_time.get("legacy_avg_pc_latency_ms")
         if is_hardware and pc_lat and float(pc_lat) > 0 and float(pc_lat) > median * 1.15:

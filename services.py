@@ -552,15 +552,11 @@ def _load_pipeline_breakdowns(
                 continue
 
             col_name, metric_code, valid = chosen
-            pm_pc = float(np.mean([float(r[col_name]) for r in valid]))
-            until_disp = float(np.mean([float(r["until_displayed_ms"]) for r in valid]))
-            render = float(np.mean([float(r["render_present_latency_ms"]) for r in valid]))
-            flip_wait = until_disp - render
-            os_game = pm_pc - until_disp
-
             inst_valid = [r for r in valid if r["instrumented_latency_ms"] is not None]
             os_sampling: float | None = None
             game_cpu: float | None = None
+            use_rows = valid
+
             if len(inst_valid) >= max(1, int(len(valid) * 0.5)):
                 inst_pc = float(np.mean([float(r[col_name]) for r in inst_valid]))
                 inst_val = float(np.mean([float(r["instrumented_latency_ms"]) for r in inst_valid]))
@@ -568,11 +564,19 @@ def _load_pipeline_breakdowns(
                 cand_os = inst_pc - inst_val
                 cand_game = inst_val - inst_ud
                 if cand_os >= 0.0 and cand_game >= 0.0:
+                    # Compute all PM stages over the exact same frame subset so bars sum identically to pm_pc
+                    use_rows = inst_valid
                     os_sampling = cand_os
                     game_cpu = cand_game
 
+            pm_pc = float(np.mean([float(r[col_name]) for r in use_rows]))
+            until_disp = float(np.mean([float(r["until_displayed_ms"]) for r in use_rows]))
+            render = float(np.mean([float(r["render_present_latency_ms"]) for r in use_rows]))
+            flip_wait = until_disp - render
+            os_game = pm_pc - until_disp
+
             pm_by_case[cid][rid] = {
-                "n_samples": len(valid),
+                "n_samples": len(use_rows),
                 "source_metric": metric_code,
                 "pm_pc_ms": pm_pc,
                 "os_sampling_ms": os_sampling,
@@ -1278,7 +1282,11 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
         run["frame_time"] = ft_by_run.get(rid)
         run["pm_frametime"] = pm_ft_by_run.get(rid)
         run["diagnostics"] = analyze_run_shots(
-            measurements, frame_time=run["frame_time"], test_case=tc_dict, is_hardware=is_hw
+            measurements,
+            frame_time=run["frame_time"],
+            test_case=tc_dict,
+            hw_telemetry=run["hw_telemetry"],
+            is_hardware=is_hw,
         )
         run["is_anomaly"] = False
         runs.append(run)
@@ -1556,3 +1564,126 @@ def delete_test_run(run_id: int) -> None:
         _cleanup_orphan_captures(conn)
         if run_row:
             _touch_project(conn, _project_id_for_case(conn, int(run_row["test_case_id"])))
+
+
+def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
+    """Fetch a lightweight v2 test_case dict (including tech_stack and project defaults) for live capture."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT tc.*,
+                   a.title AS app_title,
+                   a.executable_name AS app_executable,
+                   a.preset_name AS app_preset_name,
+                   d.model AS display_model,
+                   p.name AS project_name,
+                   p.target_runs_per_case,
+                   p.min_valid_shots_per_run
+            FROM test_case tc
+            JOIN application a ON a.id = tc.application_id
+            JOIN display d ON d.id = tc.display_id
+            JOIN project p ON p.id = tc.project_id
+            WHERE tc.id = ?;
+            """,
+            (int(test_case_id),),
+        ).fetchone()
+        if not row:
+            return None
+        tc = dict(row)
+        stacks = _load_tech_stacks_for_cases(conn, [int(test_case_id)])
+        _attach_stack_summary(tc, stacks.get(int(test_case_id), []))
+        return tc
+
+
+def import_osltt_direct(
+    test_case_id: int,
+    *,
+    file_name: str,
+    file_hash: str,
+    measurements: list[dict[str, Any]],
+    title: str = "",
+    note: str = "",
+    trigger_mode: str | None = None,
+    sensor_type: str | None = None,
+    mouse_action: str | None = None,
+    osltt_version: str | None = "LatencyLab-Direct",
+    firmware_version: str | None = None,
+    board_name: str | None = None,
+    run_id: int | None = None,
+) -> int:
+    """Persist a Tier 2 direct-serial OSLTT capture into hub_capture, sat_osltt_*, and test_run."""
+    if not measurements:
+        raise ValueError("Cannot save direct OSLTT capture with 0 valid shots.")
+
+    with get_connection() as conn:
+        if run_id is not None:
+            r_row = conn.execute("SELECT test_case_id FROM test_run WHERE id = ?;", (run_id,)).fetchone()
+            if not r_row:
+                raise ValueError("Target test run not found.")
+            test_case_id = int(r_row["test_case_id"])
+
+        proj_id = _project_id_for_case(conn, test_case_id)
+        if proj_id is None:
+            raise ValueError("Test case not found.")
+
+        capture_id, created = _get_or_create_capture(
+            conn, "OSLTT", file_hash, file_name, "DIRECT_SERIAL"
+        )
+        if created:
+            _upsert_row(
+                conn,
+                "sat_osltt_meta",
+                {
+                    "capture_id": capture_id,
+                    "trigger_mode": trigger_mode,
+                    "sensor_type": sensor_type,
+                    "mouse_action": mouse_action,
+                    "osltt_version": osltt_version,
+                    "firmware_version": firmware_version,
+                    "board_name": board_name,
+                },
+            )
+            seen_shots: set[int] = set()
+            rows_to_insert = []
+            for m in measurements:
+                sn = int(m["shot_number"])
+                while sn in seen_shots:
+                    sn += 100000
+                seen_shots.add(sn)
+                rows_to_insert.append(
+                    (
+                        capture_id,
+                        sn,
+                        m.get("click_time_ms"),
+                        m.get("processing_latency_ms"),
+                        m.get("display_latency_ms"),
+                        float(m["total_system_input_lag_ms"]),
+                        int(m.get("is_excluded", 0)),
+                    )
+                )
+            conn.executemany(
+                """
+                INSERT INTO sat_osltt_latency (
+                    capture_id, shot_number, click_time_ms, processing_latency_ms,
+                    display_latency_ms, total_system_input_lag_ms, is_excluded
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                rows_to_insert,
+            )
+
+        if run_id is None:
+            run_id = _upsert_row(
+                conn,
+                "test_run",
+                {
+                    "test_case_id": test_case_id,
+                    "title": title.strip() or Path(file_name).stem,
+                    "run_timestamp": _now_iso(),
+                    "note": note.strip() or None,
+                },
+            )
+        _replace_source_link(conn, run_id, "OSLTT", capture_id)
+        _cleanup_orphan_captures(conn)
+        _mark_case_in_progress(conn, test_case_id)
+        _touch_project(conn, proj_id)
+        return run_id

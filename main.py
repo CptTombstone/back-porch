@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import queue
 from typing import Any
 
 from nicegui import ui
 
-import services
+from capture.watcher import get_capture_manager
 from db import init_db
+import services
+from ui.capture_deck import build_capture_deck
 from ui.case_dialog import open_case_dialog
 from ui.chart_studio import open_chart_studio
 from ui.charts import render_project_comparison_chart
@@ -125,6 +128,8 @@ def main_page() -> None:
     ui.add_head_html(_RESPONSIVE_CASE_LIST_CSS)
     ui.query("body").classes("bg-slate-950 text-slate-100")
 
+    capture_mgr = get_capture_manager()
+
     state: dict[str, Any] = {
         "projects": services.list_projects(),
         "project_id": None,
@@ -173,6 +178,7 @@ def main_page() -> None:
             state["project_id"] = state["projects"][0]["id"] if state["projects"] else None
             state["expanded_case_ids"].clear()
             project_list.refresh()
+            refresh_deck()
             workspace.refresh()
 
         confirm_dialog(f'Delete project "{proj["name"]}" and all its test cases?', _do_delete)
@@ -239,7 +245,62 @@ def main_page() -> None:
     def refresh_all() -> None:
         state["projects"] = services.list_projects()
         project_list.refresh()
+        refresh_deck()
         workspace.refresh()
+
+    # --- Persistent Live Capture Deck (Tier 1 Folder Watcher + Tier 2 OSLTT Serial) ---
+    with ui.column().classes("w-full px-4 pt-3 pb-0"):
+        refresh_deck, refresh_live_progress = build_capture_deck(
+            capture_mgr, state, on_workspace_refresh=refresh_all
+        )
+
+    def drain_capture_events() -> None:
+        need_workspace_refresh = False
+        need_deck_refresh = False
+        need_progress_refresh = False
+
+        while True:
+            try:
+                ev = capture_mgr.events.get_nowait()
+            except queue.Empty:
+                break
+
+            src = ev.get("source")
+            kind = ev.get("kind")
+
+            if src == "WATCHER":
+                msg = ev.get("message")
+                if msg:
+                    ui.notify(msg, type=ev.get("level", "info"))
+                if ev.get("refresh"):
+                    need_workspace_refresh = True
+                else:
+                    need_deck_refresh = True
+            elif src == "OSLTT_SERIAL":
+                if kind == "shot":
+                    need_progress_refresh = True
+                elif kind in ("connected", "disconnected", "armed", "aborted"):
+                    need_deck_refresh = True
+                elif kind == "run_saved":
+                    need_workspace_refresh = True
+                elif kind == "run_empty":
+                    ui.notify(
+                        f"OSLTT run ended with 0 valid shots ({ev.get('failed_shots', 0)} missed). Check sensor alignment.",
+                        type="warning",
+                    )
+                    need_deck_refresh = True
+                elif kind in ("error", "warning"):
+                    ui.notify(ev.get("message") or "OSLTT notice", type="negative" if kind == "error" else "warning")
+                    need_deck_refresh = True
+
+        if need_workspace_refresh:
+            refresh_all()
+        elif need_deck_refresh:
+            refresh_deck()
+        elif need_progress_refresh:
+            refresh_live_progress()
+
+    ui.timer(0.4, drain_capture_events)
 
     # --- Main Workspace ---
     @ui.refreshable
@@ -341,6 +402,7 @@ def main_page() -> None:
         on_refresh: Any,
     ) -> None:
         is_expanded = tc["id"] in state["expanded_case_ids"]
+        is_armed = capture_mgr.armed_case_id == tc["id"]
         osltt_label = build_osltt_label(tc)
         loaded = {"done": False}
         drawer_holder: ui.column | None = None
@@ -358,8 +420,20 @@ def main_page() -> None:
             else:
                 state["expanded_case_ids"].discard(tc["id"])
 
+        def toggle_arm() -> None:
+            if capture_mgr.armed_case_id == tc["id"]:
+                capture_mgr.arm_case(None)
+                ui.notify(f"Disarmed Case #{tc['id']}", type="info")
+            else:
+                capture_mgr.arm_case(tc["id"])
+                ui.notify(f"Armed Case #{tc['id']} for Live Capture", type="positive")
+            refresh_deck()
+            workspace.refresh()
+
         def delete_case() -> None:
             def _do_delete() -> None:
+                if capture_mgr.armed_case_id == tc["id"]:
+                    capture_mgr.arm_case(None)
                 services.delete_test_case(tc["id"])
                 state["expanded_case_ids"].discard(tc["id"])
                 ui.notify(f"Deleted test case #{tc['id']}", type="info")
@@ -370,9 +444,10 @@ def main_page() -> None:
                 _do_delete,
             )
 
+        border_cls = "border-emerald-600/80 ring-1 ring-emerald-500/30" if is_armed else "border-slate-800"
         with ui.expansion(value=is_expanded, on_value_change=on_toggle).props(
             f'id="tc-row-{tc["id"]}"'
-        ).classes("w-full bg-slate-900 border border-slate-800 rounded-lg scroll-mt-20") as exp:
+        ).classes(f"w-full bg-slate-900 border {border_cls} rounded-lg scroll-mt-20") as exp:
             with exp.add_slot("header"):
                 with ui.element("div").classes("tc-header-grid flex-1 pr-2"):
                     # 1. ID
@@ -428,6 +503,14 @@ def main_page() -> None:
                             with ui.element("div").classes("w-24 flex justify-center shrink-0"):
                                 status_pill(tc["status"])
                             with ui.row().classes("gap-1 shrink-0 flex-nowrap").on("click.stop", lambda: None):
+                                arm_cls = (
+                                    "text-xs bg-emerald-700 text-white px-2 rounded"
+                                    if is_armed
+                                    else "text-xs text-emerald-400"
+                                )
+                                ui.button("Armed" if is_armed else "Arm", on_click=toggle_arm).props(
+                                    "dense no-caps" if is_armed else "flat dense no-caps"
+                                ).classes(arm_cls).tooltip("Set as active target for Folder Watcher & OSLTT Serial")
                                 ui.button(
                                     "Edit",
                                     on_click=lambda: open_case_dialog(
