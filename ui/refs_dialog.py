@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any, Callable
 
 from nicegui import ui
@@ -9,23 +10,26 @@ from ui.helpers import fg_factor_label, parse_extra
 
 
 _TABS_CONFIG = [
-    ("fg", "Frame Gen Configs"),
+    ("app", "Applications"),
+    ("tech", "Pipeline Tech Configs"),
     ("display", "Displays"),
     ("system", "System Profiles"),
     ("os", "Operating Systems"),
     ("peripheral", "Peripherals"),
 ]
 
+_TECH_MODES = ["ON", "BOOST", "FIXED", "ADAPTIVE", "DYNAMIC", "WARP_ONLY", "WARP_EXTRA_FRAMES", "CUSTOM"]
 
-def open_refs_dialog(on_changed: Callable[[], None]) -> None:
-    """Open the tabbed Hardware & Configs management modal."""
-    state: dict[str, Any] = {"tab": "fg", "editing_id": None, "cloning_item": None}
+
+def open_refs_dialog(on_changed: Callable[[], None], initial_tab: str = "app") -> None:
+    """Open the tabbed Hardware, Applications & Pipeline Tech Configs modal."""
+    state: dict[str, Any] = {"tab": initial_tab, "editing_id": None, "cloning_item": None}
 
     with ui.dialog() as dialog, ui.card().classes(
         "bg-slate-900 border border-slate-700 p-5 flex flex-col flex-nowrap gap-3"
-    ).style("width: 1100px; max-width: 92vw; height: 82vh;"):
+    ).style("width: 1140px; max-width: 94vw; height: 84vh;"):
         with ui.row().classes("w-full items-center justify-between shrink-0"):
-            ui.label("Hardware & Configs").classes("text-lg font-bold text-slate-100")
+            ui.label("Hardware, Apps & Pipeline Tech").classes("text-lg font-bold text-slate-100")
             ui.button(icon="close", on_click=dialog.close).props("flat round dense").classes("text-slate-400")
 
         @ui.refreshable
@@ -50,10 +54,10 @@ def open_refs_dialog(on_changed: Callable[[], None]) -> None:
                     modal_content.refresh()
                     on_changed()
                 except Exception as exc:
-                    ui.notify(f"Cannot delete: {exc}", type="negative")
+                    ui.notify(f"Cannot delete (likely referenced by a test case): {exc}", type="negative")
 
-            with ui.column().classes("w-full flex-nowrap gap-3").style("height: calc(82vh - 96px);"):
-                with ui.row().classes("w-full gap-1 border-b border-slate-800 pb-1 shrink-0"):
+            with ui.column().classes("w-full flex-nowrap gap-3").style("height: calc(84vh - 96px);"):
+                with ui.row().classes("w-full gap-1 border-b border-slate-800 pb-1 shrink-0 flex-wrap"):
                     for tid, label in _TABS_CONFIG:
                         cls = (
                             "text-xs font-medium bg-slate-800 text-emerald-300 border-b-2 border-emerald-400"
@@ -63,7 +67,8 @@ def open_refs_dialog(on_changed: Callable[[], None]) -> None:
                         ui.button(label, on_click=lambda t=tid: switch_tab(t)).props("flat dense no-caps").classes(cls)
 
                 tab_renderers = {
-                    "fg": _render_fg_tab,
+                    "app": _render_app_tab,
+                    "tech": _render_tech_tab,
                     "display": _render_display_tab,
                     "system": _render_system_tab,
                     "os": _render_os_tab,
@@ -145,7 +150,6 @@ def _render_ref_table(
     on_delete: Callable[[str, int], None],
     row_tooltip: str | None = "Click row to copy into form",
 ) -> None:
-    """Render a standardized scrollable reference table with click-to-clone and Edit/Delete actions."""
     with ui.element("div").classes("w-full flex-1 min-h-0 border border-slate-800 rounded-lg overflow-y-auto"):
         with ui.row().classes("w-full bg-slate-800 text-slate-400 text-xs uppercase px-3 py-2 font-semibold sticky top-0 z-10"):
             for header, width_cls, _, _ in columns:
@@ -171,10 +175,10 @@ def _render_ref_table(
                     ).classes("text-xs text-rose-400")
 
 
-# --- 1. Frame Gen Configs ---
+# --- 1. Applications ---
 
 
-def _render_fg_tab(
+def _render_app_tab(
     ref_data: dict[str, list[dict[str, Any]]],
     get_source: Callable[[str], dict[str, Any] | None],
     state: dict[str, Any],
@@ -182,37 +186,139 @@ def _render_fg_tab(
     refresh_modal: Callable[[], None],
     on_changed: Callable[[], None],
 ) -> None:
-    techs = ref_data["frame_gen_technologies"]
-    tech_opts = {t["id"]: f"{t['name']} ({t['vendor']})" for t in techs}
-    tech_names = {t["id"]: t["name"] for t in techs}
+    @ui.refreshable
+    def form_section() -> None:
+        item = get_source("applications")
+        with ui.card().classes("w-full bg-slate-950/60 border border-slate-800 p-4 gap-3 shrink-0"):
+            _form_header("Application Profile", state, cancel_edit)
+            with ui.grid(columns=4).classes("w-full gap-2.5"):
+                title_in = ui.input("Title *", value=(item or {}).get("title") or "", placeholder="e.g. Cyberpunk 2077").props("dense outlined")
+                exe_in = ui.input("Executable (optional)", value=(item or {}).get("executable_name") or "", placeholder="e.g. Cyberpunk2077.exe").props("dense outlined")
+                ver_in = ui.input("Version (optional)", value=(item or {}).get("version") or "", placeholder="e.g. 2.21").props("dense outlined")
+                preset_in = ui.input("Preset Name (optional)", value=(item or {}).get("preset_name") or "", placeholder="e.g. RT Overdrive").props("dense outlined")
+                settings_in = ui.input(
+                    "Settings JSON (optional)",
+                    value=(item or {}).get("settings_json") or "",
+                    placeholder='e.g. {"path_tracing": true, "upscaler": "DLSS Quality"}',
+                ).props("dense outlined").classes("col-span-4 font-mono")
+
+            def save() -> None:
+                title_val = (title_in.value or "").strip()
+                if not title_val:
+                    ui.notify("Enter application title", type="warning")
+                    return
+                raw_json = (settings_in.value or "").strip()
+                if raw_json:
+                    try:
+                        parsed = json.loads(raw_json)
+                        if not isinstance(parsed, dict):
+                            ui.notify("Settings JSON must be a JSON object {...}", type="warning")
+                            return
+                    except json.JSONDecodeError as exc:
+                        ui.notify(f"Invalid Settings JSON: {exc}", type="warning")
+                        return
+
+                payload = {
+                    "title": title_val,
+                    "executable_name": (exe_in.value or "").strip() or None,
+                    "version": (ver_in.value or "").strip() or None,
+                    "preset_name": (preset_in.value or "").strip() or None,
+                    "settings_json": raw_json or None,
+                }
+                _run_save(
+                    lambda: services.save_application(payload, item_id=state["editing_id"]),
+                    state, "Application", refresh_modal, on_changed,
+                )
+
+            ui.button("Update Application" if state["editing_id"] else "Add Application", on_click=save).props("no-caps").classes(
+                "bg-emerald-600 text-white text-xs w-fit"
+            )
+
+    cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, "applications", state, form_section.refresh)
+    form_section()
+    _render_ref_table(
+        columns=[
+            ("Title", "w-48", lambda a: a["title"], "font-medium text-slate-200 truncate"),
+            ("Preset", "w-32", lambda a: a.get("preset_name") or "—", "text-emerald-300 truncate"),
+            ("Version", "w-24", lambda a: a.get("version") or "—", "font-mono text-slate-400"),
+            ("Executable", "w-40", lambda a: a.get("executable_name") or "—", "font-mono text-slate-400 truncate"),
+            ("Settings JSON", "flex-1", lambda a: a.get("settings_json") or "—", "font-mono text-slate-400 truncate"),
+        ],
+        items=ref_data["applications"],
+        table_name="application",
+        on_clone=start_clone,
+        on_edit=start_edit,
+        on_delete=on_delete,
+    )
+
+
+# --- 2. Pipeline Tech Configs (Latency Reduction + Frame Gen + Reflex 2 Frame Warp) ---
+
+
+def _render_tech_tab(
+    ref_data: dict[str, list[dict[str, Any]]],
+    get_source: Callable[[str], dict[str, Any] | None],
+    state: dict[str, Any],
+    on_delete: Callable[[str, int], None],
+    refresh_modal: Callable[[], None],
+    on_changed: Callable[[], None],
+) -> None:
+    techs = ref_data["pipeline_technologies"]
+    tech_by_id = {t["id"]: t for t in techs}
+    tech_opts = {
+        t["id"]: f"{t['name']} ({t['vendor']} · {t['integration_layer']})"
+        for t in techs
+    }
 
     @ui.refreshable
     def form_section() -> None:
-        item = get_source("frame_gen_configs")
+        item = get_source("pipeline_tech_configs")
         extra = parse_extra(item.get("extra_params")) if item else {}
         default_tech = item["technology_id"] if item else (techs[0]["id"] if techs else None)
         default_mode = item["mode"] if item else "FIXED"
 
+        # Non-LSFG/non-Reflex2 extra params for generic JSON box
+        lsfg_keys = {"capture_api", "queue_target", "flow_scale"}
+        r2_keys = {"draw_ahead", "input_delay", "warp_generated_frames"}
+        other_extra = {k: v for k, v in extra.items() if k not in lsfg_keys and k not in r2_keys}
+
         with ui.card().classes("w-full bg-slate-950/60 border border-slate-800 p-4 gap-3 shrink-0"):
-            _form_header("Frame Gen Config", state, cancel_edit)
-            with ui.grid(columns=3).classes("w-full gap-2.5"):
-                tech_sel = ui.select(tech_opts, value=default_tech, label="Technology").props("dense outlined")
-                app_ver = ui.input("App Version", value=(item or {}).get("app_version") or "", placeholder="e.g. 3.2.2").props("dense outlined")
-                model_ver = ui.input("Model Version", value=(item or {}).get("model_version") or "", placeholder="e.g. 3.1").props("dense outlined")
+            _form_header("Pipeline Tech Config", state, cancel_edit)
+            with ui.grid(columns=4).classes("w-full gap-2.5"):
+                tech_sel = ui.select(tech_opts, value=default_tech, label="Technology").props("dense outlined").classes("col-span-2")
+                mode_sel = ui.select(_TECH_MODES, value=default_mode, label="Mode").props("dense outlined")
                 preset = ui.input("Quality Preset", value=(item or {}).get("quality_preset") or "", placeholder="e.g. Performance").props("dense outlined")
-                mode_sel = ui.select(["FIXED", "ADAPTIVE", "DYNAMIC"], value=default_mode, label="Mode").props("dense outlined")
-                mult_in = ui.number("Multiplier", value=(item or {}).get("multiplier"), min=0.5, step=0.5, placeholder="e.g. 2").props("dense outlined")
+
+                app_ver = ui.input("App / Mod Version", value=(item or {}).get("app_version") or "", placeholder="e.g. 3.3.0 / 0.4.0").props("dense outlined")
+                model_ver = ui.input("Model Version", value=(item or {}).get("model_version") or "", placeholder="e.g. 4.0").props("dense outlined")
+                mult_in = ui.number("Multiplier", value=(item or {}).get("multiplier"), min=0.5, step=0.5, placeholder="e.g. 2 or 4").props("dense outlined")
                 target_in = ui.number("Target FPS", value=(item or {}).get("target_fps"), min=1, placeholder="e.g. 144").props("dense outlined")
 
+            # LSFG-specific params
             with ui.grid(columns=3).classes("w-full gap-2.5 bg-slate-900/60 border border-slate-800 rounded p-2.5") as lsfg_box:
                 api_sel = ui.select({"": "None", "DXGI": "DXGI", "WGC": "WGC"}, value=extra.get("capture_api") or "", label="Capture API").props("dense outlined")
                 qt_sel = ui.select({"": "None", 0: "0", 1: "1", 2: "2"}, value=extra.get("queue_target") if extra.get("queue_target") is not None else "", label="Queue Target").props("dense outlined")
                 flow_in = ui.number("Flow Scale (%)", value=extra.get("flow_scale"), min=25, max=100, placeholder="e.g. 100").props("dense outlined")
 
+            # Reflex 2 Frame Warp params
+            with ui.grid(columns=3).classes("w-full gap-2.5 bg-cyan-950/20 border border-cyan-900/60 rounded p-2.5") as r2_box:
+                da_in = ui.number("Draw Ahead", value=extra.get("draw_ahead"), step=0.1, placeholder="e.g. 0.5").props("dense outlined")
+                id_in = ui.number("Input Delay (ms)", value=extra.get("input_delay"), step=0.5, placeholder="Optional").props("dense outlined")
+                wgf_sel = ui.select({"": "Default", "true": "True", "false": "False"}, value=("true" if extra.get("warp_generated_frames") is True else "false" if extra.get("warp_generated_frames") is False else ""), label="Warp Generated Frames").props("dense outlined")
+
+            custom_extra_in = ui.input(
+                "Additional Extra Params JSON (optional)",
+                value=json.dumps(other_extra, sort_keys=True) if other_extra else "",
+                placeholder='e.g. {"inpainting": "fast"}',
+            ).props("dense outlined").classes("w-full font-mono")
+
             def sync_visibility() -> None:
-                mult_in.set_visibility(mode_sel.value == "FIXED")
+                tech = tech_by_id.get(tech_sel.value) or {}
+                tname = str(tech.get("name") or "").upper()
+                mult_in.set_visibility(mode_sel.value in ("FIXED", "WARP_EXTRA_FRAMES"))
                 target_in.set_visibility(mode_sel.value == "ADAPTIVE")
-                lsfg_box.set_visibility(tech_names.get(tech_sel.value) == "LSFG")
+                lsfg_box.set_visibility(tname == "LSFG")
+                r2_box.set_visibility("REFLEX 2" in tname or tech.get("mechanism") == "REPROJECTION_WARP")
 
             tech_sel.on_value_change(lambda _: sync_visibility())
             mode_sel.on_value_change(lambda _: sync_visibility())
@@ -222,23 +328,42 @@ def _render_fg_tab(
                 if not tech_sel.value:
                     ui.notify("Select a technology", type="warning")
                     return
-                if mode_sel.value == "FIXED" and mult_in.value is not None and float(mult_in.value) <= 0:
+                if mode_sel.value in ("FIXED", "WARP_EXTRA_FRAMES") and mult_in.value is not None and float(mult_in.value) <= 0:
                     ui.notify("Multiplier must be positive", type="warning")
                     return
                 if mode_sel.value == "ADAPTIVE" and target_in.value is not None and float(target_in.value) <= 0:
                     ui.notify("Target FPS must be positive", type="warning")
                     return
 
-                extra_params = None
-                if tech_names.get(tech_sel.value) == "LSFG":
-                    ep: dict[str, Any] = {}
+                ep: dict[str, Any] = {}
+                raw_custom = (custom_extra_in.value or "").strip()
+                if raw_custom:
+                    try:
+                        parsed_c = json.loads(raw_custom)
+                        if not isinstance(parsed_c, dict):
+                            ui.notify("Additional Extra Params must be a JSON object {...}", type="warning")
+                            return
+                        ep.update(parsed_c)
+                    except json.JSONDecodeError as exc:
+                        ui.notify(f"Invalid Extra Params JSON: {exc}", type="warning")
+                        return
+
+                tech = tech_by_id.get(tech_sel.value) or {}
+                tname = str(tech.get("name") or "").upper()
+                if tname == "LSFG":
                     if api_sel.value:
                         ep["capture_api"] = api_sel.value
                     if qt_sel.value not in ("", None):
                         ep["queue_target"] = int(qt_sel.value)
                     if flow_in.value is not None:
                         ep["flow_scale"] = int(flow_in.value)
-                    extra_params = ep or None
+                elif "REFLEX 2" in tname or tech.get("mechanism") == "REPROJECTION_WARP":
+                    if da_in.value is not None:
+                        ep["draw_ahead"] = float(da_in.value)
+                    if id_in.value is not None:
+                        ep["input_delay"] = float(id_in.value)
+                    if wgf_sel.value in ("true", "false"):
+                        ep["warp_generated_frames"] = wgf_sel.value == "true"
 
                 payload = {
                     "technology_id": tech_sel.value,
@@ -246,38 +371,38 @@ def _render_fg_tab(
                     "model_version": (model_ver.value or "").strip() or None,
                     "quality_preset": (preset.value or "").strip() or None,
                     "mode": mode_sel.value,
-                    "multiplier": mult_in.value if mode_sel.value == "FIXED" else None,
+                    "multiplier": mult_in.value if mode_sel.value in ("FIXED", "WARP_EXTRA_FRAMES") else None,
                     "target_fps": int(target_in.value) if (mode_sel.value == "ADAPTIVE" and target_in.value is not None) else None,
-                    "extra_params": extra_params,
+                    "extra_params": ep or None,
                 }
                 _run_save(
-                    lambda: services.save_fg_config(payload, item_id=state["editing_id"]),
-                    state, "Frame Gen Config", refresh_modal, on_changed,
+                    lambda: services.save_tech_config(payload, item_id=state["editing_id"]),
+                    state, "Pipeline Tech Config", refresh_modal, on_changed,
                 )
 
-            ui.button("Update FG Config" if state["editing_id"] else "Add FG Config", on_click=save).props("no-caps").classes(
+            ui.button("Update Tech Config" if state["editing_id"] else "Add Tech Config", on_click=save).props("no-caps").classes(
                 "bg-emerald-600 text-white text-xs w-fit"
             )
 
-    cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, "frame_gen_configs", state, form_section.refresh)
+    cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, "pipeline_tech_configs", state, form_section.refresh)
     form_section()
     _render_ref_table(
         columns=[
-            ("Tech", "w-24", lambda c: c["technology_name"], "font-medium text-slate-200"),
+            ("Tech", "w-44", lambda c: c["technology_name"], "font-medium text-slate-200 truncate"),
+            ("Layer", "w-28", lambda c: c.get("integration_layer") or "—", "text-slate-400 text-[11px]"),
             ("App / Model", "w-28", lambda c: " / ".join(p for p in (c.get("app_version"), c.get("model_version")) if p) or "—", "text-slate-300"),
-            ("Preset", "w-28", lambda c: c.get("quality_preset") or "—", "text-slate-300"),
-            ("Mode / Factor", "w-28", lambda c: fg_factor_label(c["mode"], c.get("multiplier"), c.get("target_fps"), adaptive_prefix="Target "), "font-mono text-emerald-300"),
+            ("Mode / Factor", "w-28", lambda c: fg_factor_label(c["mode"], c.get("multiplier"), c.get("target_fps"), adaptive_prefix="Target ") or c["mode"], "font-mono text-emerald-300"),
             ("Extra Params", "flex-1", lambda c: ", ".join(f"{k}: {v}" for k, v in parse_extra(c.get("extra_params")).items()) or "—", "font-mono text-slate-400 truncate"),
         ],
-        items=ref_data["frame_gen_configs"],
-        table_name="frame_gen_config",
+        items=ref_data["pipeline_tech_configs"],
+        table_name="pipeline_tech_config",
         on_clone=start_clone,
         on_edit=start_edit,
         on_delete=on_delete,
     )
 
 
-# --- 2. Displays ---
+# --- 3. Displays ---
 
 
 def _render_display_tab(
@@ -350,7 +475,7 @@ def _render_display_tab(
     )
 
 
-# --- 3. System Profiles ---
+# --- 4. System Profiles ---
 
 
 def _render_system_tab(
@@ -403,7 +528,7 @@ def _render_system_tab(
     )
 
 
-# --- 4. Operating Systems ---
+# --- 5. Operating Systems ---
 
 
 def _render_os_tab(
@@ -457,7 +582,7 @@ def _render_os_tab(
     )
 
 
-# --- 5. Peripherals ---
+# --- 6. Peripherals ---
 
 
 def _render_peripheral_tab(

@@ -5,23 +5,30 @@ from typing import Any, Callable
 from nicegui import ui
 
 import services
-from ui.helpers import fg_config_option
+from ui.helpers import app_option, layer_rank, tech_config_option
 
 
 _VSYNC_CONDITIONS = ["OFF", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX"]
 _VSYNC_PROVIDERS = {None: "None", "APP": "APP", "DRIVER": "DRIVER"}
 _VRR_OPTIONS = {True: "ON", False: "OFF"}
-_LATENCY_TECHS = {
-    None: "None",
-    "Reflex": "Reflex",
-    "ULLM": "ULLM",
-    "LLM": "LLM",
-    "ANTI-LAG1": "ANTI-LAG1",
-    "ANTI-LAG2": "ANTI-LAG2",
-    "XELL": "XELL",
-}
 _CAP_PROVIDERS = {None: "None", "APP": "APP", "DRIVER": "DRIVER", "RTSS": "RTSS", "SPECIALK": "SPECIALK"}
 _STATUS_OPTIONS = ["PLANNED", "IN-PROGRESS", "COMPLETED"]
+_STIMULUS_OPTIONS = {
+    "CLICK": "Click (Left Click / Fire)",
+    "MOUSE_MOVE": "Mouse Move (Camera Pan / Frame Warp)",
+    "HOLD_CLICK": "Hold Click",
+    "KEY_PRESS": "Key Press",
+    "GAMEPAD": "Gamepad",
+    "AUDIO": "Audio",
+}
+_DEFAULT_ACTION_BY_STIMULUS = {
+    "CLICK": "Left Click",
+    "MOUSE_MOVE": "(L) Small Move",
+    "HOLD_CLICK": "Hold Left Click",
+    "KEY_PRESS": "Key Press",
+    "GAMEPAD": "Button Press",
+    "AUDIO": "Audio Cue",
+}
 
 
 def _parse_num(val: Any) -> float | None:
@@ -51,20 +58,23 @@ def open_case_dialog(
     editing_case: dict[str, Any] | None = None,
     template_case: dict[str, Any] | None = None,
 ) -> None:
-    """Open the Add / Edit Test Case modal."""
+    """Open the v2 Add / Edit Test Case modal with Application picker, Input Stimulus, and Composable Tech Stack."""
     if not ref_data["displays"]:
         ui.notify("Add at least one Display in 'Hardware & Configs' first.", type="warning")
+        return
+    if not ref_data["applications"]:
+        ui.notify("Add at least one Application in 'Hardware & Configs' first.", type="warning")
         return
 
     src = editing_case or template_case or {}
     is_edit = editing_case is not None
 
+    app_opts = _opt_map(ref_data["applications"], app_option, none_label=None)
     disp_opts = _opt_map(
         ref_data["displays"],
         lambda d: f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
         none_label=None,
     )
-    fg_opts = _opt_map(ref_data["frame_gen_configs"], fg_config_option, none_label="None (Baseline)")
     sys_opts = _opt_map(ref_data["system_profiles"], lambda s: f"{s['gpu']} / {s['cpu']} ({s['gpu_driver']})")
     os_opts = _opt_map(
         ref_data["operating_systems"],
@@ -74,6 +84,10 @@ def open_case_dialog(
         ref_data["peripherals"],
         lambda p: f"{p['model']} ({p['type']}, {p['connection_method']})",
     )
+
+    tech_cfgs = ref_data["pipeline_tech_configs"]
+    tech_by_id = {c["id"]: c for c in tech_cfgs}
+    tech_opts = _opt_map(tech_cfgs, tech_config_option, none_label=None)
 
     def _selected(key: str, opts: dict[Any, str], default: Any = None) -> Any:
         val = src.get(key)
@@ -85,28 +99,42 @@ def open_case_dialog(
     init_cap = int(raw_cap) if raw_cap is not None and raw_cap > 0 else None
     init_cap_prov = None if init_cap is None else src.get("tested_framerate_cap_provider")
     init_vrr = True if src.get("tested_vrr_condition") is None else bool(src["tested_vrr_condition"])
+    init_stimulus = str(src.get("input_stimulus") or "CLICK")
+    init_action = src.get("input_action") or _DEFAULT_ACTION_BY_STIMULUS.get(init_stimulus, "")
+
+    active_stack_ids: list[int] = [
+        int(cid) for cid in (src.get("tech_config_ids") or []) if int(cid) in tech_by_id
+    ]
 
     with ui.dialog() as dialog, ui.card().classes(
         "bg-slate-900 border border-slate-700 p-5 gap-4"
-    ).style("width: 860px; max-width: 90vw;"):
+    ).style("width: 900px; max-width: 92vw;"):
         with ui.row().classes("w-full items-center justify-between"):
             ui.label(f"Edit Test Case #{editing_case['id']}" if is_edit else "Add Test Case").classes(
                 "text-lg font-bold text-slate-100"
             )
             if not is_edit and template_case:
                 hint = (
-                    f"Copied from #{template_case['id']} {template_case['tested_app']}"
+                    f"Copied from #{template_case['id']} {template_case.get('tested_app', '')}"
                     if template_case.get("id")
                     else "Pre-filled from last case"
                 )
                 ui.label(hint).classes("text-xs text-emerald-400")
 
-        with ui.column().classes("w-full overflow-y-auto max-h-[72vh] pr-2"):
+        with ui.column().classes("w-full overflow-y-auto max-h-[74vh] pr-2 gap-3"):
             with ui.grid(columns=2).classes("w-full gap-3"):
-                app_in = ui.input("Tested App *", value=src.get("tested_app") or "", placeholder="e.g. Cyberpunk 2077").props("dense outlined")
-                disp_sel = ui.select(disp_opts, value=_selected("display_id", disp_opts, next(iter(disp_opts))), label="Display *").props("dense outlined")
-                hz_in = ui.number("Refresh Rate (Hz) *", value=src.get("tested_refresh_rate_hz", 240), min=1, step=0.01).props("dense outlined")
+                app_sel = ui.select(
+                    app_opts,
+                    value=_selected("application_id", app_opts, next(iter(app_opts))),
+                    label="Application *",
+                ).props("dense outlined")
+                disp_sel = ui.select(
+                    disp_opts,
+                    value=_selected("display_id", disp_opts, next(iter(disp_opts))),
+                    label="Display *",
+                ).props("dense outlined")
 
+                hz_in = ui.number("Refresh Rate (Hz) *", value=src.get("tested_refresh_rate_hz", 240), min=1, step=0.01).props("dense outlined")
                 with ui.row().classes("w-full gap-2"):
                     res_w = ui.number("Res W", value=src.get("tested_resolution_w", 3840), min=1).props("dense outlined").classes("flex-1")
                     res_h = ui.number("Res H", value=src.get("tested_resolution_h", 2160), min=1).props("dense outlined").classes("flex-1")
@@ -114,17 +142,98 @@ def open_case_dialog(
                 vsync_sel = ui.select(_VSYNC_CONDITIONS, value=init_vsync, label="V-Sync Condition *").props("dense outlined")
                 vsync_prov = ui.select(_VSYNC_PROVIDERS, value=init_vsync_prov, label="V-Sync Provider").props("dense outlined")
 
-                vrr_sel = ui.select(_VRR_OPTIONS, value=init_vrr, label="VRR *").props("dense outlined")
-                lat_tech = ui.select(_LATENCY_TECHS, value=src.get("tested_latency_reduction_tech"), label="Latency Reduction Tech").props("dense outlined")
-
                 cap_in = ui.number("Framerate Cap", value=init_cap, min=1, placeholder="Uncapped").props("dense outlined")
                 cap_prov = ui.select(_CAP_PROVIDERS, value=init_cap_prov, label="Cap Provider").props("dense outlined")
 
-                fg_sel = ui.select(fg_opts, value=_selected("frame_gen_config_id", fg_opts), label="Frame Gen Config").props("dense outlined").classes("col-span-2 font-mono")
+                stim_sel = ui.select(_STIMULUS_OPTIONS, value=init_stimulus, label="Input Stimulus *").props("dense outlined")
+                action_in = ui.input("Input Action (OSLTT Mouse Action)", value=init_action, placeholder="e.g. Left Click / (L) Small Move").props("dense outlined")
+
+                vrr_sel = ui.select(_VRR_OPTIONS, value=init_vrr, label="VRR *").props("dense outlined")
+                status_sel = ui.select(_STATUS_OPTIONS, value=src.get("status", "PLANNED") if is_edit else "PLANNED", label="Status").props("dense outlined")
+
                 sys_sel = ui.select(sys_opts, value=_selected("system_profile_id", sys_opts), label="System Profile").props("dense outlined")
                 os_sel = ui.select(os_opts, value=_selected("operating_system_id", os_opts), label="Operating System").props("dense outlined")
-                periph_sel = ui.select(periph_opts, value=_selected("peripheral_id", periph_opts), label="Peripheral").props("dense outlined")
-                status_sel = ui.select(_STATUS_OPTIONS, value=src.get("status", "PLANNED") if is_edit else "PLANNED", label="Status").props("dense outlined")
+                periph_sel = ui.select(periph_opts, value=_selected("peripheral_id", periph_opts), label="Peripheral").props("dense outlined").classes("col-span-2")
+
+            # Composable Pipeline Tech Stack Builder
+            with ui.card().classes("w-full bg-slate-950/70 border border-slate-800 p-3 gap-2.5"):
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label("PIPELINE TECH STACK (Latency Tech · Frame Gen · Reflex 2 Warp)").classes(
+                        "text-[11px] font-semibold tracking-wider text-emerald-400"
+                    )
+                    ui.label("Empty = Pure Baseline").classes("text-[11px] text-slate-500")
+
+                if tech_opts:
+                    with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
+                        add_sel = ui.select(
+                            tech_opts,
+                            value=next(iter(tech_opts)),
+                            label="Add Pipeline Stage",
+                            with_input=True,
+                        ).props("dense outlined").classes("flex-1 font-mono")
+
+                        def add_stage() -> None:
+                            cid = add_sel.value
+                            if cid is None:
+                                return
+                            cid_int = int(cid)
+                            if cid_int in active_stack_ids:
+                                ui.notify("That config is already in the pipeline stack.", type="warning")
+                                return
+                            active_stack_ids.append(cid_int)
+                            # Auto-order by integration layer (IN_GAME -> INJECTOR_MOD -> DRIVER -> EXTERNAL_APP)
+                            active_stack_ids.sort(
+                                key=lambda x: layer_rank((tech_by_id.get(x) or {}).get("integration_layer"))
+                            )
+                            stack_list.refresh()
+
+                        ui.button("+ Add", on_click=add_stage).props("no-caps").classes(
+                            "bg-emerald-700 text-white text-xs shrink-0"
+                        )
+                else:
+                    ui.label("No Pipeline Tech Configs created yet. Add them in 'Hardware & Configs'.").classes(
+                        "text-xs text-slate-500"
+                    )
+
+                @ui.refreshable
+                def stack_list() -> None:
+                    if not active_stack_ids:
+                        ui.label("Pure Baseline (no latency tech, frame gen, or frame warp active)").classes(
+                            "text-xs text-slate-500 italic py-1"
+                        )
+                        return
+                    with ui.column().classes("w-full gap-1.5"):
+                        for idx, cid in enumerate(active_stack_ids):
+                            cfg = tech_by_id.get(cid)
+                            if not cfg:
+                                continue
+
+                            def move_up(i: int = idx) -> None:
+                                if i > 0:
+                                    active_stack_ids[i - 1], active_stack_ids[i] = active_stack_ids[i], active_stack_ids[i - 1]
+                                    stack_list.refresh()
+
+                            def move_down(i: int = idx) -> None:
+                                if i < len(active_stack_ids) - 1:
+                                    active_stack_ids[i + 1], active_stack_ids[i] = active_stack_ids[i], active_stack_ids[i + 1]
+                                    stack_list.refresh()
+
+                            def remove_stage(i: int = idx) -> None:
+                                active_stack_ids.pop(i)
+                                stack_list.refresh()
+
+                            with ui.row().classes(
+                                "w-full items-center justify-between gap-2 bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 flex-nowrap"
+                            ):
+                                with ui.row().classes("items-center gap-2 min-w-0 flex-nowrap"):
+                                    ui.label(f"{idx + 1}.").classes("font-mono text-xs text-emerald-400 w-5 shrink-0")
+                                    ui.label(tech_config_option(cfg)).classes("font-mono text-xs text-slate-200 truncate")
+                                with ui.row().classes("gap-1 shrink-0 flex-nowrap"):
+                                    ui.button(icon="arrow_upward", on_click=move_up).props("flat round dense size=xs").classes("text-slate-400")
+                                    ui.button(icon="arrow_downward", on_click=move_down).props("flat round dense size=xs").classes("text-slate-400")
+                                    ui.button(icon="close", on_click=remove_stage).props("flat round dense size=xs").classes("text-rose-400")
+
+                stack_list()
 
         def sync_providers() -> None:
             if vsync_sel.value == "OFF":
@@ -140,15 +249,19 @@ def open_case_dialog(
             else:
                 cap_prov.enable()
 
+        def on_stimulus_change(e: Any) -> None:
+            if not action_in.value or action_in.value in _DEFAULT_ACTION_BY_STIMULUS.values():
+                action_in.value = _DEFAULT_ACTION_BY_STIMULUS.get(str(e.value), "")
+
         vsync_sel.on_value_change(lambda _: sync_providers())
         cap_in.on_value_change(lambda _: sync_providers())
+        stim_sel.on_value_change(on_stimulus_change)
         sync_providers()
 
         def save() -> None:
-            app_name = (app_in.value or "").strip()
             hz_val = _parse_num(hz_in.value)
-            if not app_name or hz_val is None or hz_val <= 0 or not disp_sel.value:
-                ui.notify("App, Display, and a positive Refresh Rate are required.", type="warning")
+            if not app_sel.value or hz_val is None or hz_val <= 0 or not disp_sel.value:
+                ui.notify("Application, Display, and a positive Refresh Rate are required.", type="warning")
                 return
 
             w_val, h_val = _parse_num(res_w.value), _parse_num(res_h.value)
@@ -161,21 +274,22 @@ def open_case_dialog(
 
             payload = {
                 "project_id": project_id,
-                "display_id": disp_sel.value,
+                "application_id": int(app_sel.value),
+                "display_id": int(disp_sel.value),
                 "operating_system_id": os_sel.value,
                 "system_profile_id": sys_sel.value,
                 "peripheral_id": periph_sel.value,
-                "frame_gen_config_id": fg_sel.value,
-                "tested_app": app_name,
                 "tested_resolution_w": int(w_val) if w_val is not None else None,
                 "tested_resolution_h": int(h_val) if h_val is not None else None,
                 "tested_refresh_rate_hz": hz_val,
                 "tested_v_sync_condition": vsync_sel.value,
                 "tested_v_sync_provider": None if vsync_sel.value == "OFF" else vsync_prov.value,
                 "tested_vrr_condition": bool(vrr_sel.value),
-                "tested_latency_reduction_tech": lat_tech.value,
                 "tested_framerate_cap": cap_val,
                 "tested_framerate_cap_provider": None if cap_val is None else cap_prov.value,
+                "input_stimulus": stim_sel.value,
+                "input_action": (action_in.value or "").strip() or None,
+                "tech_config_ids": list(active_stack_ids),
                 "status": status_sel.value,
             }
 

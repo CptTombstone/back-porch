@@ -13,6 +13,7 @@ import numpy as np
 from db import get_connection
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv
+from parsers.presentmon import parse_presentmon_csv
 from stats import (
     analyze_run_shots,
     compute_latency_stats,
@@ -22,26 +23,58 @@ from stats import (
 
 
 _REF_TABLES = {
+    "application",
     "operating_system",
     "system_profile",
     "display",
     "peripheral",
-    "frame_gen_config",
+    "pipeline_tech_config",
 }
 
-_CFX_SUMMARY_FIELDS = (
-    "avg_gpu_core_load_pct",
-    "avg_gpu_active_ms",
-    "avg_pc_latency_ms",
-    "avg_ms_between_presents",
-    "p99_ms_between_presents",
-    "avg_ms_between_display_change",
-    "p99_ms_between_display_change",
-    "avg_gpu_power_w",
-    "avg_gpu_temp_c",
-    "avg_cpu_core_max_load_pct",
-    "avg_cpu_total_load_pct",
-)
+_SOURCE_SAMPLE_TABLE = {
+    "OSLTT": "sat_osltt_latency",
+    "PRESENTMON": "sat_pm_latency",
+    "CAPFRAMEX": "sat_cfx_latency",
+}
+
+_METRIC_META: dict[str, dict[str, str]] = {
+    "OSLTT_TOTAL": {
+        "stage": "END_TO_END",
+        "measurement_class": "HARDWARE_MEASUREMENT",
+        "source_system": "OSLTT",
+        "label": "OSLTT E2E (HW)",
+    },
+    "PM_PC_LATENCY": {
+        "stage": "PC_LATENCY",
+        "measurement_class": "SOFTWARE_ESTIMATE",
+        "source_system": "PRESENTMON",
+        "label": "PresentMon PC Latency (SW)",
+    },
+    "CFX_PC_LATENCY": {
+        "stage": "PC_LATENCY",
+        "measurement_class": "SOFTWARE_ESTIMATE",
+        "source_system": "CAPFRAMEX",
+        "label": "CapFrameX PC Latency (SW)",
+    },
+    "PM_CLICK_TO_PHOTON": {
+        "stage": "PC_LATENCY",
+        "measurement_class": "SOFTWARE_ESTIMATE",
+        "source_system": "PRESENTMON",
+        "label": "PresentMon Click-to-Photon (SW)",
+    },
+    "PM_ALL_INPUT_TO_PHOTON": {
+        "stage": "PC_LATENCY",
+        "measurement_class": "SOFTWARE_ESTIMATE",
+        "source_system": "PRESENTMON",
+        "label": "PresentMon All-Input (SW)",
+    },
+    "PM_INSTRUMENTED": {
+        "stage": "GAME_RENDER_LATENCY",
+        "measurement_class": "SOFTWARE_ESTIMATE",
+        "source_system": "PRESENTMON",
+        "label": "PresentMon Instrumented (SW)",
+    },
+}
 
 
 def _now_iso() -> str:
@@ -50,6 +83,20 @@ def _now_iso() -> str:
 
 def _opt_num(val: Any, cast: Callable[[Any], Any]) -> Any:
     return cast(val) if val not in (None, "") else None
+
+
+def _canonical_json(raw: Any) -> str | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, dict):
+        return json.dumps(raw, sort_keys=True) if raw else None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return json.dumps(parsed, sort_keys=True) if parsed else None
+    except (TypeError, json.JSONDecodeError):
+        pass
+    return str(raw).strip() or None
 
 
 def _upsert_row(
@@ -68,17 +115,6 @@ def _upsert_row(
     ph_sql = ", ".join("?" for _ in cols)
     cur = conn.execute(f"INSERT INTO {table} ({col_sql}) VALUES ({ph_sql});", vals)
     return int(cur.lastrowid)
-
-
-def _clone_row(
-    conn: sqlite3.Connection,
-    table: str,
-    source_row: sqlite3.Row,
-    overrides: dict[str, Any],
-) -> int:
-    fields = {k: source_row[k] for k in source_row.keys() if k != "id"}
-    fields.update(overrides)
-    return _upsert_row(conn, table, fields)
 
 
 def _touch_project(conn: sqlite3.Connection, project_id: int | None) -> None:
@@ -101,68 +137,216 @@ def _mark_case_in_progress(conn: sqlite3.Connection, test_case_id: int) -> None:
     )
 
 
+def _cleanup_orphan_captures(conn: sqlite3.Connection) -> None:
+    """Remove immutable hub_capture rows no longer referenced by any test_run link."""
+    conn.execute(
+        "DELETE FROM hub_capture WHERE id NOT IN (SELECT DISTINCT capture_id FROM lnk_run_capture);"
+    )
+
+
+def _normalize_tech_ids(tech_config_ids: list[int] | None) -> list[int]:
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for raw in tech_config_ids or []:
+        cid = int(raw)
+        if cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+    return ordered
+
+
+def _tech_stack_key(tech_config_ids: list[int]) -> str:
+    return ">".join(str(cid) for cid in tech_config_ids)
+
+
 def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, list[Any]]:
-    """Build the 15-column SQL predicate + params identifying a test case configuration."""
+    """Build the SQL predicate + params uniquely identifying a v2 test case configuration."""
     p = f"{alias}." if alias else ""
     clauses = [
+        f"{p}application_id = ?",
         f"{p}operating_system_id IS ?",
         f"{p}system_profile_id IS ?",
         f"{p}display_id = ?",
         f"{p}peripheral_id IS ?",
-        f"{p}frame_gen_config_id IS ?",
-        f"LOWER(TRIM({p}tested_app)) = LOWER(TRIM(?))",
         f"{p}tested_resolution_w IS ?",
         f"{p}tested_resolution_h IS ?",
         f"{p}tested_refresh_rate_hz = ?",
         f"{p}tested_v_sync_condition = ?",
         f"{p}tested_v_sync_provider IS ?",
         f"{p}tested_vrr_condition = ?",
-        f"{p}tested_latency_reduction_tech IS ?",
         f"{p}tested_framerate_cap IS ?",
         f"{p}tested_framerate_cap_provider IS ?",
+        f"{p}input_stimulus = ?",
+        f"{p}tech_stack_key = ?",
     ]
+    stack_key = data.get("tech_stack_key")
+    if stack_key is None:
+        stack_key = _tech_stack_key(_normalize_tech_ids(data.get("tech_config_ids")))
+
     params: list[Any] = [
+        int(data["application_id"]),
         data.get("operating_system_id"),
         data.get("system_profile_id"),
         int(data["display_id"]),
         data.get("peripheral_id"),
-        data.get("frame_gen_config_id"),
-        data["tested_app"],
         data.get("tested_resolution_w"),
         data.get("tested_resolution_h"),
         float(data["tested_refresh_rate_hz"]),
         data["tested_v_sync_condition"],
         data.get("tested_v_sync_provider"),
         int(bool(data["tested_vrr_condition"])),
-        data.get("tested_latency_reduction_tech"),
         data.get("tested_framerate_cap"),
         data.get("tested_framerate_cap_provider"),
+        str(data.get("input_stimulus") or "CLICK"),
+        str(stack_key),
     ]
     return " AND ".join(clauses), params
+
+
+def _preferred_metrics(input_stimulus: str, stage_filter: str | None = None) -> list[str]:
+    is_click = str(input_stimulus or "CLICK").upper() in ("CLICK", "HOLD_CLICK")
+    pc_order = (
+        ["PM_PC_LATENCY", "CFX_PC_LATENCY", "PM_CLICK_TO_PHOTON", "PM_ALL_INPUT_TO_PHOTON"]
+        if is_click
+        else ["PM_PC_LATENCY", "CFX_PC_LATENCY", "PM_ALL_INPUT_TO_PHOTON", "PM_CLICK_TO_PHOTON"]
+    )
+    if stage_filter == "END_TO_END":
+        return ["OSLTT_TOTAL"]
+    if stage_filter == "PC_LATENCY":
+        return pc_order
+    return ["OSLTT_TOTAL", *pc_order, "PM_INSTRUMENTED"]
+
+
+def _pick_metric_series(
+    available_metrics: set[str],
+    input_stimulus: str,
+    stage_filter: str | None = None,
+) -> str | None:
+    for metric in _preferred_metrics(input_stimulus, stage_filter=stage_filter):
+        if metric in available_metrics:
+            return metric
+    return None
+
+
+def _load_tech_stacks_for_cases(
+    conn: sqlite3.Connection, case_ids: list[int]
+) -> dict[int, list[dict[str, Any]]]:
+    if not case_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in case_ids)
+    rows = conn.execute(
+        f"""
+        SELECT l.test_case_id,
+               l.pipeline_order,
+               cfg.id AS config_id,
+               cfg.technology_id,
+               cfg.app_version,
+               cfg.model_version,
+               cfg.quality_preset,
+               cfg.mode,
+               cfg.multiplier,
+               cfg.target_fps,
+               cfg.extra_params,
+               t.name AS technology_name,
+               t.vendor,
+               t.integration_layer,
+               t.mechanism,
+               t.reduces_latency,
+               t.generates_frames
+        FROM lnk_case_tech_config l
+        JOIN pipeline_tech_config cfg ON cfg.id = l.tech_config_id
+        JOIN pipeline_technology t ON t.id = cfg.technology_id
+        WHERE l.test_case_id IN ({placeholders})
+        ORDER BY l.test_case_id ASC, l.pipeline_order ASC;
+        """,
+        case_ids,
+    ).fetchall()
+
+    stacks: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        stacks[int(r["test_case_id"])].append(dict(r))
+    return stacks
+
+
+def _attach_stack_summary(tc: dict[str, Any], stack: list[dict[str, Any]]) -> None:
+    """Attach composable tech_stack list + derived convenience fields onto a test_case dict."""
+    tc["tech_stack"] = stack
+    tc["tech_config_ids"] = [int(s["config_id"]) for s in stack]
+    fg_items = [s for s in stack if s.get("generates_frames")]
+    tc["has_frame_gen"] = len(fg_items) > 0
+
+    eff_mult = 1.0
+    for item in fg_items:
+        if item.get("mode") in ("FIXED", "WARP_EXTRA_FRAMES") and item.get("multiplier"):
+            eff_mult *= float(item["multiplier"])
+    tc["effective_fg_multiplier"] = eff_mult
+
+    # Primary FG item (last frame-generating stage, e.g. LSFG if stacked, or Reflex 2 / DLSS-MFG)
+    primary_fg = fg_items[-1] if fg_items else None
+    tc["fg_technology"] = primary_fg["technology_name"] if primary_fg else None
+    tc["fg_app_version"] = primary_fg["app_version"] if primary_fg else None
+    tc["fg_model_version"] = primary_fg["model_version"] if primary_fg else None
+    tc["fg_mode"] = primary_fg["mode"] if primary_fg else None
+    tc["fg_multiplier"] = primary_fg["multiplier"] if primary_fg else None
+    tc["fg_target_fps"] = primary_fg["target_fps"] if primary_fg else None
+    tc["fg_quality_preset"] = primary_fg["quality_preset"] if primary_fg else None
+    tc["fg_extra_params"] = primary_fg["extra_params"] if primary_fg else None
+
+    lat_items = [s for s in stack if s.get("reduces_latency") and not s.get("generates_frames")]
+    tc["tested_latency_reduction_tech"] = (
+        " + ".join(s["technology_name"] for s in lat_items) if lat_items else None
+    )
+
+    # Display app string
+    title = str(tc.get("app_title") or "Unknown")
+    preset = tc.get("app_preset_name")
+    tc["tested_app"] = f"{title} ({preset})" if preset else title
 
 
 # --- Reference Data ---
 
 
 def get_reference_data() -> dict[str, list[dict[str, Any]]]:
-    simple_queries = {
+    queries = {
+        "applications": "SELECT * FROM application ORDER BY LOWER(title) ASC, id DESC;",
         "operating_systems": "SELECT * FROM operating_system ORDER BY id DESC;",
         "system_profiles": "SELECT * FROM system_profile ORDER BY id DESC;",
         "displays": "SELECT * FROM display ORDER BY id DESC;",
         "peripherals": "SELECT * FROM peripheral ORDER BY id DESC;",
-        "frame_gen_technologies": "SELECT * FROM frame_gen_technology ORDER BY name ASC;",
-        "frame_gen_configs": """
-            SELECT fgc.*, fgt.name AS technology_name
-            FROM frame_gen_config fgc
-            JOIN frame_gen_technology fgt ON fgt.id = fgc.technology_id
-            ORDER BY fgc.id DESC;
+        "pipeline_technologies": """
+            SELECT * FROM pipeline_technology
+            ORDER BY generates_frames ASC, reduces_latency DESC, name ASC;
+        """,
+        "pipeline_tech_configs": """
+            SELECT cfg.*,
+                   t.name AS technology_name,
+                   t.vendor,
+                   t.integration_layer,
+                   t.mechanism,
+                   t.reduces_latency,
+                   t.generates_frames
+            FROM pipeline_tech_config cfg
+            JOIN pipeline_technology t ON t.id = cfg.technology_id
+            ORDER BY cfg.id DESC;
         """,
     }
     with get_connection() as conn:
         return {
             key: [dict(r) for r in conn.execute(sql)]
-            for key, sql in simple_queries.items()
+            for key, sql in queries.items()
         }
+
+
+def save_application(data: dict[str, Any], item_id: int | None = None) -> int:
+    fields = {
+        "title": data["title"].strip(),
+        "executable_name": (data.get("executable_name") or "").strip() or None,
+        "version": (data.get("version") or "").strip() or None,
+        "preset_name": (data.get("preset_name") or "").strip() or None,
+        "settings_json": _canonical_json(data.get("settings_json")),
+    }
+    with get_connection() as conn:
+        return _upsert_row(conn, "application", fields, item_id)
 
 
 def save_operating_system(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -210,27 +394,22 @@ def save_peripheral(data: dict[str, Any], item_id: int | None = None) -> int:
         return _upsert_row(conn, "peripheral", fields, item_id)
 
 
-def save_fg_config(data: dict[str, Any], item_id: int | None = None) -> int:
-    extra = data.get("extra_params")
-    if isinstance(extra, dict):
-        extra_str = json.dumps(extra) if extra else None
-    elif isinstance(extra, str):
-        extra_str = extra.strip() or None
-    else:
-        extra_str = None
-
+def save_tech_config(data: dict[str, Any], item_id: int | None = None) -> int:
     fields = {
         "technology_id": int(data["technology_id"]),
-        "app_version": data.get("app_version") or None,
-        "model_version": data.get("model_version") or None,
-        "quality_preset": data.get("quality_preset") or None,
-        "mode": data["mode"],
+        "app_version": (data.get("app_version") or "").strip() or None,
+        "model_version": (data.get("model_version") or "").strip() or None,
+        "quality_preset": (data.get("quality_preset") or "").strip() or None,
+        "mode": str(data.get("mode") or "ON").strip().upper(),
         "multiplier": _opt_num(data.get("multiplier"), float),
         "target_fps": _opt_num(data.get("target_fps"), int),
-        "extra_params": extra_str,
+        "extra_params": _canonical_json(data.get("extra_params")),
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "frame_gen_config", fields, item_id)
+        return _upsert_row(conn, "pipeline_tech_config", fields, item_id)
+
+
+save_fg_config = save_tech_config
 
 
 def delete_reference_item(table: str, item_id: int) -> None:
@@ -278,6 +457,7 @@ def create_project(
 def delete_project(project_id: int) -> None:
     with get_connection() as conn:
         conn.execute("DELETE FROM project WHERE id = ?;", (project_id,))
+        _cleanup_orphan_captures(conn)
 
 
 # --- Test Cases & Project Stats ---
@@ -295,65 +475,87 @@ def list_test_cases_with_stats(
         rows = conn.execute(
             """
             SELECT tc.*,
+                   a.title AS app_title,
+                   a.executable_name AS app_executable,
+                   a.version AS app_version,
+                   a.preset_name AS app_preset_name,
+                   a.settings_json AS app_settings_json,
                    d.model AS display_model,
-                   fgt.name AS fg_technology,
-                   fgc.app_version AS fg_app_version,
-                   fgc.model_version AS fg_model_version,
-                   fgc.mode AS fg_mode,
-                   fgc.multiplier AS fg_multiplier,
-                   fgc.target_fps AS fg_target_fps,
-                   fgc.quality_preset AS fg_quality_preset,
-                   fgc.extra_params AS fg_extra_params,
-                   COALESCE(agg.run_count, 0) AS run_count,
-                   agg.avg_disp_ms,
-                   agg.avg_present_ms,
-                   agg.avg_gpu_load_pct,
-                   agg.avg_gpu_power_w,
-                   agg.avg_gpu_active_ms,
-                   agg.avg_gpu_busy_pct
+                   COALESCE(rc.run_count, 0) AS run_count,
+                   hw_agg.avg_gpu_load_pct,
+                   hw_agg.avg_gpu_power_w,
+                   hw_agg.avg_vram_used_mb,
+                   ft_agg.avg_disp_ms,
+                   ft_agg.avg_present_ms,
+                   ft_agg.avg_gpu_busy_ms AS avg_gpu_active_ms,
+                   ft_agg.avg_gpu_busy_pct
             FROM test_case tc
+            JOIN application a ON a.id = tc.application_id
             JOIN display d ON d.id = tc.display_id
-            LEFT JOIN frame_gen_config fgc ON fgc.id = tc.frame_gen_config_id
-            LEFT JOIN frame_gen_technology fgt ON fgt.id = fgc.technology_id
+            LEFT JOIN (
+                SELECT test_case_id, COUNT(*) AS run_count
+                FROM test_run
+                GROUP BY test_case_id
+            ) rc ON rc.test_case_id = tc.id
             LEFT JOIN (
                 SELECT tr.test_case_id,
-                       COUNT(DISTINCT tr.id) AS run_count,
-                       AVG(CASE WHEN pc.avg_ms_between_display_change > 0
-                                THEN pc.avg_ms_between_display_change END) AS avg_disp_ms,
-                       AVG(CASE WHEN pc.avg_ms_between_presents > 0
-                                THEN pc.avg_ms_between_presents END) AS avg_present_ms,
-                       AVG(pc.avg_gpu_core_load_pct) AS avg_gpu_load_pct,
-                       AVG(CASE WHEN pc.avg_gpu_power_w > 0
-                                THEN pc.avg_gpu_power_w END) AS avg_gpu_power_w,
-                       AVG(CASE WHEN pc.avg_gpu_active_ms > 0
-                                THEN pc.avg_gpu_active_ms END) AS avg_gpu_active_ms,
-                       AVG(CASE WHEN pc.avg_gpu_active_ms > 0 AND pc.avg_ms_between_presents > 0
-                                THEN (pc.avg_gpu_active_ms / pc.avg_ms_between_presents) * 100.0 END) AS avg_gpu_busy_pct
+                       AVG(hw.avg_gpu_load_pct) AS avg_gpu_load_pct,
+                       AVG(CASE WHEN hw.avg_gpu_power_w > 0 THEN hw.avg_gpu_power_w END) AS avg_gpu_power_w,
+                       AVG(CASE WHEN hw.avg_vram_used_mb > 0 THEN hw.avg_vram_used_mb END) AS avg_vram_used_mb
                 FROM test_run tr
-                LEFT JOIN performance_capture pc ON pc.test_run_id = tr.id
+                JOIN vw_run_hw_telemetry_coalesced hw ON hw.test_run_id = tr.id
                 GROUP BY tr.test_case_id
-            ) agg ON agg.test_case_id = tc.id
+            ) hw_agg ON hw_agg.test_case_id = tc.id
+            LEFT JOIN (
+                SELECT tr.test_case_id,
+                       AVG(CASE WHEN ft.avg_ms_between_display_change > 0
+                                THEN ft.avg_ms_between_display_change END) AS avg_disp_ms,
+                       AVG(CASE WHEN ft.avg_ms_between_presents > 0
+                                THEN ft.avg_ms_between_presents END) AS avg_present_ms,
+                       AVG(CASE WHEN ft.avg_gpu_busy_ms > 0
+                                THEN ft.avg_gpu_busy_ms END) AS avg_gpu_busy_ms,
+                       AVG(ft.avg_gpu_busy_pct) AS avg_gpu_busy_pct
+                FROM test_run tr
+                JOIN (
+                    SELECT f.*
+                    FROM vw_run_frame_time f
+                    WHERE f.source_priority = (
+                        SELECT MIN(f2.source_priority)
+                        FROM vw_run_frame_time f2
+                        WHERE f2.test_run_id = f.test_run_id
+                    )
+                ) ft ON ft.test_run_id = tr.id
+                GROUP BY tr.test_case_id
+            ) ft_agg ON ft_agg.test_case_id = tc.id
             WHERE tc.project_id = ?
             ORDER BY tc.id ASC;
             """,
             (project_id,),
         ).fetchall()
 
-        # Fetch all valid shots for the project in a single pass
-        shots_by_case_run: dict[int, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
+        case_ids = [int(r["id"]) for r in rows]
+        stacks_by_case = _load_tech_stacks_for_cases(conn, case_ids)
+
+        # Single-pass load of all non-excluded latency samples across END_TO_END, PC_LATENCY, GAME_RENDER_LATENCY
+        # Structure: samples[case_id][source_metric][run_id] -> list[float]
+        samples_map: dict[int, dict[str, dict[int, list[float]]]] = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(list))
+        )
         for m in conn.execute(
             """
-            SELECT tr.test_case_id, lm.test_run_id, lm.total_system_input_lag_ms
-            FROM latency_measurement lm
-            JOIN test_run tr ON tr.id = lm.test_run_id
+            SELECT tr.test_case_id, s.test_run_id, s.source_metric, s.latency_ms
+            FROM vw_run_latency_samples s
+            JOIN test_run tr ON tr.id = s.test_run_id
             JOIN test_case tc ON tc.id = tr.test_case_id
-            WHERE tc.project_id = ? AND lm.is_excluded = 0
-            ORDER BY tr.test_case_id ASC, lm.test_run_id ASC, lm.id ASC;
+            WHERE tc.project_id = ?
+              AND s.is_excluded = 0
+              AND s.latency_stage IN ('END_TO_END', 'PC_LATENCY', 'GAME_RENDER_LATENCY')
+            ORDER BY tr.test_case_id ASC, s.test_run_id ASC, s.sample_index ASC;
             """,
             (project_id,),
         ):
-            shots_by_case_run[int(m["test_case_id"])][int(m["test_run_id"])].append(
-                float(m["total_system_input_lag_ms"])
+            samples_map[int(m["test_case_id"])][str(m["source_metric"])][int(m["test_run_id"])].append(
+                float(m["latency_ms"])
             )
 
     cases: list[dict[str, Any]] = []
@@ -361,20 +563,47 @@ def list_test_cases_with_stats(
 
     for r in rows:
         tc = dict(r)
-        runs_map = shots_by_case_run.get(int(tc["id"]), {})
-        all_shots: list[float] = []
-        run_medians: list[float] = []
-        for vals in runs_map.values():
-            all_shots.extend(vals)
-            run_medians.append(float(np.median(vals)))
+        cid = int(tc["id"])
+        _attach_stack_summary(tc, stacks_by_case.get(cid, []))
 
-        tc["stats"] = compute_latency_stats(all_shots)
+        case_metrics = samples_map.get(cid, {})
+        avail_keys = set(case_metrics.keys())
+        primary_metric = _pick_metric_series(avail_keys, tc["input_stimulus"])
+        pc_metric = _pick_metric_series(avail_keys, tc["input_stimulus"], stage_filter="PC_LATENCY")
+
+        def _summarize_metric(metric_key: str | None) -> tuple[dict[str, Any], list[float], list[float]]:
+            if not metric_key or metric_key not in case_metrics:
+                return compute_latency_stats([]), [], []
+            all_vals: list[float] = []
+            run_meds: list[float] = []
+            for vals in case_metrics[metric_key].values():
+                all_vals.extend(vals)
+                run_meds.append(float(np.median(vals)))
+            return compute_latency_stats(all_vals), all_vals, run_meds
+
+        primary_stats, all_shots, run_medians = _summarize_metric(primary_metric)
+        pc_stats, _, _ = _summarize_metric(pc_metric)
+        e2e_stats, _, _ = _summarize_metric("OSLTT_TOTAL" if "OSLTT_TOTAL" in avail_keys else None)
+
+        tc["stats"] = primary_stats
+        tc["latency_source"] = (
+            {**_METRIC_META[primary_metric], "source_metric": primary_metric}
+            if primary_metric in _METRIC_META
+            else None
+        )
+        tc["stage_stats"] = {
+            "END_TO_END": e2e_stats if e2e_stats["count"] > 0 else None,
+            "PC_LATENCY": pc_stats if pc_stats["count"] > 0 else None,
+        }
+        tc["pc_latency_metric"] = pc_metric
+
         if all_shots:
             group = {
-                "test_case_id": tc["id"],
+                "test_case_id": cid,
                 "run_count": int(tc["run_count"]),
                 "shots": all_shots,
                 "run_medians": run_medians,
+                "measurement_class": tc["latency_source"]["measurement_class"] if tc["latency_source"] else None,
             }
             tc["_omnibus_group"] = group
             omnibus_groups.append(group)
@@ -383,6 +612,8 @@ def list_test_cases_with_stats(
         cases.append(tc)
 
     omnibus = compute_project_omnibus(omnibus_groups, target_runs_per_case=target_runs)
+    classes = {g["measurement_class"] for g in omnibus_groups if g.get("measurement_class")}
+    omnibus["mixed_measurement_classes"] = len(classes) > 1
     return cases, omnibus
 
 
@@ -404,15 +635,79 @@ def _assert_not_duplicate_test_case(
         )
 
 
+def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int:
+    tech_ids = _normalize_tech_ids(data.get("tech_config_ids"))
+    stack_key = _tech_stack_key(tech_ids)
+
+    payload_for_check = {**data, "tech_stack_key": stack_key}
+    fields = {
+        "project_id": int(data["project_id"]),
+        "application_id": int(data["application_id"]),
+        "operating_system_id": data.get("operating_system_id"),
+        "system_profile_id": data.get("system_profile_id"),
+        "display_id": int(data["display_id"]),
+        "peripheral_id": data.get("peripheral_id"),
+        "tested_resolution_w": data.get("tested_resolution_w"),
+        "tested_resolution_h": data.get("tested_resolution_h"),
+        "tested_refresh_rate_hz": float(data["tested_refresh_rate_hz"]),
+        "tested_v_sync_condition": data["tested_v_sync_condition"],
+        "tested_v_sync_provider": data.get("tested_v_sync_provider"),
+        "tested_vrr_condition": int(bool(data["tested_vrr_condition"])),
+        "tested_framerate_cap": data.get("tested_framerate_cap"),
+        "tested_framerate_cap_provider": data.get("tested_framerate_cap_provider"),
+        "input_stimulus": str(data.get("input_stimulus") or "CLICK"),
+        "input_action": (data.get("input_action") or "").strip() or None,
+        "tech_stack_key": stack_key,
+        "status": data.get("status", "PLANNED"),
+    }
+
+    with get_connection() as conn:
+        _assert_not_duplicate_test_case(conn, payload_for_check, exclude_id=test_case_id)
+        saved_id = _upsert_row(conn, "test_case", fields, test_case_id)
+
+        conn.execute("DELETE FROM lnk_case_tech_config WHERE test_case_id = ?;", (saved_id,))
+        if tech_ids:
+            conn.executemany(
+                "INSERT INTO lnk_case_tech_config (test_case_id, tech_config_id, pipeline_order) VALUES (?, ?, ?);",
+                [(saved_id, cfg_id, idx) for idx, cfg_id in enumerate(tech_ids, start=1)],
+            )
+        _touch_project(conn, fields["project_id"])
+        return saved_id
+
+
+def update_test_case_status(test_case_id: int, status: str) -> None:
+    with get_connection() as conn:
+        proj_id = _project_id_for_case(conn, test_case_id)
+        if proj_id is not None:
+            conn.execute("UPDATE test_case SET status = ? WHERE id = ?;", (status, test_case_id))
+            _touch_project(conn, proj_id)
+
+
+def delete_test_case(test_case_id: int) -> None:
+    with get_connection() as conn:
+        proj_id = _project_id_for_case(conn, test_case_id)
+        conn.execute("DELETE FROM test_case WHERE id = ?;", (test_case_id,))
+        _cleanup_orphan_captures(conn)
+        _touch_project(conn, proj_id)
+
+
+# --- Cross-Project Matching & Zero-Copy Linking ---
+
+
 def _find_matching_cases_with_runs(
     conn: sqlite3.Connection,
     tc: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Find test cases in other projects with identical settings that already have runs."""
-    existing_hashes = {
-        r["file_hash"]
+    """Find test cases in other projects with identical v2 settings that have unlinked captures."""
+    existing_cap_ids = {
+        int(r["capture_id"])
         for r in conn.execute(
-            "SELECT file_hash FROM test_run WHERE test_case_id = ? AND file_hash IS NOT NULL;",
+            """
+            SELECT lrc.capture_id
+            FROM lnk_run_capture lrc
+            JOIN test_run tr ON tr.id = lrc.test_run_id
+            WHERE tr.test_case_id = ?;
+            """,
             (tc["id"],),
         )
     }
@@ -439,24 +734,43 @@ def _find_matching_cases_with_runs(
     results: list[dict[str, Any]] = []
     for row in rows:
         src_runs = conn.execute(
-            """
-            SELECT tr.file_hash,
-                   EXISTS(SELECT 1 FROM performance_capture pc WHERE pc.test_run_id = tr.id) AS has_cfx
-            FROM test_run tr
-            WHERE tr.test_case_id = ?;
-            """,
-            (row["test_case_id"],),
+            "SELECT id FROM test_run WHERE test_case_id = ?;", (row["test_case_id"],)
         ).fetchall()
 
-        new_runs = [sr for sr in src_runs if sr["file_hash"] is None or sr["file_hash"] not in existing_hashes]
+        new_runs = 0
+        new_cfx = 0
+        new_pm = 0
+        for sr in src_runs:
+            caps = conn.execute(
+                """
+                SELECT hc.id, hc.source_system
+                FROM lnk_run_capture lrc
+                JOIN hub_capture hc ON hc.id = lrc.capture_id
+                WHERE lrc.test_run_id = ?;
+                """,
+                (sr["id"],),
+            ).fetchall()
+            if not caps:
+                continue
+            cap_ids = {int(c["id"]) for c in caps}
+            if cap_ids.issubset(existing_cap_ids):
+                continue
+            new_runs += 1
+            sources = {c["source_system"] for c in caps}
+            if "CAPFRAMEX" in sources:
+                new_cfx += 1
+            if "PRESENTMON" in sources:
+                new_pm += 1
+
         results.append(
             {
                 "test_case_id": int(row["test_case_id"]),
                 "project_id": int(row["project_id"]),
                 "project_name": str(row["project_name"]),
                 "total_runs": int(row["total_runs"]),
-                "new_runs": len(new_runs),
-                "new_cfx_count": sum(1 for sr in new_runs if sr["has_cfx"]),
+                "new_runs": new_runs,
+                "new_cfx_count": new_cfx,
+                "new_pm_count": new_pm,
                 "first_run_ts": row["first_run_ts"],
                 "last_run_ts": row["last_run_ts"],
             }
@@ -464,8 +778,8 @@ def _find_matching_cases_with_runs(
     return results
 
 
-def copy_runs_from_case(source_case_id: int, target_case_id: int) -> dict[str, int]:
-    """Duplicate all uncopied runs, shots (with exclusions), and CapFrameX captures to target_case_id."""
+def link_runs_from_case(source_case_id: int, target_case_id: int) -> dict[str, int]:
+    """Share runs from source_case_id to target_case_id via lnk_run_capture (zero capture duplication)."""
     if source_case_id == target_case_id:
         raise ValueError("Source and target test cases must be different.")
 
@@ -474,133 +788,183 @@ def copy_runs_from_case(source_case_id: int, target_case_id: int) -> dict[str, i
         if target_proj_id is None:
             raise ValueError("Target test case not found.")
 
-        existing_hashes = {
-            r["file_hash"]
+        existing_cap_ids = {
+            int(r["capture_id"])
             for r in conn.execute(
-                "SELECT file_hash FROM test_run WHERE test_case_id = ? AND file_hash IS NOT NULL;",
+                """
+                SELECT lrc.capture_id
+                FROM lnk_run_capture lrc
+                JOIN test_run tr ON tr.id = lrc.test_run_id
+                WHERE tr.test_case_id = ?;
+                """,
                 (target_case_id,),
             )
         }
+
         source_runs = conn.execute(
             "SELECT * FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
             (source_case_id,),
         ).fetchall()
 
-        copied = skipped = 0
+        now = _now_iso()
+        linked = skipped = 0
         for sr in source_runs:
-            fh = sr["file_hash"]
-            if fh is not None and fh in existing_hashes:
+            cap_ids = [
+                int(r["capture_id"])
+                for r in conn.execute(
+                    "SELECT capture_id FROM lnk_run_capture WHERE test_run_id = ?;",
+                    (sr["id"],),
+                )
+            ]
+            if not cap_ids or set(cap_ids).issubset(existing_cap_ids):
                 skipped += 1
                 continue
 
-            new_run_id = _clone_row(conn, "test_run", sr, {"test_case_id": target_case_id})
-            for mr in conn.execute(
-                "SELECT * FROM latency_measurement WHERE test_run_id = ? ORDER BY shot_number ASC, id ASC;",
-                (sr["id"],),
-            ):
-                _clone_row(conn, "latency_measurement", mr, {"test_run_id": new_run_id})
-            for pr in conn.execute(
-                "SELECT * FROM performance_capture WHERE test_run_id = ?;",
-                (sr["id"],),
-            ):
-                _clone_row(conn, "performance_capture", pr, {"test_run_id": new_run_id})
+            new_run_id = _upsert_row(
+                conn,
+                "test_run",
+                {
+                    "test_case_id": target_case_id,
+                    "title": sr["title"],
+                    "run_timestamp": sr["run_timestamp"],
+                    "note": sr["note"],
+                },
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO lnk_run_capture (test_run_id, capture_id, linked_at) VALUES (?, ?, ?);",
+                [(new_run_id, cid, now) for cid in cap_ids],
+            )
+            existing_cap_ids.update(cap_ids)
+            linked += 1
 
-            if fh is not None:
-                existing_hashes.add(fh)
-            copied += 1
-
-        if copied > 0:
+        if linked > 0:
             _mark_case_in_progress(conn, target_case_id)
             _touch_project(conn, target_proj_id)
 
-        return {"copied": copied, "skipped": skipped}
+        return {"copied": linked, "linked": linked, "skipped": skipped}
 
 
-def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int:
-    fields = {
-        "project_id": int(data["project_id"]),
-        "operating_system_id": data.get("operating_system_id"),
-        "system_profile_id": data.get("system_profile_id"),
-        "display_id": int(data["display_id"]),
-        "peripheral_id": data.get("peripheral_id"),
-        "frame_gen_config_id": data.get("frame_gen_config_id"),
-        "tested_app": data["tested_app"].strip(),
-        "tested_resolution_w": data.get("tested_resolution_w"),
-        "tested_resolution_h": data.get("tested_resolution_h"),
-        "tested_refresh_rate_hz": float(data["tested_refresh_rate_hz"]),
-        "tested_v_sync_condition": data["tested_v_sync_condition"],
-        "tested_v_sync_provider": data.get("tested_v_sync_provider"),
-        "tested_vrr_condition": int(bool(data["tested_vrr_condition"])),
-        "tested_latency_reduction_tech": data.get("tested_latency_reduction_tech"),
-        "tested_framerate_cap": data.get("tested_framerate_cap"),
-        "tested_framerate_cap_provider": data.get("tested_framerate_cap_provider"),
-        "status": data.get("status", "PLANNED"),
-    }
-    with get_connection() as conn:
-        _assert_not_duplicate_test_case(conn, data, exclude_id=test_case_id)
-        saved_id = _upsert_row(conn, "test_case", fields, test_case_id)
-        _touch_project(conn, fields["project_id"])
-        return saved_id
+copy_runs_from_case = link_runs_from_case
 
 
-def update_test_case_status(test_case_id: int, status: str) -> None:
-    with get_connection() as conn:
-        proj_id = _project_id_for_case(conn, test_case_id)
-        if proj_id is not None:
-            conn.execute("UPDATE test_case SET status = ? WHERE id = ?;", (status, test_case_id))
-            _touch_project(conn, proj_id)
-
-
-def delete_test_case(test_case_id: int) -> None:
-    with get_connection() as conn:
-        proj_id = _project_id_for_case(conn, test_case_id)
-        conn.execute("DELETE FROM test_case WHERE id = ?;", (test_case_id,))
-        _touch_project(conn, proj_id)
-
-
-# --- Runs, Measurements & Imports ---
+# --- Runs, Captures & Ingestion ---
 
 
 def list_test_runs(test_case_id: int) -> dict[str, Any]:
     with get_connection() as conn:
         tc_row = conn.execute(
             """
-            SELECT tc.*, fgt.name AS fg_technology, fgc.multiplier AS fg_multiplier
+            SELECT tc.*,
+                   a.title AS app_title,
+                   a.executable_name AS app_executable,
+                   a.preset_name AS app_preset_name,
+                   a.settings_json AS app_settings_json
             FROM test_case tc
-            LEFT JOIN frame_gen_config fgc ON fgc.id = tc.frame_gen_config_id
-            LEFT JOIN frame_gen_technology fgt ON fgt.id = fgc.technology_id
+            JOIN application a ON a.id = tc.application_id
             WHERE tc.id = ?;
             """,
             (test_case_id,),
         ).fetchone()
         tc_dict = dict(tc_row) if tc_row else None
+        if tc_dict:
+            stacks = _load_tech_stacks_for_cases(conn, [test_case_id])
+            _attach_stack_summary(tc_dict, stacks.get(test_case_id, []))
 
         run_rows = conn.execute(
             "SELECT * FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
             (test_case_id,),
         ).fetchall()
 
-        # Batch-load measurements and performance captures for all runs of this case
-        meas_by_run: dict[int, list[dict[str, Any]]] = defaultdict(list)
-        for m in conn.execute(
+        # Batch-load linked captures + satellites for all runs in this case
+        caps_by_run: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for c in conn.execute(
             """
-            SELECT lm.*
-            FROM latency_measurement lm
-            JOIN test_run tr ON tr.id = lm.test_run_id
+            SELECT lrc.test_run_id, hc.*,
+                   (SELECT COUNT(*) FROM lnk_run_capture l2 WHERE l2.capture_id = hc.id) AS ref_count
+            FROM lnk_run_capture lrc
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            JOIN test_run tr ON tr.id = lrc.test_run_id
             WHERE tr.test_case_id = ?
-            ORDER BY lm.test_run_id ASC, lm.shot_number ASC, lm.id ASC;
+            ORDER BY lrc.test_run_id ASC, hc.source_system ASC;
             """,
             (test_case_id,),
         ):
-            meas_by_run[int(m["test_run_id"])].append(dict(m))
+            caps_by_run[int(c["test_run_id"])].append(dict(c))
 
-        perf_by_run: dict[int, dict[str, Any]] = {
-            int(p["test_run_id"]): dict(p)
-            for p in conn.execute(
+        # OSLTT detailed shots (for click/proc/disp breakdown in inspector)
+        osltt_shots_by_run: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for s in conn.execute(
+            """
+            SELECT lrc.test_run_id, s.*
+            FROM lnk_run_capture lrc
+            JOIN test_run tr ON tr.id = lrc.test_run_id
+            JOIN sat_osltt_latency s ON s.capture_id = lrc.capture_id
+            WHERE tr.test_case_id = ?
+            ORDER BY lrc.test_run_id ASC, s.shot_number ASC, s.id ASC;
+            """,
+            (test_case_id,),
+        ):
+            row_d = dict(s)
+            row_d["sample_row_id"] = row_d["id"]
+            row_d["sample_index"] = row_d["shot_number"]
+            row_d["latency_ms"] = row_d["total_system_input_lag_ms"]
+            row_d["source_system"] = "OSLTT"
+            osltt_shots_by_run[int(s["test_run_id"])].append(row_d)
+
+        # Normalized latency samples (for PresentMon / CapFrameX PC latency & multi-stage analysis)
+        norm_samples_by_run: dict[int, dict[str, list[dict[str, Any]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for s in conn.execute(
+            """
+            SELECT s.*
+            FROM vw_run_latency_samples s
+            JOIN test_run tr ON tr.id = s.test_run_id
+            WHERE tr.test_case_id = ?
+              AND s.latency_stage IN ('END_TO_END', 'PC_LATENCY', 'GAME_RENDER_LATENCY')
+            ORDER BY s.test_run_id ASC, s.sample_index ASC;
+            """,
+            (test_case_id,),
+        ):
+            norm_samples_by_run[int(s["test_run_id"])][str(s["source_metric"])].append(dict(s))
+
+        # Coalesced HW telemetry & preferred Frame Time per run
+        hw_by_run = {
+            int(r["test_run_id"]): dict(r)
+            for r in conn.execute(
                 """
-                SELECT pc.*
-                FROM performance_capture pc
-                JOIN test_run tr ON tr.id = pc.test_run_id
+                SELECT hw.*
+                FROM vw_run_hw_telemetry_coalesced hw
+                JOIN test_run tr ON tr.id = hw.test_run_id
+                WHERE tr.test_case_id = ?;
+                """,
+                (test_case_id,),
+            )
+        }
+
+        ft_by_run: dict[int, dict[str, Any]] = {}
+        for r in conn.execute(
+            """
+            SELECT ft.*
+            FROM vw_run_frame_time ft
+            JOIN test_run tr ON tr.id = ft.test_run_id
+            WHERE tr.test_case_id = ?
+            ORDER BY ft.test_run_id ASC, ft.source_priority ASC;
+            """,
+            (test_case_id,),
+        ):
+            rid = int(r["test_run_id"])
+            if rid not in ft_by_run:
+                ft_by_run[rid] = dict(r)
+
+        pm_ft_by_run = {
+            int(r["test_run_id"]): dict(r)
+            for r in conn.execute(
+                """
+                SELECT lrc.test_run_id, s.*
+                FROM lnk_run_capture lrc
+                JOIN test_run tr ON tr.id = lrc.test_run_id
+                JOIN sat_pm_frametime s ON s.capture_id = lrc.capture_id
                 WHERE tr.test_case_id = ?;
                 """,
                 (test_case_id,),
@@ -609,6 +973,7 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
 
         matching_sources = _find_matching_cases_with_runs(conn, tc_dict) if tc_dict else []
 
+    stimulus = tc_dict["input_stimulus"] if tc_dict else "CLICK"
     runs: list[dict[str, Any]] = []
     all_valid_totals: list[float] = []
     run_medians: list[tuple[int, float]] = []
@@ -616,20 +981,71 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
     for rr in run_rows:
         run = dict(rr)
         rid = int(run["id"])
-        measurements = meas_by_run.get(rid, [])
+        caps = caps_by_run.get(rid, [])
+        run["captures"] = caps
+        sources_present = {c["source_system"] for c in caps}
+        run["has_osltt"] = "OSLTT" in sources_present
+        run["has_presentmon"] = "PRESENTMON" in sources_present
+        run["has_capframex"] = "CAPFRAMEX" in sources_present
+        run["file_name"] = ", ".join(c["file_name"] for c in caps) if caps else ""
+        run["is_shared"] = any(int(c.get("ref_count") or 1) > 1 for c in caps)
+
+        run_norm = norm_samples_by_run.get(rid, {})
+        primary_metric = _pick_metric_series(set(run_norm.keys()), stimulus)
+        pc_metric = _pick_metric_series(set(run_norm.keys()), stimulus, stage_filter="PC_LATENCY")
+
+        if primary_metric == "OSLTT_TOTAL":
+            measurements = osltt_shots_by_run.get(rid, [])
+            is_hw = True
+        elif primary_metric:
+            measurements = run_norm.get(primary_metric, [])
+            is_hw = False
+        else:
+            measurements = []
+            is_hw = False
+
         valid_totals = [
-            float(m["total_system_input_lag_ms"])
-            for m in measurements
-            if not m["is_excluded"]
+            float(m["latency_ms"]) for m in measurements if not m.get("is_excluded")
         ]
         all_valid_totals.extend(valid_totals)
+
         run["measurements"] = measurements
         run["stats"] = compute_latency_stats(valid_totals)
+        run["latency_source"] = (
+            {**_METRIC_META[primary_metric], "source_metric": primary_metric}
+            if primary_metric in _METRIC_META
+            else None
+        )
+
+        # Secondary software PC Latency & derived Peripheral + Display Overhead when both exist
+        pc_vals = [
+            float(m["latency_ms"])
+            for m in run_norm.get(pc_metric, [])
+            if not m.get("is_excluded")
+        ] if pc_metric else []
+        run["pc_latency_stats"] = compute_latency_stats(pc_vals) if pc_vals else None
+        run["pc_latency_source"] = _METRIC_META[pc_metric]["label"] if pc_metric in _METRIC_META else None
+
+        if (
+            is_hw
+            and run["stats"]["median"] is not None
+            and run["pc_latency_stats"]
+            and run["pc_latency_stats"]["median"] is not None
+        ):
+            run["peripheral_display_overhead_ms"] = (
+                float(run["stats"]["median"]) - float(run["pc_latency_stats"]["median"])
+            )
+        else:
+            run["peripheral_display_overhead_ms"] = None
+
         if run["stats"]["median"] is not None:
             run_medians.append((rid, float(run["stats"]["median"])))
-        run["performance_capture"] = perf_by_run.get(rid)
+
+        run["hw_telemetry"] = hw_by_run.get(rid)
+        run["frame_time"] = ft_by_run.get(rid)
+        run["pm_frametime"] = pm_ft_by_run.get(rid)
         run["diagnostics"] = analyze_run_shots(
-            measurements, perf_capture=run["performance_capture"], test_case=tc_dict
+            measurements, frame_time=run["frame_time"], test_case=tc_dict, is_hardware=is_hw
         )
         run["is_anomaly"] = False
         runs.append(run)
@@ -652,12 +1068,61 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
     }
 
 
+def _get_or_create_capture(
+    conn: sqlite3.Connection,
+    source_system: str,
+    file_hash: str,
+    file_name: str,
+    ingest_method: str,
+) -> tuple[int, bool]:
+    existing = conn.execute(
+        "SELECT id FROM hub_capture WHERE source_system = ? AND file_hash = ?;",
+        (source_system, file_hash),
+    ).fetchone()
+    if existing:
+        return int(existing["id"]), False
+    cap_id = _upsert_row(
+        conn,
+        "hub_capture",
+        {
+            "source_system": source_system,
+            "file_hash": file_hash,
+            "file_name": file_name,
+            "ingest_method": ingest_method,
+            "captured_at": _now_iso(),
+        },
+    )
+    return cap_id, True
+
+
+def _replace_source_link(
+    conn: sqlite3.Connection,
+    run_id: int,
+    source_system: str,
+    capture_id: int,
+) -> None:
+    conn.execute(
+        """
+        DELETE FROM lnk_run_capture
+        WHERE test_run_id = ?
+          AND capture_id IN (SELECT id FROM hub_capture WHERE source_system = ?);
+        """,
+        (run_id, source_system),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO lnk_run_capture (test_run_id, capture_id, linked_at) VALUES (?, ?, ?);",
+        (run_id, capture_id, _now_iso()),
+    )
+
+
 def import_osltt_bytes(
     test_case_id: int,
     raw_bytes: bytes,
     filename: str,
     title: str = "",
     note: str = "",
+    run_id: int | None = None,
+    ingest_method: str = "FILE_IMPORT",
 ) -> int:
     parsed = parse_osltt_csv(raw_bytes, filename=filename)
     file_hash = parsed.get("file_hash") or hashlib.sha256(raw_bytes).hexdigest()
@@ -667,89 +1132,194 @@ def import_osltt_bytes(
         if proj_id is None:
             raise ValueError("Test case not found.")
 
-        run_id = _upsert_row(
-            conn,
-            "test_run",
-            {
-                "test_case_id": test_case_id,
-                "title": title.strip() or Path(filename).stem,
-                "file_name": filename,
-                "file_hash": file_hash,
-                "run_timestamp": _now_iso(),
-                "trigger_mode": parsed.get("trigger_mode"),
-                "osltt_version": parsed.get("osltt_version"),
-                "note": note.strip() or None,
-            },
-        )
-        conn.executemany(
-            """
-            INSERT INTO latency_measurement (
-                test_run_id, shot_number, click_time_ms, processing_latency_ms,
-                display_latency_ms, total_system_input_lag_ms, is_excluded
-            ) VALUES (?, ?, ?, ?, ?, ?, ?);
-            """,
-            [
-                (
-                    run_id,
-                    m["shot_number"],
-                    m["click_time_ms"],
-                    m["processing_latency_ms"],
-                    m["display_latency_ms"],
-                    m["total_system_input_lag_ms"],
-                    int(m["is_excluded"]),
+        capture_id, created = _get_or_create_capture(conn, "OSLTT", file_hash, filename, ingest_method)
+        if created:
+            _upsert_row(
+                conn,
+                "sat_osltt_meta",
+                {
+                    "capture_id": capture_id,
+                    "trigger_mode": parsed.get("trigger_mode"),
+                    "sensor_type": parsed.get("sensor_type"),
+                    "osltt_version": parsed.get("osltt_version"),
+                },
+            )
+            seen_shots: set[int] = set()
+            rows_to_insert = []
+            for m in parsed["measurements"]:
+                sn = int(m["shot_number"])
+                while sn in seen_shots:
+                    sn += 100000
+                seen_shots.add(sn)
+                rows_to_insert.append(
+                    (
+                        capture_id,
+                        sn,
+                        m["click_time_ms"],
+                        m["processing_latency_ms"],
+                        m["display_latency_ms"],
+                        m["total_system_input_lag_ms"],
+                        int(m["is_excluded"]),
+                    )
                 )
-                for m in parsed["measurements"]
-            ],
-        )
+            conn.executemany(
+                """
+                INSERT INTO sat_osltt_latency (
+                    capture_id, shot_number, click_time_ms, processing_latency_ms,
+                    display_latency_ms, total_system_input_lag_ms, is_excluded
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                rows_to_insert,
+            )
+
+        if run_id is None:
+            run_id = _upsert_row(
+                conn,
+                "test_run",
+                {
+                    "test_case_id": test_case_id,
+                    "title": title.strip() or Path(filename).stem,
+                    "run_timestamp": _now_iso(),
+                    "note": note.strip() or None,
+                },
+            )
+        _replace_source_link(conn, run_id, "OSLTT", capture_id)
+        _cleanup_orphan_captures(conn)
         _mark_case_in_progress(conn, test_case_id)
         _touch_project(conn, proj_id)
         return run_id
 
 
-def import_capframex_bytes(run_id: int, raw_bytes: bytes, filename: str) -> None:
+def import_presentmon_bytes(
+    test_case_id: int,
+    raw_bytes: bytes,
+    filename: str,
+    title: str = "",
+    note: str = "",
+    run_id: int | None = None,
+    ingest_method: str = "FILE_IMPORT",
+) -> int:
+    parsed = parse_presentmon_csv(raw_bytes, filename=filename)
+    file_hash = parsed["file_hash"]
+
+    with get_connection() as conn:
+        if run_id is not None:
+            r_row = conn.execute("SELECT test_case_id FROM test_run WHERE id = ?;", (run_id,)).fetchone()
+            if not r_row:
+                raise ValueError("Test run not found.")
+            test_case_id = int(r_row["test_case_id"])
+
+        proj_id = _project_id_for_case(conn, test_case_id)
+        if proj_id is None:
+            raise ValueError("Test case not found.")
+
+        capture_id, created = _get_or_create_capture(conn, "PRESENTMON", file_hash, filename, ingest_method)
+        if created:
+            _upsert_row(conn, "sat_pm_hw_telemetry", {"capture_id": capture_id, **parsed["hw_telemetry"]})
+            _upsert_row(conn, "sat_pm_frametime", {"capture_id": capture_id, **parsed["frametime"]})
+            if parsed["latency_samples"]:
+                conn.executemany(
+                    """
+                    INSERT INTO sat_pm_latency (
+                        capture_id, frame_idx, time_in_seconds, click_to_photon_ms,
+                        all_input_to_photon_ms, pc_latency_ms, instrumented_latency_ms,
+                        render_present_latency_ms, until_displayed_ms, gpu_latency_ms, is_excluded
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    [
+                        (
+                            capture_id,
+                            s["frame_idx"],
+                            s["time_in_seconds"],
+                            s["click_to_photon_ms"],
+                            s["all_input_to_photon_ms"],
+                            s["pc_latency_ms"],
+                            s["instrumented_latency_ms"],
+                            s["render_present_latency_ms"],
+                            s["until_displayed_ms"],
+                            s["gpu_latency_ms"],
+                            int(s["is_excluded"]),
+                        )
+                        for s in parsed["latency_samples"]
+                    ],
+                )
+
+        if run_id is None:
+            run_id = _upsert_row(
+                conn,
+                "test_run",
+                {
+                    "test_case_id": test_case_id,
+                    "title": title.strip() or Path(filename).stem,
+                    "run_timestamp": _now_iso(),
+                    "note": note.strip() or None,
+                },
+            )
+        _replace_source_link(conn, run_id, "PRESENTMON", capture_id)
+        _cleanup_orphan_captures(conn)
+        _mark_case_in_progress(conn, test_case_id)
+        _touch_project(conn, proj_id)
+        return run_id
+
+
+def import_capframex_bytes(
+    run_id: int,
+    raw_bytes: bytes,
+    filename: str,
+    ingest_method: str = "FILE_IMPORT",
+) -> None:
     parsed = parse_capframex_json(raw_bytes, filename)
-    summary = parsed["metrics"]
-    capture_hash = summary.get("capture_hash") or hashlib.sha256(raw_bytes).hexdigest()
+    capture_hash = parsed["capture_hash"]
 
     with get_connection() as conn:
         run_row = conn.execute("SELECT test_case_id FROM test_run WHERE id = ?;", (run_id,)).fetchone()
         if not run_row:
             raise ValueError("Test run not found.")
 
-        conn.execute("DELETE FROM performance_capture WHERE test_run_id = ?;", (run_id,))
-        fields = {
-            "test_run_id": run_id,
-            "file_name": filename,
-            "capture_hash": capture_hash,
-            **{k: summary.get(k) for k in _CFX_SUMMARY_FIELDS},
-        }
-        _upsert_row(conn, "performance_capture", fields)
+        capture_id, created = _get_or_create_capture(conn, "CAPFRAMEX", capture_hash, filename, ingest_method)
+        if created:
+            _upsert_row(conn, "sat_cfx_hw_telemetry", {"capture_id": capture_id, **parsed["hw_telemetry"]})
+            _upsert_row(conn, "sat_cfx_frametime", {"capture_id": capture_id, **parsed["frametime"]})
+            if parsed["pc_latency_samples"]:
+                conn.executemany(
+                    "INSERT INTO sat_cfx_latency (capture_id, frame_idx, pc_latency_ms, is_excluded) VALUES (?, ?, ?, 0);",
+                    [(capture_id, idx, val) for idx, val in parsed["pc_latency_samples"]],
+                )
+
+        _replace_source_link(conn, run_id, "CAPFRAMEX", capture_id)
+        _cleanup_orphan_captures(conn)
         _touch_project(conn, _project_id_for_case(conn, int(run_row["test_case_id"])))
 
 
-def set_measurement_excluded(measurement_id: int, is_excluded: bool) -> None:
+def set_sample_excluded(source_system: str, sample_row_id: int, is_excluded: bool) -> None:
+    table = _SOURCE_SAMPLE_TABLE.get(source_system.upper())
+    if not table:
+        raise ValueError(f"Unsupported sample source_system: {source_system}")
     with get_connection() as conn:
-        conn.execute(
-            "UPDATE latency_measurement SET is_excluded = ? WHERE id = ?;",
-            (int(is_excluded), measurement_id),
-        )
-        proj_row = conn.execute(
-            """
-            SELECT tc.project_id
-            FROM latency_measurement lm
-            JOIN test_run tr ON tr.id = lm.test_run_id
+        conn.execute(f"UPDATE {table} SET is_excluded = ? WHERE id = ?;", (int(is_excluded), sample_row_id))
+        proj_rows = conn.execute(
+            f"""
+            SELECT DISTINCT tc.project_id
+            FROM {table} s
+            JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
+            JOIN test_run tr ON tr.id = lrc.test_run_id
             JOIN test_case tc ON tc.id = tr.test_case_id
-            WHERE lm.id = ?;
+            WHERE s.id = ?;
             """,
-            (measurement_id,),
-        ).fetchone()
-        if proj_row:
-            _touch_project(conn, int(proj_row["project_id"]))
+            (sample_row_id,),
+        ).fetchall()
+        for r in proj_rows:
+            _touch_project(conn, int(r["project_id"]))
+
+
+def set_measurement_excluded(measurement_id: int, is_excluded: bool) -> None:
+    set_sample_excluded("OSLTT", measurement_id, is_excluded)
 
 
 def delete_test_run(run_id: int) -> None:
     with get_connection() as conn:
         run_row = conn.execute("SELECT test_case_id FROM test_run WHERE id = ?;", (run_id,)).fetchone()
         conn.execute("DELETE FROM test_run WHERE id = ?;", (run_id,))
+        _cleanup_orphan_captures(conn)
         if run_row:
             _touch_project(conn, _project_id_for_case(conn, int(run_row["test_case_id"])))

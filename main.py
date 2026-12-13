@@ -16,6 +16,7 @@ from ui.helpers import (
     fg_title,
     fmt,
     format_cap,
+    latency_source_pill,
     render_fg_pills,
     status_pill,
 )
@@ -26,7 +27,7 @@ from ui.runs_drawer import render_runs_drawer
 _SORT_FIELDS = [
     ("id", "ID"),
     ("app", "App"),
-    ("fg", "Frame Gen"),
+    ("fg", "Pipeline Tech"),
     ("runs", "Runs"),
     ("geomean", "Geomean"),
     ("stddev", "StdDev"),
@@ -72,7 +73,6 @@ _RESPONSIVE_CASE_LIST_CSS = """
     border-top: 1px solid rgba(30, 41, 59, 0.85);
 }
 
-/* Tablet / Split-screen: 2-column info + bottom stats strip */
 @container tc-list (min-width: 600px) {
     .tc-header-grid {
         grid-template-columns: 2.25rem minmax(0, 1fr) minmax(0, 1fr);
@@ -83,7 +83,6 @@ _RESPONSIVE_CASE_LIST_CSS = """
     }
 }
 
-/* Medium desktop / Narrowed window: 2 clean aligned rows, stats on right */
 @container tc-list (min-width: 880px) {
     .tc-header-grid {
         grid-template-columns: 2.25rem minmax(9rem, 1fr) minmax(9rem, 1.4fr) auto;
@@ -100,7 +99,6 @@ _RESPONSIVE_CASE_LIST_CSS = """
     }
 }
 
-/* Widescreen / Ultrawide: single tabular row scaling proportionally */
 @container tc-list (min-width: 1300px) {
     .tc-header-grid {
         column-gap: 0.9rem;
@@ -211,12 +209,12 @@ def main_page() -> None:
                 "text-slate-300"
             ).tooltip("Toggle Projects Sidebar")
             ui.label("Latency Lab").classes("text-lg font-bold tracking-tight text-emerald-400")
-            ui.label("OSLTT + CapFrameX").classes(
+            ui.label("OSLTT · PresentMon · CapFrameX").classes(
                 "text-xs text-slate-400 border border-slate-700 rounded px-2 py-0.5"
             )
         with ui.row().classes("items-center gap-2"):
             ui.button(
-                "Hardware & Configs",
+                "Hardware, Apps & Tech",
                 on_click=lambda: open_refs_dialog(on_changed=workspace.refresh),
             ).props("outline no-caps").classes("text-xs text-slate-200 border-slate-700")
             ui.button("+ New Project", on_click=open_new_project_dialog).props("no-caps").classes(
@@ -281,7 +279,7 @@ def main_page() -> None:
                     if proj.get("description"):
                         ui.label(proj["description"]).classes("text-sm text-slate-400")
                     ui.label(
-                        f"Target: {proj['target_runs_per_case']} runs/case · Min {proj['min_valid_shots_per_run']} valid shots/run"
+                        f"Target: {proj['target_runs_per_case']} runs/case · Min {proj['min_valid_shots_per_run']} valid samples/run"
                     ).classes("text-xs text-slate-500")
 
                 with ui.row().classes("gap-2"):
@@ -405,7 +403,7 @@ def main_page() -> None:
                         ui.label(disp_title).classes("text-xs text-slate-300 truncate").tooltip(disp_title)
                         ui.label(disp_sub).classes("text-[11px] text-slate-500 truncate").tooltip(disp_sub)
 
-                    # 5. Frame Gen Title + Pills
+                    # 5. Pipeline Tech Title + Pills
                     with ui.element("div").classes("tc-fg flex flex-col gap-1"):
                         ui.label(fg_title(tc)).classes("text-xs font-semibold text-slate-200")
                         render_fg_pills(tc)
@@ -417,13 +415,16 @@ def main_page() -> None:
                                 "w-11 text-right whitespace-nowrap "
                                 + ("text-emerald-400" if tc["run_count"] >= proj["target_runs_per_case"] else "text-amber-400")
                             )
+                            is_sw = (tc.get("latency_source") or {}).get("measurement_class") == "SOFTWARE_ESTIMATE"
                             ui.label(f"{fmt(tc['stats']['geomean'])} ms").classes(
-                                "text-emerald-300 w-20 text-right whitespace-nowrap"
-                            )
+                                ("text-sky-300" if is_sw else "text-emerald-300") + " w-20 text-right whitespace-nowrap"
+                            ).tooltip((tc.get("latency_source") or {}).get("label") or "")
                             ui.label(f"±{fmt(tc['stats']['stddev'])}").classes(
                                 "text-slate-400 w-14 text-right whitespace-nowrap"
                             )
                         with ui.row().classes("items-center gap-2 flex-nowrap"):
+                            if is_sw:
+                                latency_source_pill(tc.get("latency_source"))
                             with ui.element("div").classes("w-24 flex justify-center shrink-0"):
                                 status_pill(tc["status"])
                             with ui.row().classes("gap-1 shrink-0 flex-nowrap").on("click.stop", lambda: None):

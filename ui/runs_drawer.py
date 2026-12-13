@@ -12,11 +12,13 @@ from ui.helpers import (
     copy_to_clipboard,
     fmt,
     fmt_p,
+    latency_source_pill,
     short_run_label,
 )
 
 
 _OPEN_SHOT_INSPECTORS: set[int] = set()
+_MAX_INLINE_SAMPLES = 250
 
 
 async def _read_upload_bytes(e: Any) -> tuple[bytes, str]:
@@ -41,7 +43,6 @@ def _upload_button(
     classes: str = "",
     icon: str | None = None,
 ) -> None:
-    """Create a hidden ui.upload with safe reset-on-finish wired to a visible trigger button."""
     uploader_ref: list[Any] = []
 
     async def _on_upload(e: Any) -> None:
@@ -74,12 +75,17 @@ def _render_matching_sources_banner(
     if not matching_sources:
         return
     with ui.card().classes("w-full bg-sky-950/30 border border-sky-800/60 px-3.5 py-2.5 gap-2"):
-        ui.label("MATCHING RUNS IN OTHER PROJECTS").classes(
+        ui.label("MATCHING RUNS IN OTHER PROJECTS (ZERO-COPY LINK)").classes(
             "text-[11px] font-semibold tracking-wider text-sky-300"
         )
         for src in matching_sources:
             span = _format_date_span(src.get("first_run_ts"), src.get("last_run_ts"))
-            cfx_txt = f" · {src['new_cfx_count']} with CapFrameX" if src.get("new_cfx_count") else ""
+            extras = []
+            if src.get("new_pm_count"):
+                extras.append(f"{src['new_pm_count']} PresentMon")
+            if src.get("new_cfx_count"):
+                extras.append(f"{src['new_cfx_count']} CapFrameX")
+            extra_txt = f" · {' + '.join(extras)}" if extras else ""
             date_txt = f" · {span}" if span else ""
             count_txt = (
                 f"{src['new_runs']} new of {src['total_runs']} runs"
@@ -87,22 +93,22 @@ def _render_matching_sources_banner(
                 else f"{src['new_runs']} {'run' if src['new_runs'] == 1 else 'runs'}"
             )
 
-            def handle_copy(src_id: int = src["test_case_id"], src_proj: str = src["project_name"]) -> None:
+            def handle_link(src_id: int = src["test_case_id"], src_proj: str = src["project_name"]) -> None:
                 try:
-                    res = services.copy_runs_from_case(src_id, tc["id"])
-                    if res["copied"] > 0:
-                        skip_note = f" ({res['skipped']} already present)" if res["skipped"] else ""
+                    res = services.link_runs_from_case(src_id, tc["id"])
+                    if res["linked"] > 0:
+                        skip_note = f" ({res['skipped']} already linked)" if res["skipped"] else ""
                         ui.notify(
-                            f"Copied {res['copied']} run(s) from '{src_proj}' (#{src_id}){skip_note}",
+                            f"Linked {res['linked']} run(s) from '{src_proj}' (#{src_id}){skip_note}",
                             type="positive",
                         )
                         if tc.get("status") == "PLANNED":
                             tc["status"] = "IN-PROGRESS"
                         on_data_changed()
                     else:
-                        ui.notify("All matching runs are already present in this test case.", type="info")
+                        ui.notify("All matching captures are already linked to this test case.", type="info")
                 except Exception as exc:
-                    ui.notify(f"Copy failed: {exc}", type="negative")
+                    ui.notify(f"Link failed: {exc}", type="negative")
 
             with ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"):
                 with ui.row().classes("items-center gap-2 text-xs flex-wrap"):
@@ -110,12 +116,12 @@ def _render_matching_sources_banner(
                     ui.label(f"Case #{src['test_case_id']}").classes(
                         "font-mono text-[11px] text-sky-300 bg-sky-950/80 border border-sky-800/70 rounded px-1.5 py-0.5"
                     )
-                    ui.label(f"{count_txt}{cfx_txt}{date_txt}").classes("text-slate-300")
+                    ui.label(f"{count_txt}{extra_txt}{date_txt}").classes("text-slate-300")
 
                 ui.button(
-                    f"Copy {src['new_runs']} {'Run' if src['new_runs'] == 1 else 'Runs'}",
-                    icon="content_copy",
-                    on_click=handle_copy,
+                    f"Link {src['new_runs']} {'Run' if src['new_runs'] == 1 else 'Runs'}",
+                    icon="link",
+                    on_click=handle_link,
                 ).props("dense outline no-caps").classes(
                     "text-xs text-sky-200 border-sky-700 bg-sky-900/40 px-2.5"
                 )
@@ -171,15 +177,20 @@ def _render_consistency_panel(runs: list[dict[str, Any]], consistency: dict[str,
 
 
 def _render_run_card(
+    tc: dict[str, Any],
     r: dict[str, Any],
     proj: dict[str, Any],
     on_data_changed: Callable[[], None],
 ) -> None:
     low_shots = r["stats"]["count"] < proj["min_valid_shots_per_run"]
-    perf = r["performance_capture"]
+    hw = r.get("hw_telemetry")
+    ft = r.get("frame_time")
+    pm_ft = r.get("pm_frametime")
     diag = r.get("diagnostics") or {"flags": [], "outlier_shot_ids": []}
     outlier_set = set(diag.get("outlier_shot_ids") or [])
     rid = r["id"]
+    lat_src = r.get("latency_source")
+    is_hw_lat = (lat_src or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
 
     def _delete_run() -> None:
         services.delete_test_run(rid)
@@ -187,22 +198,51 @@ def _render_run_card(
         ui.notify("Deleted test run", type="info")
         on_data_changed()
 
+    def _attach_osltt(raw_bytes: bytes, filename: str) -> None:
+        services.import_osltt_bytes(tc["id"], raw_bytes, filename, run_id=rid)
+        ui.notify(f"Attached OSLTT {filename}", type="positive")
+        on_data_changed()
+
+    def _attach_pm(raw_bytes: bytes, filename: str) -> None:
+        services.import_presentmon_bytes(tc["id"], raw_bytes, filename, run_id=rid)
+        ui.notify(f"Attached PresentMon {filename}", type="positive")
+        on_data_changed()
+
     def _attach_cfx(raw_bytes: bytes, filename: str) -> None:
         services.import_capframex_bytes(rid, raw_bytes, filename)
-        ui.notify(f"Attached {filename}", type="positive")
+        ui.notify(f"Attached CapFrameX {filename}", type="positive")
         on_data_changed()
 
     with ui.card().classes("w-full bg-slate-950 border border-slate-800 px-4 py-3 gap-2.5"):
+        # Header Row
         with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
             with ui.row().classes("items-center gap-2 flex-wrap"):
                 ui.label(r["title"]).classes("font-semibold text-sm text-slate-100")
-                ui.label(f"({r['file_name']})").classes("text-xs text-slate-500")
+                latency_source_pill(lat_src)
+
+                # Source capture provenance pills
+                for cap in r.get("captures") or []:
+                    src_sys = cap["source_system"]
+                    c_cls = {
+                        "OSLTT": "bg-emerald-950/70 text-emerald-300 border-emerald-800",
+                        "PRESENTMON": "bg-cyan-950/70 text-cyan-300 border-cyan-800",
+                        "CAPFRAMEX": "bg-indigo-950/70 text-indigo-300 border-indigo-800",
+                    }.get(src_sys, "bg-slate-900 text-slate-300 border-slate-700")
+                    ui.label(src_sys).classes(
+                        f"font-mono text-[10px] px-1.5 py-0.5 rounded border {c_cls}"
+                    ).tooltip(f"{cap['file_name']} ({cap['ingest_method']})")
+
+                if r.get("is_shared"):
+                    ui.label("Shared").classes(
+                        "font-mono text-[10px] px-1.5 py-0.5 rounded border bg-sky-950/70 text-sky-300 border-sky-800"
+                    ).tooltip("Capture is linked across multiple projects (zero-copy)")
+
                 if r.get("is_anomaly"):
                     ui.label("⚠ Anomaly vs other runs").classes(
                         "text-xs bg-amber-950 text-amber-300 border border-amber-700 px-2 py-0.5 rounded"
                     )
-                if low_shots:
-                    ui.label(f"Low shots: {r['stats']['count']}/{proj['min_valid_shots_per_run']}").classes(
+                if low_shots and r["stats"]["count"] > 0:
+                    ui.label(f"Low samples: {r['stats']['count']}/{proj['min_valid_shots_per_run']}").classes(
                         "text-xs bg-rose-950 text-rose-300 border border-rose-800 px-2 py-0.5 rounded"
                     )
                 for flag in diag.get("flags", []):
@@ -210,13 +250,32 @@ def _render_run_card(
                         "text-xs bg-amber-950/90 text-amber-300 border border-amber-700/80 px-2 py-0.5 rounded"
                     )
 
-            with ui.row().classes("items-center gap-3 text-xs"):
+            with ui.row().classes("items-center gap-2 text-xs flex-wrap"):
                 ui.label(f"Geomean: {fmt(r['stats']['geomean'])} ms").classes("font-mono text-emerald-400")
                 ui.label(f"StdDev: {fmt(r['stats']['stddev'])} ms").classes("font-mono text-slate-400")
 
+                if not r.get("has_osltt"):
+                    _upload_button(
+                        accept=".csv",
+                        button_label="+ OSLTT",
+                        on_bytes=_attach_osltt,
+                        error_prefix="OSLTT import failed",
+                        props="dense outline no-caps",
+                        classes="text-xs text-emerald-300 border-emerald-800 bg-emerald-950/50 px-2",
+                    )
+
+                _upload_button(
+                    accept=".csv",
+                    button_label="Replace PM" if r.get("has_presentmon") else "+ PresentMon",
+                    on_bytes=_attach_pm,
+                    error_prefix="PresentMon import failed",
+                    props="dense outline no-caps",
+                    classes="text-xs text-cyan-300 border-cyan-800 bg-cyan-950/50 px-2",
+                )
+
                 _upload_button(
                     accept=".json",
-                    button_label="Replace CapFrameX" if perf else "+ CapFrameX JSON",
+                    button_label="Replace CFX" if r.get("has_capframex") else "+ CapFrameX",
                     on_bytes=_attach_cfx,
                     error_prefix="CapFrameX import failed",
                     props="dense outline no-caps",
@@ -226,71 +285,159 @@ def _render_run_card(
                 ui.button(
                     "Delete",
                     on_click=lambda: confirm_dialog(
-                        f'Delete test run "{r["title"]}" and its measurements?', _delete_run
+                        f'Delete test run "{r["title"]}"? (Shared captures stay intact in other projects.)',
+                        _delete_run,
                     ),
                 ).props("dense flat no-caps").classes("text-xs text-rose-400")
 
         if r.get("note"):
             ui.label(f"Note: {r['note']}").classes("text-xs text-slate-400 italic")
 
-        if perf:
-            with ui.grid(columns=6).classes(
-                "w-full gap-2 bg-slate-900/80 border border-slate-800 rounded p-2.5 text-xs"
+        # Derived Peripheral + Display Overhead when both OSLTT and SW PC Latency exist on the same run
+        if r.get("peripheral_display_overhead_ms") is not None and r.get("pc_latency_stats"):
+            pc_med = r["pc_latency_stats"]["median"]
+            oh = r["peripheral_display_overhead_ms"]
+            with ui.row().classes(
+                "w-full items-center gap-3 bg-emerald-950/25 border border-emerald-800/50 rounded px-3 py-1.5 text-xs font-mono flex-wrap"
             ):
-                metrics = [
-                    ("GPU Load / Active", f"{fmt(perf['avg_gpu_core_load_pct'], 1)}% / {fmt(perf['avg_gpu_active_ms'])} ms", "text-slate-200"),
-                    ("PC Latency", f"{fmt(perf['avg_pc_latency_ms'])} ms", "text-sky-300"),
-                    ("Presents Avg / P99", f"{fmt(perf['avg_ms_between_presents'])} / {fmt(perf['p99_ms_between_presents'])} ms", "text-slate-200"),
-                    ("Disp Chg Avg / P99", f"{fmt(perf['avg_ms_between_display_change'])} / {fmt(perf['p99_ms_between_display_change'])} ms", "text-slate-200"),
-                    ("GPU W / Temp", f"{fmt(perf['avg_gpu_power_w'], 0)}W / {fmt(perf['avg_gpu_temp_c'], 1)}°C", "text-slate-200"),
-                    ("CPU Max / Total", f"{fmt(perf['avg_cpu_core_max_load_pct'], 1)}% / {fmt(perf['avg_cpu_total_load_pct'], 1)}%", "text-slate-200"),
-                ]
-                for label, val, val_cls in metrics:
-                    with ui.column().classes("gap-0"):
-                        ui.label(label).classes("text-slate-500 text-[11px]")
-                        ui.label(val).classes(f"font-mono {val_cls}")
+                ui.label(f"OSLTT E2E Median: {fmt(r['stats']['median'])} ms").classes("text-emerald-300")
+                ui.label(f"{r.get('pc_latency_source') or 'PC Latency'} Median: {fmt(pc_med)} ms").classes("text-sky-300")
+                ui.label(f"Derived Peripheral + Display Overhead: {fmt(oh)} ms").classes("text-amber-300 font-semibold")
 
-        def on_inspector_toggle(e: Any) -> None:
-            (_OPEN_SHOT_INSPECTORS.add if e.value else _OPEN_SHOT_INSPECTORS.discard)(rid)
+        # Coalesced Telemetry & Frame Time Grid
+        if hw or ft:
+            metrics: list[tuple[str, str, str]] = []
+            if hw:
+                gpu_load = fmt(hw.get("avg_gpu_load_pct"), 1)
+                gpu_busy = fmt(ft.get("avg_gpu_busy_ms")) if ft else "—"
+                metrics.append(("GPU Load / Busy", f"{gpu_load}% / {gpu_busy} ms", "text-slate-200"))
+                pwr = fmt(hw.get("avg_gpu_power_w"), 0)
+                tmp = fmt(hw.get("avg_gpu_temp_c"), 1)
+                metrics.append(("GPU W / Temp", f"{pwr}W / {tmp}°C", "text-slate-200"))
+                if hw.get("avg_vram_used_mb"):
+                    metrics.append(("VRAM Used", f"{fmt(hw['avg_vram_used_mb'] / 1024.0, 2)} GB", "text-slate-200"))
+                cpu_tot = fmt(hw.get("avg_cpu_total_load_pct"), 1)
+                cpu_max = fmt(hw.get("avg_cpu_core_max_load_pct"), 1)
+                metrics.append(("CPU Total / Max", f"{cpu_tot}% / {cpu_max}%", "text-slate-200"))
+            if ft:
+                metrics.append((
+                    "Presents Avg / P99",
+                    f"{fmt(ft.get('avg_ms_between_presents'))} / {fmt(ft.get('p99_ms_between_presents'))} ms",
+                    "text-slate-200",
+                ))
+                metrics.append((
+                    "Disp Chg Avg / P99",
+                    f"{fmt(ft.get('avg_ms_between_display_change'))} / {fmt(ft.get('p99_ms_between_display_change'))} ms",
+                    "text-slate-200",
+                ))
+            if r.get("pc_latency_stats"):
+                metrics.append(("PC Latency (SW)", f"{fmt(r['pc_latency_stats']['geomean'])} ms", "text-sky-300"))
+            elif ft and ft.get("legacy_avg_pc_latency_ms"):
+                metrics.append(("PC Latency (CFX)", f"{fmt(ft['legacy_avg_pc_latency_ms'])} ms", "text-sky-300"))
+            if pm_ft:
+                if pm_ft.get("present_mode"):
+                    metrics.append(("Present Mode", str(pm_ft["present_mode"]), "text-cyan-300"))
+                if pm_ft.get("avg_ms_until_displayed"):
+                    metrics.append(("Until Displayed", f"{fmt(pm_ft['avg_ms_until_displayed'])} ms", "text-slate-200"))
+                if pm_ft.get("avg_abs_animation_error_ms") is not None:
+                    metrics.append(("Anim Error (|avg|)", f"{fmt(pm_ft['avg_abs_animation_error_ms'], 3)} ms", "text-slate-200"))
 
-        with ui.expansion(
-            f"Inspect {len(r['measurements'])} shots ({r['stats']['count']} included)",
-            value=rid in _OPEN_SHOT_INSPECTORS,
-            on_value_change=on_inspector_toggle,
-        ).props("dense").classes("w-full text-xs text-slate-400"):
-            ui.label("Columns: # · Click · Proc · Display · Total (ms) · Exclude").classes(
-                "text-[11px] font-mono text-slate-500 pb-1.5"
-            )
-            with ui.element("div").classes(
-                "w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-1.5 font-mono text-xs"
-            ):
-                for m in r["measurements"]:
-                    is_excl = bool(m["is_excluded"])
-                    is_outlier = m["id"] in outlier_set
-                    row_cls = (
-                        "opacity-40 line-through bg-slate-900/40 border-slate-800/50"
-                        if is_excl
-                        else "bg-amber-950/30 border-amber-700/60 text-amber-200"
-                        if is_outlier
-                        else "bg-slate-900/60 border-slate-800/70 text-slate-200"
+            if metrics:
+                with ui.element("div").classes(
+                    "w-full grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2 bg-slate-900/80 border border-slate-800 rounded p-2.5 text-xs"
+                ):
+                    for label, val, val_cls in metrics:
+                        with ui.column().classes("gap-0 min-w-0"):
+                            ui.label(label).classes("text-slate-500 text-[11px]")
+                            ui.label(val).classes(f"font-mono truncate {val_cls}").tooltip(val)
+
+        # Sample Inspector (DOM-safe cap for high-frequency PresentMon captures)
+        measurements = r.get("measurements") or []
+        if measurements:
+            def on_inspector_toggle(e: Any) -> None:
+                (_OPEN_SHOT_INSPECTORS.add if e.value else _OPEN_SHOT_INSPECTORS.discard)(rid)
+
+            src_sys = (lat_src or {}).get("source_system") or "OSLTT"
+            with ui.expansion(
+                f"Inspect {len(measurements)} samples ({r['stats']['count']} included)",
+                value=rid in _OPEN_SHOT_INSPECTORS,
+                on_value_change=on_inspector_toggle,
+            ).props("dense").classes("w-full text-xs text-slate-400"):
+                if len(measurements) > _MAX_INLINE_SAMPLES:
+                    ui.label(
+                        f"Showing summary only: {len(measurements)} high-frequency {src_sys} samples "
+                        f"(Min {fmt(r['stats']['min'])} · Med {fmt(r['stats']['median'])} · "
+                        f"P95 {fmt(r['stats']['p95'])} · Max {fmt(r['stats']['max'])} ms). "
+                        f"Individual checkboxes are enabled for captures with ≤ {_MAX_INLINE_SAMPLES} samples."
+                    ).classes("text-xs text-slate-400 py-1")
+                elif is_hw_lat:
+                    ui.label("Columns: # · Click · Proc · Display · Total (ms) · Exclude").classes(
+                        "text-[11px] font-mono text-slate-500 pb-1.5"
                     )
-
-                    def on_excl_change(e: Any, mid: int = m["id"]) -> None:
-                        services.set_measurement_excluded(mid, bool(e.value))
-                        on_data_changed()
-
-                    with ui.row().classes(
-                        f"items-center justify-between gap-1.5 px-2 py-0.5 rounded border flex-nowrap {row_cls}"
+                    with ui.element("div").classes(
+                        "w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-1.5 font-mono text-xs"
                     ):
-                        ui.label(f"#{m['shot_number']}").classes("w-8 text-slate-400 shrink-0")
-                        ui.label(fmt(m["click_time_ms"], 3)).classes("w-12 text-right text-slate-400")
-                        ui.label(fmt(m["processing_latency_ms"], 3)).classes("w-12 text-right text-slate-400")
-                        ui.label(fmt(m["display_latency_ms"], 3)).classes("w-14 text-right text-slate-300")
-                        ui.label(fmt(m["total_system_input_lag_ms"], 3)).classes(
-                            "w-14 text-right font-semibold "
-                            + ("text-amber-300" if is_outlier else "text-emerald-300")
-                        )
-                        ui.checkbox(value=is_excl, on_change=on_excl_change).props("dense").tooltip("Exclude shot")
+                        for m in measurements:
+                            is_excl = bool(m["is_excluded"])
+                            row_id = int(m.get("sample_row_id", m["id"]))
+                            is_outlier = row_id in outlier_set
+                            row_cls = (
+                                "opacity-40 line-through bg-slate-900/40 border-slate-800/50"
+                                if is_excl
+                                else "bg-amber-950/30 border-amber-700/60 text-amber-200"
+                                if is_outlier
+                                else "bg-slate-900/60 border-slate-800/70 text-slate-200"
+                            )
+
+                            def on_excl_hw(e: Any, mid: int = row_id) -> None:
+                                services.set_sample_excluded("OSLTT", mid, bool(e.value))
+                                on_data_changed()
+
+                            with ui.row().classes(
+                                f"items-center justify-between gap-1.5 px-2 py-0.5 rounded border flex-nowrap {row_cls}"
+                            ):
+                                ui.label(f"#{m['sample_index']}").classes("w-8 text-slate-400 shrink-0")
+                                ui.label(fmt(m.get("click_time_ms"), 3)).classes("w-12 text-right text-slate-400")
+                                ui.label(fmt(m.get("processing_latency_ms"), 3)).classes("w-12 text-right text-slate-400")
+                                ui.label(fmt(m.get("display_latency_ms"), 3)).classes("w-14 text-right text-slate-300")
+                                ui.label(fmt(m["latency_ms"], 3)).classes(
+                                    "w-14 text-right font-semibold "
+                                    + ("text-amber-300" if is_outlier else "text-emerald-300")
+                                )
+                                ui.checkbox(value=is_excl, on_change=on_excl_hw).props("dense").tooltip("Exclude shot")
+                else:
+                    ui.label("Columns: Frame · Time (s) · Latency (ms) · Exclude").classes(
+                        "text-[11px] font-mono text-slate-500 pb-1.5"
+                    )
+                    with ui.element("div").classes(
+                        "w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-1.5 font-mono text-xs"
+                    ):
+                        for m in measurements:
+                            is_excl = bool(m["is_excluded"])
+                            row_id = int(m["sample_row_id"])
+                            is_outlier = row_id in outlier_set
+                            row_cls = (
+                                "opacity-40 line-through bg-slate-900/40 border-slate-800/50"
+                                if is_excl
+                                else "bg-amber-950/30 border-amber-700/60 text-amber-200"
+                                if is_outlier
+                                else "bg-slate-900/60 border-slate-800/70 text-slate-200"
+                            )
+
+                            def on_excl_sw(e: Any, mid: int = row_id, sys_name: str = src_sys) -> None:
+                                services.set_sample_excluded(sys_name, mid, bool(e.value))
+                                on_data_changed()
+
+                            with ui.row().classes(
+                                f"items-center justify-between gap-1.5 px-2 py-0.5 rounded border flex-nowrap {row_cls}"
+                            ):
+                                ui.label(f"F{m['sample_index']}").classes("w-12 text-slate-400 shrink-0")
+                                ui.label(fmt(m.get("timestamp_s"), 2) + "s" if m.get("timestamp_s") is not None else "—").classes("w-14 text-right text-slate-400")
+                                ui.label(fmt(m["latency_ms"], 3)).classes(
+                                    "w-16 text-right font-semibold "
+                                    + ("text-amber-300" if is_outlier else "text-sky-300")
+                                )
+                                ui.checkbox(value=is_excl, on_change=on_excl_sw).props("dense").tooltip("Exclude sample")
 
 
 def render_runs_drawer(
@@ -298,7 +445,7 @@ def render_runs_drawer(
     proj: dict[str, Any],
     on_data_changed: Callable[[], None],
 ) -> None:
-    """Render the inline expandable runs inspector for a single test case."""
+    """Render the inline expandable runs inspector for a single v2 test case."""
     data = services.list_test_runs(tc["id"])
     runs = data["runs"]
     agg = data["aggregate_stats"]
@@ -318,7 +465,7 @@ def render_runs_drawer(
                 ).classes("text-xs text-emerald-400")
 
             ui.label(
-                f"Combined ({agg['count']} valid shots): Geomean {fmt(agg['geomean'])} ms · "
+                f"Combined ({agg['count']} valid samples): Geomean {fmt(agg['geomean'])} ms · "
                 f"Median {fmt(agg['median'])} ms · StdDev {fmt(agg['stddev'])} ms · P95 {fmt(agg['p95'])} ms"
             ).classes("text-xs text-slate-400")
 
@@ -334,14 +481,14 @@ def render_runs_drawer(
             on_change=on_status_change,
         ).props("dense outlined").classes("w-40")
 
-    # Compact OSLTT CSV Upload Bar
+    # Compact Run Import Bar (OSLTT CSV or PresentMon 2.6 CSV)
     with ui.row().classes("w-full items-center gap-3 bg-slate-950/60 border border-slate-800 rounded-lg px-3 py-2 flex-wrap"):
         title_input = ui.input(label="Run Title (optional)", placeholder="Defaults to filename").props(
             "dense outlined"
-        ).classes("w-60")
+        ).classes("w-56")
         note_input = ui.input(label="Note (optional)", placeholder="e.g. Run 1").props(
             "dense outlined"
-        ).classes("w-60")
+        ).classes("w-56")
 
         def _import_osltt(raw_bytes: bytes, filename: str) -> None:
             services.import_osltt_bytes(
@@ -349,7 +496,18 @@ def render_runs_drawer(
             )
             title_input.value = ""
             note_input.value = ""
-            ui.notify(f"Imported {filename}", type="positive")
+            ui.notify(f"Imported OSLTT {filename}", type="positive")
+            if tc.get("status") == "PLANNED":
+                tc["status"] = "IN-PROGRESS"
+            on_data_changed()
+
+        def _import_presentmon(raw_bytes: bytes, filename: str) -> None:
+            services.import_presentmon_bytes(
+                tc["id"], raw_bytes, filename=filename, title=title_input.value or "", note=note_input.value or ""
+            )
+            title_input.value = ""
+            note_input.value = ""
+            ui.notify(f"Imported PresentMon {filename}", type="positive")
             if tc.get("status") == "PLANNED":
                 tc["status"] = "IN-PROGRESS"
             on_data_changed()
@@ -358,13 +516,21 @@ def render_runs_drawer(
             accept=".csv",
             button_label="Import OSLTT CSV",
             on_bytes=_import_osltt,
-            error_prefix="Import failed",
+            error_prefix="OSLTT import failed",
             icon="upload_file",
             classes="bg-emerald-600 text-white text-xs",
+        )
+        _upload_button(
+            accept=".csv",
+            button_label="Import PresentMon CSV",
+            on_bytes=_import_presentmon,
+            error_prefix="PresentMon import failed",
+            icon="upload_file",
+            classes="bg-cyan-700 text-white text-xs",
         )
 
     _render_matching_sources_banner(tc, matching_sources, on_data_changed)
     render_runs_box_plot(runs)
     _render_consistency_panel(runs, consistency)
     for r in runs:
-        _render_run_card(r, proj, on_data_changed)
+        _render_run_card(tc, r, proj, on_data_changed)

@@ -7,6 +7,32 @@ from typing import Any, Callable
 from nicegui import ui
 
 
+_LAYER_ORDER = {
+    "IN_GAME": 1,
+    "INJECTOR_MOD": 2,
+    "DRIVER": 3,
+    "EXTERNAL_APP": 4,
+}
+
+_STIMULUS_LABELS = {
+    "CLICK": "Click",
+    "MOUSE_MOVE": "Mouse Move",
+    "HOLD_CLICK": "Hold Click",
+    "KEY_PRESS": "Key Press",
+    "GAMEPAD": "Gamepad",
+    "AUDIO": "Audio",
+}
+
+_STIMULUS_SLUGS = {
+    "CLICK": "",
+    "MOUSE_MOVE": "MOVE",
+    "HOLD_CLICK": "HOLD",
+    "KEY_PRESS": "KEY",
+    "GAMEPAD": "PAD",
+    "AUDIO": "AUDIO",
+}
+
+
 def fmt(val: float | None, digits: int = 2) -> str:
     return "—" if val is None else f"{float(val):.{digits}f}"
 
@@ -29,10 +55,14 @@ def parse_extra(raw: Any) -> dict[str, Any]:
         return {}
 
 
+def layer_rank(layer: str | None) -> int:
+    return _LAYER_ORDER.get(str(layer or "").upper(), 99)
+
+
 def short_run_label(run: dict[str, Any], index: int) -> str:
     title = (run.get("title") or "").strip()
     matches = re.findall(
-        r"(?<![A-Z0-9])(?:LIGHT|AUDIO|ELECTRICAL|GPIO)[-_]?\d+",
+        r"(?<![A-Z0-9])(?:LIGHT|AUDIO|CLICK|ELECTRICAL|GPIO)[-_]?\d+",
         title,
         re.IGNORECASE,
     )
@@ -50,6 +80,12 @@ def _is_lsfg(tech: str | None) -> bool:
     return str(tech or "").strip().upper() == "LSFG"
 
 
+def stimulus_label(stimulus: str | None, action: str | None = None) -> str:
+    if action and str(action).strip():
+        return str(action).strip()
+    return _STIMULUS_LABELS.get(str(stimulus or "CLICK").upper(), str(stimulus or "Click"))
+
+
 def fg_factor_label(
     mode: str | None,
     multiplier: Any = None,
@@ -57,11 +93,19 @@ def fg_factor_label(
     *,
     adaptive_prefix: str = "Adaptive ",
 ) -> str:
-    """Format a frame-gen mode + multiplier/target FPS token."""
-    if mode == "FIXED" and multiplier:
+    m = str(mode or "").upper()
+    if m == "FIXED" and multiplier:
         return f"X{float(multiplier):g}"
-    if mode == "ADAPTIVE" and target_fps:
+    if m == "ADAPTIVE" and target_fps:
         return f"{adaptive_prefix}{target_fps}"
+    if m == "WARP_ONLY":
+        return "Warp"
+    if m == "WARP_EXTRA_FRAMES":
+        return f"Warp X{float(multiplier):g}" if multiplier else "Warp+FG"
+    if m == "BOOST":
+        return "On+Boost"
+    if m == "ON":
+        return ""
     return str(mode or "")
 
 
@@ -72,7 +116,6 @@ def fg_version_parts(
     *,
     sep: str = " ",
 ) -> tuple[str | None, str | None]:
-    """Return formatted (app_version_label, model_version_label) with LSFG prefixes when applicable."""
     lsfg = _is_lsfg(tech)
     app_lbl = (f"LS{sep}{str(app_ver).strip()}" if lsfg else str(app_ver).strip()) if app_ver else None
     model_lbl = (f"LSFG{sep}{str(model_ver).strip()}" if lsfg else str(model_ver).strip()) if model_ver else None
@@ -102,65 +145,117 @@ def format_cap(
     return f"{prefix}{int(cap)}{suffix}{prov_txt}"
 
 
+def app_option(app: dict[str, Any]) -> str:
+    bits = [f"#{app['id']}", app["title"]]
+    if app.get("preset_name"):
+        bits.append(f"[{app['preset_name']}]")
+    if app.get("version"):
+        bits.append(f"v{app['version']}")
+    if app.get("executable_name"):
+        bits.append(f"({app['executable_name']})")
+    return " · ".join(bits)
+
+
+def tech_stage_short(stage: dict[str, Any]) -> str:
+    name = str(stage.get("technology_name") or "")
+    factor = fg_factor_label(stage.get("mode"), stage.get("multiplier"), stage.get("target_fps"))
+    return f"{name} {factor}".strip()
+
+
 def fg_title(tc: dict[str, Any]) -> str:
-    if not tc.get("fg_technology"):
-        return "Baseline"
-    factor = fg_factor_label(tc.get("fg_mode"), tc.get("fg_multiplier"), tc.get("fg_target_fps"))
-    return f"{tc['fg_technology']} {factor}".strip()
+    """Summarize the test case's active frame-gen/warp pipeline (or Baseline)."""
+    stack = tc.get("tech_stack") or []
+    fg_stages = [s for s in stack if s.get("generates_frames")]
+    if fg_stages:
+        return " + ".join(tech_stage_short(s) for s in fg_stages)
+    if tc.get("fg_technology"):
+        factor = fg_factor_label(tc.get("fg_mode"), tc.get("fg_multiplier"), tc.get("fg_target_fps"))
+        return f"{tc['fg_technology']} {factor}".strip()
+    return "Baseline"
 
 
-def fg_config_option(cfg: dict[str, Any]) -> str:
+def tech_config_option(cfg: dict[str, Any]) -> str:
     factor = fg_factor_label(cfg.get("mode"), cfg.get("multiplier"), cfg.get("target_fps"))
     ver = format_fg_version_tag(
         cfg.get("technology_name"), cfg.get("app_version"), cfg.get("model_version")
     )
     extra = parse_extra(cfg.get("extra_params"))
     extra_str = ", ".join(f"{k}={v}" for k, v in extra.items()) if extra else None
+    role = (
+        "Warp/FG" if (cfg.get("reduces_latency") and cfg.get("generates_frames"))
+        else "FG" if cfg.get("generates_frames")
+        else "Lat"
+    )
     parts = [
         f"#{cfg['id']}",
+        f"[{role}]",
         cfg.get("technology_name"),
-        factor,
+        factor or (cfg.get("mode") if cfg.get("mode") not in ("ON", None) else None),
         ver,
         cfg.get("quality_preset"),
-        f"[{extra_str}]" if extra_str else None,
+        f"({extra_str})" if extra_str else None,
     ]
     return " · ".join(p for p in parts if p)
 
 
+fg_config_option = tech_config_option
+
+
 def build_osltt_label(tc: dict[str, Any]) -> str:
     prefix = f"TC{int(tc['id']):03d}"
-    app_part = _slug(tc.get("tested_app")) or "APP"
-    if not tc.get("fg_technology"):
-        return f"{prefix}_{app_part}_BASELINE"
+    app_part = _slug(tc.get("app_title") or tc.get("tested_app")) or "APP"
+    stim_slug = _STIMULUS_SLUGS.get(str(tc.get("input_stimulus") or "CLICK").upper(), "")
+    stim_suffix = f"_{stim_slug}" if stim_slug else ""
 
-    factor = fg_factor_label(
-        tc.get("fg_mode"), tc.get("fg_multiplier"), tc.get("fg_target_fps"), adaptive_prefix="FPS"
-    )
-    ver_tag = _slug(
-        format_fg_version_tag(
-            tc.get("fg_technology"), tc.get("fg_app_version"), tc.get("fg_model_version")
+    stack = tc.get("tech_stack") or []
+    fg_stages = [s for s in stack if s.get("generates_frames")]
+
+    if not fg_stages:
+        if not tc.get("fg_technology"):
+            return f"{prefix}_{app_part}_BASELINE{stim_suffix}"
+        fg_stages = [
+            {
+                "technology_name": tc.get("fg_technology"),
+                "mode": tc.get("fg_mode"),
+                "multiplier": tc.get("fg_multiplier"),
+                "target_fps": tc.get("fg_target_fps"),
+                "app_version": tc.get("fg_app_version"),
+                "model_version": tc.get("fg_model_version"),
+                "quality_preset": tc.get("fg_quality_preset"),
+                "extra_params": tc.get("fg_extra_params"),
+            }
+        ]
+
+    stage_tokens: list[str] = []
+    for st in fg_stages:
+        factor = fg_factor_label(
+            st.get("mode"), st.get("multiplier"), st.get("target_fps"), adaptive_prefix="FPS"
         )
-    )
-    preset = _slug(tc.get("fg_quality_preset"))
-    ex = parse_extra(tc.get("fg_extra_params"))
+        ver_tag = _slug(
+            format_fg_version_tag(st.get("technology_name"), st.get("app_version"), st.get("model_version"))
+        )
+        preset = _slug(st.get("quality_preset"))
+        ex = parse_extra(st.get("extra_params"))
+        ex_toks: list[str] = []
+        if ex.get("capture_api"):
+            ex_toks.append(_slug(ex["capture_api"]))
+        if ex.get("queue_target") not in (None, ""):
+            ex_toks.append(f"QT{_slug(ex['queue_target'])}")
+        if ex.get("flow_scale") not in (None, ""):
+            ex_toks.append(f"FS{_slug(ex['flow_scale'])}")
+        if ex.get("draw_ahead") not in (None, ""):
+            ex_toks.append(f"DA{_slug(ex['draw_ahead'])}")
 
-    extra_tokens: list[str] = []
-    if ex.get("capture_api"):
-        extra_tokens.append(_slug(ex["capture_api"]))
-    if ex.get("queue_target") not in (None, ""):
-        extra_tokens.append(f"QT{_slug(ex['queue_target'])}")
-    if ex.get("flow_scale") not in (None, ""):
-        extra_tokens.append(f"FS{_slug(ex['flow_scale'])}")
+        parts = [_slug(st.get("technology_name")), _slug(factor), ver_tag or None, preset or None, *ex_toks]
+        stage_tokens.append("-".join(p for p in parts if p))
 
-    fg_parts = [_slug(tc["fg_technology"]), _slug(factor), ver_tag or None, preset or None, *extra_tokens]
-    return f"{prefix}_{app_part}_{'-'.join(p for p in fg_parts if p)}"
+    return f"{prefix}_{app_part}_{'+'.join(stage_tokens)}{stim_suffix}"
 
 
 def collect_common_props(
     cases: list[dict[str, Any]],
     specs: list[tuple[str, str | None, Callable[[dict[str, Any]], str | None]]],
 ) -> tuple[set[str], list[str]]:
-    """Return keys and formatted labels for properties identical across all given cases."""
     if not cases:
         return set(), []
     common_set: set[str] = set()
@@ -176,11 +271,14 @@ def collect_common_props(
 
 
 def bar_color_for_case(tc: dict[str, Any]) -> str:
-    if not tc.get("fg_technology"):
+    fg_tech = tc.get("fg_technology")
+    if not fg_tech:
         return "#e2e8f0" if tc.get("tested_latency_reduction_tech") else "#cbd5e1"
-    tech = str(tc["fg_technology"]).upper()
+    tech = str(fg_tech).upper()
     for token, color in (
+        ("REFLEX 2", "#22d3ee"),
         ("DLSS", "#a3e635"),
+        ("SMOOTH", "#84cc16"),
         ("FSR", "#ef4444"),
         ("LSFG", "#facc15"),
         ("AFMF", "#fb923c"),
@@ -206,7 +304,6 @@ def confirm_dialog(
     confirm_label: str = "Delete",
     confirm_cls: str = "bg-rose-700 text-white",
 ) -> None:
-    """Open a simple confirmation modal and invoke on_confirm if accepted."""
     with ui.dialog() as dlg, ui.card().classes("bg-slate-900 border border-slate-700 p-5 gap-4"):
         ui.label(message).classes("text-sm text-slate-200")
 
@@ -264,60 +361,103 @@ def status_pill(status: str) -> None:
     )
 
 
-def render_fg_pills(tc: dict[str, Any]) -> None:
-    if not tc.get("fg_technology"):
+def latency_source_pill(source_info: dict[str, Any] | None) -> None:
+    if not source_info:
+        return
+    is_hw = source_info.get("measurement_class") == "HARDWARE_MEASUREMENT"
+    if is_hw:
+        ui.label("HW E2E").classes(
+            "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold bg-emerald-950/80 border-emerald-700/70 text-emerald-300"
+        ).tooltip(source_info.get("label") or "Hardware End-to-End Measurement")
+    else:
+        ui.label("SW PC").classes(
+            "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold bg-sky-950/80 border-sky-700/70 text-sky-300"
+        ).tooltip(source_info.get("label") or "Software PC Latency Estimate")
+
+
+def _render_single_stage_pills(stage: dict[str, Any], show_name: bool = False) -> None:
+    tech = stage.get("technology_name")
+    if not tech:
         return
 
-    app_lbl, model_lbl = fg_version_parts(
-        tc.get("fg_technology"), tc.get("fg_app_version"), tc.get("fg_model_version"), sep=" "
-    )
+    if show_name:
+        cls = (
+            "bg-cyan-500/15 border-cyan-400/50 text-cyan-300"
+            if (stage.get("reduces_latency") and stage.get("generates_frames"))
+            else "bg-indigo-500/15 border-indigo-400/50 text-indigo-300"
+            if stage.get("reduces_latency")
+            else "bg-amber-500/15 border-amber-400/50 text-amber-300"
+        )
+        ui.label(tech_stage_short(stage)).classes(
+            f"px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold {cls}"
+        )
+
+    app_lbl, model_lbl = fg_version_parts(tech, stage.get("app_version"), stage.get("model_version"), sep=" ")
+    if app_lbl:
+        ui.label(app_lbl).classes(
+            "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
+        ).style(_version_style(f"{tech}:app:{stage['app_version']}", 0))
+
+    if model_lbl:
+        ui.label(model_lbl).classes(
+            "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
+        ).style(_version_style(f"{tech}:model:{stage['model_version']}", 140))
+
+    if stage.get("quality_preset"):
+        neutral_pill(str(stage["quality_preset"]))
+
+    ex = parse_extra(stage.get("extra_params"))
+    if ex.get("capture_api"):
+        api_val = str(ex["capture_api"]).upper()
+        api_cls = {
+            "DXGI": "bg-emerald-500/15 border-emerald-400/50 text-emerald-300",
+            "WGC": "bg-fuchsia-500/15 border-fuchsia-400/50 text-fuchsia-300",
+        }.get(api_val)
+        if api_cls:
+            ui.label(api_val).classes(
+                f"px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold {api_cls}"
+            )
+        else:
+            neutral_pill(api_val)
+
+    if ex.get("queue_target") not in (None, ""):
+        try:
+            qt = float(ex["queue_target"])
+            ui.label(f"QT={ex['queue_target']}").classes(
+                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
+            ).style(_heat_style(qt / 2.0))
+        except (TypeError, ValueError):
+            neutral_pill(f"QT={ex['queue_target']}")
+
+    if ex.get("flow_scale") not in (None, ""):
+        try:
+            fs = float(ex["flow_scale"])
+            ui.label(f"FS={ex['flow_scale']}%").classes(
+                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
+            ).style(_heat_style(1.0 - fs / 100.0))
+        except (TypeError, ValueError):
+            neutral_pill(f"FS={ex['flow_scale']}%")
+
+    for k, v in ex.items():
+        if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, ""):
+            neutral_pill(f"{k}={v}")
+
+
+def render_fg_pills(tc: dict[str, Any]) -> None:
+    """Render badges for all active frame-gen / warp stages (plus non-default input stimulus)."""
+    stack = tc.get("tech_stack") or []
+    fg_stages = [s for s in stack if s.get("generates_frames")]
+    stim = str(tc.get("input_stimulus") or "CLICK").upper()
+    show_stim = stim != "CLICK"
+
+    if not fg_stages and not show_stim:
+        return
 
     with ui.row().classes("gap-1 flex-wrap items-center"):
-        if app_lbl:
-            ui.label(app_lbl).classes(
-                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-            ).style(_version_style(f"{tc['fg_technology']}:app:{tc['fg_app_version']}", 0))
-
-        if model_lbl:
-            ui.label(model_lbl).classes(
-                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-            ).style(_version_style(f"{tc['fg_technology']}:model:{tc['fg_model_version']}", 140))
-
-        if tc.get("fg_quality_preset"):
-            neutral_pill(str(tc["fg_quality_preset"]))
-
-        ex = parse_extra(tc.get("fg_extra_params"))
-        if ex.get("capture_api"):
-            api_val = str(ex["capture_api"]).upper()
-            api_cls = {
-                "DXGI": "bg-emerald-500/15 border-emerald-400/50 text-emerald-300",
-                "WGC": "bg-fuchsia-500/15 border-fuchsia-400/50 text-fuchsia-300",
-            }.get(api_val)
-            if api_cls:
-                ui.label(api_val).classes(
-                    f"px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold {api_cls}"
-                )
-            else:
-                neutral_pill(api_val)
-
-        if ex.get("queue_target") not in (None, ""):
-            try:
-                qt = float(ex["queue_target"])
-                ui.label(f"QT={ex['queue_target']}").classes(
-                    "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-                ).style(_heat_style(qt / 2.0))
-            except (TypeError, ValueError):
-                neutral_pill(f"QT={ex['queue_target']}")
-
-        if ex.get("flow_scale") not in (None, ""):
-            try:
-                fs = float(ex["flow_scale"])
-                ui.label(f"FS={ex['flow_scale']}%").classes(
-                    "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-                ).style(_heat_style(1.0 - fs / 100.0))
-            except (TypeError, ValueError):
-                neutral_pill(f"FS={ex['flow_scale']}%")
-
-        for k, v in ex.items():
-            if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, ""):
-                neutral_pill(f"{k}={v}")
+        if show_stim:
+            ui.label(stimulus_label(stim, tc.get("input_action"))).classes(
+                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold bg-violet-500/15 border-violet-400/50 text-violet-300"
+            )
+        multi_fg = len(fg_stages) > 1
+        for st in fg_stages:
+            _render_single_stage_pills(st, show_name=multi_fg)

@@ -11,9 +11,12 @@ from ui.helpers import (
     fmt,
     fmt_p,
     format_cap,
+    latency_source_pill,
     neutral_pill,
+    parse_extra,
     render_fg_pills,
     short_run_label,
+    stimulus_label,
 )
 
 
@@ -53,13 +56,24 @@ def get_common_project_props(
         ("vrr", "VRR", lambda tc: "ON" if tc.get("tested_vrr_condition") else "OFF"),
         ("cap", "Cap", lambda tc: format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"), prefix="", suffix=" FPS")),
         ("lat_tech", "Lat-Tech", lambda tc: tc.get("tested_latency_reduction_tech") or "None"),
+        ("input_stimulus", "Input", lambda tc: stimulus_label(tc.get("input_stimulus"), tc.get("input_action"))),
         ("sys_profile", "System", _sys),
         ("os", "OS", _os),
     ]
-    return collect_common_props(cases, specs)
+    common_set, header_labels = collect_common_props(cases, specs)
+
+    app_settings_list = [parse_extra(tc.get("app_settings_json")) for tc in cases]
+    if app_settings_list and all(app_settings_list):
+        shared_keys = sorted(set.intersection(*(set(d.keys()) for d in app_settings_list)))
+        for k in shared_keys:
+            vals = {str(d[k]) for d in app_settings_list}
+            if len(vals) == 1:
+                common_set.add(f"app_setting:{k}")
+                header_labels.append(f"{k}: {next(iter(vals))}")
+
+    return common_set, header_labels
 
 
-# Backwards-compatible alias
 _get_common_project_props = get_common_project_props
 
 
@@ -77,23 +91,41 @@ def render_project_comparison_chart(
 
     with ui.card().classes("w-full bg-slate-900 border border-slate-800 p-4 gap-3"):
         if not with_data:
-            ui.label("End-to-End Latency Comparison (Geomean ± StdDev)").classes(
+            ui.label("Latency Comparison (Geomean ± StdDev)").classes(
                 "text-sm font-semibold text-slate-200"
             )
-            ui.label("Import OSLTT CSVs to see latency comparison chart.").classes(
+            ui.label("Import an OSLTT or PresentMon CSV to see the latency comparison chart.").classes(
                 "py-10 text-center text-xs text-slate-500 w-full"
             )
             return
 
         common_set, header_labels = get_common_project_props(with_data, ref_data)
         total_shots = sum(c["stats"]["count"] or 0 for c in with_data)
+        mixed = bool(omnibus.get("mixed_measurement_classes"))
+        all_sw = all(
+            (c.get("latency_source") or {}).get("measurement_class") == "SOFTWARE_ESTIMATE"
+            for c in with_data
+        )
+        chart_heading = (
+            "PC Latency Estimate (Software)"
+            if all_sw
+            else "Latency Comparison (Mixed HW E2E + SW PC)"
+            if mixed
+            else "End-to-End Latency"
+        )
 
         # Chart Header
         with ui.row().classes("w-full items-start justify-between border-b border-slate-800/80 pb-2.5 gap-2"):
             with ui.column().classes("gap-1.5"):
                 ui.label(
-                    f"End-to-End Latency · {len(with_data)} cases · {total_shots} valid shots"
+                    f"{chart_heading} · {len(with_data)} cases · {total_shots} valid samples"
                 ).classes("text-sm font-semibold text-slate-200")
+
+                if mixed:
+                    ui.label(
+                        "⚠ Mixed sources: some cases use Hardware E2E (OSLTT) and others use Software PC Latency (PresentMon/CFX). "
+                        "Use Chart Studio to filter by stage for apples-to-apples comparisons."
+                    ).classes("text-xs bg-amber-950/70 text-amber-200 border border-amber-700/70 rounded px-2.5 py-1")
 
                 if header_labels:
                     with ui.row().classes("gap-1.5 flex-wrap items-center"):
@@ -114,9 +146,9 @@ def render_project_comparison_chart(
                         )
 
                     with ui.row().classes("gap-2 flex-wrap items-center pt-0.5"):
-                        ui.label(f"Project KW (shots): p = {fmt_p(shot_p)}").classes(
+                        ui.label(f"Project KW (samples): p = {fmt_p(shot_p)}").classes(
                             f"px-2 py-0.5 rounded border font-mono text-[11px] {_p_cls(shot_p)}"
-                        ).tooltip("Kruskal-Wallis across all valid shots per test case")
+                        ).tooltip("Kruskal-Wallis across all valid samples per test case")
 
                         if run_p is not None:
                             ui.label(f"Run-Median KW: p = {fmt_p(run_p)}").classes(
@@ -151,10 +183,12 @@ def render_project_comparison_chart(
                 "click", lambda _e, cid=tc["id"]: on_case_click(cid) if on_case_click else None
             ):
                 with ui.column().classes("w-full lg:w-[32%] xl:w-[26%] gap-1 shrink-0"):
-                    with ui.row().classes("items-center gap-2"):
+                    with ui.row().classes("items-center gap-2 flex-wrap"):
                         ui.label(f"#{tc['id']}").classes("font-mono text-xs text-slate-400")
                         ui.label(fg_title(tc)).classes("font-semibold text-sm text-slate-100")
-                        ui.label(f"({tc['stats']['count']} shots)").classes("text-[11px] text-slate-500")
+                        ui.label(f"({tc['stats']['count']} n)").classes("text-[11px] text-slate-500")
+                        if mixed or all_sw:
+                            latency_source_pill(tc.get("latency_source"))
 
                     with ui.row().classes("gap-1 flex-wrap items-center"):
                         render_fg_pills(tc)
@@ -208,22 +242,30 @@ def render_runs_box_plot(runs: list[dict[str, Any]]) -> None:
     traces = []
     for idx, r in enumerate(runs):
         valid_vals = [
-            float(m["total_system_input_lag_ms"])
+            float(m.get("latency_ms", m.get("total_system_input_lag_ms", 0.0)))
             for m in r["measurements"]
-            if not m["is_excluded"]
+            if not m.get("is_excluded")
         ]
+        if not valid_vals:
+            continue
+        is_hw = (r.get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
+        color = "#f59e0b" if r.get("is_anomaly") else ("#34d399" if is_hw else "#38bdf8")
         traces.append(
             {
                 "type": "box",
                 "name": short_run_label(r, idx),
                 "customdata": [r["file_name"] or r["title"]] * len(valid_vals),
                 "y": valid_vals,
-                "boxpoints": "all",
+                "boxpoints": "all" if len(valid_vals) <= 200 else "outliers",
                 "jitter": 0.3,
-                "marker": {"color": "#f59e0b" if r.get("is_anomaly") else "#34d399"},
-                "hovertemplate": "<b>%{x}</b> (%{customdata})<br>Lag: %{y:.2f} ms<extra></extra>",
+                "marker": {"color": color},
+                "hovertemplate": "<b>%{x}</b> (%{customdata})<br>Latency: %{y:.2f} ms<extra></extra>",
             }
         )
+
+    if not traces:
+        ui.label("No latency samples in runs yet.").classes("text-xs text-slate-500 py-6 text-center w-full")
+        return
 
     fig = {
         "data": traces,
@@ -232,7 +274,7 @@ def render_runs_box_plot(runs: list[dict[str, Any]]) -> None:
             "plot_bgcolor": "rgba(0,0,0,0)",
             "font": {"color": "#cbd5e1", "size": 11},
             "margin": {"t": 10, "r": 20, "b": 40, "l": 50},
-            "yaxis": {"title": "Input Lag (ms)", "gridcolor": "#1e293b"},
+            "yaxis": {"title": "Latency (ms)", "gridcolor": "#1e293b"},
             "showlegend": False,
             "height": 250,
         },

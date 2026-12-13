@@ -1,145 +1,675 @@
-PRAGMA foreign_keys = ON;
+-- Latency Lab v2 Schema
+-- Data Vault-inspired Capture Hub + Domain Satellites + Composable Pipeline Tech Stack
+-- Target: SQLite 3.35+
 
--- 1. Core Lookup & Dimension Tables
+PRAGMA foreign_keys = ON;
+PRAGMA user_version = 2;
+
+-- ============================================================================
+-- 1. EXPERIMENTAL DESIGN (Declared & Controlled Variables)
+-- ============================================================================
+
 CREATE TABLE IF NOT EXISTS project (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     name                    TEXT NOT NULL,
     description             TEXT,
-    target_runs_per_case    INTEGER NOT NULL DEFAULT 3,
-    min_valid_shots_per_run INTEGER NOT NULL DEFAULT 30,
-    ts_created              TEXT NOT NULL DEFAULT (datetime('now')),
-    ts_last_modified        TEXT NOT NULL DEFAULT (datetime('now'))
+    target_runs_per_case    INTEGER NOT NULL DEFAULT 3 CHECK (target_runs_per_case >= 1),
+    min_valid_shots_per_run INTEGER NOT NULL DEFAULT 30 CHECK (min_valid_shots_per_run >= 1),
+    ts_created              TEXT NOT NULL,
+    ts_last_modified        TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS operating_system (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    type    TEXT NOT NULL CHECK (type IN ('Linux', 'Windows', 'Mac')),
-    distro  TEXT,
-    version TEXT NOT NULL
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    type     TEXT NOT NULL CHECK (type IN ('Windows', 'Linux', 'Mac')),
+    distro   TEXT,
+    version  TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS system_profile (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    cpu        TEXT NOT NULL,
-    gpu        TEXT NOT NULL,
-    gpu_driver TEXT NOT NULL
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    cpu         TEXT NOT NULL,
+    gpu         TEXT NOT NULL,
+    gpu_driver  TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS display (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     model              TEXT NOT NULL,
     display_panel_type TEXT NOT NULL CHECK (display_panel_type IN ('OLED', 'LCD', 'LCD-with-FALD', 'CRT')),
-    max_refresh_rate   REAL NOT NULL,
-    max_resolution_w   INTEGER NOT NULL,
-    max_resolution_h   INTEGER NOT NULL,
-    vrr_type           TEXT NOT NULL CHECK (vrr_type IN ('No-VRR', 'G-sync-Module', 'G-sync-compatible/Freesync')),
-    vrr_min_hz         REAL
+    max_refresh_rate   REAL NOT NULL CHECK (max_refresh_rate > 0),
+    max_resolution_w   INTEGER NOT NULL CHECK (max_resolution_w > 0),
+    max_resolution_h   INTEGER NOT NULL CHECK (max_resolution_h > 0),
+    vrr_type           TEXT NOT NULL CHECK (vrr_type IN ('G-sync-compatible/Freesync', 'G-sync-Module', 'No-VRR')),
+    vrr_min_hz         REAL CHECK (vrr_min_hz IS NULL OR vrr_min_hz > 0)
 );
 
 CREATE TABLE IF NOT EXISTS peripheral (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     model             TEXT NOT NULL,
     type              TEXT NOT NULL CHECK (type IN ('MOUSE', 'KEYBOARD', 'CONTROLLER')),
-    polling_rate_hz   INTEGER,
+    polling_rate_hz   INTEGER CHECK (polling_rate_hz IS NULL OR polling_rate_hz > 0),
     connection_method TEXT NOT NULL CHECK (connection_method IN ('WIRED', 'RADIO', 'BLUETOOTH'))
 );
 
-CREATE TABLE IF NOT EXISTS frame_gen_technology (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    name             TEXT NOT NULL UNIQUE,
-    vendor           TEXT NOT NULL,
-    integration_type TEXT NOT NULL CHECK (integration_type IN ('external-app', 'in-game', 'driver', 'in-game-3rd-party'))
+CREATE TABLE IF NOT EXISTS application (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    title           TEXT NOT NULL,
+    executable_name TEXT,
+    version         TEXT,
+    preset_name     TEXT,
+    settings_json   TEXT  -- Canonical JSON (sort_keys=True), e.g. {"path_tracing": true, "upscaler": "DLSS Quality"}
 );
 
-CREATE TABLE IF NOT EXISTS frame_gen_config (
+CREATE INDEX IF NOT EXISTS idx_application_title ON application(LOWER(TRIM(title)));
+
+-- Composable Pipeline Technologies (unifies Latency Reduction, Frame Gen, and Frame Warp)
+CREATE TABLE IF NOT EXISTS pipeline_technology (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL UNIQUE,
+    vendor            TEXT NOT NULL,
+    integration_layer TEXT NOT NULL CHECK (
+        integration_layer IN ('IN_GAME', 'INJECTOR_MOD', 'DRIVER', 'EXTERNAL_APP')
+    ),
+    mechanism         TEXT NOT NULL CHECK (
+        mechanism IN ('CPU_GPU_SYNC', 'QUEUE_LIMIT', 'AI_INTERP', 'OPTICAL_FLOW', 'REPROJECTION_WARP', 'OTHER')
+    ),
+    reduces_latency   INTEGER NOT NULL DEFAULT 0 CHECK (reduces_latency IN (0, 1)),
+    generates_frames  INTEGER NOT NULL DEFAULT 0 CHECK (generates_frames IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_tech_config (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    technology_id  INTEGER NOT NULL REFERENCES frame_gen_technology(id),
+    technology_id  INTEGER NOT NULL REFERENCES pipeline_technology(id) ON DELETE RESTRICT,
     app_version    TEXT,
     model_version  TEXT,
     quality_preset TEXT,
-    mode           TEXT NOT NULL CHECK (mode IN ('FIXED', 'ADAPTIVE', 'DYNAMIC')),
-    multiplier     REAL,
-    target_fps     INTEGER,
-    extra_params   TEXT -- JSON string for vendor-specific knobs (e.g. capture_api, queue_target)
+    mode           TEXT NOT NULL DEFAULT 'ON' CHECK (
+        mode IN ('ON', 'BOOST', 'FIXED', 'ADAPTIVE', 'DYNAMIC', 'WARP_ONLY', 'WARP_EXTRA_FRAMES', 'CUSTOM')
+    ),
+    multiplier     REAL CHECK (multiplier IS NULL OR multiplier > 0),
+    target_fps     INTEGER CHECK (target_fps IS NULL OR target_fps > 0),
+    extra_params   TEXT  -- Canonical JSON (e.g. LSFG capture_api/queue_target/flow_scale; Reflex 2 draw_ahead/input_delay)
 );
 
--- 2. Test Case Matrix
+CREATE INDEX IF NOT EXISTS idx_pipeline_tech_config_tech ON pipeline_tech_config(technology_id);
+
 CREATE TABLE IF NOT EXISTS test_case (
     id                            INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id                    INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
-    operating_system_id           INTEGER REFERENCES operating_system(id),
-    system_profile_id             INTEGER REFERENCES system_profile(id),
-    display_id                    INTEGER NOT NULL REFERENCES display(id),
-    peripheral_id                 INTEGER REFERENCES peripheral(id),
-    frame_gen_config_id           INTEGER REFERENCES frame_gen_config(id),
-    tested_app                    TEXT NOT NULL,
-    tested_resolution_w           INTEGER,
-    tested_resolution_h           INTEGER,
-    tested_refresh_rate_hz        REAL NOT NULL,
-    tested_v_sync_condition       TEXT NOT NULL CHECK (tested_v_sync_condition IN ('OFF', 'DOUBLE_BUFFER', 'TRIPLE_BUFFER', 'MAILBOX')),
-    tested_v_sync_provider        TEXT CHECK (tested_v_sync_provider IN ('APP', 'DRIVER')),
-    tested_vrr_condition          INTEGER NOT NULL CHECK (tested_vrr_condition IN (0, 1)),
-    tested_latency_reduction_tech TEXT CHECK (tested_latency_reduction_tech IN ('Reflex', 'ULLM', 'LLM', 'ANTI-LAG1', 'ANTI-LAG2', 'XELL')),
-    tested_framerate_cap          INTEGER,
-    tested_framerate_cap_provider TEXT CHECK (tested_framerate_cap_provider IN ('DRIVER', 'RTSS', 'SPECIALK', 'APP')),
-    status                        TEXT NOT NULL DEFAULT 'PLANNED' CHECK (status IN ('PLANNED', 'IN-PROGRESS', 'COMPLETED'))
+    application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
+    operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
+    system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
+    display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
+    peripheral_id                 INTEGER REFERENCES peripheral(id) ON DELETE RESTRICT,
+    tested_resolution_w           INTEGER CHECK (tested_resolution_w IS NULL OR tested_resolution_w > 0),
+    tested_resolution_h           INTEGER CHECK (tested_resolution_h IS NULL OR tested_resolution_h > 0),
+    tested_refresh_rate_hz        REAL NOT NULL CHECK (tested_refresh_rate_hz > 0),
+    tested_v_sync_condition       TEXT NOT NULL CHECK (
+        tested_v_sync_condition IN ('OFF', 'DOUBLE_BUFFER', 'TRIPLE_BUFFER', 'MAILBOX')
+    ),
+    tested_v_sync_provider        TEXT CHECK (
+        tested_v_sync_provider IS NULL OR tested_v_sync_provider IN ('APP', 'DRIVER')
+    ),
+    tested_vrr_condition          INTEGER NOT NULL DEFAULT 1 CHECK (tested_vrr_condition IN (0, 1)),
+    tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap > 0),
+    tested_framerate_cap_provider TEXT CHECK (
+        tested_framerate_cap_provider IS NULL OR tested_framerate_cap_provider IN ('APP', 'DRIVER', 'RTSS', 'SPECIALK')
+    ),
+    input_stimulus                TEXT NOT NULL DEFAULT 'CLICK' CHECK (
+        input_stimulus IN ('CLICK', 'MOUSE_MOVE', 'HOLD_CLICK', 'KEY_PRESS', 'GAMEPAD', 'AUDIO')
+    ),
+    input_action                  TEXT,  -- Optional exact trigger label, e.g. 'Left Click', '(L) Small Move'
+    tech_stack_key                TEXT NOT NULL DEFAULT '',  -- Canonical ordered config IDs e.g. '12>45' for fast identity match
+    status                        TEXT NOT NULL DEFAULT 'PLANNED' CHECK (
+        status IN ('PLANNED', 'IN-PROGRESS', 'COMPLETED')
+    )
 );
 
--- 3. CSV Import (OSLTT)
+CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);
+CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);
+CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);
+
+CREATE TABLE IF NOT EXISTS lnk_case_tech_config (
+    test_case_id   INTEGER NOT NULL REFERENCES test_case(id) ON DELETE CASCADE,
+    tech_config_id INTEGER NOT NULL REFERENCES pipeline_tech_config(id) ON DELETE RESTRICT,
+    pipeline_order INTEGER NOT NULL CHECK (pipeline_order >= 1),
+    PRIMARY KEY (test_case_id, tech_config_id),
+    UNIQUE (test_case_id, pipeline_order)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lnk_case_tech_cfg ON lnk_case_tech_config(tech_config_id);
+
+
+-- ============================================================================
+-- 2. EXECUTION & LINKING (Logical Run Grouping + Cross-Project Capture Sharing)
+-- ============================================================================
+
 CREATE TABLE IF NOT EXISTS test_run (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     test_case_id  INTEGER NOT NULL REFERENCES test_case(id) ON DELETE CASCADE,
     title         TEXT NOT NULL,
-    file_name     TEXT NOT NULL,
-    file_hash     TEXT,
     run_timestamp TEXT NOT NULL,
-    trigger_mode  TEXT,
-    osltt_version TEXT,
-    note          TEXT,
-    UNIQUE (test_case_id, file_hash)
+    note          TEXT
 );
 
-CREATE TABLE IF NOT EXISTS latency_measurement (
+CREATE INDEX IF NOT EXISTS idx_test_run_case ON test_run(test_case_id);
+
+
+-- ============================================================================
+-- 3. RAW TRUTH HUB (Immutable Capture Artifacts)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS hub_capture (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_system TEXT NOT NULL CHECK (source_system IN ('OSLTT', 'PRESENTMON', 'CAPFRAMEX')),
+    file_hash     TEXT NOT NULL,
+    file_name     TEXT NOT NULL,
+    ingest_method TEXT NOT NULL DEFAULT 'FILE_IMPORT' CHECK (
+        ingest_method IN ('FILE_IMPORT', 'FOLDER_WATCH', 'DIRECT_SERIAL', 'LEGACY_MIGRATION')
+    ),
+    captured_at   TEXT NOT NULL,
+    UNIQUE (source_system, file_hash)
+);
+
+CREATE TABLE IF NOT EXISTS lnk_run_capture (
+    test_run_id INTEGER NOT NULL REFERENCES test_run(id) ON DELETE CASCADE,
+    capture_id  INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE RESTRICT,
+    linked_at   TEXT NOT NULL,
+    PRIMARY KEY (test_run_id, capture_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lnk_run_capture_cap ON lnk_run_capture(capture_id);
+
+
+-- ============================================================================
+-- 4. GRAIN-ADJUSTED SOURCE SATELLITES
+-- ============================================================================
+
+-- 4A. OSLTT Satellites (Hardware End-to-End Measurement)
+CREATE TABLE IF NOT EXISTS sat_osltt_meta (
+    capture_id       INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    trigger_mode     TEXT,
+    sensor_type      TEXT,
+    mouse_action     TEXT,  -- Populated directly in Tier 2 serial mode, nullable for CSV imports
+    osltt_version    TEXT,
+    firmware_version TEXT,
+    board_name       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sat_osltt_latency (
     id                        INTEGER PRIMARY KEY AUTOINCREMENT,
-    test_run_id               INTEGER NOT NULL REFERENCES test_run(id) ON DELETE CASCADE,
+    capture_id                INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE CASCADE,
     shot_number               INTEGER NOT NULL,
-    click_time_ms             REAL NOT NULL,
-    processing_latency_ms     REAL NOT NULL,
-    display_latency_ms        REAL NOT NULL,
+    click_time_ms             REAL,
+    processing_latency_ms     REAL,
+    display_latency_ms        REAL,
     total_system_input_lag_ms REAL NOT NULL,
     is_excluded               INTEGER NOT NULL DEFAULT 0 CHECK (is_excluded IN (0, 1)),
-    UNIQUE (test_run_id, shot_number)
+    UNIQUE (capture_id, shot_number)
 );
 
--- 4. CapFrameX Import
-CREATE TABLE IF NOT EXISTS performance_capture (
-    id                            INTEGER PRIMARY KEY AUTOINCREMENT,
-    test_run_id                   INTEGER NOT NULL UNIQUE REFERENCES test_run(id) ON DELETE CASCADE,
-    file_name                     TEXT NOT NULL,
-    capture_hash                  TEXT NOT NULL,
-    avg_gpu_active_ms             REAL,
-    avg_gpu_core_load_pct         REAL,
-    avg_gpu_core_clock_mhz        INTEGER,
-    avg_gpu_power_limit_pct       REAL,
-    avg_gpu_power_w               REAL,
-    avg_gpu_temp_c                REAL,
-    avg_cpu_core_clock_mhz        INTEGER,
-    avg_cpu_core_max_load_pct     REAL,
-    avg_cpu_total_load_pct        REAL,
-    avg_cpu_power_w               REAL,
-    avg_cpu_temp_c                REAL,
+CREATE INDEX IF NOT EXISTS idx_sat_osltt_lat_cap ON sat_osltt_latency(capture_id, is_excluded);
+
+-- 4B. PresentMon 2.6 Satellites (Hardware Telemetry + Frame Time + Sparse Latency Estimates)
+CREATE TABLE IF NOT EXISTS sat_pm_hw_telemetry (
+    capture_id        INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    avg_gpu_power_w   REAL,
+    avg_gpu_load_pct  REAL,
+    avg_gpu_temp_c    REAL,
+    avg_gpu_clock_mhz INTEGER,
+    avg_vram_used_mb  REAL,
+    avg_cpu_load_pct  REAL,
+    avg_cpu_clock_mhz INTEGER,
+    avg_cpu_power_w   REAL,
+    avg_cpu_temp_c    REAL
+);
+
+CREATE TABLE IF NOT EXISTS sat_pm_frametime (
+    capture_id                    INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    app_exe                       TEXT,
+    present_runtime               TEXT,
+    present_mode                  TEXT,
+    sync_interval                 INTEGER,
+    allows_tearing                INTEGER,
+    duration_s                    REAL,
+    total_frames                  INTEGER,
+    generated_frame_pct           REAL,
     avg_ms_between_presents       REAL,
     p99_ms_between_presents       REAL,
     avg_ms_between_display_change REAL,
     p99_ms_between_display_change REAL,
-    avg_pc_latency_ms             REAL
+    avg_ms_until_displayed        REAL,
+    avg_ms_render_present_latency REAL,
+    avg_ms_gpu_latency            REAL,
+    avg_ms_gpu_busy               REAL,
+    avg_ms_gpu_wait               REAL,
+    avg_ms_cpu_busy               REAL,
+    avg_ms_cpu_wait               REAL,
+    avg_abs_animation_error_ms    REAL,
+    avg_flip_delay_ms             REAL,
+    pso_compile_count             INTEGER,
+    total_pso_compile_ms          REAL
 );
 
--- Seed common Frame Generation technologies
-INSERT OR IGNORE INTO frame_gen_technology (name, vendor, integration_type) VALUES
-    ('LSFG',          'Lossless Scaling', 'external-app'),
-    ('DLSS-FG',       'Nvidia',           'in-game'),
-    ('Smooth Motion', 'Nvidia',           'driver'),
-    ('FSR-FG',        'AMD',              'in-game'),
-    ('AFMF',          'AMD',              'driver'),
-    ('XeFG',          'Intel',            'in-game');
+CREATE TABLE IF NOT EXISTS sat_pm_latency (
+    id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+    capture_id                INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE CASCADE,
+    frame_idx                 INTEGER NOT NULL,
+    time_in_seconds           REAL,
+    click_to_photon_ms        REAL,
+    all_input_to_photon_ms    REAL,
+    pc_latency_ms             REAL,
+    instrumented_latency_ms   REAL,
+    render_present_latency_ms REAL,
+    until_displayed_ms        REAL,
+    gpu_latency_ms            REAL,
+    is_excluded               INTEGER NOT NULL DEFAULT 0 CHECK (is_excluded IN (0, 1)),
+    UNIQUE (capture_id, frame_idx)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sat_pm_lat_cap ON sat_pm_latency(capture_id, is_excluded);
+
+-- 4C. CapFrameX Satellites (Hardware Telemetry + Frame Time + Per-Frame PC Latency)
+CREATE TABLE IF NOT EXISTS sat_cfx_hw_telemetry (
+    capture_id                INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    avg_gpu_core_load_pct     REAL,
+    avg_gpu_core_clock_mhz    INTEGER,
+    avg_gpu_power_limit_pct   REAL,
+    avg_gpu_power_w           REAL,
+    avg_gpu_temp_c            REAL,
+    avg_cpu_core_clock_mhz    INTEGER,
+    avg_cpu_core_max_load_pct REAL,
+    avg_cpu_total_load_pct    REAL,
+    avg_cpu_power_w           REAL,
+    avg_cpu_temp_c            REAL
+);
+
+CREATE TABLE IF NOT EXISTS sat_cfx_frametime (
+    capture_id                    INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    avg_gpu_active_ms             REAL,
+    avg_ms_between_presents       REAL,
+    p99_ms_between_presents       REAL,
+    avg_ms_between_display_change REAL,
+    p99_ms_between_display_change REAL,
+    avg_pc_latency_ms             REAL  -- Retained for legacy v1 captures lacking per-frame PcLatency
+);
+
+CREATE TABLE IF NOT EXISTS sat_cfx_latency (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    capture_id    INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE CASCADE,
+    frame_idx     INTEGER NOT NULL,
+    pc_latency_ms REAL NOT NULL,
+    is_excluded   INTEGER NOT NULL DEFAULT 0 CHECK (is_excluded IN (0, 1)),
+    UNIQUE (capture_id, frame_idx)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sat_cfx_lat_cap ON sat_cfx_latency(capture_id, is_excluded);
+
+
+-- ============================================================================
+-- 5. CURATED CONCEPT VIEWS (Exposure / Analytical Layer)
+-- ============================================================================
+
+-- 5A. Hardware Telemetry (per source capture linked to a test run)
+CREATE VIEW IF NOT EXISTS vw_run_hw_telemetry AS
+SELECT
+    lrc.test_run_id,
+    hc.id AS capture_id,
+    hc.source_system,
+    1 AS source_priority,  -- Prefer CapFrameX (LibreHardwareMonitor) when both exist
+    s.avg_gpu_core_load_pct AS avg_gpu_load_pct,
+    s.avg_gpu_power_w,
+    s.avg_gpu_temp_c,
+    s.avg_gpu_core_clock_mhz AS avg_gpu_clock_mhz,
+    s.avg_gpu_power_limit_pct,
+    NULL AS avg_vram_used_mb,
+    s.avg_cpu_total_load_pct,
+    s.avg_cpu_core_max_load_pct,
+    s.avg_cpu_core_clock_mhz AS avg_cpu_clock_mhz,
+    s.avg_cpu_power_w,
+    s.avg_cpu_temp_c
+FROM lnk_run_capture lrc
+JOIN hub_capture hc ON hc.id = lrc.capture_id
+JOIN sat_cfx_hw_telemetry s ON s.capture_id = hc.id
+
+UNION ALL
+
+SELECT
+    lrc.test_run_id,
+    hc.id AS capture_id,
+    hc.source_system,
+    2 AS source_priority,
+    s.avg_gpu_load_pct,
+    s.avg_gpu_power_w,
+    s.avg_gpu_temp_c,
+    s.avg_gpu_clock_mhz,
+    NULL AS avg_gpu_power_limit_pct,
+    s.avg_vram_used_mb,
+    s.avg_cpu_load_pct AS avg_cpu_total_load_pct,
+    NULL AS avg_cpu_core_max_load_pct,
+    s.avg_cpu_clock_mhz,
+    s.avg_cpu_power_w,
+    s.avg_cpu_temp_c
+FROM lnk_run_capture lrc
+JOIN hub_capture hc ON hc.id = lrc.capture_id
+JOIN sat_pm_hw_telemetry s ON s.capture_id = hc.id;
+
+-- Coalesced single-row-per-run hardware telemetry (prefers CFX sensors, fills gaps like VRAM from PM)
+CREATE VIEW IF NOT EXISTS vw_run_hw_telemetry_coalesced AS
+SELECT
+    test_run_id,
+    COALESCE(
+        MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_gpu_load_pct END),
+        MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_gpu_load_pct END)
+    ) AS avg_gpu_load_pct,
+    COALESCE(
+        MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_gpu_power_w END),
+        MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_gpu_power_w END)
+    ) AS avg_gpu_power_w,
+    COALESCE(
+        MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_gpu_temp_c END),
+        MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_gpu_temp_c END)
+    ) AS avg_gpu_temp_c,
+    COALESCE(
+        MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_gpu_clock_mhz END),
+        MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_gpu_clock_mhz END)
+    ) AS avg_gpu_clock_mhz,
+    MAX(avg_gpu_power_limit_pct) AS avg_gpu_power_limit_pct,
+    MAX(avg_vram_used_mb) AS avg_vram_used_mb,
+    COALESCE(
+        MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_cpu_total_load_pct END),
+        MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_cpu_total_load_pct END)
+    ) AS avg_cpu_total_load_pct,
+    MAX(avg_cpu_core_max_load_pct) AS avg_cpu_core_max_load_pct,
+    COALESCE(
+        MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_cpu_clock_mhz END),
+        MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_cpu_clock_mhz END)
+    ) AS avg_cpu_clock_mhz,
+    COALESCE(
+        MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_cpu_power_w END),
+        MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_cpu_power_w END)
+    ) AS avg_cpu_power_w,
+    COALESCE(
+        MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_cpu_temp_c END),
+        MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_cpu_temp_c END)
+    ) AS avg_cpu_temp_c
+FROM vw_run_hw_telemetry
+GROUP BY test_run_id;
+
+-- 5B. Frame Time & Pacing (standardized across CapFrameX and PresentMon)
+CREATE VIEW IF NOT EXISTS vw_run_frame_time AS
+SELECT
+    lrc.test_run_id,
+    hc.id AS capture_id,
+    hc.source_system,
+    2 AS source_priority,
+    s.avg_ms_between_presents,
+    s.p99_ms_between_presents,
+    s.avg_ms_between_display_change,
+    s.p99_ms_between_display_change,
+    s.avg_gpu_active_ms AS avg_gpu_busy_ms,
+    CASE
+        WHEN s.avg_gpu_active_ms > 0 AND s.avg_ms_between_presents > 0
+        THEN (s.avg_gpu_active_ms / s.avg_ms_between_presents) * 100.0
+    END AS avg_gpu_busy_pct,
+    NULL AS present_mode,
+    NULL AS generated_frame_pct,
+    NULL AS avg_abs_animation_error_ms,
+    NULL AS pso_compile_count,
+    s.avg_pc_latency_ms AS legacy_avg_pc_latency_ms
+FROM lnk_run_capture lrc
+JOIN hub_capture hc ON hc.id = lrc.capture_id
+JOIN sat_cfx_frametime s ON s.capture_id = hc.id
+
+UNION ALL
+
+SELECT
+    lrc.test_run_id,
+    hc.id AS capture_id,
+    hc.source_system,
+    1 AS source_priority,  -- Prefer PresentMon 2.6 for native ETW frame pacing & PresentMode
+    s.avg_ms_between_presents,
+    s.p99_ms_between_presents,
+    s.avg_ms_between_display_change,
+    s.p99_ms_between_display_change,
+    s.avg_ms_gpu_busy AS avg_gpu_busy_ms,
+    CASE
+        WHEN s.avg_ms_gpu_busy > 0 AND s.avg_ms_between_presents > 0
+        THEN (s.avg_ms_gpu_busy / s.avg_ms_between_presents) * 100.0
+    END AS avg_gpu_busy_pct,
+    s.present_mode,
+    s.generated_frame_pct,
+    s.avg_abs_animation_error_ms,
+    s.pso_compile_count,
+    NULL AS legacy_avg_pc_latency_ms
+FROM lnk_run_capture lrc
+JOIN hub_capture hc ON hc.id = lrc.capture_id
+JOIN sat_pm_frametime s ON s.capture_id = hc.id;
+
+-- 5C. Normalized Latency Samples mapped to the canonical pipeline taxonomy:
+--     END_TO_END           = Peripheral + PC Latency + Display (Hardware Truth)
+--     PC_LATENCY           = USB SW + Sampling + Game + Render Queue + GPU + Composite
+--     GAME_RENDER_LATENCY  = Instrumented Simulation Start -> Flip
+--     RENDER_LATENCY       = Render Submit/Queue -> GPU Render Complete
+--     RENDER_TO_DISPLAY    = Present -> Display Flip (MsUntilDisplayed)
+--     PERIPHERAL           = Mouse/Input hardware trigger -> OS
+--     DISPLAY_RESPONSE     = Display pixel transition rise time
+CREATE VIEW IF NOT EXISTS vw_run_latency_samples AS
+-- OSLTT End-to-End Hardware Measurement (Gold Standard)
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'END_TO_END' AS latency_stage,
+    'HARDWARE_MEASUREMENT' AS measurement_class,
+    'OSLTT' AS source_system,
+    'OSLTT_TOTAL' AS source_metric,
+    1 AS stage_priority,
+    s.shot_number AS sample_index,
+    NULL AS timestamp_s,
+    s.total_system_input_lag_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_osltt_latency s ON s.capture_id = lrc.capture_id
+
+UNION ALL
+
+-- OSLTT Peripheral Component
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'PERIPHERAL' AS latency_stage,
+    'HARDWARE_MEASUREMENT' AS measurement_class,
+    'OSLTT' AS source_system,
+    'OSLTT_CLICK' AS source_metric,
+    1 AS stage_priority,
+    s.shot_number AS sample_index,
+    NULL AS timestamp_s,
+    s.click_time_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_osltt_latency s ON s.capture_id = lrc.capture_id
+WHERE s.click_time_ms IS NOT NULL
+
+UNION ALL
+
+-- OSLTT Display Pixel Response Component
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'DISPLAY_RESPONSE' AS latency_stage,
+    'HARDWARE_MEASUREMENT' AS measurement_class,
+    'OSLTT' AS source_system,
+    'OSLTT_DISPLAY_RESPONSE' AS source_metric,
+    1 AS stage_priority,
+    s.shot_number AS sample_index,
+    NULL AS timestamp_s,
+    s.display_latency_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_osltt_latency s ON s.capture_id = lrc.capture_id
+WHERE s.display_latency_ms IS NOT NULL
+
+UNION ALL
+
+-- PresentMon PC Latency (Reflex/PCL counter)
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'PC_LATENCY' AS latency_stage,
+    'SOFTWARE_ESTIMATE' AS measurement_class,
+    'PRESENTMON' AS source_system,
+    'PM_PC_LATENCY' AS source_metric,
+    1 AS stage_priority,
+    s.frame_idx AS sample_index,
+    s.time_in_seconds AS timestamp_s,
+    s.pc_latency_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
+WHERE s.pc_latency_ms IS NOT NULL
+
+UNION ALL
+
+-- CapFrameX PC Latency (Reflex/PCL counter)
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'PC_LATENCY' AS latency_stage,
+    'SOFTWARE_ESTIMATE' AS measurement_class,
+    'CAPFRAMEX' AS source_system,
+    'CFX_PC_LATENCY' AS source_metric,
+    2 AS stage_priority,
+    s.frame_idx AS sample_index,
+    NULL AS timestamp_s,
+    s.pc_latency_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_cfx_latency s ON s.capture_id = lrc.capture_id
+
+UNION ALL
+
+-- PresentMon Click-to-Photon (Software click -> display flip; maps to PC Latency)
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'PC_LATENCY' AS latency_stage,
+    'SOFTWARE_ESTIMATE' AS measurement_class,
+    'PRESENTMON' AS source_system,
+    'PM_CLICK_TO_PHOTON' AS source_metric,
+    3 AS stage_priority,
+    s.frame_idx AS sample_index,
+    s.time_in_seconds AS timestamp_s,
+    s.click_to_photon_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
+WHERE s.click_to_photon_ms IS NOT NULL
+
+UNION ALL
+
+-- PresentMon All-Input-to-Photon (Software any-input -> display flip; maps to PC Latency)
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'PC_LATENCY' AS latency_stage,
+    'SOFTWARE_ESTIMATE' AS measurement_class,
+    'PRESENTMON' AS source_system,
+    'PM_ALL_INPUT_TO_PHOTON' AS source_metric,
+    4 AS stage_priority,
+    s.frame_idx AS sample_index,
+    s.time_in_seconds AS timestamp_s,
+    s.all_input_to_photon_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
+WHERE s.all_input_to_photon_ms IS NOT NULL
+
+UNION ALL
+
+-- PresentMon Instrumented Latency (Sim Start -> Flip)
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'GAME_RENDER_LATENCY' AS latency_stage,
+    'SOFTWARE_ESTIMATE' AS measurement_class,
+    'PRESENTMON' AS source_system,
+    'PM_INSTRUMENTED' AS source_metric,
+    1 AS stage_priority,
+    s.frame_idx AS sample_index,
+    s.time_in_seconds AS timestamp_s,
+    s.instrumented_latency_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
+WHERE s.instrumented_latency_ms IS NOT NULL
+
+UNION ALL
+
+-- PresentMon Render Present Latency
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'RENDER_LATENCY' AS latency_stage,
+    'SOFTWARE_ESTIMATE' AS measurement_class,
+    'PRESENTMON' AS source_system,
+    'PM_RENDER_PRESENT' AS source_metric,
+    1 AS stage_priority,
+    s.frame_idx AS sample_index,
+    s.time_in_seconds AS timestamp_s,
+    s.render_present_latency_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
+WHERE s.render_present_latency_ms IS NOT NULL
+
+UNION ALL
+
+-- PresentMon Until Displayed (Present -> Display Flip)
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'RENDER_TO_DISPLAY' AS latency_stage,
+    'SOFTWARE_ESTIMATE' AS measurement_class,
+    'PRESENTMON' AS source_system,
+    'PM_UNTIL_DISPLAYED' AS source_metric,
+    1 AS stage_priority,
+    s.frame_idx AS sample_index,
+    s.time_in_seconds AS timestamp_s,
+    s.until_displayed_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
+WHERE s.until_displayed_ms IS NOT NULL;
+
+
+-- ============================================================================
+-- 6. SEED DATA (Canonical Pipeline Technologies)
+-- ============================================================================
+
+INSERT OR IGNORE INTO pipeline_technology (name, vendor, integration_layer, mechanism, reduces_latency, generates_frames) VALUES
+    ('Reflex',                       'NVIDIA',           'IN_GAME',      'CPU_GPU_SYNC',      1, 0),
+    ('Reflex 2 Frame Warp',          'NVIDIA',           'IN_GAME',      'REPROJECTION_WARP', 1, 1),
+    ('Reflex 2 Frame Warp (Mod)',    'NVIDIA/Community', 'INJECTOR_MOD', 'REPROJECTION_WARP', 1, 1),
+    ('ULLM',                         'NVIDIA',           'DRIVER',       'QUEUE_LIMIT',       1, 0),
+    ('LLM',                          'NVIDIA',           'DRIVER',       'QUEUE_LIMIT',       1, 0),
+    ('ANTI-LAG1',                    'AMD',              'DRIVER',       'QUEUE_LIMIT',       1, 0),
+    ('ANTI-LAG2',                    'AMD',              'IN_GAME',      'CPU_GPU_SYNC',      1, 0),
+    ('XELL',                         'Intel',            'IN_GAME',      'CPU_GPU_SYNC',      1, 0),
+    ('DLSS-FG',                      'NVIDIA',           'IN_GAME',      'AI_INTERP',         0, 1),
+    ('DLSS-MFG',                     'NVIDIA',           'IN_GAME',      'AI_INTERP',         0, 1),
+    ('Smooth Motion',                'NVIDIA',           'DRIVER',       'AI_INTERP',         0, 1),
+    ('FSR-FG',                       'AMD',              'IN_GAME',      'OPTICAL_FLOW',      0, 1),
+    ('AFMF',                         'AMD',              'DRIVER',       'OPTICAL_FLOW',      0, 1),
+    ('XeFG',                         'Intel',            'IN_GAME',      'AI_INTERP',         0, 1),
+    ('LSFG',                         'Lossless Scaling', 'EXTERNAL_APP', 'OPTICAL_FLOW',      0, 1);

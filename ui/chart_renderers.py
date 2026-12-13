@@ -22,6 +22,8 @@ from ui.helpers import (
     format_cap,
     format_fg_version_tag,
     parse_extra,
+    stimulus_label,
+    tech_stage_short,
 )
 
 
@@ -76,6 +78,14 @@ METRIC_SPECS: dict[str, dict[str, Any]] = {
         "is_latency": False,
         "pct_scale": True,
     },
+    "vram_used_mb": {
+        "label": "VRAM Used (MB)",
+        "axis": "VRAM Used (MB)\nlower is better",
+        "v_axis": "VRAM Used (MB) — lower is better",
+        "fmt": "{:.0f}",
+        "suffix": " MB",
+        "is_latency": False,
+    },
     "presented_fps": {
         "label": "Presented FPS",
         "axis": "Presented FPS\nhigher is better",
@@ -98,6 +108,7 @@ TELEMETRY_KEYS = (
     "gpu_power_w",
     "gpu_load_pct",
     "gpu_busy_pct",
+    "vram_used_mb",
     "presented_fps",
     "displayed_fps",
 )
@@ -109,6 +120,7 @@ PillItem = str | tuple[str, dict[str, str]]
 class ChartConfig:
     chart_type: str = "bars"
     metric: str = "geomean"
+    latency_stage: str = "AUTO"  # 'AUTO' | 'END_TO_END' | 'PC_LATENCY'
     overlay_metric: str = "none"
     connect_overlay: bool = True
     bar_style: str = "vendor"
@@ -122,11 +134,22 @@ class ChartConfig:
 # --- Metric, Facet & Label Helpers ---
 
 
-def extract_metric(tc: dict[str, Any], metric: str) -> float | None:
+def active_latency_stats(tc: dict[str, Any], latency_stage: str = "AUTO") -> dict[str, Any] | None:
+    if latency_stage == "AUTO":
+        st = tc.get("stats")
+        return st if st and st.get("count") else None
+    stage_stats = (tc.get("stage_stats") or {}).get(latency_stage)
+    return stage_stats if stage_stats and stage_stats.get("count") else None
+
+
+def extract_metric(tc: dict[str, Any], metric: str, latency_stage: str = "AUTO") -> float | None:
     if metric in ("geomean", "mean", "median"):
-        val = tc["stats"].get(metric)
+        st = active_latency_stats(tc, latency_stage)
+        if not st:
+            return None
+        val = st.get(metric)
         if val is None:
-            val = tc["stats"].get("geomean") or tc["stats"].get("median")
+            val = st.get("geomean") or st.get("median")
         return float(val) if val is not None else None
     if metric == "gpu_power_w":
         v = tc.get("avg_gpu_power_w")
@@ -139,6 +162,9 @@ def extract_metric(tc: dict[str, Any], metric: str) -> float | None:
             return float(tc["avg_gpu_busy_pct"])
         active, pres = tc.get("avg_gpu_active_ms"), tc.get("avg_present_ms")
         return (float(active) / float(pres)) * 100.0 if active and pres and float(pres) > 0 else None
+    if metric == "vram_used_mb":
+        v = tc.get("avg_vram_used_mb")
+        return float(v) if v is not None and float(v) > 0 else None
     if metric == "presented_fps":
         ms = tc.get("avg_present_ms")
         return (1000.0 / float(ms)) if ms and float(ms) > 0 else None
@@ -150,15 +176,18 @@ def extract_metric(tc: dict[str, Any], metric: str) -> float | None:
 
 def format_metric(val: float | None, metric: str, with_suffix: bool = True) -> str:
     if val is None:
-        return "no CFX"
+        return "n/a"
     spec = METRIC_SPECS[metric]
     txt = spec["fmt"].format(val)
     return f"{txt}{spec['suffix']}" if with_suffix else txt
 
 
 def case_facets(tc: dict[str, Any]) -> dict[str, str]:
-    """Extract filterable condition facets from a test case."""
-    facets: dict[str, str] = {"app": str(tc.get("tested_app") or "Unknown")}
+    """Extract filterable condition facets from a v2 test case."""
+    facets: dict[str, str] = {
+        "app": str(tc.get("tested_app") or "Unknown"),
+        "stimulus": stimulus_label(tc.get("input_stimulus"), tc.get("input_action")),
+    }
     if not tc.get("fg_technology"):
         return facets
 
@@ -184,7 +213,6 @@ def case_facets(tc: dict[str, Any]) -> dict[str, str]:
 
 
 def get_common_fg_props(cases: list[dict[str, Any]]) -> tuple[set[str], list[str]]:
-    """Identify FG properties shared across all non-baseline cases to hoist into the subtitle."""
     fg_cases = [c for c in cases if c.get("fg_technology")]
     if not fg_cases:
         return set(), []
@@ -232,6 +260,9 @@ def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
         ex_bits.append(f"QT={ex['queue_target']}")
     if "fg_flow_scale" not in common_set and ex.get("flow_scale") not in (None, ""):
         ex_bits.append(f"FS={ex['flow_scale']}%")
+    for k, v in ex.items():
+        if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, ""):
+            ex_bits.append(f"{k}={v}")
     if ex_bits:
         lines.append(" · ".join(ex_bits))
 
@@ -241,6 +272,8 @@ def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
 
     if "lat_tech" not in common_set and tc.get("tested_latency_reduction_tech"):
         lines.append(str(tc["tested_latency_reduction_tech"]))
+    if "input_stimulus" not in common_set:
+        lines.append(stimulus_label(tc.get("input_stimulus"), tc.get("input_action")))
     if "cap" not in common_set and tc.get("tested_framerate_cap") and tc["tested_framerate_cap"] > 0:
         lines.append(format_cap(tc["tested_framerate_cap"], tc.get("tested_framerate_cap_provider")))
     if "tested_app" not in common_set:
@@ -252,21 +285,39 @@ def build_omnibus_pills(
     chosen: list[dict[str, Any]],
     total_measured: int,
     target_runs_per_case: int,
+    latency_stage: str = "AUTO",
     fallback_omnibus: dict[str, Any] | None = None,
 ) -> list[PillItem]:
-    """Compute Kruskal-Wallis pill badges for the currently selected subset of cases."""
-    if len(chosen) < 2:
-        return []
+    pills: list[PillItem] = []
+
+    if latency_stage == "END_TO_END":
+        pills.append(("Stage: Hardware E2E (OSLTT)", {"fc": "#022c22", "ec": "#047857", "color": "#6ee7b7"}))
+    elif latency_stage == "PC_LATENCY":
+        pills.append(("Stage: PC Latency (Software)", {"fc": "#082f49", "ec": "#0369a1", "color": "#7dd3fc"}))
+    else:
+        classes = {
+            (c.get("latency_source") or {}).get("measurement_class")
+            for c in chosen
+            if c.get("latency_source")
+        }
+        if len(classes) > 1:
+            pills.append(("⚠ Mixed HW E2E + SW PC Latency", {"fc": "#451a03", "ec": "#d97706", "color": "#fde68a"}))
+        elif classes == {"SOFTWARE_ESTIMATE"}:
+            pills.append(("Source: Software PC Latency", {"fc": "#082f49", "ec": "#0369a1", "color": "#7dd3fc"}))
+
+    if len(chosen) < 2 or latency_stage != "AUTO":
+        return pills
+
     groups = [c["_omnibus_group"] for c in chosen if c.get("_omnibus_group")]
     if len(groups) >= 2:
         om = compute_project_omnibus(groups, target_runs_per_case=target_runs_per_case)
     elif fallback_omnibus and len(chosen) == total_measured:
         om = fallback_omnibus
     else:
-        return []
+        return pills
 
     if om.get("cases_with_data", 0) < 2:
-        return []
+        return pills
 
     def _p_style(p: float | None) -> dict[str, str]:
         if p is None:
@@ -277,7 +328,7 @@ def build_omnibus_pills(
 
     prefix = "Subset KW" if len(chosen) < total_measured else "Project KW"
     shot_p = om["shot_level"]["p_value"]
-    pills: list[PillItem] = [(f"{prefix} (shots): p = {fmt_p(shot_p)}", _p_style(shot_p))]
+    pills.append((f"{prefix} (samples): p = {fmt_p(shot_p)}", _p_style(shot_p)))
     run_p = om["run_level"]["p_value"]
     if run_p is not None:
         pills.append((f"Run-Median KW: p = {fmt_p(run_p)}", _p_style(run_p)))
@@ -345,7 +396,6 @@ def _draw_empty_message(fig: Figure, title: str, message: str) -> None:
 
 
 def _draw_subtitle_pills(fig: Figure, pills: list[PillItem]) -> float:
-    """Draw left-aligned, exact-width pill badges below suptitle and return top rect."""
     if not pills:
         return 0.92
     if not hasattr(fig.canvas, "get_renderer"):
@@ -402,13 +452,19 @@ def _finalize_figure(fig: Figure, ax: Axes, cfg: ChartConfig, auto_pills: list[P
 
 
 def _prepare_bar_series(
-    cases: list[dict[str, Any]], metric: str
+    cases: list[dict[str, Any]], metric: str, latency_stage: str
 ) -> tuple[list[dict[str, Any]], list[float], list[float]]:
     is_lat = METRIC_SPECS[metric]["is_latency"]
-    pairs = [(tc, v) for tc in cases if (v := extract_metric(tc, metric)) is not None]
+    pairs = [(tc, v) for tc in cases if (v := extract_metric(tc, metric, latency_stage)) is not None]
     plot_cases = [tc for tc, _ in pairs]
     vals = [float(v) for _, v in pairs]
-    sds = [float(tc["stats"].get("stddev") or 0.0) if is_lat else 0.0 for tc in plot_cases]
+    sds = []
+    for tc in plot_cases:
+        if is_lat:
+            st = active_latency_stats(tc, latency_stage) or {}
+            sds.append(float(st.get("stddev") or 0.0))
+        else:
+            sds.append(0.0)
     return plot_cases, vals, sds
 
 
@@ -495,9 +551,9 @@ def _draw_horizontal_bars(
     cfg: ChartConfig,
 ) -> None:
     spec = METRIC_SPECS[cfg.metric]
-    plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric)
+    plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
     if not plot_cases:
-        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data.")
+        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.")
         return
 
     ax = _setup_canvas(fig)
@@ -559,9 +615,9 @@ def _draw_vertical_bars(
     cfg: ChartConfig,
 ) -> None:
     spec = METRIC_SPECS[cfg.metric]
-    plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric)
+    plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
     if not plot_cases:
-        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data.")
+        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.")
         return
 
     ax = _setup_canvas(fig)
@@ -624,18 +680,25 @@ def _draw_range_plot(
     cfg: ChartConfig,
 ) -> None:
     lat_metric = cfg.metric if cfg.metric in ("geomean", "mean", "median") else "geomean"
+    plot_pairs = [(tc, st) for tc in cases if (st := active_latency_stats(tc, cfg.latency_stage))]
+    if not plot_pairs:
+        _draw_empty_message(fig, cfg.title, "No selected cases have latency data for this stage.")
+        return
+
+    plot_cases = [tc for tc, _ in plot_pairs]
+    stats_list = [st for _, st in plot_pairs]
     ax = _setup_canvas(fig, bg="#2f3337", ax_bg="#3a3f44")
 
-    x_pos = np.arange(len(cases))
-    avgs = [float(extract_metric(tc, lat_metric) or 0.0) for tc in cases]
-    sds = [float(tc["stats"].get("stddev") or 0.0) for tc in cases]
+    x_pos = np.arange(len(plot_cases))
+    avgs = [float(st.get(lat_metric) or st.get("geomean") or 0.0) for st in stats_list]
+    sds = [float(st.get("stddev") or 0.0) for st in stats_list]
     mins = [
-        float(tc["stats"]["min"]) if tc["stats"].get("min") is not None else max(0.0, a - s)
-        for tc, a, s in zip(cases, avgs, sds)
+        float(st["min"]) if st.get("min") is not None else max(0.0, a - s)
+        for st, a, s in zip(stats_list, avgs, sds)
     ]
     maxs = [
-        float(tc["stats"]["max"]) if tc["stats"].get("max") is not None else a + s
-        for tc, a, s in zip(cases, avgs, sds)
+        float(st["max"]) if st.get("max") is not None else a + s
+        for st, a, s in zip(stats_list, avgs, sds)
     ]
     plus_sd = [a + s for a, s in zip(avgs, sds)]
     minus_sd = [max(0.0, a - s) for a, s in zip(avgs, sds)]
@@ -648,7 +711,7 @@ def _draw_range_plot(
     ax.scatter(x_pos, minus_sd, color="#facc15", marker="_", s=90, linewidths=2.0, zorder=4)
 
     ax.set_ylim(0, max(maxs + plus_sd, default=10.0) * 1.15)
-    ax.set_xlim(-0.7, max(len(cases) - 0.3, 0.7))
+    ax.set_xlim(-0.7, max(len(plot_cases) - 0.3, 0.7))
 
     for x, mn, mx, avg, psd, msd in zip(x_pos, mins, maxs, avgs, plus_sd, minus_sd):
         ax.annotate(
@@ -674,7 +737,7 @@ def _draw_range_plot(
                 )
 
     ax.set_xticks(x_pos)
-    ax.set_xticklabels([_resolve_label(tc, common_set, cfg.custom_labels) for tc in cases], color="#e5e7eb", fontsize=8.5)
+    ax.set_xticklabels([_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases], color="#e5e7eb", fontsize=8.5)
     ax.tick_params(axis="x", length=4, colors="#9ca3af", pad=6)
     ax.tick_params(axis="y", colors="#d4d4d8", labelsize=9)
     ax.yaxis.grid(True, color="#525860", linestyle="-", linewidth=0.7, zorder=0)
@@ -684,8 +747,9 @@ def _draw_range_plot(
     ax.spines["left"].set_color("#9ca3af")
     ax.spines["bottom"].set_color("#9ca3af")
 
-    total_n = sum(tc["stats"].get("count") or 0 for tc in cases)
-    ax.set_ylabel(f"System Latency End-to-End (ms) · Total n = {total_n}", color="#d4d4d8", fontsize=9.5)
+    total_n = sum(st.get("count") or 0 for st in stats_list)
+    stage_lbl = "PC Latency (ms)" if cfg.latency_stage == "PC_LATENCY" else "System Latency (ms)"
+    ax.set_ylabel(f"{stage_lbl} · Total n = {total_n}", color="#d4d4d8", fontsize=9.5)
 
     legend_handles = [
         plt.Line2D([0], [0], marker="o", color="none", markerfacecolor="#ef4444", markersize=6, label="Longest"),
@@ -707,7 +771,6 @@ def draw_chart(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
-    """Dispatch chart rendering based on cfg.chart_type."""
     renderers = {
         "bars": _draw_horizontal_bars,
         "vbars": _draw_vertical_bars,

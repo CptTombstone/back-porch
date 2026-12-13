@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -69,7 +68,6 @@ def _sensor_mean(
     sensor_type: str,
     *matchers: tuple[str, str],
 ) -> float | None:
-    """Return mean of the first matching sensor across (match_kind, pattern) fallbacks."""
     for kind, pattern in matchers:
         vals = (
             _find_sensor(sensor_sources, sensor_type=sensor_type, exact_name=pattern)
@@ -104,33 +102,48 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
     all_valid_disp_change: list[float] = []
     all_gpu_active: list[Any] = []
     all_pc_latency: list[Any] = []
+    pc_latency_samples: list[tuple[int, float]] = []
     sensor_sources: list[dict[str, Any]] = []
 
+    frame_offset = 0
     for run in runs:
         capture = run.get("CaptureData") if isinstance(run.get("CaptureData"), dict) else {}
         sensors = run.get("SensorData2") or run.get("SensorData") or {}
         if isinstance(sensors, dict):
             sensor_sources.append(sensors)
 
-        for key, bucket in (
-            ("MsBetweenPresents", all_presents),
-            ("GpuActive", all_gpu_active),
-            ("PcLatency", all_pc_latency),
-        ):
-            vals = capture.get(key)
-            if isinstance(vals, list):
-                bucket.extend(vals)
+        presents = capture.get("MsBetweenPresents")
+        run_len = len(presents) if isinstance(presents, list) else 0
+        if isinstance(presents, list):
+            all_presents.extend(presents)
+
+        gpu_active = capture.get("GpuActive")
+        if isinstance(gpu_active, list):
+            all_gpu_active.extend(gpu_active)
+
+        pc_lat = capture.get("PcLatency")
+        if isinstance(pc_lat, list):
+            all_pc_latency.extend(pc_lat)
+            for idx, v in enumerate(pc_lat):
+                f = _to_finite_float(v, positive_only=True)
+                if f is not None:
+                    pc_latency_samples.append((frame_offset + idx, f))
+            run_len = max(run_len, len(pc_lat))
 
         disp_change = capture.get("MsBetweenDisplayChange")
         dropped = capture.get("Dropped")
         if isinstance(disp_change, list):
-            if isinstance(dropped, list) and len(dropped) == len(disp_change):
-                pairs = (v for v, d in zip(disp_change, dropped) if not d)
-            else:
-                pairs = iter(disp_change)
+            pairs = (
+                (v for v, d in zip(disp_change, dropped) if not d)
+                if isinstance(dropped, list) and len(dropped) == len(disp_change)
+                else iter(disp_change)
+            )
             all_valid_disp_change.extend(
                 f for v in pairs if (f := _to_finite_float(v, positive_only=True)) is not None
             )
+            run_len = max(run_len, len(disp_change))
+
+        frame_offset += run_len
 
     avg_presents, p99_presents = _mean_and_p99(all_presents, positive_only=True)
     avg_disp_change, p99_disp_change = _mean_and_p99(all_valid_disp_change, positive_only=True)
@@ -141,10 +154,7 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
     cpu_clock = _sensor_mean(sensor_sources, "Clock", ("exact", "CPU Max"))
     gpu_power_limit = _sensor_mean(sensor_sources, "Factor", ("exact", "GPU Power Limit"))
 
-    metrics = {
-        "file_name": filename,
-        "capture_hash": capture_hash,
-        "avg_gpu_active_ms": _safe_mean(all_gpu_active, positive_only=True),
+    hw_telemetry = {
         "avg_gpu_core_load_pct": _sensor_mean(sensor_sources, "Load", ("exact", "GPU Core")),
         "avg_gpu_core_clock_mhz": round(gpu_clock) if gpu_clock is not None else None,
         "avg_gpu_power_limit_pct": gpu_power_limit * 100.0 if gpu_power_limit is not None else None,
@@ -159,6 +169,10 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
         "avg_cpu_temp_c": _sensor_mean(
             sensor_sources, "Temperature", ("contains", "CPU Package"), ("contains", "Tctl")
         ),
+    }
+
+    frametime = {
+        "avg_gpu_active_ms": _safe_mean(all_gpu_active, positive_only=True),
         "avg_ms_between_presents": avg_presents,
         "p99_ms_between_presents": p99_presents,
         "avg_ms_between_display_change": avg_disp_change,
@@ -166,30 +180,20 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
         "avg_pc_latency_ms": _safe_mean(all_pc_latency, positive_only=True),
     }
 
-    preview_info = {
-        "game_name": info.get("GameName"),
-        "gpu": info.get("GPU"),
-        "cpu": info.get("Processor"),
-        "gpu_driver": info.get("GPUDriverVersion"),
-        "resolution": info.get("ResolutionInfo"),
-        "comment": info.get("Comment"),
-        "creation_date": info.get("CreationDate"),
+    return {
+        "file_name": filename,
+        "capture_hash": capture_hash,
+        "hw_telemetry": hw_telemetry,
+        "frametime": frametime,
+        "pc_latency_samples": pc_latency_samples,
+        "metrics": {"file_name": filename, "capture_hash": capture_hash, **hw_telemetry, **frametime},
+        "info": {
+            "game_name": info.get("GameName"),
+            "gpu": info.get("GPU"),
+            "cpu": info.get("Processor"),
+            "gpu_driver": info.get("GPUDriverVersion"),
+            "resolution": info.get("ResolutionInfo"),
+            "comment": info.get("Comment"),
+            "creation_date": info.get("CreationDate"),
+        },
     }
-    return {"metrics": metrics, "info": preview_info}
-
-
-if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) < 2:
-        print("Usage: python parsers/capframex.py <path_to_capframex.json>")
-        sys.exit(1)
-
-    path = Path(sys.argv[1])
-    parsed = parse_capframex_json(path.read_bytes(), path.name)
-    print("=== Capture Info ===")
-    for k, v in parsed["info"].items():
-        print(f"  {k}: {v}")
-    print("\n=== Extracted Metrics ===")
-    for k, v in parsed["metrics"].items():
-        print(f"  {k}: {v:.3f}" if isinstance(v, float) else f"  {k}: {v}")

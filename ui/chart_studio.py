@@ -26,14 +26,15 @@ from ui.helpers import bar_color_for_case, fg_title
 
 _FACET_SPECS = [
     ("app", "Application"),
-    ("fg_tech", "FG Technology"),
+    ("stimulus", "Input Stimulus"),
+    ("fg_tech", "FG / Warp Tech"),
     ("app_version", "App Version"),
     ("model_version", "Model Version"),
     ("factor", "Factor / Mode"),
     ("capture_api", "Capture API"),
     ("queue_target", "Queue Target"),
 ]
-_FG_FACET_KEYS = tuple(k for k, _ in _FACET_SPECS if k != "app")
+_FG_FACET_KEYS = tuple(k for k, _ in _FACET_SPECS if k not in ("app", "stimulus"))
 
 
 def open_chart_studio(
@@ -45,7 +46,7 @@ def open_chart_studio(
     """Open the Matplotlib Chart Studio & PNG Export modal."""
     measured = [c for c in cases if c["stats"].get("geomean") is not None]
     if not measured:
-        ui.notify("Import at least one OSLTT run before opening Chart Studio.", type="warning")
+        ui.notify("Import at least one OSLTT or PresentMon run before opening Chart Studio.", type="warning")
         return
 
     has_baselines = any(not c.get("fg_technology") for c in measured)
@@ -59,9 +60,14 @@ def open_chart_studio(
     _, header_labels = get_combined_common_props(measured, ref_data)
     primary_opts = {k: v["label"] for k, v in METRIC_SPECS.items()}
     overlay_opts = {"none": "None"} | {k: METRIC_SPECS[k]["label"] for k in TELEMETRY_KEYS}
+    stage_opts = {
+        "AUTO": "Auto (Best Available)",
+        "END_TO_END": "Hardware E2E (OSLTT)",
+        "PC_LATENCY": "Software PC Latency (PM / CFX)",
+    }
 
     cfg = ChartConfig(
-        title=f"{proj['name']} — End-to-End Latency",
+        title=f"{proj['name']} — Latency Comparison",
         subtitle=" · ".join(header_labels),
         custom_colors={c["id"]: bar_color_for_case(c) for c in measured},
     )
@@ -74,10 +80,13 @@ def open_chart_studio(
 
     def get_filtered_cases() -> list[dict[str, Any]]:
         app_filter = state["filters"]["app"]
+        stim_filter = state["filters"]["stimulus"]
         result = []
         for c in measured:
             cf = facets_by_id[c["id"]]
             if app_filter and cf.get("app") not in app_filter:
+                continue
+            if stim_filter and cf.get("stimulus") not in stim_filter:
                 continue
             if not c.get("fg_technology"):
                 if state["include_baseline"]:
@@ -91,7 +100,7 @@ def open_chart_studio(
         if state["sort_order"] == "id":
             return sorted(items, key=lambda c: c["id"])
         reverse = state["sort_order"] == "desc"
-        with_val = [(c, extract_metric(c, cfg.metric)) for c in items]
+        with_val = [(c, extract_metric(c, cfg.metric, cfg.latency_stage)) for c in items]
         valid = sorted([(c, v) for c, v in with_val if v is not None], key=lambda pair: pair[1], reverse=reverse)
         missing = [c for c, v in with_val if v is None]
         return [c for c, _ in valid] + missing
@@ -108,6 +117,7 @@ def open_chart_studio(
                     chosen,
                     total_measured=len(measured),
                     target_runs_per_case=int(proj.get("target_runs_per_case") or 3),
+                    latency_stage=cfg.latency_stage,
                     fallback_omnibus=omnibus,
                 )
             )
@@ -116,7 +126,6 @@ def open_chart_studio(
     with ui.dialog() as dialog, ui.card().classes(
         "bg-slate-900 border border-slate-700 p-5 flex flex-col flex-nowrap gap-3"
     ).style("width: 96vw; max-width: 96vw; height: 93vh;"):
-        # Header
         with ui.row().classes("w-full items-center justify-between border-b border-slate-800 pb-2 shrink-0"):
             with ui.row().classes("items-center gap-3"):
                 ui.label("Chart Studio").classes("text-lg font-bold text-emerald-400")
@@ -125,7 +134,6 @@ def open_chart_studio(
                 )
             ui.button(icon="close", on_click=dialog.close).props("flat round dense").classes("text-slate-400")
 
-        # 3-Column Body
         with ui.row().classes("w-full flex-1 min-h-0 flex-nowrap gap-4"):
             # 1. Left Sidebar
             with ui.element("div").classes(
@@ -151,6 +159,13 @@ def open_chart_studio(
                         value=cfg.metric,
                         label="Primary Metric (Bars)",
                         on_change=lambda e: _update("metric", e.value),
+                    ).props("dense outlined").classes("col-span-2")
+
+                    stage_sel = ui.select(
+                        stage_opts,
+                        value=cfg.latency_stage,
+                        label="Latency Stage / Source",
+                        on_change=lambda e: _update("latency_stage", e.value),
                     ).props("dense outlined").classes("col-span-2")
 
                     overlay_sel = ui.select(
@@ -227,6 +242,8 @@ def open_chart_studio(
 
                     for key, label in _FACET_SPECS:
                         if vals := available_facets.get(key):
+                            if key == "stimulus" and len(vals) <= 1:
+                                continue
                             with ui.column().classes("w-full gap-1"):
                                 ui.label(label).classes("text-[11px] text-slate-500")
                                 with ui.row().classes("w-full gap-1 flex-wrap"):
@@ -303,7 +320,9 @@ def open_chart_studio(
                             included = cid not in state["excluded_ids"]
                             default_lbl = "\n".join(case_label_lines(tc, c_set))
                             current_lbl = cfg.custom_labels.get(cid, default_lbl)
-                            m_str = format_metric(extract_metric(tc, cfg.metric), cfg.metric, with_suffix=True)
+                            m_str = format_metric(
+                                extract_metric(tc, cfg.metric, cfg.latency_stage), cfg.metric, with_suffix=True
+                            )
 
                             with ui.card().classes("w-full bg-slate-950/70 border border-slate-800 p-2.5 gap-2"):
                                 with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
@@ -363,10 +382,11 @@ def open_chart_studio(
             is_bar_mode = cfg.chart_type in ("bars", "vbars")
             bar_style_sel.set_visibility(is_bar_mode)
             overlay_sel.set_visibility(is_bar_mode)
+            stage_sel.set_visibility(METRIC_SPECS[cfg.metric]["is_latency"])
             connect_chk.set_visibility(cfg.chart_type == "vbars" and cfg.overlay_metric != "none")
             subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
 
-            if key in {"chart_type", "bar_style", "sort_order", "metric"}:
+            if key in {"chart_type", "bar_style", "sort_order", "metric", "latency_stage"}:
                 cases_editor.refresh()
             preview.refresh()
 

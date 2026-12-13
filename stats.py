@@ -8,7 +8,6 @@ from scipy.stats import gmean, kruskal, mannwhitneyu, spearmanr
 
 
 def _safe_kruskal(arrays: list[np.ndarray]) -> tuple[float | None, float | None]:
-    """Run Kruskal-Wallis across >= 2 arrays, returning (h_stat, p_value) or (None, None)."""
     if len(arrays) < 2:
         return None, None
     try:
@@ -53,7 +52,6 @@ def _check_low_sample_guardrail(
     run_medians: list[dict[str, Any]],
     omnibus_p: float | None,
 ) -> dict[str, Any] | None:
-    """Warn when runs appear consistent but n is too small to rule out bimodal phase-locking."""
     n = len(run_medians)
     if n < 2 or n >= 4:
         return None
@@ -95,7 +93,6 @@ def _classify_run_variance(
     run_medians: list[dict[str, Any]],
     pairwise: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Classify why runs disagree when omnibus KW p < 0.05."""
     n = len(run_medians)
     if n < 3:
         return None
@@ -104,7 +101,6 @@ def _classify_run_variance(
     if not sig_pairs:
         return None
 
-    # 1. Single Outlier Run (accounts for all significant pairs and differs from >= half of others)
     min_outlier_links = max(2, math.ceil((n - 1) / 2))
     for candidate in run_medians:
         cid = candidate["id"]
@@ -120,10 +116,9 @@ def _classify_run_variance(
                     f"Only '{candidate['title']}' ({candidate['median']:.2f} ms, "
                     f"{diff:+.2f} ms vs others) differs significantly — remaining {n - 1} runs are consistent."
                 ),
-                "advice": "Inspect sensor placement or CapFrameX telemetry for this run, or replace it.",
+                "advice": "Inspect sensor placement or frame-time telemetry for this run, or replace it.",
             }
 
-    # 2. Chronological Drift (n >= 4)
     ordered_meds = np.array([r["median"] for r in run_medians], dtype=float)
     spread = float(np.max(ordered_meds) - np.min(ordered_meds))
     if n >= 4 and spread >= 3.0:
@@ -141,7 +136,6 @@ def _classify_run_variance(
                 "advice": "Check GPU/CPU temperatures, clocks, or background processes between runs.",
             }
 
-    # 3. Multi-State / Phase-Locking (exact 1D 2-cluster split)
     if n >= 4:
         sorted_runs = sorted(run_medians, key=lambda r: r["median"])
         vals = np.array([r["median"] for r in sorted_runs], dtype=float)
@@ -186,7 +180,7 @@ def _classify_run_variance(
                         ),
                         "advice": (
                             "Could indicate phase-locking, queue-depth shifts, or an uncontrolled variable — "
-                            "verify with CapFrameX telemetry before assuming it's noise."
+                            "verify with frame-time telemetry before assuming it's noise."
                         ),
                     }
 
@@ -194,7 +188,7 @@ def _classify_run_variance(
         "kind": "general_variance",
         "badge": "Unstructured Variance",
         "summary": f"Run medians span {spread:.2f} ms without a single outlier or clean two-state split.",
-        "advice": "Check CapFrameX telemetry for unstable frametimes or background interference.",
+        "advice": "Check frame-time telemetry for unstable pacing or background interference.",
     }
 
 
@@ -206,23 +200,49 @@ def _mad_sigma(arr: np.ndarray) -> float:
     return 1.4826 * mad if mad > 0 else float(np.std(arr, ddof=1))
 
 
+def _sample_latency(m: dict[str, Any]) -> float:
+    val = m.get("latency_ms")
+    if val is None:
+        val = m.get("total_system_input_lag_ms", 0.0)
+    return float(val)
+
+
+def _sample_idx(m: dict[str, Any]) -> int:
+    val = m.get("sample_index")
+    if val is None:
+        val = m.get("shot_number", 0)
+    return int(val)
+
+
 def analyze_run_shots(
     measurements: list[dict[str, Any]],
-    perf_capture: dict[str, Any] | None = None,
+    frame_time: dict[str, Any] | None = None,
     test_case: dict[str, Any] | None = None,
+    *,
+    is_hardware: bool = True,
 ) -> dict[str, Any]:
-    """Run capture-level diagnostics over OSLTT shots and optional CapFrameX telemetry."""
-    all_shots = sorted(measurements, key=lambda x: x.get("shot_number", 0))
+    """Run capture-level diagnostics over latency samples (OSLTT or PresentMon) and frame-time telemetry."""
+    all_shots = sorted(measurements, key=_sample_idx)
     active = [m for m in all_shots if not m.get("is_excluded")]
 
     flags: list[str] = []
     outlier_shot_ids: list[int] = []
 
-    shot_numbers = [int(m["shot_number"]) for m in all_shots if m.get("shot_number") is not None]
-    if len(shot_numbers) != len(set(shot_numbers)):
-        flags.append("Duplicate shot numbers in capture")
-    elif any(shot_numbers[i] <= shot_numbers[i - 1] for i in range(1, len(shot_numbers))):
-        flags.append("Non-monotonic shot numbering")
+    if is_hardware:
+        shot_numbers = [_sample_idx(m) for m in all_shots]
+        if len(shot_numbers) != len(set(shot_numbers)):
+            flags.append("Duplicate shot numbers in capture")
+        elif any(shot_numbers[i] <= shot_numbers[i - 1] for i in range(1, len(shot_numbers))):
+            flags.append("Non-monotonic shot numbering")
+
+    # PresentMon composition & shader stutter checks (even if sample count is small)
+    if frame_time:
+        pmode = str(frame_time.get("present_mode") or "")
+        if pmode and "composed" in pmode.lower() and "independent" not in pmode.lower() and "hardware" not in pmode.lower():
+            flags.append(f"DWM Composition active ({pmode})")
+        pso_cnt = frame_time.get("pso_compile_count")
+        if pso_cnt and int(pso_cnt) > 0:
+            flags.append(f"{int(pso_cnt)} shader PSO compile(s) during capture")
 
     if len(active) < 4:
         return {
@@ -232,11 +252,7 @@ def analyze_run_shots(
             "skew_gap_pct": None,
         }
 
-    totals = np.asarray([float(m["total_system_input_lag_ms"]) for m in active], dtype=float)
-    clicks = np.asarray([float(m.get("click_time_ms", 0.0)) for m in active], dtype=float)
-    procs = np.asarray([float(m.get("processing_latency_ms", 0.0)) for m in active], dtype=float)
-    disps = np.asarray([float(m.get("display_latency_ms", 0.0)) for m in active], dtype=float)
-
+    totals = np.asarray([_sample_latency(m) for m in active], dtype=float)
     q1, median, q3 = np.percentile(totals, [25, 50, 75])
     iqr = float(q3 - q1)
     upper_fence = float(q3 + 1.5 * iqr)
@@ -244,44 +260,54 @@ def analyze_run_shots(
     pos_totals = totals[totals > 0]
     geom = float(gmean(pos_totals)) if pos_totals.size > 0 else float(np.mean(totals))
     skew_gap_pct = float((geom - median) / median * 100.0) if median > 0 else 0.0
-
     sigma = _mad_sigma(totals)
-    click_med = float(np.median(clicks))
-    click_sigma = _mad_sigma(clicks)
+
+    clicks = np.asarray([float(m.get("click_time_ms") or 0.0) for m in active], dtype=float) if is_hardware else None
+    procs = np.asarray([float(m.get("processing_latency_ms") or 0.0) for m in active], dtype=float) if is_hardware else None
+    disps = np.asarray([float(m.get("display_latency_ms") or 0.0) for m in active], dtype=float) if is_hardware else None
+    click_med = float(np.median(clicks)) if clicks is not None else 0.0
+    click_sigma = _mad_sigma(clicks) if clicks is not None else 0.0
 
     all_high_fence = True
     for idx, m in enumerate(active):
-        val, clk, prc, dsp = float(totals[idx]), float(clicks[idx]), float(procs[idx]), float(disps[idx])
+        val = float(totals[idx])
         is_fence_outlier = iqr > 0 and val > upper_fence
         is_robust_outlier = sigma > 0 and abs(val - median) > 3.0 * sigma
-        is_click_outlier = clk < 0 or (click_sigma > 0 and abs(clk - click_med) > 3.5 * click_sigma)
-        bad_component = (
-            dsp <= 0
-            or prc < 0
-            or val <= 0
-            or (clk > 0 and prc > 0 and dsp > 0 and val < max(clk, prc, dsp) * 0.9)
-        )
+        is_click_outlier = False
+        bad_component = val <= 0
+
+        if is_hardware and clicks is not None and procs is not None and disps is not None:
+            clk, prc, dsp = float(clicks[idx]), float(procs[idx]), float(disps[idx])
+            is_click_outlier = clk < 0 or (click_sigma > 0 and abs(clk - click_med) > 3.5 * click_sigma)
+            bad_component = bad_component or (
+                dsp <= 0
+                or prc < 0
+                or (clk > 0 and prc > 0 and dsp > 0 and val < max(clk, prc, dsp) * 0.9)
+            )
+
         if is_fence_outlier or is_robust_outlier or is_click_outlier or bad_component:
             if not is_fence_outlier:
                 all_high_fence = False
-            if "id" in m:
-                outlier_shot_ids.append(m["id"])
+            row_id = m.get("sample_row_id") if m.get("sample_row_id") is not None else m.get("id")
+            if row_id is not None:
+                outlier_shot_ids.append(int(row_id))
 
     if outlier_shot_ids:
-        noun = "outlier/anomalous shot" if len(outlier_shot_ids) == 1 else "outlier/anomalous shots"
+        noun = "outlier/anomalous sample" if len(outlier_shot_ids) == 1 else "outlier/anomalous samples"
         suffix = f" (>{upper_fence:.1f} ms)" if all_high_fence else ""
         flags.append(f"{len(outlier_shot_ids)} {noun}{suffix}")
 
-    if np.any(disps <= 0) or np.any(totals <= 0):
+    if is_hardware and disps is not None and (np.any(disps <= 0) or np.any(totals <= 0)):
         flags.append("Zero/negative display or total latency detected")
 
     if skew_gap_pct > 5.0:
         flags.append(f"Right-skewed (+{skew_gap_pct:.1f}% geomean vs median)")
 
-    step_diffs = np.abs(np.diff(totals))
-    large_steps = int(np.sum(step_diffs > max(8.0, 2.0 * iqr))) if step_diffs.size > 0 else 0
-    if large_steps >= 2:
-        flags.append(f"{large_steps} large shot-to-shot jumps")
+    if len(totals) <= 250:
+        step_diffs = np.abs(np.diff(totals))
+        large_steps = int(np.sum(step_diffs > max(8.0, 2.0 * iqr))) if step_diffs.size > 0 else 0
+        if large_steps >= 2:
+            flags.append(f"{large_steps} large sample-to-sample jumps")
 
     low_vals, high_vals = totals[totals < median], totals[totals > median]
     if low_vals.size >= 3 and high_vals.size >= 3:
@@ -302,32 +328,35 @@ def analyze_run_shots(
             direction = "upward" if drift_diff > 0 else "downward"
             flags.append(f"Sequence drift ({direction} {drift_diff:+.1f} ms: {first_mean:.1f} -> {last_mean:.1f} ms)")
 
-    if perf_capture:
-        disp_ms = perf_capture.get("avg_ms_between_display_change") or perf_capture.get("avg_ms_between_presents")
-        pc_lat = perf_capture.get("avg_pc_latency_ms")
-
+    # Frame-time FPS vs. Cap/Stacked-FG sanity check
+    if frame_time:
+        disp_ms = frame_time.get("avg_ms_between_display_change") or frame_time.get("avg_ms_between_presents")
         if disp_ms and float(disp_ms) > 0:
-            cfx_fps = 1000.0 / float(disp_ms)
+            obs_fps = 1000.0 / float(disp_ms)
             cap_fps = test_case.get("tested_framerate_cap") if test_case else None
-            fg_tech = (test_case.get("fg_technology") or "").upper() if test_case else ""
+            stack = (test_case.get("tech_stack") or []) if test_case else []
+            has_external_fg = any(
+                c.get("generates_frames") and c.get("integration_layer") in ("EXTERNAL_APP", "DRIVER")
+                for c in stack
+            )
+            eff_mult = float(test_case.get("effective_fg_multiplier") or 1.0) if test_case else 1.0
 
             if cap_fps and float(cap_fps) > 0:
                 base_fps = float(cap_fps)
-                mult = float(test_case.get("fg_multiplier") or 1.0) if test_case else 1.0
-                if "LSFG" in fg_tech and mult > 1.0:
-                    candidates = (base_fps, base_fps * mult)
-                    if all(abs(cfx_fps - t) / max(t, 1.0) > 0.25 for t in candidates):
+                if has_external_fg and eff_mult > 1.0:
+                    candidates = (base_fps, base_fps * eff_mult)
+                    if all(abs(obs_fps - t) / max(t, 1.0) > 0.25 for t in candidates):
                         flags.append(
-                            f"CapFrameX FPS ({cfx_fps:.0f}) vs expected ({base_fps:.0f} base / {base_fps * mult:.0f} FG)"
+                            f"Telemetry FPS ({obs_fps:.0f}) vs expected ({base_fps:.0f} base / {base_fps * eff_mult:.0f} FG)"
                         )
                 else:
-                    expected_fps = base_fps * mult
-                    if abs(cfx_fps - expected_fps) / max(expected_fps, 1.0) > 0.25:
-                        note = " (external FG may bypass CapFrameX)" if fg_tech else ""
-                        flags.append(f"CapFrameX FPS ({cfx_fps:.0f}) vs cap ({expected_fps:.0f}){note}")
+                    expected_fps = base_fps * eff_mult
+                    if abs(obs_fps - expected_fps) / max(expected_fps, 1.0) > 0.25:
+                        flags.append(f"Telemetry FPS ({obs_fps:.0f}) vs expected ({expected_fps:.0f})")
 
-        if pc_lat and float(pc_lat) > 0 and float(pc_lat) > median * 1.15:
-            flags.append(f"CapFrameX PC latency ({float(pc_lat):.1f} ms) exceeds OSLTT median ({median:.1f} ms)")
+        pc_lat = frame_time.get("legacy_avg_pc_latency_ms")
+        if is_hardware and pc_lat and float(pc_lat) > 0 and float(pc_lat) > median * 1.15:
+            flags.append(f"Software PC latency ({float(pc_lat):.1f} ms) exceeds OSLTT median ({median:.1f} ms)")
 
     return {
         "flags": flags,
@@ -341,7 +370,6 @@ def compute_project_omnibus(
     case_groups: list[dict[str, Any]],
     target_runs_per_case: int = 3,
 ) -> dict[str, Any]:
-    """Compute project-wide shot-level and run-median Kruskal-Wallis p-values."""
     shot_arrays = [np.asarray(g["shots"], dtype=float) for g in case_groups if len(g.get("shots", [])) >= 2]
     run_median_arrays = [
         np.asarray(g["run_medians"], dtype=float) for g in case_groups if len(g.get("run_medians", [])) >= 2
@@ -360,7 +388,7 @@ def compute_project_omnibus(
             )
         else:
             advisory = (
-                "Shot-level p < 0.05, but run-level medians are not significant (p >= 0.05) — "
+                "Sample-level p < 0.05, but run-level medians are not significant (p >= 0.05) — "
                 "run-to-run variance is high; check individual run consistency."
             )
     elif below_target > 0:
@@ -376,11 +404,10 @@ def compute_project_omnibus(
 
 
 def compute_run_consistency(runs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Evaluate run-to-run consistency via omnibus Kruskal-Wallis and Holm-adjusted Mann-Whitney U."""
     valid_runs: list[tuple[dict[str, Any], np.ndarray]] = []
     for r in runs:
         vals = [
-            float(m["total_system_input_lag_ms"])
+            _sample_latency(m)
             for m in r.get("measurements", [])
             if not m.get("is_excluded")
         ]
@@ -419,7 +446,6 @@ def compute_run_consistency(runs: list[dict[str, Any]]) -> dict[str, Any]:
                 }
             )
 
-    # Holm-Bonferroni step-down adjustment
     m = len(raw_pairs)
     running_max = 0.0
     for rank, idx in enumerate(sorted(range(m), key=lambda k: raw_pairs[k]["p_raw"])):

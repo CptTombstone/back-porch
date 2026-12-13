@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import sqlite3
 from pathlib import Path
+import sqlite3
 from typing import Iterator
-from collections.abc import Generator
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "latency_lab.db"
 SCHEMA_PATH = BASE_DIR / "schema.sql"
+EXPECTED_SCHEMA_VERSION = 2
 
 
 @contextmanager
-def get_connection(db_path: Path = DB_PATH) -> Generator[sqlite3.Connection, None, None]:
+def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
@@ -27,23 +27,39 @@ def get_connection(db_path: Path = DB_PATH) -> Generator[sqlite3.Connection, Non
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
-    schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    """Initialize a fresh v2 database or verify an existing DB is already on v2."""
     with get_connection(db_path) as conn:
-        conn.executescript(schema_sql)
+        user_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+        tables = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            )
+        }
+        if tables and "hub_capture" not in tables and "latency_measurement" in tables:
+            raise RuntimeError(
+                f"Database '{db_path.name}' is still on Latency Lab v1 schema (user_version={user_ver}). "
+                f"Run 'python migrate_v1_to_v2.py --swap' first to upgrade safely."
+            )
+        if not tables or user_ver < EXPECTED_SCHEMA_VERSION:
+            schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+            conn.executescript(schema_sql)
 
 
 if __name__ == "__main__":
     init_db()
     with get_connection() as conn:
+        ver = conn.execute("PRAGMA user_version;").fetchone()[0]
         tables = [
             row["name"]
             for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
             )
         ]
-        fg_techs = [
+        views = [
             row["name"]
-            for row in conn.execute("SELECT name FROM frame_gen_technology ORDER BY id;")
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='view' ORDER BY name;"
+            )
         ]
-    print(f"Initialized {DB_PATH.name} with {len(tables)} tables: {', '.join(tables)}")
-    print(f"Seeded FG technologies: {', '.join(fg_techs)}")
+    print(f"Initialized {DB_PATH.name} (schema v{ver}) with {len(tables)} tables and {len(views)} views.")

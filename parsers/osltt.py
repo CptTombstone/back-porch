@@ -18,7 +18,7 @@ _MEASUREMENT_FIELDS: tuple[tuple[str, str, str], ...] = (
 )
 _REQUIRED_NORMS = {_SHOT_COL_NORM, *(norm for _, norm, _ in _MEASUREMENT_FIELDS)}
 
-_TRIGGER_MODES = r"LIGHT|AUDIO|ELECTRICAL|GPIO"
+_TRIGGER_MODES = r"LIGHT|AUDIO|CLICK|ELECTRICAL|GPIO"
 _TRIGGER_NUMBERED_RE = re.compile(rf"(?<![A-Z0-9])({_TRIGGER_MODES})[-_]?\d+")
 _TRIGGER_TOKEN_RE = re.compile(rf"(?<![A-Z0-9])({_TRIGGER_MODES})(?![A-Z0-9])")
 _VERSION_RE = re.compile(r"osltt\s*version\s*[,;:=\s]+([^,;\r\n]+)", re.IGNORECASE)
@@ -107,7 +107,6 @@ def parse_osltt_csv(content: bytes, filename: str) -> dict[str, Any]:
         try:
             shot_number = int(shot_str)
         except ValueError:
-            # Skip OSLTT footer/summary rows like AVERAGE, MINIMUM, MAXIMUM
             continue
 
         entry: dict[str, Any] = {"shot_number": shot_number, "is_excluded": 0}
@@ -118,29 +117,12 @@ def parse_osltt_csv(content: bytes, filename: str) -> dict[str, Any]:
     if not measurements:
         raise ValueError("No measurement rows found in CSV.")
 
+    trigger = _infer_trigger_mode(filename)
     return {
         "file_name": filename,
         "file_hash": file_hash,
-        "trigger_mode": _infer_trigger_mode(filename),
+        "trigger_mode": trigger,
+        "sensor_type": trigger if trigger in ("LIGHT", "AUDIO", "CLICK") else None,
         "osltt_version": osltt_version,
         "measurements": measurements,
     }
-
-
-if __name__ == "__main__":
-    import sys
-    import numpy as np
-    from scipy.stats import gmean
-
-    if len(sys.argv) < 2:
-        print("Usage: python parsers/osltt.py <path_to_osltt.csv>")
-        sys.exit(1)
-
-    path = Path(sys.argv[1])
-    parsed = parse_osltt_csv(path.read_bytes(), path.name)
-    totals = np.asarray([m["total_system_input_lag_ms"] for m in parsed["measurements"]], dtype=float)
-    pos = totals[totals > 0]
-    geom_val = float(gmean(pos)) if pos.size > 0 else float(np.mean(totals))
-    sd_val = float(np.std(totals, ddof=1)) if totals.size > 1 else 0.0
-    print(f"File: {parsed['file_name']} | Shots: {len(totals)} | Trigger: {parsed['trigger_mode']}")
-    print(f"Geomean: {geom_val:.3f} ms | StdDev: {sd_val:.3f} ms")
