@@ -4,6 +4,7 @@ from typing import Any, Callable
 
 from nicegui import ui
 
+from capture.watcher import get_capture_manager
 import services
 from ui.charts import render_runs_box_plot
 from ui.helpers import (
@@ -12,12 +13,12 @@ from ui.helpers import (
     copy_to_clipboard,
     fmt,
     fmt_p,
+    has_reprojection_warp,
     latency_source_pill,
     short_run_label,
 )
 
 
-_OPEN_SHOT_INSPECTORS: set[int] = set()
 _MAX_INLINE_SAMPLES = 250
 
 
@@ -80,11 +81,11 @@ def _render_matching_sources_banner(
         )
         for src in matching_sources:
             span = _format_date_span(src.get("first_run_ts"), src.get("last_run_ts"))
-            extras = []
-            if src.get("new_pm_count"):
-                extras.append(f"{src['new_pm_count']} PresentMon")
-            if src.get("new_cfx_count"):
-                extras.append(f"{src['new_cfx_count']} CapFrameX")
+            extras = [
+                f"{src[k]} {lbl}"
+                for k, lbl in (("new_pm_count", "PresentMon"), ("new_cfx_count", "CapFrameX"))
+                if src.get(k)
+            ]
             extra_txt = f" · {' + '.join(extras)}" if extras else ""
             date_txt = f" · {span}" if span else ""
             count_txt = (
@@ -176,16 +177,149 @@ def _render_consistency_panel(runs: list[dict[str, Any]], consistency: dict[str,
                         )
 
 
+def _render_run_overhead_bar(tc: dict[str, Any], r: dict[str, Any]) -> None:
+    if r.get("peripheral_display_overhead_ms") is None or not r.get("pc_latency_stats"):
+        return
+    pc_med = r["pc_latency_stats"]["median"]
+    oh = float(r["peripheral_display_overhead_ms"])
+    has_warp = has_reprojection_warp(tc)
+    with ui.row().classes(
+        "w-full items-center gap-3 bg-emerald-950/25 border border-emerald-800/50 rounded px-3 py-1.5 text-xs font-mono flex-wrap"
+    ):
+        ui.label(f"OSLTT E2E Median: {fmt(r['stats']['median'])} ms").classes("text-emerald-300")
+        ui.label(f"{r.get('pc_latency_source') or 'PC Latency'} Median: {fmt(pc_med)} ms").classes("text-sky-300")
+        if oh < 0.0 and has_warp:
+            ui.label(f"Frame Warp Savings vs SW PC: {oh:+.2f} ms").classes(
+                "text-cyan-300 font-semibold"
+            ).tooltip("Actual reprojection reduction is even larger because OSLTT E2E still includes display scanout + pixel response.")
+        elif oh < 0.0:
+            delta_cls = "text-slate-300" if abs(oh) <= 2.0 else "text-amber-300 font-semibold"
+            ui.label(f"E2E vs SW PC Delta: {oh:+.2f} ms").classes(delta_cls)
+        else:
+            ui.label(f"Derived Peripheral + Display Overhead: {fmt(oh)} ms").classes("text-amber-300 font-semibold")
+
+
+def _render_telemetry_grid(r: dict[str, Any]) -> None:
+    hw, ft, pm_ft = r.get("hw_telemetry"), r.get("frame_time"), r.get("pm_frametime")
+    if not hw and not ft:
+        return
+    metrics: list[tuple[str, str, str]] = []
+    if hw:
+        gpu_busy = fmt(ft.get("avg_gpu_busy_ms")) if ft else "—"
+        metrics.append(("GPU Load / Busy", f"{fmt(hw.get('avg_gpu_load_pct'), 1)}% / {gpu_busy} ms", "text-slate-200"))
+        metrics.append(("GPU W / Temp", f"{fmt(hw.get('avg_gpu_power_w'), 0)}W / {fmt(hw.get('avg_gpu_temp_c'), 1)}°C", "text-slate-200"))
+        if hw.get("avg_vram_used_mb"):
+            metrics.append(("VRAM Used", f"{fmt(hw['avg_vram_used_mb'] / 1024.0, 2)} GB", "text-slate-200"))
+        metrics.append(("CPU Total / Max", f"{fmt(hw.get('avg_cpu_total_load_pct'), 1)}% / {fmt(hw.get('avg_cpu_core_max_load_pct'), 1)}%", "text-slate-200"))
+    if ft:
+        metrics.append(("Presents Avg / P99", f"{fmt(ft.get('avg_ms_between_presents'))} / {fmt(ft.get('p99_ms_between_presents'))} ms", "text-slate-200"))
+        metrics.append(("Disp Chg Avg / P99", f"{fmt(ft.get('avg_ms_between_display_change'))} / {fmt(ft.get('p99_ms_between_display_change'))} ms", "text-slate-200"))
+    if r.get("pc_latency_stats"):
+        metrics.append(("PC Latency (SW)", f"{fmt(r['pc_latency_stats']['geomean'])} ms", "text-sky-300"))
+    elif ft and ft.get("legacy_avg_pc_latency_ms"):
+        metrics.append(("PC Latency (CFX)", f"{fmt(ft['legacy_avg_pc_latency_ms'])} ms", "text-sky-300"))
+    if pm_ft:
+        if pm_ft.get("present_mode"):
+            metrics.append(("Present Mode", str(pm_ft["present_mode"]), "text-cyan-300"))
+        if pm_ft.get("avg_ms_until_displayed"):
+            metrics.append(("Until Displayed", f"{fmt(pm_ft['avg_ms_until_displayed'])} ms", "text-slate-200"))
+        if pm_ft.get("avg_abs_animation_error_ms") is not None:
+            metrics.append(("Anim Error (|avg|)", f"{fmt(pm_ft['avg_abs_animation_error_ms'], 3)} ms", "text-slate-200"))
+
+    if not metrics:
+        return
+    with ui.element("div").classes(
+        "w-full grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2 bg-slate-900/80 border border-slate-800 rounded p-2.5 text-xs"
+    ):
+        for label, val, val_cls in metrics:
+            with ui.column().classes("gap-0 min-w-0"):
+                ui.label(label).classes("text-slate-500 text-[11px]")
+                ui.label(val).classes(f"font-mono truncate {val_cls}").tooltip(val)
+
+
+def _render_sample_inspector(
+    r: dict[str, Any],
+    outlier_set: set[int],
+    is_hw_lat: bool,
+    open_inspectors: set[int],
+    on_data_changed: Callable[[], None],
+) -> None:
+    measurements = r.get("measurements") or []
+    if not measurements:
+        return
+
+    rid = r["id"]
+    src_sys = (r.get("latency_source") or {}).get("source_system") or "OSLTT"
+
+    def on_inspector_toggle(e: Any) -> None:
+        (open_inspectors.add if e.value else open_inspectors.discard)(rid)
+
+    with ui.expansion(
+        f"Inspect {len(measurements)} samples ({r['stats']['count']} included)",
+        value=rid in open_inspectors,
+        on_value_change=on_inspector_toggle,
+    ).props("dense").classes("w-full text-xs text-slate-400"):
+        if len(measurements) > _MAX_INLINE_SAMPLES:
+            ui.label(
+                f"Showing summary only: {len(measurements)} high-frequency {src_sys} samples "
+                f"(Min {fmt(r['stats']['min'])} · Med {fmt(r['stats']['median'])} · "
+                f"P95 {fmt(r['stats']['p95'])} · Max {fmt(r['stats']['max'])} ms). "
+                f"Individual checkboxes are enabled for captures with ≤ {_MAX_INLINE_SAMPLES} samples."
+            ).classes("text-xs text-slate-400 py-1")
+            return
+
+        header = (
+            "Columns: # · Click · Proc · Display · Total (ms) · Exclude"
+            if is_hw_lat
+            else "Columns: Frame · Time (s) · Latency (ms) · Exclude"
+        )
+        ui.label(header).classes("text-[11px] font-mono text-slate-500 pb-1.5")
+
+        with ui.element("div").classes(
+            "w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-1.5 font-mono text-xs"
+        ):
+            for m in measurements:
+                is_excl = bool(m["is_excluded"])
+                row_id = int(m.get("sample_row_id", m["id"]))
+                is_outlier = row_id in outlier_set
+                row_cls = (
+                    "opacity-40 line-through bg-slate-900/40 border-slate-800/50"
+                    if is_excl
+                    else "bg-amber-950/30 border-amber-700/60 text-amber-200"
+                    if is_outlier
+                    else "bg-slate-900/60 border-slate-800/70 text-slate-200"
+                )
+
+                def on_excl(e: Any, mid: int = row_id, sys_name: str = ("OSLTT" if is_hw_lat else src_sys)) -> None:
+                    services.set_sample_excluded(sys_name, mid, bool(e.value))
+                    on_data_changed()
+
+                with ui.row().classes(
+                    f"items-center justify-between gap-1.5 px-2 py-0.5 rounded border flex-nowrap {row_cls}"
+                ):
+                    if is_hw_lat:
+                        ui.label(f"#{m['sample_index']}").classes("w-8 text-slate-400 shrink-0")
+                        ui.label(fmt(m.get("click_time_ms"), 3)).classes("w-12 text-right text-slate-400")
+                        ui.label(fmt(m.get("processing_latency_ms"), 3)).classes("w-12 text-right text-slate-400")
+                        ui.label(fmt(m.get("display_latency_ms"), 3)).classes("w-14 text-right text-slate-300")
+                        val_cls = "w-14 text-right font-semibold " + ("text-amber-300" if is_outlier else "text-emerald-300")
+                    else:
+                        ui.label(f"F{m['sample_index']}").classes("w-12 text-slate-400 shrink-0")
+                        ts_txt = f"{fmt(m.get('timestamp_s'), 2)}s" if m.get("timestamp_s") is not None else "—"
+                        ui.label(ts_txt).classes("w-14 text-right text-slate-400")
+                        val_cls = "w-16 text-right font-semibold " + ("text-amber-300" if is_outlier else "text-sky-300")
+                    ui.label(fmt(m["latency_ms"], 3)).classes(val_cls)
+                    ui.checkbox(value=is_excl, on_change=on_excl).props("dense").tooltip("Exclude sample")
+
+
 def _render_run_card(
     tc: dict[str, Any],
     r: dict[str, Any],
     proj: dict[str, Any],
+    open_inspectors: set[int],
     on_data_changed: Callable[[], None],
 ) -> None:
     low_shots = r["stats"]["count"] < proj["min_valid_shots_per_run"]
-    hw = r.get("hw_telemetry")
-    ft = r.get("frame_time")
-    pm_ft = r.get("pm_frametime")
     diag = r.get("diagnostics") or {"flags": [], "outlier_shot_ids": []}
     outlier_set = set(diag.get("outlier_shot_ids") or [])
     rid = r["id"]
@@ -194,7 +328,8 @@ def _render_run_card(
 
     def _delete_run() -> None:
         services.delete_test_run(rid)
-        _OPEN_SHOT_INSPECTORS.discard(rid)
+        get_capture_manager().forget_run(rid)
+        open_inspectors.discard(rid)
         ui.notify("Deleted test run", type="info")
         on_data_changed()
 
@@ -214,13 +349,11 @@ def _render_run_card(
         on_data_changed()
 
     with ui.card().classes("w-full bg-slate-950 border border-slate-800 px-4 py-3 gap-2.5"):
-        # Header Row
         with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
             with ui.row().classes("items-center gap-2 flex-wrap"):
                 ui.label(r["title"]).classes("font-semibold text-sm text-slate-100")
                 latency_source_pill(lat_src)
 
-                # Source capture provenance pills
                 for cap in r.get("captures") or []:
                     src_sys = cap["source_system"]
                     c_cls = {
@@ -256,19 +389,15 @@ def _render_run_card(
 
                 if not r.get("has_osltt"):
                     _upload_button(
-                        accept=".csv",
-                        button_label="+ OSLTT",
-                        on_bytes=_attach_osltt,
-                        error_prefix="OSLTT import failed",
-                        props="dense outline no-caps",
+                        accept=".csv", button_label="+ OSLTT", on_bytes=_attach_osltt,
+                        error_prefix="OSLTT import failed", props="dense outline no-caps",
                         classes="text-xs text-emerald-300 border-emerald-800 bg-emerald-950/50 px-2",
                     )
 
                 _upload_button(
                     accept=".csv",
                     button_label="Replace PM" if r.get("has_presentmon") else "+ PresentMon",
-                    on_bytes=_attach_pm,
-                    error_prefix="PresentMon import failed",
+                    on_bytes=_attach_pm, error_prefix="PresentMon import failed",
                     props="dense outline no-caps",
                     classes="text-xs text-cyan-300 border-cyan-800 bg-cyan-950/50 px-2",
                 )
@@ -276,8 +405,7 @@ def _render_run_card(
                 _upload_button(
                     accept=".json",
                     button_label="Replace CFX" if r.get("has_capframex") else "+ CapFrameX",
-                    on_bytes=_attach_cfx,
-                    error_prefix="CapFrameX import failed",
+                    on_bytes=_attach_cfx, error_prefix="CapFrameX import failed",
                     props="dense outline no-caps",
                     classes="text-xs text-sky-300 border-sky-800 bg-sky-950/60 px-2",
                 )
@@ -293,172 +421,19 @@ def _render_run_card(
         if r.get("note"):
             ui.label(f"Note: {r['note']}").classes("text-xs text-slate-400 italic")
 
-        # Derived Peripheral + Display Overhead (or Frame Warp reduction) when OSLTT and SW PC Latency coexist
-        if r.get("peripheral_display_overhead_ms") is not None and r.get("pc_latency_stats"):
-            pc_med = r["pc_latency_stats"]["median"]
-            oh = float(r["peripheral_display_overhead_ms"])
-            has_warp = any(
-                str(s.get("mechanism") or "").upper() == "REPROJECTION_WARP"
-                or "WARP" in str(s.get("technology_name") or "").upper()
-                for s in (tc.get("tech_stack") or [])
-            )
-            with ui.row().classes(
-                "w-full items-center gap-3 bg-emerald-950/25 border border-emerald-800/50 rounded px-3 py-1.5 text-xs font-mono flex-wrap"
-            ):
-                ui.label(f"OSLTT E2E Median: {fmt(r['stats']['median'])} ms").classes("text-emerald-300")
-                ui.label(f"{r.get('pc_latency_source') or 'PC Latency'} Median: {fmt(pc_med)} ms").classes("text-sky-300")
-                if oh < 0.0 and has_warp:
-                    ui.label(f"Frame Warp Savings vs SW PC: {oh:+.2f} ms").classes(
-                        "text-cyan-300 font-semibold"
-                    ).tooltip("Actual reprojection reduction is even larger because OSLTT E2E still includes display scanout + pixel response.")
-                elif oh < 0.0:
-                    delta_cls = "text-slate-300" if abs(oh) <= 2.0 else "text-amber-300 font-semibold"
-                    ui.label(f"E2E vs SW PC Delta: {oh:+.2f} ms").classes(delta_cls)
-                else:
-                    ui.label(f"Derived Peripheral + Display Overhead: {fmt(oh)} ms").classes("text-amber-300 font-semibold")
-
-        # Coalesced Telemetry & Frame Time Grid
-        if hw or ft:
-            metrics: list[tuple[str, str, str]] = []
-            if hw:
-                gpu_load = fmt(hw.get("avg_gpu_load_pct"), 1)
-                gpu_busy = fmt(ft.get("avg_gpu_busy_ms")) if ft else "—"
-                metrics.append(("GPU Load / Busy", f"{gpu_load}% / {gpu_busy} ms", "text-slate-200"))
-                pwr = fmt(hw.get("avg_gpu_power_w"), 0)
-                tmp = fmt(hw.get("avg_gpu_temp_c"), 1)
-                metrics.append(("GPU W / Temp", f"{pwr}W / {tmp}°C", "text-slate-200"))
-                if hw.get("avg_vram_used_mb"):
-                    metrics.append(("VRAM Used", f"{fmt(hw['avg_vram_used_mb'] / 1024.0, 2)} GB", "text-slate-200"))
-                cpu_tot = fmt(hw.get("avg_cpu_total_load_pct"), 1)
-                cpu_max = fmt(hw.get("avg_cpu_core_max_load_pct"), 1)
-                metrics.append(("CPU Total / Max", f"{cpu_tot}% / {cpu_max}%", "text-slate-200"))
-            if ft:
-                metrics.append((
-                    "Presents Avg / P99",
-                    f"{fmt(ft.get('avg_ms_between_presents'))} / {fmt(ft.get('p99_ms_between_presents'))} ms",
-                    "text-slate-200",
-                ))
-                metrics.append((
-                    "Disp Chg Avg / P99",
-                    f"{fmt(ft.get('avg_ms_between_display_change'))} / {fmt(ft.get('p99_ms_between_display_change'))} ms",
-                    "text-slate-200",
-                ))
-            if r.get("pc_latency_stats"):
-                metrics.append(("PC Latency (SW)", f"{fmt(r['pc_latency_stats']['geomean'])} ms", "text-sky-300"))
-            elif ft and ft.get("legacy_avg_pc_latency_ms"):
-                metrics.append(("PC Latency (CFX)", f"{fmt(ft['legacy_avg_pc_latency_ms'])} ms", "text-sky-300"))
-            if pm_ft:
-                if pm_ft.get("present_mode"):
-                    metrics.append(("Present Mode", str(pm_ft["present_mode"]), "text-cyan-300"))
-                if pm_ft.get("avg_ms_until_displayed"):
-                    metrics.append(("Until Displayed", f"{fmt(pm_ft['avg_ms_until_displayed'])} ms", "text-slate-200"))
-                if pm_ft.get("avg_abs_animation_error_ms") is not None:
-                    metrics.append(("Anim Error (|avg|)", f"{fmt(pm_ft['avg_abs_animation_error_ms'], 3)} ms", "text-slate-200"))
-
-            if metrics:
-                with ui.element("div").classes(
-                    "w-full grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2 bg-slate-900/80 border border-slate-800 rounded p-2.5 text-xs"
-                ):
-                    for label, val, val_cls in metrics:
-                        with ui.column().classes("gap-0 min-w-0"):
-                            ui.label(label).classes("text-slate-500 text-[11px]")
-                            ui.label(val).classes(f"font-mono truncate {val_cls}").tooltip(val)
-
-        # Sample Inspector (DOM-safe cap for high-frequency PresentMon captures)
-        measurements = r.get("measurements") or []
-        if measurements:
-            def on_inspector_toggle(e: Any) -> None:
-                (_OPEN_SHOT_INSPECTORS.add if e.value else _OPEN_SHOT_INSPECTORS.discard)(rid)
-
-            src_sys = (lat_src or {}).get("source_system") or "OSLTT"
-            with ui.expansion(
-                f"Inspect {len(measurements)} samples ({r['stats']['count']} included)",
-                value=rid in _OPEN_SHOT_INSPECTORS,
-                on_value_change=on_inspector_toggle,
-            ).props("dense").classes("w-full text-xs text-slate-400"):
-                if len(measurements) > _MAX_INLINE_SAMPLES:
-                    ui.label(
-                        f"Showing summary only: {len(measurements)} high-frequency {src_sys} samples "
-                        f"(Min {fmt(r['stats']['min'])} · Med {fmt(r['stats']['median'])} · "
-                        f"P95 {fmt(r['stats']['p95'])} · Max {fmt(r['stats']['max'])} ms). "
-                        f"Individual checkboxes are enabled for captures with ≤ {_MAX_INLINE_SAMPLES} samples."
-                    ).classes("text-xs text-slate-400 py-1")
-                elif is_hw_lat:
-                    ui.label("Columns: # · Click · Proc · Display · Total (ms) · Exclude").classes(
-                        "text-[11px] font-mono text-slate-500 pb-1.5"
-                    )
-                    with ui.element("div").classes(
-                        "w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-1.5 font-mono text-xs"
-                    ):
-                        for m in measurements:
-                            is_excl = bool(m["is_excluded"])
-                            row_id = int(m.get("sample_row_id", m["id"]))
-                            is_outlier = row_id in outlier_set
-                            row_cls = (
-                                "opacity-40 line-through bg-slate-900/40 border-slate-800/50"
-                                if is_excl
-                                else "bg-amber-950/30 border-amber-700/60 text-amber-200"
-                                if is_outlier
-                                else "bg-slate-900/60 border-slate-800/70 text-slate-200"
-                            )
-
-                            def on_excl_hw(e: Any, mid: int = row_id) -> None:
-                                services.set_sample_excluded("OSLTT", mid, bool(e.value))
-                                on_data_changed()
-
-                            with ui.row().classes(
-                                f"items-center justify-between gap-1.5 px-2 py-0.5 rounded border flex-nowrap {row_cls}"
-                            ):
-                                ui.label(f"#{m['sample_index']}").classes("w-8 text-slate-400 shrink-0")
-                                ui.label(fmt(m.get("click_time_ms"), 3)).classes("w-12 text-right text-slate-400")
-                                ui.label(fmt(m.get("processing_latency_ms"), 3)).classes("w-12 text-right text-slate-400")
-                                ui.label(fmt(m.get("display_latency_ms"), 3)).classes("w-14 text-right text-slate-300")
-                                ui.label(fmt(m["latency_ms"], 3)).classes(
-                                    "w-14 text-right font-semibold "
-                                    + ("text-amber-300" if is_outlier else "text-emerald-300")
-                                )
-                                ui.checkbox(value=is_excl, on_change=on_excl_hw).props("dense").tooltip("Exclude shot")
-                else:
-                    ui.label("Columns: Frame · Time (s) · Latency (ms) · Exclude").classes(
-                        "text-[11px] font-mono text-slate-500 pb-1.5"
-                    )
-                    with ui.element("div").classes(
-                        "w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-1.5 font-mono text-xs"
-                    ):
-                        for m in measurements:
-                            is_excl = bool(m["is_excluded"])
-                            row_id = int(m["sample_row_id"])
-                            is_outlier = row_id in outlier_set
-                            row_cls = (
-                                "opacity-40 line-through bg-slate-900/40 border-slate-800/50"
-                                if is_excl
-                                else "bg-amber-950/30 border-amber-700/60 text-amber-200"
-                                if is_outlier
-                                else "bg-slate-900/60 border-slate-800/70 text-slate-200"
-                            )
-
-                            def on_excl_sw(e: Any, mid: int = row_id, sys_name: str = src_sys) -> None:
-                                services.set_sample_excluded(sys_name, mid, bool(e.value))
-                                on_data_changed()
-
-                            with ui.row().classes(
-                                f"items-center justify-between gap-1.5 px-2 py-0.5 rounded border flex-nowrap {row_cls}"
-                            ):
-                                ui.label(f"F{m['sample_index']}").classes("w-12 text-slate-400 shrink-0")
-                                ui.label(fmt(m.get("timestamp_s"), 2) + "s" if m.get("timestamp_s") is not None else "—").classes("w-14 text-right text-slate-400")
-                                ui.label(fmt(m["latency_ms"], 3)).classes(
-                                    "w-16 text-right font-semibold "
-                                    + ("text-amber-300" if is_outlier else "text-sky-300")
-                                )
-                                ui.checkbox(value=is_excl, on_change=on_excl_sw).props("dense").tooltip("Exclude sample")
+        _render_run_overhead_bar(tc, r)
+        _render_telemetry_grid(r)
+        _render_sample_inspector(r, outlier_set, is_hw_lat, open_inspectors, on_data_changed)
 
 
 def render_runs_drawer(
     tc: dict[str, Any],
     proj: dict[str, Any],
     on_data_changed: Callable[[], None],
+    open_inspectors: set[int] | None = None,
 ) -> None:
     """Render the inline expandable runs inspector for a single v2 test case."""
+    inspectors = open_inspectors if open_inspectors is not None else set()
     data = services.list_test_runs(tc["id"])
     runs = data["runs"]
     agg = data["aggregate_stats"]
@@ -466,7 +441,6 @@ def render_runs_drawer(
     matching_sources = [s for s in (data.get("matching_sources") or []) if s.get("new_runs", 0) > 0]
     osltt_label = build_osltt_label(tc)
 
-    # Header: Aggregate Stats, Copy OSLTT Label, Status Selector
     with ui.row().classes("w-full items-center justify-between flex-wrap gap-3 border-b border-slate-800 pb-3"):
         with ui.column().classes("gap-1"):
             with ui.row().classes("items-center gap-2 flex-wrap"):
@@ -494,56 +468,32 @@ def render_runs_drawer(
             on_change=on_status_change,
         ).props("dense outlined").classes("w-40")
 
-    # Compact Run Import Bar (OSLTT CSV or PresentMon 2.6 CSV)
     with ui.row().classes("w-full items-center gap-3 bg-slate-950/60 border border-slate-800 rounded-lg px-3 py-2 flex-wrap"):
-        title_input = ui.input(label="Run Title (optional)", placeholder="Defaults to filename").props(
-            "dense outlined"
-        ).classes("w-56")
-        note_input = ui.input(label="Note (optional)", placeholder="e.g. Run 1").props(
-            "dense outlined"
-        ).classes("w-56")
+        title_input = ui.input(label="Run Title (optional)", placeholder="Defaults to filename").props("dense outlined").classes("w-56")
+        note_input = ui.input(label="Note (optional)", placeholder="e.g. Run 1").props("dense outlined").classes("w-56")
 
-        def _import_osltt(raw_bytes: bytes, filename: str) -> None:
-            services.import_osltt_bytes(
-                tc["id"], raw_bytes, filename=filename, title=title_input.value or "", note=note_input.value or ""
-            )
+        def _do_import(importer: Callable[..., int], label: str, raw_bytes: bytes, filename: str) -> None:
+            importer(tc["id"], raw_bytes, filename=filename, title=title_input.value or "", note=note_input.value or "")
             title_input.value = ""
             note_input.value = ""
-            ui.notify(f"Imported OSLTT {filename}", type="positive")
-            if tc.get("status") == "PLANNED":
-                tc["status"] = "IN-PROGRESS"
-            on_data_changed()
-
-        def _import_presentmon(raw_bytes: bytes, filename: str) -> None:
-            services.import_presentmon_bytes(
-                tc["id"], raw_bytes, filename=filename, title=title_input.value or "", note=note_input.value or ""
-            )
-            title_input.value = ""
-            note_input.value = ""
-            ui.notify(f"Imported PresentMon {filename}", type="positive")
+            ui.notify(f"Imported {label} {filename}", type="positive")
             if tc.get("status") == "PLANNED":
                 tc["status"] = "IN-PROGRESS"
             on_data_changed()
 
         _upload_button(
-            accept=".csv",
-            button_label="Import OSLTT CSV",
-            on_bytes=_import_osltt,
-            error_prefix="OSLTT import failed",
-            icon="upload_file",
-            classes="bg-emerald-600 text-white text-xs",
+            accept=".csv", button_label="Import OSLTT CSV",
+            on_bytes=lambda b, fn: _do_import(services.import_osltt_bytes, "OSLTT", b, fn),
+            error_prefix="OSLTT import failed", icon="upload_file", classes="bg-emerald-600 text-white text-xs",
         )
         _upload_button(
-            accept=".csv",
-            button_label="Import PresentMon CSV",
-            on_bytes=_import_presentmon,
-            error_prefix="PresentMon import failed",
-            icon="upload_file",
-            classes="bg-cyan-700 text-white text-xs",
+            accept=".csv", button_label="Import PresentMon CSV",
+            on_bytes=lambda b, fn: _do_import(services.import_presentmon_bytes, "PresentMon", b, fn),
+            error_prefix="PresentMon import failed", icon="upload_file", classes="bg-cyan-700 text-white text-xs",
         )
 
     _render_matching_sources_banner(tc, matching_sources, on_data_changed)
     render_runs_box_plot(runs)
     _render_consistency_panel(runs, consistency)
     for r in runs:
-        _render_run_card(tc, r, proj, on_data_changed)
+        _render_run_card(tc, r, proj, inspectors, on_data_changed)

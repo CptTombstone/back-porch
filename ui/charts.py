@@ -74,8 +74,6 @@ def get_common_project_props(
     return common_set, header_labels
 
 
-_get_common_project_props = get_common_project_props
-
 
 def render_project_comparison_chart(
     cases: list[dict[str, Any]],

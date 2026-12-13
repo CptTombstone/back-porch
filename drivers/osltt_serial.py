@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import queue
 import re
 import threading
 import time
@@ -166,7 +165,7 @@ class OslttController:
 
     def __init__(
         self,
-        event_queue: queue.Queue[dict[str, Any]],
+        event_queue: Any,
         on_run_complete: Callable[[dict[str, Any]], None] | None = None,
         on_run_started: Callable[[int, str], None] | None = None,
         on_run_finished: Callable[[int, str], None] | None = None,

@@ -2,41 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from typing import Any
 
-import numpy as np
-
-
-def _to_finite_float(val: Any, positive_only: bool = False) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(f) or (positive_only and f <= 0.0):
-        return None
-    return f
-
-
-def _to_finite_array(values: Any, positive_only: bool = False) -> np.ndarray:
-    if not values or not isinstance(values, (list, tuple)):
-        return np.array([], dtype=float)
-    cleaned = [f for v in values if (f := _to_finite_float(v, positive_only=positive_only)) is not None]
-    return np.asarray(cleaned, dtype=float)
-
-
-def _mean_and_p99(values: Any, positive_only: bool = False) -> tuple[float | None, float | None]:
-    arr = _to_finite_array(values, positive_only=positive_only)
-    if arr.size == 0:
-        return None, None
-    return float(np.mean(arr)), float(np.percentile(arr, 99))
-
-
-def _safe_mean(values: Any, positive_only: bool = False) -> float | None:
-    arr = _to_finite_array(values, positive_only=positive_only)
-    return float(np.mean(arr)) if arr.size > 0 else None
+from parsers._common import mean_and_p99, parse_finite_float, safe_mean
 
 
 def _find_sensor(
@@ -75,7 +43,7 @@ def _sensor_mean(
             else _find_sensor(sensor_sources, sensor_type=sensor_type, name_contains=pattern)
         )
         if vals:
-            return _safe_mean(vals)
+            return safe_mean(vals)
     return None
 
 
@@ -95,7 +63,6 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
     if not runs:
         raise ValueError("CapFrameX JSON contains no valid 'Runs' data.")
 
-    info = data.get("Info") if isinstance(data.get("Info"), dict) else {}
     capture_hash = data.get("Hash") or hashlib.sha256(content).hexdigest()
 
     all_presents: list[Any] = []
@@ -117,16 +84,13 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
         if isinstance(presents, list):
             all_presents.extend(presents)
 
-        gpu_active = capture.get("GpuActive")
-        if isinstance(gpu_active, list):
+        if isinstance(gpu_active := capture.get("GpuActive"), list):
             all_gpu_active.extend(gpu_active)
 
-        pc_lat = capture.get("PcLatency")
-        if isinstance(pc_lat, list):
+        if isinstance(pc_lat := capture.get("PcLatency"), list):
             all_pc_latency.extend(pc_lat)
             for idx, v in enumerate(pc_lat):
-                f = _to_finite_float(v, positive_only=True)
-                if f is not None:
+                if (f := parse_finite_float(v, positive_only=True)) is not None:
                     pc_latency_samples.append((frame_offset + idx, f))
             run_len = max(run_len, len(pc_lat))
 
@@ -139,14 +103,14 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
                 else iter(disp_change)
             )
             all_valid_disp_change.extend(
-                f for v in pairs if (f := _to_finite_float(v, positive_only=True)) is not None
+                f for v in pairs if (f := parse_finite_float(v, positive_only=True)) is not None
             )
             run_len = max(run_len, len(disp_change))
 
         frame_offset += run_len
 
-    avg_presents, p99_presents = _mean_and_p99(all_presents, positive_only=True)
-    avg_disp_change, p99_disp_change = _mean_and_p99(all_valid_disp_change, positive_only=True)
+    avg_presents, p99_presents = mean_and_p99(all_presents, positive_only=True)
+    avg_disp_change, p99_disp_change = mean_and_p99(all_valid_disp_change, positive_only=True)
     if avg_presents is None and avg_disp_change is None:
         raise ValueError("CapFrameX JSON contains no valid frame timing data.")
 
@@ -172,12 +136,12 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
     }
 
     frametime = {
-        "avg_gpu_active_ms": _safe_mean(all_gpu_active, positive_only=True),
+        "avg_gpu_active_ms": safe_mean(all_gpu_active, positive_only=True),
         "avg_ms_between_presents": avg_presents,
         "p99_ms_between_presents": p99_presents,
         "avg_ms_between_display_change": avg_disp_change,
         "p99_ms_between_display_change": p99_disp_change,
-        "avg_pc_latency_ms": _safe_mean(all_pc_latency, positive_only=True),
+        "avg_pc_latency_ms": safe_mean(all_pc_latency, positive_only=True),
     }
 
     return {
@@ -186,14 +150,4 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
         "hw_telemetry": hw_telemetry,
         "frametime": frametime,
         "pc_latency_samples": pc_latency_samples,
-        "metrics": {"file_name": filename, "capture_hash": capture_hash, **hw_telemetry, **frametime},
-        "info": {
-            "game_name": info.get("GameName"),
-            "gpu": info.get("GPU"),
-            "cpu": info.get("Processor"),
-            "gpu_driver": info.get("GPUDriverVersion"),
-            "resolution": info.get("ResolutionInfo"),
-            "comment": info.get("Comment"),
-            "creation_date": info.get("CreationDate"),
-        },
     }

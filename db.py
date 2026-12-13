@@ -16,6 +16,7 @@ def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 30000;")
     try:
         yield conn
         conn.commit()
@@ -27,8 +28,10 @@ def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
-    """Initialize a fresh v2 database or verify an existing DB is already on v2."""
+    """Initialize a fresh v2 database (with WAL enabled) or verify an existing DB is already on v2."""
     with get_connection(db_path) as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
         user_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
         tables = {
             r["name"]
@@ -38,8 +41,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
         }
         if tables and "hub_capture" not in tables and "latency_measurement" in tables:
             raise RuntimeError(
-                f"Database '{db_path.name}' is still on Latency Lab v1 schema (user_version={user_ver}). "
-                f"Run 'python migrate_v1_to_v2.py --swap' first to upgrade safely."
+                f"Database '{db_path.name}' uses the legacy Latency Lab v1 schema (user_version={user_ver}). "
+                f"Back up or move '{db_path.name}' before launching to initialize a fresh v2 database."
             )
         if not tables or user_ver < EXPECTED_SCHEMA_VERSION:
             schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")

@@ -15,6 +15,7 @@ from capture.watcher import (
 from drivers.osltt_serial import (
     HAS_PYSERIAL,
     INTERVAL_OPTIONS,
+    LiveSessionSnapshot,
     MOUSE_ACTION_OPTIONS,
     OslttConfig,
     TRIGGER_OPTIONS,
@@ -53,58 +54,42 @@ def open_watcher_settings_dialog(
         with ui.column().classes("w-full overflow-y-auto max-h-[72vh] pr-1 gap-3"):
             osltt_in = ui.input(
                 "OSLTT Results Folder (watches *-PROCESSED-OSLTT.csv recursively)",
-                value=s.osltt_dir,
-                placeholder=r"e.g. C:\OSLTT\Results",
+                value=s.osltt_dir, placeholder=r"e.g. C:\OSLTT\Results",
             ).props("dense outlined").classes("w-full font-mono")
-
             pm_in = ui.input(
                 "PresentMon Captures Folder (watches pmcap-*.csv)",
-                value=s.presentmon_dir,
-                placeholder=r"e.g. D:\Documents\PresentMon\Captures",
+                value=s.presentmon_dir, placeholder=r"e.g. D:\Documents\PresentMon\Captures",
             ).props("dense outlined").classes("w-full font-mono")
-
             cfx_in = ui.input(
                 "CapFrameX Captures Folder (watches *.json)",
-                value=s.capframex_dir,
-                placeholder=r"e.g. D:\Documents\CapFrameX\Captures\LatencyLab",
+                value=s.capframex_dir, placeholder=r"e.g. D:\Documents\CapFrameX\Captures\LatencyLab",
             ).props("dense outlined").classes("w-full font-mono")
-
             backup_in = ui.input(
                 "Tier 2 Direct OSLTT CSV Backup Folder (saved using Test Case label)",
-                value=s.direct_csv_backup_dir,
-                placeholder="Leave blank to store in SQLite only",
+                value=s.direct_csv_backup_dir, placeholder="Leave blank to store in SQLite only",
             ).props("dense outlined").classes("w-full font-mono")
 
             with ui.row().classes("w-full items-center gap-4 flex-wrap"):
                 pair_in = ui.number(
-                    "Auto-Pair Window (seconds)",
-                    value=s.pair_window_s,
-                    min=0,
-                    max=600,
-                    step=10,
+                    "Auto-Pair Window (seconds)", value=s.pair_window_s, min=0, max=600, step=10
                 ).props("dense outlined").classes("w-48").tooltip(
                     "PresentMon / CapFrameX / OSLTT files arriving within this window attach to the same Test Run"
                 )
                 auto_chk = ui.checkbox(
-                    "Auto-start Folder Watcher when arming a test case",
-                    value=s.auto_watch_on_arm,
+                    "Auto-start Folder Watcher when arming a test case", value=s.auto_watch_on_arm
                 ).props("dense").classes("text-xs text-slate-300")
 
-            # Companion Capture Hotkey Section (PresentMon 2.6 / CapFrameX)
             with ui.card().classes("w-full bg-slate-950/70 border border-slate-800 p-3.5 gap-2.5"):
                 ui.label("COMPANION CAPTURE HOTKEY (PRESENTMON 2.6 / CAPFRAMEX)").classes(
                     "text-[11px] font-semibold tracking-wider text-cyan-300"
                 )
                 hk_enabled_chk = ui.checkbox(
-                    "Send global hotkey automatically when OSLTT burst starts (Shot #1)",
-                    value=s.hotkey_enabled,
+                    "Send global hotkey automatically when OSLTT burst starts (Shot #1)", value=s.hotkey_enabled
                 ).props("dense").classes("text-xs text-slate-200")
 
                 with ui.grid(columns=2).classes("w-full gap-2.5"):
                     hk_combo_in = ui.input(
-                        "Hotkey Combination",
-                        value=s.hotkey_combo or "Shift+PageDown",
-                        placeholder="e.g. Shift+PageDown",
+                        "Hotkey Combination", value=s.hotkey_combo or "Shift+PageDown", placeholder="e.g. Shift+PageDown"
                     ).props("dense outlined").classes("font-mono")
                     hk_mode_sel = ui.select(
                         HOTKEY_MODE_OPTIONS,
@@ -139,18 +124,19 @@ def open_watcher_settings_dialog(
                     ui.notify(str(exc), type="warning")
                     return
 
-            new_s = CaptureSettings(
-                osltt_dir=(osltt_in.value or "").strip(),
-                presentmon_dir=(pm_in.value or "").strip(),
-                capframex_dir=(cfx_in.value or "").strip(),
-                direct_csv_backup_dir=(backup_in.value or "").strip(),
-                pair_window_s=max(0, int(pair_in.value or 0)),
-                auto_watch_on_arm=bool(auto_chk.value),
-                hotkey_enabled=bool(hk_enabled_chk.value),
-                hotkey_combo=combo,
-                hotkey_mode=str(hk_mode_sel.value or "START_ONLY"),
+            manager.update_settings(
+                CaptureSettings(
+                    osltt_dir=(osltt_in.value or "").strip(),
+                    presentmon_dir=(pm_in.value or "").strip(),
+                    capframex_dir=(cfx_in.value or "").strip(),
+                    direct_csv_backup_dir=(backup_in.value or "").strip(),
+                    pair_window_s=max(0, int(pair_in.value or 0)),
+                    auto_watch_on_arm=bool(auto_chk.value),
+                    hotkey_enabled=bool(hk_enabled_chk.value),
+                    hotkey_combo=combo,
+                    hotkey_mode=str(hk_mode_sel.value or "START_ONLY"),
+                )
             )
-            manager.update_settings(new_s)
             ui.notify("Capture & hotkey settings saved", type="positive")
             dlg.close()
             on_saved()
@@ -160,6 +146,186 @@ def open_watcher_settings_dialog(
             ui.button("Save Settings", on_click=save).props("no-caps").classes("bg-emerald-600 text-white")
 
     dlg.open()
+
+
+def _render_hw_connection_row(
+    manager: CaptureManager,
+    deck_state: dict[str, Any],
+    snap: LiveSessionSnapshot,
+    refresh_deck: Callable[[], None],
+) -> None:
+    ports = list_serial_ports()
+    port_opts = {p["device"]: p["label"] for p in ports}
+    if deck_state["selected_port"] not in port_opts:
+        deck_state["selected_port"] = ports[0]["device"] if ports else None
+
+    with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+        port_sel = ui.select(
+            port_opts,
+            value=deck_state["selected_port"],
+            label="Serial COM Port",
+            on_change=lambda e: deck_state.__setitem__("selected_port", e.value),
+        ).props("dense outlined").classes("w-72 font-mono")
+        if snap.connected:
+            port_sel.disable()
+
+        ui.button(icon="refresh", on_click=refresh_deck).props("flat round dense").classes(
+            "text-slate-400"
+        ).tooltip("Rescan COM ports")
+
+        if not snap.connected:
+            def _connect_with(fn: Callable[[], dict[str, Any]]) -> None:
+                try:
+                    info = fn()
+                    deck_state["selected_port"] = info["port"]
+                    ui.notify(
+                        f"Connected to {info['board_name']} on {info['port']} (FW {info['firmware_version']})",
+                        type="positive",
+                    )
+                except Exception as exc:
+                    ui.notify(str(exc), type="negative")
+                refresh_deck()
+
+            def do_connect() -> None:
+                if not deck_state["selected_port"]:
+                    ui.notify("Select a COM port first (or click Auto-Connect).", type="warning")
+                    return
+                _connect_with(lambda: manager.osltt.connect(deck_state["selected_port"]))
+
+            ui.button("Auto-Connect", icon="bolt", on_click=lambda: _connect_with(manager.osltt.auto_connect)).props(
+                "no-caps"
+            ).classes("bg-emerald-600 text-white text-xs")
+            ui.button("Connect", on_click=do_connect).props("outline no-caps").classes(
+                "text-xs text-slate-200 border-slate-700"
+            )
+        else:
+            ui.label(f"{snap.port} · {snap.board_name or 'OSLTT'} · FW {snap.firmware_version or '?'}").classes(
+                "font-mono text-xs text-emerald-300"
+            )
+
+            def do_disconnect() -> None:
+                manager.osltt.disconnect()
+                ui.notify("Disconnected OSLTT", type="info")
+                refresh_deck()
+
+            ui.button("Disconnect", on_click=do_disconnect).props("outline no-caps").classes(
+                "text-xs text-rose-300 border-rose-800"
+            )
+
+
+def _render_hw_controls(
+    manager: CaptureManager,
+    deck_state: dict[str, Any],
+    snap: LiveSessionSnapshot,
+    armed_tc: dict[str, Any] | None,
+    refresh_deck: Callable[[], None],
+    on_workspace_refresh: Callable[[], None],
+) -> None:
+    is_busy = snap.state in ("ARMED", "RUNNING")
+    with ui.grid(columns=5).classes("w-full gap-2.5"):
+        trig_sel = ui.select(
+            TRIGGER_OPTIONS, value=deck_state["trigger_mode"], label="Trigger Type",
+            on_change=lambda e: deck_state.__setitem__("trigger_mode", e.value),
+        ).props("dense outlined")
+        action_sel = ui.select(
+            MOUSE_ACTION_OPTIONS, value=deck_state["mouse_action"], label="Mouse Action (Game)",
+            on_change=lambda e: deck_state.__setitem__("mouse_action", int(e.value)),
+        ).props("dense outlined")
+        shots_in = ui.number(
+            "Shots (×10)", value=deck_state["shot_count"], min=10, max=300, step=10,
+            on_change=lambda e: deck_state.__setitem__("shot_count", int(e.value or 30)),
+        ).props("dense outlined")
+        int_sel = ui.select(
+            INTERVAL_OPTIONS, value=deck_state["time_between_s"], label="Interval",
+            on_change=lambda e: deck_state.__setitem__("time_between_s", float(e.value)),
+        ).props("dense outlined")
+        auto_chk = ui.checkbox(
+            "Auto-Click Burst", value=deck_state["auto_click"],
+            on_change=lambda e: deck_state.__setitem__("auto_click", bool(e.value)),
+        ).props("dense").classes("text-xs text-slate-300 self-center")
+        if is_busy:
+            for ctrl in (trig_sel, action_sel, shots_in, int_sel, auto_chk):
+                ctrl.disable()
+
+    with ui.row().classes("w-full items-center gap-2.5 flex-wrap"):
+        title_in = ui.input(
+            "Run Title (optional)", value=deck_state["run_title"], placeholder="Defaults to OSLTT Direct HHMMSS",
+            on_change=lambda e: deck_state.__setitem__("run_title", e.value or ""),
+        ).props("dense outlined").classes("w-56")
+        note_in = ui.input(
+            "Note (optional)", value=deck_state["run_note"], placeholder="e.g. Run 1",
+            on_change=lambda e: deck_state.__setitem__("run_note", e.value or ""),
+        ).props("dense outlined").classes("w-56")
+        if is_busy:
+            title_in.disable()
+            note_in.disable()
+
+        if not is_busy:
+            def do_arm_osltt() -> None:
+                if not snap.connected:
+                    ui.notify("Connect your OSLTT device first.", type="warning")
+                    return
+                if manager.armed_case_id is None:
+                    ui.notify("Click 'Arm' on a test case row first.", type="warning")
+                    return
+                cfg = OslttConfig(
+                    sensor_type=1,
+                    trigger_mode=deck_state["trigger_mode"],
+                    auto_click=bool(deck_state["auto_click"]),
+                    test_source=3,
+                    shot_count=_round_shots_10(int(deck_state["shot_count"] or 30)),
+                    time_between_s=float(deck_state["time_between_s"] or 0.5),
+                    mouse_action=int(deck_state["mouse_action"]),
+                )
+                label_prefix = build_osltt_label(armed_tc) if armed_tc else ""
+                try:
+                    manager.osltt.arm_run(
+                        manager.armed_case_id,
+                        cfg,
+                        title=deck_state["run_title"],
+                        note=deck_state["run_note"],
+                        label_prefix=label_prefix,
+                        save_csv_dir=(manager.settings.direct_csv_backup_dir or "").strip() or None,
+                    )
+                    deck_state["run_title"] = ""
+                    deck_state["run_note"] = ""
+                    ui.notify(
+                        f"OSLTT armed ({MOUSE_ACTION_OPTIONS.get(cfg.mouse_action)}) — press OSLTT button in-game!",
+                        type="positive",
+                    )
+                except Exception as exc:
+                    ui.notify(f"Failed to arm OSLTT: {exc}", type="negative")
+                refresh_deck()
+
+            arm_btn = ui.button("Sync & Arm OSLTT", icon="play_arrow", on_click=do_arm_osltt).props("no-caps").classes(
+                "bg-emerald-600 text-white text-xs"
+            )
+            if not snap.connected or manager.armed_case_id is None:
+                arm_btn.disable()
+        else:
+            def do_stop_save() -> None:
+                manager.osltt.stop_run(save=True)
+                refresh_deck()
+                on_workspace_refresh()
+
+            def do_abort() -> None:
+                manager.osltt.stop_run(save=False)
+                ui.notify("OSLTT run aborted", type="info")
+                refresh_deck()
+
+            ui.button("Stop & Save", icon="stop", on_click=do_stop_save).props("no-caps").classes("bg-amber-600 text-white text-xs")
+            ui.button("Abort", icon="close", on_click=do_abort).props("flat no-caps").classes("text-xs text-rose-400")
+
+
+def _render_activity_log(entries: list[dict[str, str]]) -> None:
+    with ui.column().classes(
+        "w-full bg-slate-950/70 border border-slate-800 rounded p-2.5 gap-1 max-h-36 overflow-y-auto font-mono text-[11px]"
+    ):
+        for item in entries:
+            clr = {"POSITIVE": "text-emerald-300", "WARNING": "text-amber-300", "NEGATIVE": "text-rose-300"}.get(
+                item["level"], "text-slate-400"
+            )
+            ui.label(f"[{item['ts']}] {item['message']}").classes(clr)
 
 
 def build_capture_deck(
@@ -207,7 +373,6 @@ def build_capture_deck(
         snap = manager.osltt.snapshot()
         if not snap.connected and not snap.last_error:
             return
-
         if snap.state in ("ARMED", "RUNNING"):
             n_valid = len(snap.shots)
             frac = min(1.0, n_valid / max(1, snap.target_shots))
@@ -215,9 +380,7 @@ def build_capture_deck(
             st = compute_latency_stats(vals) if vals else None
             last_ms = vals[-1] if vals else None
 
-            with ui.column().classes(
-                "w-full bg-emerald-950/30 border border-emerald-700/60 rounded-lg px-3.5 py-2.5 gap-1.5"
-            ):
+            with ui.column().classes("w-full bg-emerald-950/30 border border-emerald-700/60 rounded-lg px-3.5 py-2.5 gap-1.5"):
                 with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 text-xs"):
                     hk_note = (
                         f" · auto-triggers {manager.settings.hotkey_combo}"
@@ -250,53 +413,36 @@ def build_capture_deck(
         s = manager.settings
 
         with ui.card().classes("w-full bg-slate-900/90 border border-slate-800 px-4 py-3 gap-3"):
-            # Top Compact Bar (always visible)
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2.5"):
                 with ui.row().classes("items-center gap-2 flex-wrap"):
-                    ui.label("LIVE CAPTURE").classes(
-                        "text-[11px] font-semibold tracking-wider text-slate-400"
-                    )
+                    ui.label("LIVE CAPTURE").classes("text-[11px] font-semibold tracking-wider text-slate-400")
                     if armed_tc:
                         stim_txt = stimulus_label(armed_tc.get("input_stimulus"), armed_tc.get("input_action"))
                         ui.label(
                             f"ARMED: #{armed_tc['id']} {armed_tc['tested_app']} · {fg_title(armed_tc)} · {stim_txt}"
-                        ).classes(
-                            "font-mono text-xs px-2.5 py-0.5 rounded border bg-emerald-950/80 text-emerald-300 border-emerald-600/70"
-                        )
+                        ).classes("font-mono text-xs px-2.5 py-0.5 rounded border bg-emerald-950/80 text-emerald-300 border-emerald-600/70")
 
                         def disarm() -> None:
                             manager.arm_case(None)
                             deck_state["last_synced_case_id"] = None
                             on_workspace_refresh()
 
-                        ui.button("Disarm", on_click=disarm).props("flat dense no-caps").classes(
-                            "text-[11px] text-slate-400 hover:text-slate-200"
-                        )
+                        ui.button("Disarm", on_click=disarm).props("flat dense no-caps").classes("text-[11px] text-slate-400 hover:text-slate-200")
                     else:
-                        ui.label("No test case armed — click 'Arm' on any test case row below").classes(
-                            "text-xs text-slate-500 italic"
-                        )
+                        ui.label("No test case armed — click 'Arm' on any test case row below").classes("text-xs text-slate-500 italic")
 
                 with ui.row().classes("items-center gap-2 flex-wrap"):
-                    # Companion Hotkey quick badge (opens settings on click)
                     hk_mode_short = "Toggle" if s.hotkey_mode == "TOGGLE" else "Timed"
-                    hk_lbl = (
-                        f"Hotkey: {s.hotkey_combo} ({hk_mode_short})"
-                        if s.hotkey_enabled and s.hotkey_combo
-                        else "Hotkey: OFF"
-                    )
-                    hk_cls = (
-                        "text-xs bg-indigo-950/80 text-indigo-200 border-indigo-700"
-                        if s.hotkey_enabled and s.hotkey_combo
-                        else "text-xs text-slate-400 border-slate-700"
-                    )
+                    hk_active = bool(s.hotkey_enabled and s.hotkey_combo)
                     ui.button(
-                        hk_lbl,
+                        f"Hotkey: {s.hotkey_combo} ({hk_mode_short})" if hk_active else "Hotkey: OFF",
                         icon="keyboard",
                         on_click=lambda: open_watcher_settings_dialog(manager, deck_container.refresh),
-                    ).props("dense outline no-caps").classes(hk_cls).tooltip(
-                        "Companion PresentMon / CapFrameX hotkey triggered on OSLTT Shot #1"
-                    )
+                    ).props("dense outline no-caps").classes(
+                        "text-xs bg-indigo-950/80 text-indigo-200 border-indigo-700"
+                        if hk_active
+                        else "text-xs text-slate-400 border-slate-700"
+                    ).tooltip("Companion PresentMon / CapFrameX hotkey triggered on OSLTT Shot #1")
 
                     def toggle_watcher() -> None:
                         if manager.is_watching():
@@ -309,16 +455,13 @@ def build_capture_deck(
                                 return
                         deck_container.refresh()
 
-                    watch_cls = (
-                        "text-xs bg-cyan-950/80 text-cyan-200 border-cyan-600"
-                        if watching
-                        else "text-xs text-slate-300 border-slate-700"
-                    )
                     ui.button(
                         f"Watch Folders: ON ({manager.watcher_backend})" if watching else "Watch Folders: OFF",
                         icon="folder_open",
                         on_click=toggle_watcher,
-                    ).props("dense outline no-caps").classes(watch_cls)
+                    ).props("dense outline no-caps").classes(
+                        "text-xs bg-cyan-950/80 text-cyan-200 border-cyan-600" if watching else "text-xs text-slate-300 border-slate-700"
+                    )
 
                     ui.button(
                         icon="settings",
@@ -333,30 +476,19 @@ def build_capture_deck(
                             else "text-xs bg-emerald-950/80 text-emerald-200 border-emerald-600"
                         )
                     else:
-                        osltt_lbl = "OSLTT Hardware"
-                        osltt_cls = "text-xs text-slate-300 border-slate-700"
+                        osltt_lbl, osltt_cls = "OSLTT Hardware", "text-xs text-slate-300 border-slate-700"
 
-                    def toggle_hw_panel() -> None:
-                        deck_state["hw_open"] = not deck_state["hw_open"]
+                    def toggle_flag(flag: str) -> None:
+                        deck_state[flag] = not deck_state[flag]
                         deck_container.refresh()
 
-                    ui.button(osltt_lbl, icon="usb", on_click=toggle_hw_panel).props(
-                        "dense outline no-caps"
-                    ).classes(osltt_cls)
+                    ui.button(osltt_lbl, icon="usb", on_click=lambda: toggle_flag("hw_open")).props("dense outline no-caps").classes(osltt_cls)
 
-                    log_entries = manager.activity_log()
-                    if log_entries:
-                        def toggle_log() -> None:
-                            deck_state["log_open"] = not deck_state["log_open"]
-                            deck_container.refresh()
-
-                        ui.button(f"Log ({len(log_entries)})", on_click=toggle_log).props(
-                            "flat dense no-caps"
-                        ).classes("text-[11px] text-slate-400")
+                    if log_entries := manager.activity_log():
+                        ui.button(f"Log ({len(log_entries)})", on_click=lambda: toggle_flag("log_open")).props("flat dense no-caps").classes("text-[11px] text-slate-400")
 
             live_progress_strip()
 
-            # Expandable Tier 2 OSLTT Direct Serial Panel
             if deck_state["hw_open"]:
                 with ui.column().classes("w-full bg-slate-950/70 border border-slate-800 rounded-lg p-3.5 gap-3"):
                     if not HAS_PYSERIAL:
@@ -365,213 +497,15 @@ def build_capture_deck(
                             "Run `pip install pyserial` and restart Latency Lab to connect directly to your OSLTT device."
                         ).classes("text-xs text-amber-300 bg-amber-950/40 border border-amber-800/60 rounded px-3 py-2")
                     else:
-                        ports = list_serial_ports()
-                        port_opts = {p["device"]: p["label"] for p in ports}
-                        if deck_state["selected_port"] not in port_opts:
-                            deck_state["selected_port"] = ports[0]["device"] if ports else None
-
-                        # Row 1: Connection Controls
-                        with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                            port_sel = ui.select(
-                                port_opts,
-                                value=deck_state["selected_port"],
-                                label="Serial COM Port",
-                                on_change=lambda e: deck_state.__setitem__("selected_port", e.value),
-                            ).props("dense outlined").classes("w-72 font-mono")
-                            if snap.connected:
-                                port_sel.disable()
-
-                            ui.button(
-                                icon="refresh",
-                                on_click=deck_container.refresh,
-                            ).props("flat round dense").classes("text-slate-400").tooltip("Rescan COM ports")
-
-                            if not snap.connected:
-                                def do_auto_connect() -> None:
-                                    try:
-                                        info = manager.osltt.auto_connect()
-                                        deck_state["selected_port"] = info["port"]
-                                        ui.notify(
-                                            f"Connected to {info['board_name']} on {info['port']} (FW {info['firmware_version']})",
-                                            type="positive",
-                                        )
-                                    except Exception as exc:
-                                        ui.notify(str(exc), type="negative")
-                                    deck_container.refresh()
-
-                                def do_connect() -> None:
-                                    if not deck_state["selected_port"]:
-                                        ui.notify("Select a COM port first (or click Auto-Connect).", type="warning")
-                                        return
-                                    try:
-                                        info = manager.osltt.connect(deck_state["selected_port"])
-                                        ui.notify(
-                                            f"Connected to {info['board_name']} on {info['port']} (FW {info['firmware_version']})",
-                                            type="positive",
-                                        )
-                                    except Exception as exc:
-                                        ui.notify(str(exc), type="negative")
-                                    deck_container.refresh()
-
-                                ui.button("Auto-Connect", icon="bolt", on_click=do_auto_connect).props("no-caps").classes(
-                                    "bg-emerald-600 text-white text-xs"
-                                )
-                                ui.button("Connect", on_click=do_connect).props("outline no-caps").classes(
-                                    "text-xs text-slate-200 border-slate-700"
-                                )
-                            else:
-                                ui.label(
-                                    f"{snap.port} · {snap.board_name or 'OSLTT'} · FW {snap.firmware_version or '?'}"
-                                ).classes("font-mono text-xs text-emerald-300")
-
-                                def do_disconnect() -> None:
-                                    manager.osltt.disconnect()
-                                    ui.notify("Disconnected OSLTT", type="info")
-                                    deck_container.refresh()
-
-                                ui.button("Disconnect", on_click=do_disconnect).props("outline no-caps").classes(
-                                    "text-xs text-rose-300 border-rose-800"
-                                )
-
-                        # Row 2: Hardware Run Settings
-                        is_busy = snap.state in ("ARMED", "RUNNING")
-                        with ui.grid(columns=5).classes("w-full gap-2.5"):
-                            trig_sel = ui.select(
-                                TRIGGER_OPTIONS,
-                                value=deck_state["trigger_mode"],
-                                label="Trigger Type",
-                                on_change=lambda e: deck_state.__setitem__("trigger_mode", e.value),
-                            ).props("dense outlined")
-
-                            action_sel = ui.select(
-                                MOUSE_ACTION_OPTIONS,
-                                value=deck_state["mouse_action"],
-                                label="Mouse Action (Game)",
-                                on_change=lambda e: deck_state.__setitem__("mouse_action", int(e.value)),
-                            ).props("dense outlined")
-
-                            shots_in = ui.number(
-                                "Shots (×10)",
-                                value=deck_state["shot_count"],
-                                min=10,
-                                max=300,
-                                step=10,
-                                on_change=lambda e: deck_state.__setitem__("shot_count", int(e.value or 30)),
-                            ).props("dense outlined")
-
-                            int_sel = ui.select(
-                                INTERVAL_OPTIONS,
-                                value=deck_state["time_between_s"],
-                                label="Interval",
-                                on_change=lambda e: deck_state.__setitem__("time_between_s", float(e.value)),
-                            ).props("dense outlined")
-
-                            auto_chk = ui.checkbox(
-                                "Auto-Click Burst",
-                                value=deck_state["auto_click"],
-                                on_change=lambda e: deck_state.__setitem__("auto_click", bool(e.value)),
-                            ).props("dense").classes("text-xs text-slate-300 self-center")
-
-                            if is_busy:
-                                for ctrl in (trig_sel, action_sel, shots_in, int_sel, auto_chk):
-                                    ctrl.disable()
-
-                        # Row 3: Optional Title/Note + Arm / Stop / Abort Actions
-                        with ui.row().classes("w-full items-center gap-2.5 flex-wrap"):
-                            title_in = ui.input(
-                                "Run Title (optional)",
-                                value=deck_state["run_title"],
-                                placeholder="Defaults to OSLTT Direct HHMMSS",
-                                on_change=lambda e: deck_state.__setitem__("run_title", e.value or ""),
-                            ).props("dense outlined").classes("w-56")
-                            note_in = ui.input(
-                                "Note (optional)",
-                                value=deck_state["run_note"],
-                                placeholder="e.g. Run 1",
-                                on_change=lambda e: deck_state.__setitem__("run_note", e.value or ""),
-                            ).props("dense outlined").classes("w-56")
-                            if is_busy:
-                                title_in.disable()
-                                note_in.disable()
-
-                            if not is_busy:
-                                def do_arm_osltt() -> None:
-                                    if not snap.connected:
-                                        ui.notify("Connect your OSLTT device first.", type="warning")
-                                        return
-                                    if manager.armed_case_id is None:
-                                        ui.notify("Click 'Arm' on a test case row first.", type="warning")
-                                        return
-                                    cfg = OslttConfig(
-                                        sensor_type=1,
-                                        trigger_mode=deck_state["trigger_mode"],
-                                        auto_click=bool(deck_state["auto_click"]),
-                                        test_source=3,
-                                        shot_count=_round_shots_10(int(deck_state["shot_count"] or 30)),
-                                        time_between_s=float(deck_state["time_between_s"] or 0.5),
-                                        mouse_action=int(deck_state["mouse_action"]),
-                                    )
-                                    label_prefix = build_osltt_label(armed_tc) if armed_tc else ""
-                                    try:
-                                        manager.osltt.arm_run(
-                                            manager.armed_case_id,
-                                            cfg,
-                                            title=deck_state["run_title"],
-                                            note=deck_state["run_note"],
-                                            label_prefix=label_prefix,
-                                            save_csv_dir=(manager.settings.direct_csv_backup_dir or "").strip() or None,
-                                        )
-                                        deck_state["run_title"] = ""
-                                        deck_state["run_note"] = ""
-                                        ui.notify(
-                                            f"OSLTT armed ({MOUSE_ACTION_OPTIONS.get(cfg.mouse_action)}) — press OSLTT button in-game!",
-                                            type="positive",
-                                        )
-                                    except Exception as exc:
-                                        ui.notify(f"Failed to arm OSLTT: {exc}", type="negative")
-                                    deck_container.refresh()
-
-                                arm_btn = ui.button("Sync & Arm OSLTT", icon="play_arrow", on_click=do_arm_osltt).props(
-                                    "no-caps"
-                                ).classes("bg-emerald-600 text-white text-xs")
-                                if not snap.connected or manager.armed_case_id is None:
-                                    arm_btn.disable()
-                            else:
-                                def do_stop_save() -> None:
-                                    manager.osltt.stop_run(save=True)
-                                    deck_container.refresh()
-                                    on_workspace_refresh()
-
-                                def do_abort() -> None:
-                                    manager.osltt.stop_run(save=False)
-                                    ui.notify("OSLTT run aborted", type="info")
-                                    deck_container.refresh()
-
-                                ui.button("Stop & Save", icon="stop", on_click=do_stop_save).props("no-caps").classes(
-                                    "bg-amber-600 text-white text-xs"
-                                )
-                                ui.button("Abort", icon="close", on_click=do_abort).props("flat no-caps").classes(
-                                    "text-xs text-rose-400"
-                                )
-
+                        _render_hw_connection_row(manager, deck_state, snap, deck_container.refresh)
+                        _render_hw_controls(manager, deck_state, snap, armed_tc, deck_container.refresh, on_workspace_refresh)
                         ui.label(
                             "Tip: Pressing the OSLTT button starts the burst and sends your companion hotkey on Shot #1. "
                             "PresentMon/CapFrameX captures landing within the pairing window attach automatically to the same run."
                         ).classes("text-[11px] text-slate-500")
 
-            # Optional Recent Activity Log
             if deck_state["log_open"]:
-                entries = manager.activity_log()
-                with ui.column().classes(
-                    "w-full bg-slate-950/70 border border-slate-800 rounded p-2.5 gap-1 max-h-36 overflow-y-auto font-mono text-[11px]"
-                ):
-                    for item in entries:
-                        clr = {
-                            "POSITIVE": "text-emerald-300",
-                            "WARNING": "text-amber-300",
-                            "NEGATIVE": "text-rose-300",
-                        }.get(item["level"], "text-slate-400")
-                        ui.label(f"[{item['ts']}] {item['message']}").classes(clr)
+                _render_activity_log(manager.activity_log())
 
     deck_container()
     return deck_container.refresh, live_progress_strip.refresh

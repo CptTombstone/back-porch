@@ -1,20 +1,19 @@
 from __future__ import annotations
 
 from collections import deque
+import ctypes
 from dataclasses import asdict, dataclass
 from datetime import datetime
-import ctypes
 import json
 from pathlib import Path
 import sys
-import queue
 import threading
 import time
 from typing import Any, Callable
 
 from capture.hotkey import HotkeySender, parse_hotkey, send_hotkey
 from db import BASE_DIR
-from drivers.osltt_serial import HAS_PYSERIAL, OslttConfig, OslttController
+from drivers.osltt_serial import OslttController
 import services
 
 try:
@@ -34,6 +33,32 @@ HOTKEY_MODE_OPTIONS: dict[str, str] = {
     "START_ONLY": "Start Only (Timed Capture in PM / CFX)",
     "TOGGLE": "Toggle (Start on Shot #1, Stop on Finish)",
 }
+
+
+class EventBus:
+    """Thread-safe non-destructive broadcast ring buffer so multiple UI tabs never steal events."""
+
+    def __init__(self, maxlen: int = 250) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._items: deque[tuple[int, dict[str, Any]]] = deque(maxlen=maxlen)
+
+    def put(self, event: dict[str, Any]) -> int:
+        with self._lock:
+            self._seq += 1
+            self._items.append((self._seq, dict(event)))
+            return self._seq
+
+    def latest_seq(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def since(self, last_seq: int) -> tuple[int, list[dict[str, Any]]]:
+        with self._lock:
+            if last_seq >= self._seq:
+                return self._seq, []
+            events = [ev for seq, ev in self._items if seq > last_seq]
+            return self._seq, events
 
 
 @dataclass
@@ -56,9 +81,8 @@ class CaptureSettings:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return cls()
-            valid_fields = {f for f in cls.__dataclass_fields__}
-            filtered = {k: v for k, v in raw.items() if k in valid_fields}
-            return cls(**filtered)
+            valid_fields = set(cls.__dataclass_fields__)
+            return cls(**{k: v for k, v in raw.items() if k in valid_fields})
         except Exception:
             return cls()
 
@@ -66,43 +90,30 @@ class CaptureSettings:
         path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
 
 
-def _iter_matching_files(root: Path, source: str) -> list[Path]:
-    if not root.exists() or not root.is_dir():
-        return []
-    out: list[Path] = []
-    if source == "OSLTT":
-        for p in root.rglob("*.csv"):
-            name_up = p.name.upper()
-            if "PROCESSED" in name_up and "OSLTT" in name_up:
-                out.append(p)
-    elif source == "PRESENTMON":
-        for p in root.rglob("*.csv"):
-            name_up = p.name.upper()
-            if "OSLTT" in name_up:
-                continue
-            out.append(p)
-    elif source == "CAPFRAMEX":
-        for p in root.rglob("*.json"):
-            out.append(p)
-    return out
+_SOURCE_GLOB = {"OSLTT": "*.csv", "PRESENTMON": "*.csv", "CAPFRAMEX": "*.json"}
 
 
 def _matches_source(path: Path, source: str) -> bool:
     name_up = path.name.upper()
+    suffix = path.suffix.lower()
     if source == "OSLTT":
-        return path.suffix.lower() == ".csv" and "PROCESSED" in name_up and "OSLTT" in name_up
+        return suffix == ".csv" and "PROCESSED" in name_up and "OSLTT" in name_up
     if source == "PRESENTMON":
-        return path.suffix.lower() == ".csv" and "OSLTT" not in name_up
+        return suffix == ".csv" and "OSLTT" not in name_up
     if source == "CAPFRAMEX":
-        return path.suffix.lower() == ".json"
+        return suffix == ".json"
     return False
 
 
+def _iter_matching_files(root: Path, source: str) -> list[Path]:
+    if not root.exists() or not root.is_dir():
+        return []
+    pattern = _SOURCE_GLOB.get(source)
+    return [p for p in root.rglob(pattern) if _matches_source(p, source)] if pattern else []
+
+
 def _is_file_closed_for_reading(path: Path) -> bool:
-    """
-    On Windows, verify no other process (e.g. PresentMon / CapFrameX) still holds an open
-    handle to the file by requesting an exclusive read handle (dwShareMode = 0).
-    """
+    """On Windows, verify no writer still holds an open handle using exclusive CreateFileW (dwShareMode=0)."""
     if sys.platform != "win32":
         return True
     try:
@@ -198,10 +209,11 @@ class CaptureManager:
     ) -> None:
         self._settings_path = settings_path
         self.settings = CaptureSettings.load(settings_path)
-        self.events: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.events = EventBus()
         self._hotkey_sender: HotkeySender = hotkey_sender or send_hotkey
 
         self._lock = threading.Lock()
+        self._ingest_lock = threading.Lock()
         self._armed_case_id: int | None = None
         self._watching = False
         self._backend_name = "watchdog" if HAS_WATCHDOG else "polling"
@@ -221,6 +233,14 @@ class CaptureManager:
             on_run_finished=self._handle_osltt_burst_finished,
             serial_factory=serial_factory,
         )
+
+    # --- Event Bus Accessors (Multi-Tab Safe) ---
+
+    def latest_event_seq(self) -> int:
+        return self.events.latest_seq()
+
+    def events_since(self, last_seq: int) -> tuple[int, list[dict[str, Any]]]:
+        return self.events.since(last_seq)
 
     # --- Settings & Armed State ---
 
@@ -250,6 +270,14 @@ class CaptureManager:
         if test_case_id is not None and self.settings.auto_watch_on_arm and self.has_watch_folders() and not self.is_watching():
             self.start_watching()
         self._log("INFO", f"Armed Test Case #{test_case_id}" if test_case_id is not None else "Disarmed target test case")
+
+    def forget_run(self, run_id: int) -> None:
+        """Evict a deleted run_id from the pairing cache immediately."""
+        target = int(run_id)
+        with self._lock:
+            stale_cases = [cid for cid, info in self._latest_run_by_case.items() if info["run_id"] == target]
+            for cid in stale_cases:
+                del self._latest_run_by_case[cid]
 
     def is_watching(self) -> bool:
         with self._lock:
@@ -296,35 +324,32 @@ class CaptureManager:
     def _handle_osltt_burst_started(self, case_id: int, trigger_reason: str) -> None:
         if not self.settings.hotkey_enabled:
             return
-        combo = (self.settings.hotkey_combo or "").strip()
-        if not combo:
-            return
-        self._fire_hotkey(combo, f"OSLTT Case #{case_id} burst start via {trigger_reason}")
+        if combo := (self.settings.hotkey_combo or "").strip():
+            self._fire_hotkey(combo, f"OSLTT Case #{case_id} burst start via {trigger_reason}")
 
     def _handle_osltt_burst_finished(self, case_id: int, reason: str) -> None:
         if not self.settings.hotkey_enabled or self.settings.hotkey_mode != "TOGGLE":
             return
-        combo = (self.settings.hotkey_combo or "").strip()
-        if not combo:
-            return
-        self._fire_hotkey(combo, f"OSLTT Case #{case_id} toggle stop ({reason})")
+        if combo := (self.settings.hotkey_combo or "").strip():
+            self._fire_hotkey(combo, f"OSLTT Case #{case_id} toggle stop ({reason})")
 
-    # --- Pairing Logic (Shared across Tier 1 & Tier 2) ---
+    # --- Pairing Logic (Serialized under _ingest_lock across Tier 1 & Tier 2) ---
 
     def _resolve_pair_run_id(self, case_id: int, incoming_source: str) -> int | None:
-        """Return latest test_run_id if within pair_window_s and missing incoming_source; else None."""
+        """Return latest still-existing test_run_id if within pair_window_s and missing incoming_source."""
         window = max(0, int(self.settings.pair_window_s))
         if window == 0:
             return None
         with self._lock:
             info = self._latest_run_by_case.get(case_id)
-            if not info:
+            if not info or (time.monotonic() - info["ts"]) > window or incoming_source in info["sources"]:
                 return None
-            if (time.monotonic() - info["ts"]) > window:
-                return None
-            if incoming_source in info["sources"]:
-                return None
-            return int(info["run_id"])
+            cand_id = int(info["run_id"])
+
+        if not services.run_exists(cand_id):
+            self.forget_run(cand_id)
+            return None
+        return cand_id
 
     def _record_run_activity(self, case_id: int, run_id: int, source: str) -> None:
         now = time.monotonic()
@@ -340,28 +365,29 @@ class CaptureManager:
 
     def _handle_osltt_direct_run(self, payload: dict[str, Any]) -> None:
         case_id = int(payload["test_case_id"])
-        pair_run_id = self._resolve_pair_run_id(case_id, "OSLTT")
-        run_id = services.import_osltt_direct(
-            case_id,
-            file_name=payload["file_name"],
-            file_hash=payload["file_hash"],
-            measurements=payload["measurements"],
-            title=payload["title"],
-            note=payload["note"],
-            trigger_mode=payload["trigger_mode"],
-            sensor_type=payload["sensor_type"],
-            mouse_action=payload["mouse_action"],
-            osltt_version=payload["osltt_version"],
-            firmware_version=payload["firmware_version"],
-            board_name=payload["board_name"],
-            run_id=pair_run_id,
-        )
-        self._record_run_activity(case_id, run_id, "OSLTT")
+        with self._ingest_lock:
+            pair_run_id = self._resolve_pair_run_id(case_id, "OSLTT")
+            run_id = services.import_osltt_direct(
+                case_id,
+                file_name=payload["file_name"],
+                file_hash=payload["file_hash"],
+                measurements=payload["measurements"],
+                title=payload["title"],
+                note=payload["note"],
+                trigger_mode=payload["trigger_mode"],
+                sensor_type=payload["sensor_type"],
+                mouse_action=payload["mouse_action"],
+                osltt_version=payload["osltt_version"],
+                firmware_version=payload["firmware_version"],
+                board_name=payload["board_name"],
+                run_id=pair_run_id,
+            )
+            self._record_run_activity(case_id, run_id, "OSLTT")
+
         paired_txt = f" (paired with Run #{run_id})" if pair_run_id else f" (Run #{run_id})"
-        n_shots = len(payload["measurements"])
         self._emit_ui(
             "ingested",
-            f"OSLTT Direct saved {n_shots} shots → Case #{case_id}{paired_txt}",
+            f"OSLTT Direct saved {len(payload['measurements'])} shots → Case #{case_id}{paired_txt}",
             refresh=True,
             level="positive",
         )
@@ -375,8 +401,7 @@ class CaptureManager:
             ("PRESENTMON", self.settings.presentmon_dir),
             ("CAPFRAMEX", self.settings.capframex_dir),
         ):
-            s = (raw or "").strip()
-            if s:
+            if s := (raw or "").strip():
                 p = Path(s).expanduser()
                 if p.exists() and p.is_dir():
                     dirs.append((source, p))
@@ -516,50 +541,42 @@ class CaptureManager:
                 )
                 return
 
-            if source == "OSLTT":
-                pair_run_id = self._resolve_pair_run_id(case_id, "OSLTT")
-                run_id = services.import_osltt_bytes(
-                    case_id, raw, filename=path.name, run_id=pair_run_id, ingest_method="FOLDER_WATCH"
-                )
-                self._record_run_activity(case_id, run_id, "OSLTT")
-                tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
-                self._emit_ui(
-                    "ingested",
-                    f"Auto-imported OSLTT '{path.name}' → Case #{case_id} ({tag})",
-                    refresh=True,
-                    level="positive",
-                )
-            elif source == "PRESENTMON":
-                pair_run_id = self._resolve_pair_run_id(case_id, "PRESENTMON")
-                run_id = services.import_presentmon_bytes(
-                    case_id, raw, filename=path.name, run_id=pair_run_id, ingest_method="FOLDER_WATCH"
-                )
-                self._record_run_activity(case_id, run_id, "PRESENTMON")
-                tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
-                self._emit_ui(
-                    "ingested",
-                    f"Auto-imported PresentMon '{path.name}' → Case #{case_id} ({tag})",
-                    refresh=True,
-                    level="positive",
-                )
-            elif source == "CAPFRAMEX":
-                pair_run_id = self._resolve_pair_run_id(case_id, "CAPFRAMEX")
-                if pair_run_id is None:
-                    self._emit_ui(
-                        "cfx_no_run",
-                        f"Detected CapFrameX '{path.name}' for Case #{case_id}, but no recent run within "
-                        f"{self.settings.pair_window_s}s to attach it to.",
-                        level="warning",
+            with self._ingest_lock:
+                pair_run_id = self._resolve_pair_run_id(case_id, source)
+                if source in ("OSLTT", "PRESENTMON"):
+                    importer, label = (
+                        (services.import_osltt_bytes, "OSLTT")
+                        if source == "OSLTT"
+                        else (services.import_presentmon_bytes, "PresentMon")
                     )
-                    return
-                services.import_capframex_bytes(pair_run_id, raw, filename=path.name, ingest_method="FOLDER_WATCH")
-                self._record_run_activity(case_id, pair_run_id, "CAPFRAMEX")
-                self._emit_ui(
-                    "ingested",
-                    f"Auto-attached CapFrameX '{path.name}' → Run #{pair_run_id} (Case #{case_id})",
-                    refresh=True,
-                    level="positive",
-                )
+                    run_id = importer(
+                        case_id, raw, filename=path.name, run_id=pair_run_id, ingest_method="FOLDER_WATCH"
+                    )
+                    self._record_run_activity(case_id, run_id, source)
+                    tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
+                    self._emit_ui(
+                        "ingested",
+                        f"Auto-imported {label} '{path.name}' → Case #{case_id} ({tag})",
+                        refresh=True,
+                        level="positive",
+                    )
+                elif source == "CAPFRAMEX":
+                    if pair_run_id is None:
+                        self._emit_ui(
+                            "cfx_no_run",
+                            f"Detected CapFrameX '{path.name}' for Case #{case_id}, but no recent run within "
+                            f"{self.settings.pair_window_s}s to attach it to.",
+                            level="warning",
+                        )
+                        return
+                    services.import_capframex_bytes(pair_run_id, raw, filename=path.name, ingest_method="FOLDER_WATCH")
+                    self._record_run_activity(case_id, pair_run_id, "CAPFRAMEX")
+                    self._emit_ui(
+                        "ingested",
+                        f"Auto-attached CapFrameX '{path.name}' → Run #{pair_run_id} (Case #{case_id})",
+                        refresh=True,
+                        level="positive",
+                    )
         except Exception as exc:
             self._emit_ui("error", f"Auto-ingest failed for '{path.name}': {exc}", level="negative")
         finally:

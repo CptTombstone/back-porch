@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import queue
+import os
 from typing import Any
 
 from nicegui import ui
@@ -136,7 +136,9 @@ def main_page() -> None:
         "sort_by": "id",
         "sort_asc": True,
         "expanded_case_ids": set(),
+        "open_shot_inspectors": set(),
         "last_template": None,
+        "last_event_seq": capture_mgr.latest_event_seq(),
     }
     if state["projects"]:
         state["project_id"] = state["projects"][0]["id"]
@@ -255,15 +257,16 @@ def main_page() -> None:
         )
 
     def drain_capture_events() -> None:
+        new_seq, events = capture_mgr.events_since(state["last_event_seq"])
+        if not events:
+            return
+        state["last_event_seq"] = new_seq
+
         need_workspace_refresh = False
         need_deck_refresh = False
         need_progress_refresh = False
 
-        while True:
-            try:
-                ev = capture_mgr.events.get_nowait()
-            except queue.Empty:
-                break
+        for ev in events:
 
             src = ev.get("source")
             kind = ev.get("kind")
@@ -411,7 +414,7 @@ def main_page() -> None:
             if not loaded["done"] and drawer_holder is not None:
                 loaded["done"] = True
                 with drawer_holder:
-                    render_runs_drawer(tc, proj, on_data_changed=on_refresh)
+                    render_runs_drawer(tc, proj, on_data_changed=on_refresh, open_inspectors=state['open_shot_inspectors'])
 
         def on_toggle(e: Any) -> None:
             if e.value:
@@ -529,4 +532,5 @@ def main_page() -> None:
 
 
 init_db()
-ui.run(title="Latency Lab", port=8080, reload=True)
+_dev_reload = os.environ.get("LATENCY_LAB_RELOAD", "").strip().lower() in ("1", "true", "yes")
+ui.run(title="Latency Lab", port=8080, reload=_dev_reload)

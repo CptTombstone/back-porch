@@ -3,10 +3,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
-import math
 from pathlib import Path
 import re
 from typing import Any
+
+from parsers._common import decode_text_bytes, parse_finite_float
 
 
 _SHOT_COL_NORM = "shotnumber"
@@ -37,27 +38,12 @@ def _infer_trigger_mode(filename: str) -> str | None:
     return None
 
 
-def _decode_csv_bytes(content: bytes) -> str:
-    for encoding in ("utf-8-sig", "cp1252"):
-        try:
-            return content.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return content.decode("latin-1")
-
-
-def _parse_finite_float(raw: Any, field_label: str, shot_number: int, comma_decimal: bool) -> float:
+def _require_float(raw: Any, field_label: str, shot_number: int, comma_decimal: bool) -> float:
     if raw is None:
         raise ValueError(f"Shot #{shot_number}: missing value for '{field_label}'.")
-    s = str(raw).strip()
-    if comma_decimal:
-        s = s.replace(",", ".")
-    try:
-        val = float(s)
-    except ValueError as exc:
-        raise ValueError(f"Shot #{shot_number}: invalid number '{raw}' for '{field_label}'.") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"Shot #{shot_number}: non-finite value '{raw}' for '{field_label}'.")
+    val = parse_finite_float(raw, comma_decimal=comma_decimal)
+    if val is None:
+        raise ValueError(f"Shot #{shot_number}: invalid or non-finite value '{raw}' for '{field_label}'.")
     return val
 
 
@@ -88,7 +74,7 @@ def _locate_header_and_delimiter(lines: list[str]) -> tuple[int, str, dict[str, 
 
 def parse_osltt_csv(content: bytes, filename: str) -> dict[str, Any]:
     file_hash = hashlib.sha256(content).hexdigest()
-    lines = _decode_csv_bytes(content).splitlines()
+    lines = decode_text_bytes(content).splitlines()
     if not any(ln.strip() for ln in lines):
         raise ValueError("CSV file is empty or missing headers.")
 
@@ -111,7 +97,7 @@ def parse_osltt_csv(content: bytes, filename: str) -> dict[str, Any]:
 
         entry: dict[str, Any] = {"shot_number": shot_number, "is_excluded": 0}
         for key, norm, label in _MEASUREMENT_FIELDS:
-            entry[key] = _parse_finite_float(row.get(col_map[norm]), label, shot_number, comma_decimal)
+            entry[key] = _require_float(row.get(col_map[norm]), label, shot_number, comma_decimal)
         measurements.append(entry)
 
     if not measurements:

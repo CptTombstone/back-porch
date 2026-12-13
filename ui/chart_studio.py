@@ -125,8 +125,15 @@ def open_chart_studio(
             opts[c["id"]] = f"#{c['id']} {fg_title(c)} [{tag}]"
         return opts
 
+    def _props_cases_for_mode(chosen: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if cfg.chart_type == "waterfall" and cfg.waterfall_layout == "stepped":
+            focus = pick_waterfall_case(chosen, cfg.waterfall_case_id)
+            if focus is not None:
+                return [focus]
+        return chosen
+
     def render_into(fig: Figure, chosen: list[dict[str, Any]]) -> None:
-        c_set, common_pills = get_combined_common_props(chosen, ref_data)
+        c_set, common_pills = get_combined_common_props(_props_cases_for_mode(chosen), ref_data)
         auto_pills: list[PillItem] = list(common_pills)
         if cfg.chart_type != "waterfall" and METRIC_SPECS[cfg.metric]["is_latency"]:
             auto_pills.extend(
@@ -447,7 +454,7 @@ def open_chart_studio(
             chosen = get_ordered_cases()
             _sync_waterfall_selector(chosen)
             if chosen and cfg.subtitle_mode == "auto":
-                _, new_headers = get_combined_common_props(chosen, ref_data)
+                _, new_headers = get_combined_common_props(_props_cases_for_mode(chosen), ref_data)
                 cfg.subtitle = " · ".join(new_headers)
                 subtitle_in.value = cfg.subtitle
             if refresh_filters:

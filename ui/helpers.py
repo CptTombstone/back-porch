@@ -162,10 +162,27 @@ def tech_stage_short(stage: dict[str, Any]) -> str:
     return f"{name} {factor}".strip()
 
 
+def fg_stages_for_case(tc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return frame-generating / warp pipeline stages for a test case."""
+    return [s for s in (tc.get("tech_stack") or []) if s.get("generates_frames")]
+
+
+def is_warp_tech(tech: dict[str, Any] | None) -> bool:
+    """Return True if a technology or pipeline stage uses reprojection / Frame Warp."""
+    if not tech:
+        return False
+    mech = str(tech.get("mechanism") or "").upper()
+    name = str(tech.get("technology_name") or tech.get("name") or "").upper()
+    return mech == "REPROJECTION_WARP" or "WARP" in name or "REFLEX 2" in name
+
+
+def has_reprojection_warp(tc: dict[str, Any]) -> bool:
+    return any(is_warp_tech(s) for s in (tc.get("tech_stack") or []))
+
+
 def fg_title(tc: dict[str, Any]) -> str:
     """Summarize the test case's active frame-gen/warp pipeline (or Baseline)."""
-    stack = tc.get("tech_stack") or []
-    fg_stages = [s for s in stack if s.get("generates_frames")]
+    fg_stages = fg_stages_for_case(tc)
     if fg_stages:
         return " + ".join(tech_stage_short(s) for s in fg_stages)
     if tc.get("fg_technology"):
@@ -198,8 +215,6 @@ def tech_config_option(cfg: dict[str, Any]) -> str:
     return " · ".join(p for p in parts if p)
 
 
-fg_config_option = tech_config_option
-
 
 def build_osltt_label(tc: dict[str, Any]) -> str:
     prefix = f"TC{int(tc['id']):03d}"
@@ -207,8 +222,7 @@ def build_osltt_label(tc: dict[str, Any]) -> str:
     stim_slug = _STIMULUS_SLUGS.get(str(tc.get("input_stimulus") or "CLICK").upper(), "")
     stim_suffix = f"_{stim_slug}" if stim_slug else ""
 
-    stack = tc.get("tech_stack") or []
-    fg_stages = [s for s in stack if s.get("generates_frames")]
+    fg_stages = fg_stages_for_case(tc)
 
     if not fg_stages:
         if not tc.get("fg_technology"):
@@ -445,8 +459,7 @@ def _render_single_stage_pills(stage: dict[str, Any], show_name: bool = False) -
 
 def render_fg_pills(tc: dict[str, Any]) -> None:
     """Render badges for all active frame-gen / warp stages (plus non-default input stimulus)."""
-    stack = tc.get("tech_stack") or []
-    fg_stages = [s for s in stack if s.get("generates_frames")]
+    fg_stages = fg_stages_for_case(tc)
     stim = str(tc.get("input_stimulus") or "CLICK").upper()
     show_stim = stim != "CLICK"
 
