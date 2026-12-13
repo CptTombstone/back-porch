@@ -171,12 +171,14 @@ class OslttController:
         on_run_started: Callable[[int, str], None] | None = None,
         on_run_finished: Callable[[int, str], None] | None = None,
         serial_factory: Callable[..., Any] | None = None,
+        auto_finish_grace_s: float | None = None,
     ) -> None:
         self._events = event_queue
         self._on_run_complete = on_run_complete
         self._on_run_started = on_run_started
         self._on_run_finished = on_run_finished
         self._serial_factory = serial_factory
+        self._auto_finish_grace_override_s = auto_finish_grace_s
 
         self._lock = threading.Lock()
         self._port: Any = None
@@ -199,6 +201,8 @@ class OslttController:
         self._capture_triggered: bool = False
         self._shots: list[ProcessedOslttShot] = []
         self._failed_shots = 0
+        self._shots_received = 0
+        self._last_shot_mono: float | None = None
         self._last_message = ""
         self._last_error = ""
 
@@ -224,6 +228,7 @@ class OslttController:
         ser.rts = True
         ser.open()
         try:
+            # Larger Windows receive buffer for 12,000-sample ADC bursts
             ser.set_buffer_size(rx_size=262144, tx_size=16384)
         except Exception:
             pass
@@ -250,6 +255,8 @@ class OslttController:
             self._connected = True
             self._state = "IDLE"
             self._capture_triggered = False
+            self._shots_received = 0
+            self._last_shot_mono = None
             self._last_error = ""
             self._last_message = f"Connected to {port_name}"
             self._stop_reader.clear()
@@ -304,9 +311,11 @@ class OslttController:
             self._connected = False
             self._state = "DISCONNECTED"
             self._capture_triggered = False
+            self._shots_received = 0
+            self._last_shot_mono = None
         if port is not None:
             try:
-                port.write(b"X        ")
+                port.write(b"X")
             except Exception:
                 pass
             try:
@@ -325,6 +334,12 @@ class OslttController:
                 raise RuntimeError("OSLTT device is not connected.")
             self._active_cfg = cfg
             self._sync_event.clear()
+            port = self._port
+        if port is not None and hasattr(port, "reset_input_buffer"):
+            try:
+                port.reset_input_buffer()
+            except Exception:
+                pass
         packet = encode_settings_packet(cfg)
         self._write_raw(packet)
         if not self._sync_event.wait(timeout=timeout_s):
@@ -356,17 +371,20 @@ class OslttController:
             self._capture_triggered = False
             self._shots = []
             self._failed_shots = 0
+            self._shots_received = 0
+            self._last_shot_mono = None
             self._state = "ARMED"
             self._last_error = ""
             self._last_message = "Armed — press the OSLTT button (or trigger) to begin"
 
-        self._write_raw("T        ")
+        # Single-byte 'T' matches official OSLTT 2.0 Main.cs verbatim (no trailing spaces in RX FIFO)
+        self._write_raw("T")
         self._emit("armed", test_case_id=test_case_id, target_shots=cfg.shot_count)
 
     def stop_run(self, *, save: bool = True) -> dict[str, Any] | None:
         """Send 'X' to stop the board; optionally finalize and save any collected shots."""
         try:
-            self._write_raw("X        ")
+            self._write_raw("X")
         except Exception:
             pass
         if save:
@@ -378,6 +396,8 @@ class OslttController:
             self._capture_triggered = False
             self._shots = []
             self._failed_shots = 0
+            self._shots_received = 0
+            self._last_shot_mono = None
             if self._connected:
                 self._state = "IDLE"
             self._last_message = "Run aborted (discarded)"
@@ -422,6 +442,8 @@ class OslttController:
             self._capture_triggered = False
             self._shots = []
             self._failed_shots = 0
+            self._shots_received = 0
+            self._last_shot_mono = None
             self._state = "IDLE" if self._connected else "DISCONNECTED"
             self._last_message = f"Run finished ({len(shots)} valid shots)"
 
@@ -532,6 +554,8 @@ class OslttController:
 
             processed = process_raw_shot(raw, shot_number=next_num)
             with self._lock:
+                self._shots_received += 1
+                self._last_shot_mono = time.monotonic()
                 if processed.valid:
                     self._shots.append(processed)
                     vals = [s.total_system_input_lag_ms for s in self._shots]
@@ -557,13 +581,38 @@ class OslttController:
 
         if any(tok in text for tok in ("AUTO FINISHED", "AUDIO TEST FINISHED", "Clicks Finished", "FINISHED")):
             try:
-                self._write_raw("X        ")
+                self._write_raw("X")
             except Exception:
                 pass
             self._finalize_run(reason=text)
             return
 
+    def _check_shot_count_auto_finish(self) -> None:
+        """Safety net: if all auto-click shots arrived but 'AUTO FINISHED' was missed, finalize cleanly."""
+        should_finish = False
+        with self._lock:
+            if (
+                self._state == "RUNNING"
+                and self._active_cfg.auto_click
+                and self._shots_received >= self._active_cfg.shot_count
+                and self._last_shot_mono is not None
+            ):
+                grace = (
+                    self._auto_finish_grace_override_s
+                    if self._auto_finish_grace_override_s is not None
+                    else max(2.0, float(self._active_cfg.time_between_s) + 1.5)
+                )
+                if (time.monotonic() - self._last_shot_mono) >= grace:
+                    should_finish = True
+        if should_finish:
+            try:
+                self._write_raw("X")
+            except Exception:
+                pass
+            self._finalize_run(reason="shot_count_reached")
+
     def _reader_loop(self) -> None:
+        line_buf = bytearray()
         while not self._stop_reader.is_set():
             port = self._port
             if port is None:
@@ -579,10 +628,26 @@ class OslttController:
                         self._last_error = f"Serial disconnected: {exc}"
                     self._emit("error", message=f"OSLTT serial connection lost: {exc}")
                 break
+
             if not raw_bytes:
+                self._check_shot_count_auto_finish()
                 continue
-            try:
-                line = raw_bytes.decode("ascii", errors="ignore")
-            except Exception:
-                continue
-            self._handle_line(line)
+
+            # Accumulate bytes until a full newline arrives so 60KB RES: lines
+            # or 'AUTO FINISHED' are never torn in half by the 0.25s read timeout.
+            line_buf.extend(raw_bytes)
+            while b"\n" in line_buf:
+                nl_idx = line_buf.index(b"\n")
+                complete = bytes(line_buf[: nl_idx + 1])
+                del line_buf[: nl_idx + 1]
+                try:
+                    line = complete.decode("ascii", errors="ignore")
+                except Exception:
+                    continue
+                self._handle_line(line)
+
+            # Guard against unbounded growth if garbage arrives with no newline
+            if len(line_buf) > 512_000:
+                line_buf.clear()
+
+            self._check_shot_count_auto_finish()
