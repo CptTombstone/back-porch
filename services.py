@@ -463,6 +463,235 @@ def delete_project(project_id: int) -> None:
 # --- Test Cases & Project Stats ---
 
 
+
+def _load_pipeline_breakdowns(
+    conn: sqlite3.Connection,
+    project_id: int,
+    stimulus_by_case: dict[int, str],
+) -> dict[int, dict[str, Any]]:
+    """Compute run-aligned pipeline latency breakdowns (OSLTT + PresentMon) per test case."""
+    # 1. Per-run OSLTT means
+    osltt_by_case: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
+    for r in conn.execute(
+        """
+        SELECT tr.test_case_id,
+               tr.id AS test_run_id,
+               COUNT(*) AS n_shots,
+               AVG(s.click_time_ms) AS hid_ms,
+               AVG(s.processing_latency_ms) AS proc_ms,
+               AVG(s.display_latency_ms) AS disp_ms,
+               AVG(s.total_system_input_lag_ms) AS e2e_ms
+        FROM sat_osltt_latency s
+        JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
+        JOIN test_run tr ON tr.id = lrc.test_run_id
+        JOIN test_case tc ON tc.id = tr.test_case_id
+        WHERE tc.project_id = ? AND s.is_excluded = 0
+        GROUP BY tr.test_case_id, tr.id;
+        """,
+        (project_id,),
+    ):
+        osltt_by_case[int(r["test_case_id"])][int(r["test_run_id"])] = {
+            "n_shots": int(r["n_shots"]),
+            "hid_ms": float(r["hid_ms"]) if r["hid_ms"] is not None else 0.0,
+            "proc_ms": float(r["proc_ms"]) if r["proc_ms"] is not None else 0.0,
+            "disp_ms": float(r["disp_ms"]) if r["disp_ms"] is not None else 0.0,
+            "e2e_ms": float(r["e2e_ms"]),
+        }
+
+    # 2. Per-run PresentMon sparse latency rows (for exact same-frame additive decomposition)
+    pm_rows_by_case_run: dict[int, dict[int, list[sqlite3.Row]]] = defaultdict(lambda: defaultdict(list))
+    for r in conn.execute(
+        """
+        SELECT tr.test_case_id,
+               tr.id AS test_run_id,
+               s.pc_latency_ms,
+               s.click_to_photon_ms,
+               s.all_input_to_photon_ms,
+               s.instrumented_latency_ms,
+               s.render_present_latency_ms,
+               s.until_displayed_ms
+        FROM sat_pm_latency s
+        JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
+        JOIN test_run tr ON tr.id = lrc.test_run_id
+        JOIN test_case tc ON tc.id = tr.test_case_id
+        WHERE tc.project_id = ? AND s.is_excluded = 0;
+        """,
+        (project_id,),
+    ):
+        pm_rows_by_case_run[int(r["test_case_id"])][int(r["test_run_id"])].append(r)
+
+    pm_by_case: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
+    for cid, runs_dict in pm_rows_by_case_run.items():
+        stim = str(stimulus_by_case.get(cid) or "CLICK").upper()
+        col_priority = (
+            [
+                ("pc_latency_ms", "PM_PC_LATENCY"),
+                ("click_to_photon_ms", "PM_CLICK_TO_PHOTON"),
+                ("all_input_to_photon_ms", "PM_ALL_INPUT_TO_PHOTON"),
+            ]
+            if stim in ("CLICK", "HOLD_CLICK")
+            else [
+                ("pc_latency_ms", "PM_PC_LATENCY"),
+                ("all_input_to_photon_ms", "PM_ALL_INPUT_TO_PHOTON"),
+                ("click_to_photon_ms", "PM_CLICK_TO_PHOTON"),
+            ]
+        )
+        for rid, rows in runs_dict.items():
+            chosen = None
+            for col_name, metric_code in col_priority:
+                valid = [
+                    r for r in rows
+                    if r[col_name] is not None
+                    and r["until_displayed_ms"] is not None
+                    and r["render_present_latency_ms"] is not None
+                ]
+                if valid:
+                    chosen = (col_name, metric_code, valid)
+                    break
+            if not chosen:
+                continue
+
+            col_name, metric_code, valid = chosen
+            pm_pc = float(np.mean([float(r[col_name]) for r in valid]))
+            until_disp = float(np.mean([float(r["until_displayed_ms"]) for r in valid]))
+            render = float(np.mean([float(r["render_present_latency_ms"]) for r in valid]))
+            flip_wait = until_disp - render
+            os_game = pm_pc - until_disp
+
+            inst_valid = [r for r in valid if r["instrumented_latency_ms"] is not None]
+            os_sampling: float | None = None
+            game_cpu: float | None = None
+            if len(inst_valid) >= max(1, int(len(valid) * 0.5)):
+                inst_pc = float(np.mean([float(r[col_name]) for r in inst_valid]))
+                inst_val = float(np.mean([float(r["instrumented_latency_ms"]) for r in inst_valid]))
+                inst_ud = float(np.mean([float(r["until_displayed_ms"]) for r in inst_valid]))
+                cand_os = inst_pc - inst_val
+                cand_game = inst_val - inst_ud
+                if cand_os >= 0.0 and cand_game >= 0.0:
+                    os_sampling = cand_os
+                    game_cpu = cand_game
+
+            pm_by_case[cid][rid] = {
+                "n_samples": len(valid),
+                "source_metric": metric_code,
+                "pm_pc_ms": pm_pc,
+                "os_sampling_ms": os_sampling,
+                "game_cpu_ms": game_cpu,
+                "os_game_cpu_ms": os_game,
+                "render_ms": render,
+                "flip_wait_ms": flip_wait,
+                "until_displayed_ms": until_disp,
+            }
+
+    # 3. Combine per test case (run-aligned when both exist)
+    breakdowns: dict[int, dict[str, Any]] = {}
+    all_case_ids = set(osltt_by_case.keys()) | set(pm_by_case.keys())
+
+    for cid in all_case_ids:
+        o_runs = osltt_by_case.get(cid, {})
+        p_runs = pm_by_case.get(cid, {})
+        paired_ids = sorted(set(o_runs) & set(p_runs))
+
+        if paired_ids:
+            o_sel = [o_runs[rid] for rid in paired_ids]
+            p_sel = [p_runs[rid] for rid in paired_ids]
+            hid_ms = float(np.mean([x["hid_ms"] for x in o_sel]))
+            e2e_ms = float(np.mean([x["e2e_ms"] for x in o_sel]))
+            pm_pc_ms = float(np.mean([x["pm_pc_ms"] for x in p_sel]))
+            render_ms = float(np.mean([x["render_ms"] for x in p_sel]))
+            flip_wait_ms = float(np.mean([x["flip_wait_ms"] for x in p_sel]))
+            has_split = all(x["os_sampling_ms"] is not None and x["game_cpu_ms"] is not None for x in p_sel)
+            if has_split:
+                os_samp = float(np.mean([x["os_sampling_ms"] for x in p_sel]))
+                game_cpu = float(np.mean([x["game_cpu_ms"] for x in p_sel]))
+                os_game = os_samp + game_cpu
+            else:
+                os_samp = None
+                game_cpu = None
+                os_game = float(np.mean([x["os_game_cpu_ms"] for x in p_sel]))
+
+            display_raw = e2e_ms - hid_ms - pm_pc_ms
+            breakdowns[cid] = {
+                "mode": "PAIRED",
+                "paired_runs": len(paired_ids),
+                "total_osltt_runs": len(o_runs),
+                "total_pm_runs": len(p_runs),
+                "osltt_shots": sum(x["n_shots"] for x in o_sel),
+                "pm_samples": sum(x["n_samples"] for x in p_sel),
+                "pm_source_metric": p_sel[0]["source_metric"],
+                "pm_source_label": _METRIC_META.get(p_sel[0]["source_metric"], {}).get("label", "PresentMon"),
+                "hid_ms": hid_ms,
+                "os_sampling_ms": os_samp,
+                "game_cpu_ms": game_cpu,
+                "os_game_cpu_ms": os_game,
+                "render_ms": render_ms,
+                "flip_wait_ms": flip_wait_ms,
+                "pm_pc_ms": pm_pc_ms,
+                "display_ms": max(0.0, display_raw),
+                "display_raw_ms": display_raw,
+                "overlap_ms": max(0.0, -display_raw),
+                "e2e_ms": e2e_ms,
+            }
+        elif p_runs:
+            p_sel = list(p_runs.values())
+            pm_pc_ms = float(np.mean([x["pm_pc_ms"] for x in p_sel]))
+            render_ms = float(np.mean([x["render_ms"] for x in p_sel]))
+            flip_wait_ms = float(np.mean([x["flip_wait_ms"] for x in p_sel]))
+            has_split = all(x["os_sampling_ms"] is not None and x["game_cpu_ms"] is not None for x in p_sel)
+            if has_split:
+                os_samp = float(np.mean([x["os_sampling_ms"] for x in p_sel]))
+                game_cpu = float(np.mean([x["game_cpu_ms"] for x in p_sel]))
+                os_game = os_samp + game_cpu
+            else:
+                os_samp = None
+                game_cpu = None
+                os_game = float(np.mean([x["os_game_cpu_ms"] for x in p_sel]))
+
+            breakdowns[cid] = {
+                "mode": "PM_ONLY",
+                "paired_runs": 0,
+                "total_osltt_runs": 0,
+                "total_pm_runs": len(p_runs),
+                "osltt_shots": 0,
+                "pm_samples": sum(x["n_samples"] for x in p_sel),
+                "pm_source_metric": p_sel[0]["source_metric"],
+                "pm_source_label": _METRIC_META.get(p_sel[0]["source_metric"], {}).get("label", "PresentMon"),
+                "hid_ms": None,
+                "os_sampling_ms": os_samp,
+                "game_cpu_ms": game_cpu,
+                "os_game_cpu_ms": os_game,
+                "render_ms": render_ms,
+                "flip_wait_ms": flip_wait_ms,
+                "pm_pc_ms": pm_pc_ms,
+                "display_ms": None,
+                "display_raw_ms": None,
+                "overlap_ms": 0.0,
+                "e2e_ms": None,
+            }
+        elif o_runs:
+            o_sel = list(o_runs.values())
+            hid_ms = float(np.mean([x["hid_ms"] for x in o_sel]))
+            proc_ms = float(np.mean([x["proc_ms"] for x in o_sel]))
+            e2e_ms = float(np.mean([x["e2e_ms"] for x in o_sel]))
+            has_pretest = proc_ms > 0.05 and (e2e_ms - hid_ms - proc_ms) > 0.05
+            breakdowns[cid] = {
+                "mode": "OSLTT_ONLY",
+                "paired_runs": 0,
+                "total_osltt_runs": len(o_runs),
+                "total_pm_runs": 0,
+                "osltt_shots": sum(x["n_shots"] for x in o_sel),
+                "pm_samples": 0,
+                "pm_source_metric": None,
+                "pm_source_label": None,
+                "hid_ms": hid_ms,
+                "osltt_proc_ms": proc_ms if has_pretest else None,
+                "osltt_rest_ms": max(0.0, e2e_ms - hid_ms - (proc_ms if has_pretest else 0.0)),
+                "e2e_ms": e2e_ms,
+            }
+
+    return breakdowns
+
+
 def list_test_cases_with_stats(
     project_id: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -558,6 +787,9 @@ def list_test_cases_with_stats(
                 float(m["latency_ms"])
             )
 
+        stimulus_by_case = {int(r["id"]): str(r["input_stimulus"] or "CLICK") for r in rows}
+        breakdowns_by_case = _load_pipeline_breakdowns(conn, project_id, stimulus_by_case)
+
     cases: list[dict[str, Any]] = []
     omnibus_groups: list[dict[str, Any]] = []
 
@@ -596,6 +828,7 @@ def list_test_cases_with_stats(
             "PC_LATENCY": pc_stats if pc_stats["count"] > 0 else None,
         }
         tc["pc_latency_metric"] = pc_metric
+        tc["pipeline_breakdown"] = breakdowns_by_case.get(cid)
 
         if all_shots:
             group = {

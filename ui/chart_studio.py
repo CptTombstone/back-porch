@@ -20,6 +20,7 @@ from ui.chart_renderers import (
     figure_size,
     format_metric,
     get_combined_common_props,
+    pick_waterfall_case,
 )
 from ui.helpers import bar_color_for_case, fg_title
 
@@ -35,6 +36,12 @@ _FACET_SPECS = [
     ("queue_target", "Queue Target"),
 ]
 _FG_FACET_KEYS = tuple(k for k, _ in _FACET_SPECS if k not in ("app", "stimulus"))
+
+_BD_BADGE = {
+    "PAIRED": "OSLTT+PM",
+    "PM_ONLY": "PM-only",
+    "OSLTT_ONLY": "OSLTT-only",
+}
 
 
 def open_chart_studio(
@@ -66,9 +73,11 @@ def open_chart_studio(
         "PC_LATENCY": "Software PC Latency (PM / CFX)",
     }
 
+    default_wf_case = pick_waterfall_case(measured)
     cfg = ChartConfig(
         title=f"{proj['name']} — Latency Comparison",
         subtitle=" · ".join(header_labels),
+        waterfall_case_id=default_wf_case["id"] if default_wf_case else None,
         custom_colors={c["id"]: bar_color_for_case(c) for c in measured},
     )
     state: dict[str, Any] = {
@@ -108,10 +117,18 @@ def open_chart_studio(
     def get_ordered_cases() -> list[dict[str, Any]]:
         return sort_cases([c for c in get_filtered_cases() if c["id"] not in state["excluded_ids"]])
 
+    def _waterfall_case_options(chosen: list[dict[str, Any]]) -> dict[int, str]:
+        opts: dict[int, str] = {}
+        for c in chosen:
+            bd = c.get("pipeline_breakdown")
+            tag = _BD_BADGE.get(bd["mode"], "") if bd else "no data"
+            opts[c["id"]] = f"#{c['id']} {fg_title(c)} [{tag}]"
+        return opts
+
     def render_into(fig: Figure, chosen: list[dict[str, Any]]) -> None:
         c_set, common_pills = get_combined_common_props(chosen, ref_data)
         auto_pills: list[PillItem] = list(common_pills)
-        if METRIC_SPECS[cfg.metric]["is_latency"]:
+        if cfg.chart_type != "waterfall" and METRIC_SPECS[cfg.metric]["is_latency"]:
             auto_pills.extend(
                 build_omnibus_pills(
                     chosen,
@@ -141,18 +158,42 @@ def open_chart_studio(
             ):
                 with ui.grid(columns=2).classes("w-full gap-2"):
                     chart_type_sel = ui.select(
-                        {"bars": "Horizontal Bars", "vbars": "Vertical Bars", "range": "Range Plot"},
+                        {
+                            "bars": "Horizontal Bars",
+                            "vbars": "Vertical Bars",
+                            "range": "Range Plot",
+                            "waterfall": "Pipeline Waterfall",
+                        },
                         value=cfg.chart_type,
                         label="Chart Template",
                         on_change=lambda e: _update("chart_type", e.value),
                     ).props("dense outlined")
 
-                    ui.select(
+                    sort_sel = ui.select(
                         {"asc": "Lowest First", "desc": "Highest First", "id": "Test Case ID"},
                         value=state["sort_order"],
                         label="Sort Order",
                         on_change=lambda e: _update("sort_order", e.value),
                     ).props("dense outlined")
+
+                    wf_layout_sel = ui.select(
+                        {
+                            "stepped": "Stepped Waterfall (1 Case)",
+                            "stacked": "Stacked Breakdown (Compare Cases)",
+                        },
+                        value=cfg.waterfall_layout,
+                        label="Waterfall Layout",
+                        on_change=lambda e: _update("waterfall_layout", e.value),
+                    ).props("dense outlined").classes("col-span-2")
+                    wf_layout_sel.set_visibility(False)
+
+                    wf_case_sel = ui.select(
+                        _waterfall_case_options(measured),
+                        value=cfg.waterfall_case_id,
+                        label="Focus Test Case",
+                        on_change=lambda e: _update("waterfall_case_id", e.value),
+                    ).props("dense outlined").classes("col-span-2")
+                    wf_case_sel.set_visibility(False)
 
                     primary_sel = ui.select(
                         primary_opts,
@@ -210,12 +251,16 @@ def open_chart_studio(
                     if not chosen:
                         ui.notify("Select at least one test case.", type="warning")
                         return
-                    fig = Figure(figsize=figure_size(cfg.chart_type, len(chosen)), dpi=300)
+                    fig = Figure(
+                        figsize=figure_size(cfg.chart_type, len(chosen), cfg.waterfall_layout),
+                        dpi=300,
+                    )
                     render_into(fig, chosen)
                     buf = io.BytesIO()
                     fig.savefig(buf, format="png", dpi=300, facecolor=fig.get_facecolor())
                     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", proj["name"]).strip("_") or "latency_chart"
-                    ui.download(buf.getvalue(), filename=f"{safe_name}_{cfg.chart_type}.png")
+                    suffix = f"waterfall_{cfg.waterfall_layout}" if cfg.chart_type == "waterfall" else cfg.chart_type
+                    ui.download(buf.getvalue(), filename=f"{safe_name}_{suffix}.png")
 
                 ui.button("Download PNG (300 DPI)", icon="download", on_click=download_png).props("no-caps").classes(
                     "w-full bg-emerald-600 text-white text-xs"
@@ -280,7 +325,9 @@ def open_chart_studio(
                     if not chosen:
                         ui.label("Select at least one test case.").classes("text-slate-400 py-16 text-sm")
                         return
-                    with ui.matplotlib(figsize=figure_size(cfg.chart_type, len(chosen))).figure as fig:
+                    with ui.matplotlib(
+                        figsize=figure_size(cfg.chart_type, len(chosen), cfg.waterfall_layout)
+                    ).figure as fig:
                         render_into(fig, chosen)
 
                 preview()
@@ -295,6 +342,7 @@ def open_chart_studio(
                     active_cases = [c for c in filtered if c["id"] not in state["excluded_ids"]]
                     c_set, _ = get_combined_common_props(active_cases or filtered, ref_data)
                     show_colors = cfg.chart_type in ("bars", "vbars") and cfg.bar_style == "custom"
+                    is_stepped_wf = cfg.chart_type == "waterfall" and cfg.waterfall_layout == "stepped"
 
                     with ui.row().classes("w-full items-center justify-between pb-1 border-b border-slate-800"):
                         ui.label(f"MATCHING CASES ({len(active_cases)}/{len(filtered)})").classes(
@@ -323,6 +371,8 @@ def open_chart_studio(
                             m_str = format_metric(
                                 extract_metric(tc, cfg.metric, cfg.latency_stage), cfg.metric, with_suffix=True
                             )
+                            bd = tc.get("pipeline_breakdown")
+                            bd_tag = _BD_BADGE.get(bd["mode"], "") if bd else ""
 
                             with ui.card().classes("w-full bg-slate-950/70 border border-slate-800 p-2.5 gap-2"):
                                 with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
@@ -334,6 +384,35 @@ def open_chart_studio(
                                         f"#{cid} {fg_title(tc)} ({m_str})", value=included, on_change=on_toggle
                                     ).props("dense").classes("text-xs text-slate-200 min-w-0 truncate")
 
+                                    if cfg.chart_type == "waterfall" and bd_tag:
+                                        badge_cls = (
+                                            "bg-emerald-950/80 text-emerald-300 border-emerald-700/70"
+                                            if bd["mode"] == "PAIRED"
+                                            else "bg-cyan-950/80 text-cyan-300 border-cyan-700/70"
+                                            if bd["mode"] == "PM_ONLY"
+                                            else "bg-slate-800 text-slate-300 border-slate-700"
+                                        )
+                                        ui.label(bd_tag).classes(
+                                            f"font-mono text-[10px] px-1.5 py-0.5 rounded border shrink-0 {badge_cls}"
+                                        )
+
+                                    if is_stepped_wf and included:
+                                        is_focused = cfg.waterfall_case_id == cid
+
+                                        def focus_case(case_id: int = cid) -> None:
+                                            cfg.waterfall_case_id = case_id
+                                            wf_case_sel.value = case_id
+                                            cases_editor.refresh()
+                                            preview.refresh()
+
+                                        ui.button(
+                                            "Focused" if is_focused else "Focus",
+                                            on_click=focus_case,
+                                        ).props("flat dense no-caps").classes(
+                                            "text-[11px] shrink-0 "
+                                            + ("text-emerald-300 font-semibold" if is_focused else "text-sky-400")
+                                        )
+
                                     if show_colors:
                                         def on_color(e: Any, case_id: int = cid) -> None:
                                             cfg.custom_colors[case_id] = e.value
@@ -344,7 +423,7 @@ def open_chart_studio(
                                             on_change=on_color,
                                         ).props("dense outlined").classes("w-36 shrink-0 font-mono text-xs")
 
-                                if included:
+                                if included and not is_stepped_wf:
                                     def on_label_change(e: Any, case_id: int = cid) -> None:
                                         cfg.custom_labels[case_id] = e.value
                                         preview.refresh()
@@ -355,8 +434,18 @@ def open_chart_studio(
 
                 cases_editor()
 
+        def _sync_waterfall_selector(chosen: list[dict[str, Any]]) -> None:
+            opts = _waterfall_case_options(chosen)
+            wf_case_sel.options = opts
+            if cfg.waterfall_case_id not in opts:
+                picked = pick_waterfall_case(chosen)
+                cfg.waterfall_case_id = picked["id"] if picked else (next(iter(opts)) if opts else None)
+            wf_case_sel.value = cfg.waterfall_case_id
+            wf_case_sel.update()
+
         def _sync(refresh_filters: bool = False) -> None:
             chosen = get_ordered_cases()
+            _sync_waterfall_selector(chosen)
             if chosen and cfg.subtitle_mode == "auto":
                 _, new_headers = get_combined_common_props(chosen, ref_data)
                 cfg.subtitle = " · ".join(new_headers)
@@ -378,15 +467,23 @@ def open_chart_studio(
             if key == "chart_type" and value == "range" and not METRIC_SPECS[cfg.metric]["is_latency"]:
                 cfg.metric = "geomean"
                 primary_sel.value = "geomean"
+            if key == "chart_type" and value == "waterfall":
+                _sync_waterfall_selector(get_ordered_cases())
 
+            is_waterfall = cfg.chart_type == "waterfall"
             is_bar_mode = cfg.chart_type in ("bars", "vbars")
+
+            wf_layout_sel.set_visibility(is_waterfall)
+            wf_case_sel.set_visibility(is_waterfall and cfg.waterfall_layout == "stepped")
+            sort_sel.set_visibility(not (is_waterfall and cfg.waterfall_layout == "stepped"))
+            primary_sel.set_visibility(not is_waterfall)
             bar_style_sel.set_visibility(is_bar_mode)
             overlay_sel.set_visibility(is_bar_mode)
-            stage_sel.set_visibility(METRIC_SPECS[cfg.metric]["is_latency"])
+            stage_sel.set_visibility(not is_waterfall and METRIC_SPECS[cfg.metric]["is_latency"])
             connect_chk.set_visibility(cfg.chart_type == "vbars" and cfg.overlay_metric != "none")
             subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
 
-            if key in {"chart_type", "bar_style", "sort_order", "metric", "latency_stage"}:
+            if key in {"chart_type", "waterfall_layout", "waterfall_case_id", "bar_style", "sort_order", "metric", "latency_stage"}:
                 cases_editor.refresh()
             preview.refresh()
 
