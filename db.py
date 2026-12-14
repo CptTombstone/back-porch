@@ -27,6 +27,13 @@ def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+
+def ensure_project_published_column(conn: sqlite3.Connection) -> None:
+    """Idempotently add `is_published` to `project` if missing."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
+    if "is_published" not in cols:
+        conn.execute("ALTER TABLE project ADD COLUMN is_published INTEGER NOT NULL DEFAULT 0;")
+
 def init_db(db_path: Path = DB_PATH) -> None:
     """Initialize a fresh v2 database (with WAL enabled) or verify an existing DB is already on v2."""
     with get_connection(db_path) as conn:
@@ -47,6 +54,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
         if not tables or user_ver < EXPECTED_SCHEMA_VERSION:
             schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
             conn.executescript(schema_sql)
+        ensure_project_published_column(conn)
 
 
 if __name__ == "__main__":

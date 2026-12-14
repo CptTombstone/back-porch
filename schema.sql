@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS project (
     target_runs_per_case    INTEGER NOT NULL DEFAULT 3 CHECK (target_runs_per_case >= 1),
     min_valid_shots_per_run INTEGER NOT NULL DEFAULT 30 CHECK (min_valid_shots_per_run >= 1),
     ts_created              TEXT NOT NULL,
-    ts_last_modified        TEXT NOT NULL
+    ts_last_modified        TEXT NOT NULL,
+    is_published INTEGER NOT NULL DEFAULT 0 CHECK (is_published IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS operating_system (
