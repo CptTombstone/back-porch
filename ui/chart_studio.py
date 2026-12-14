@@ -96,6 +96,7 @@ def render_chart_studio_workspace(
         "filters": {key: set() for key, _ in _FACET_SPECS},
         "include_baseline": True,
         "excluded_ids": set(initial_excluded_ids or ()),
+        "suppress_update": False,
     }
 
     def get_filtered_cases() -> list[dict[str, Any]]:
@@ -589,7 +590,7 @@ def render_chart_studio_workspace(
                                             state["filters"][k].symmetric_difference_update({val})
                                             _sync(refresh_filters=True)
 
-                                        ui.button(v, on_click=toggle_facet).props("flat dense no-caps").classes(
+                                        ui.button(v, color=None, on_click=toggle_facet).props("flat dense no-caps").classes(
                                             pill_on if v in state["filters"][key] else pill_off
                                         )
 
@@ -601,7 +602,7 @@ def render_chart_studio_workspace(
                                     state["include_baseline"] = not state["include_baseline"]
                                     _sync(refresh_filters=True)
 
-                                ui.button("Include Baseline", on_click=toggle_baseline).props(
+                                ui.button("Include Baseline", color=None, on_click=toggle_baseline).props(
                                     "flat dense no-caps"
                                 ).classes((pill_on if state["include_baseline"] else pill_off) + " w-fit")
 
@@ -690,7 +691,11 @@ def render_chart_studio_workspace(
 
                                         def focus_case(case_id: int = cid) -> None:
                                             cfg.waterfall_case_id = case_id
-                                            wf_case_sel.value = case_id
+                                            state["suppress_update"] = True
+                                            try:
+                                                wf_case_sel.value = case_id
+                                            finally:
+                                                state["suppress_update"] = False
                                             cases_editor.refresh()
                                             preview.refresh()
 
@@ -729,8 +734,12 @@ def render_chart_studio_workspace(
             if cfg.waterfall_case_id not in opts:
                 picked = pick_waterfall_case(chosen)
                 cfg.waterfall_case_id = picked["id"] if picked else (next(iter(opts)) if opts else None)
-            wf_case_sel.value = cfg.waterfall_case_id
-            wf_case_sel.update()
+            state["suppress_update"] = True
+            try:
+                wf_case_sel.value = cfg.waterfall_case_id
+                wf_case_sel.update()
+            finally:
+                state["suppress_update"] = False
 
         def _sync(refresh_filters: bool = False) -> None:
             chosen = get_ordered_cases()
@@ -738,7 +747,11 @@ def render_chart_studio_workspace(
             if chosen and cfg.subtitle_mode == "auto":
                 _, new_headers = get_combined_common_props(_props_cases_for_mode(chosen), ref_data)
                 cfg.subtitle = " · ".join(new_headers)
-                subtitle_in.value = cfg.subtitle
+                state["suppress_update"] = True
+                try:
+                    subtitle_in.value = cfg.subtitle
+                finally:
+                    state["suppress_update"] = False
             if refresh_filters:
                 filters_section.refresh()
             y_axis_range_section.refresh()
@@ -746,6 +759,8 @@ def render_chart_studio_workspace(
             preview.refresh()
 
         def _update(key: str, value: Any) -> None:
+            if state["suppress_update"]:
+                return
             if key == "sort_order":
                 state["sort_order"] = value
             else:
@@ -757,12 +772,20 @@ def render_chart_studio_workspace(
 
             if key == "overlay_metric" and value != "none" and cfg.chart_type == "bars":
                 cfg.chart_type = "vbars"
-                chart_type_sel.value = "vbars"
+                state["suppress_update"] = True
+                try:
+                    chart_type_sel.value = "vbars"
+                finally:
+                    state["suppress_update"] = False
                 cfg.y_min = None
                 cfg.y_max = None
             if key == "chart_type" and value == "range" and not METRIC_SPECS[cfg.metric]["is_latency"]:
                 cfg.metric = "geomean"
-                primary_sel.value = "geomean"
+                state["suppress_update"] = True
+                try:
+                    primary_sel.value = "geomean"
+                finally:
+                    state["suppress_update"] = False
             if key == "chart_type" and value == "waterfall":
                 _sync_waterfall_selector(get_ordered_cases())
 

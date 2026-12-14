@@ -395,9 +395,6 @@ html, body {
 .ll-border-b {
     border-bottom: 1px solid var(--ll-border);
 }
-.ll-border-t {
-    border-top: 1px solid var(--ll-border);
-}
 .ll-border-r {
     border-right: 1px solid var(--ll-border);
 }
@@ -592,11 +589,6 @@ html, body {
     background-color: var(--ll-warning-bg);
     border-color: var(--ll-warning-border);
     color: var(--ll-warning);
-}
-.ll-badge-err {
-    background-color: var(--ll-danger-bg);
-    border-color: var(--ll-danger-border);
-    color: var(--ll-danger);
 }
 .ll-badge-info {
     background-color: var(--ll-info-bg);

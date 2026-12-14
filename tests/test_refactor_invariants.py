@@ -793,6 +793,72 @@ class RefactorInvariantTests(unittest.TestCase):
         )
         self.assertNotEqual(nv_shifted[0], nv_shifted[1])
 
+    def test_unified_echart_builders_contrast_and_wb_state_reset(self) -> None:
+        from ui.echart_helpers import (
+            build_case_boxplot_option,
+            build_case_timeline_option,
+            build_group_bars_option,
+            build_run_scatter_option,
+            echart_palette,
+        )
+        from ui.helpers import contrast_vendor_color
+        from ui.workbench import ensure_wb_state
+
+        # Light-mode yellow contrast guard (pure + shifted yellow)
+        self.assertEqual(contrast_vendor_color("#FFFF00", dark_mode=True), "#FFFF00")
+        self.assertEqual(contrast_vendor_color("#FFFF00", dark_mode=False), "#B5A400")
+        self.assertNotEqual(contrast_vendor_color("#FFF200", dark_mode=False), "#FFF200")
+        self.assertEqual(contrast_vendor_color("#76B900", dark_mode=False), "#76B900")
+
+        # Cross-project ensure_wb_state resets stale search, facets, and collapsed sets
+        ui_state: dict = {}
+        wb = ensure_wb_state(ui_state, 1)
+        wb["search"] = "lsfg"
+        wb["active_facets"] = {"tech": {"LSFG X4"}}
+        wb["collapsed_cases"].add(10)
+        wb2 = ensure_wb_state(ui_state, 2)
+        self.assertEqual(wb2["project_id"], 2)
+        self.assertEqual(wb2["search"], "")
+        self.assertEqual(wb2["active_facets"], {})
+        self.assertEqual(wb2["collapsed_cases"], set())
+
+        # All 4 extracted Workbench ECharts builders work cleanly in Dark and Light mode
+        sample_ms = [
+            {"id": i + 1, "sample_row_id": i + 1, "sample_index": i + 1, "latency_ms": 20.0 + (i % 4), "is_excluded": 0}
+            for i in range(10)
+        ]
+        run_obj = {
+            "id": 99,
+            "title": "Run 1",
+            "measurements": sample_ms,
+            "latency_source": {"measurement_class": "HARDWARE_MEASUREMENT"},
+            "diagnostics": {"median_ms": 21.5, "upper_fence_ms": 30.0, "outlier_shot_ids": [10], "outlier_reasons": {10: "IQR"}},
+            "stats": {"geomean": 21.4, "mean": 21.5, "median": 21.5, "stddev": 1.2, "min": 20.0, "max": 23.0},
+        }
+        runs_with_vals = [(0, run_obj, [m["latency_ms"] for m in sample_ms], {10})]
+        case_rev = [{"id": 5, "stats": run_obj["stats"]}]
+
+        for dark in (True, False):
+            pal = echart_palette(dark=dark)
+            bars = build_group_bars_option(case_rev, ["#5 Baseline"], pal, ["#FFFF00"])
+            self.assertEqual(len(bars["series"]), 2)
+            tl = build_case_timeline_option(runs_with_vals, run_obj["stats"], pal)
+            self.assertEqual(len(tl["series"]), 2)
+            box, rids = build_case_boxplot_option(runs_with_vals, pal)
+            self.assertEqual(rids, [99])
+            self.assertEqual(len(box["series"]), 2)
+            sc = build_run_scatter_option(
+                sample_ms,
+                run_obj["stats"],
+                run_obj["diagnostics"],
+                pal,
+                is_hw_lat=True,
+                all_out_ids={10},
+                out_cnt=1,
+                outlier_reasons={10: "IQR"},
+            )
+            self.assertEqual(len(sc["series"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

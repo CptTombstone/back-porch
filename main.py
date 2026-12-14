@@ -14,7 +14,7 @@ from ui.chart_studio import render_chart_studio_workspace
 from ui.helpers import confirm_dialog, fg_title
 from ui.refs_dialog import render_refs_workspace
 from ui.theme import install_theme
-from ui.workbench import render_workbench
+from ui.workbench import ensure_wb_state, render_workbench
 
 
 _NAV_TABS: tuple[tuple[str, str], ...] = (
@@ -99,20 +99,7 @@ def main_page() -> None:
         if tc_brief and tc_brief.get("project_id") != state["project_id"]:
             state["project_id"] = int(tc_brief["project_id"])
             header_project_select.refresh()
-        wb = state.setdefault(
-            "wb",
-            {
-                "project_id": state["project_id"],
-                "group_by": "app-cap-tech",
-                "search": "",
-                "facets_open": False,
-                "active_facets": {},
-                "collapsed_groups": set(),
-                "collapsed_cases": set(),
-                "sel": {"level": 2, "group_key": None, "case_id": int(cid), "run_id": None},
-            },
-        )
-        wb["project_id"] = state["project_id"]
+        wb = ensure_wb_state(state, state["project_id"])
         wb["collapsed_cases"].discard(int(cid))
         wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": int(cid), "run_id": None}
         state["active_tab"] = "workbench"
@@ -437,19 +424,7 @@ def main_page() -> None:
         if not run_data["runs"]:
             return
         newest_rid = int(run_data["runs"][-1]["id"])
-        wb = state.setdefault(
-            "wb",
-            {
-                "project_id": state["project_id"],
-                "group_by": "app-cap-tech",
-                "search": "",
-                "facets_open": False,
-                "active_facets": {},
-                "collapsed_groups": set(),
-                "collapsed_cases": set(),
-                "sel": {"level": 3, "group_key": None, "case_id": int(case_id), "run_id": newest_rid},
-            },
-        )
+        wb = ensure_wb_state(state, state["project_id"])
         wb["collapsed_cases"].discard(int(case_id))
         wb["sel"] = {"level": 3, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": newest_rid}
 

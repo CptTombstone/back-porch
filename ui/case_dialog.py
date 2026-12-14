@@ -60,10 +60,10 @@ def open_case_dialog(
 ) -> None:
     """Open the v2 Add / Edit Test Case modal with Application picker, Input Stimulus, and Composable Tech Stack."""
     if not ref_data["displays"]:
-        ui.notify("Add at least one Display in 'Hardware & Configs' first.", type="warning")
+        ui.notify("Add at least one Display in '4. Library & DB' first.", type="warning")
         return
     if not ref_data["applications"]:
-        ui.notify("Add at least one Application in 'Hardware & Configs' first.", type="warning")
+        ui.notify("Add at least one Application in '4. Library & DB' first.", type="warning")
         return
 
     src = editing_case or template_case or {}
@@ -189,11 +189,11 @@ def open_case_dialog(
                             )
                             stack_list.refresh()
 
-                        ui.button("Add Stage", icon="add", on_click=add_stage).props("dense no-caps").classes(
+                        ui.button("Add Stage", icon="add", color=None, on_click=add_stage).props("dense no-caps").classes(
                             "ll-btn-secondary text-xs px-2.5 shrink-0"
                         )
                 else:
-                    ui.label("No Pipeline Tech Configs created yet. Add them in 'Hardware, Apps & Tech'.").classes(
+                    ui.label("No Pipeline Tech Configs created yet. Add them in '4. Library & DB'.").classes(
                         "text-xs ll-text-subtle"
                     )
 

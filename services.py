@@ -235,38 +235,40 @@ def _load_tech_stacks_for_cases(
 ) -> dict[int, list[dict[str, Any]]]:
     if not case_ids:
         return {}
-    placeholders = ", ".join("?" for _ in case_ids)
-    rows = conn.execute(
-        f"""
-        SELECT l.test_case_id,
-               l.pipeline_order,
-               cfg.id AS config_id,
-               cfg.technology_id,
-               cfg.app_version,
-               cfg.model_version,
-               cfg.quality_preset,
-               cfg.mode,
-               cfg.multiplier,
-               cfg.target_fps,
-               cfg.extra_params,
-               t.name AS technology_name,
-               t.vendor,
-               t.integration_layer,
-               t.mechanism,
-               t.reduces_latency,
-               t.generates_frames
-        FROM lnk_case_tech_config l
-        JOIN pipeline_tech_config cfg ON cfg.id = l.tech_config_id
-        JOIN pipeline_technology t ON t.id = cfg.technology_id
-        WHERE l.test_case_id IN ({placeholders})
-        ORDER BY l.test_case_id ASC, l.pipeline_order ASC;
-        """,
-        case_ids,
-    ).fetchall()
-
     stacks: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for r in rows:
-        stacks[int(r["test_case_id"])].append(dict(r))
+    chunk_size = 500
+    for i in range(0, len(case_ids), chunk_size):
+        chunk = case_ids[i : i + chunk_size]
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT l.test_case_id,
+                   l.pipeline_order,
+                   cfg.id AS config_id,
+                   cfg.technology_id,
+                   cfg.app_version,
+                   cfg.model_version,
+                   cfg.quality_preset,
+                   cfg.mode,
+                   cfg.multiplier,
+                   cfg.target_fps,
+                   cfg.extra_params,
+                   t.name AS technology_name,
+                   t.vendor,
+                   t.integration_layer,
+                   t.mechanism,
+                   t.reduces_latency,
+                   t.generates_frames
+            FROM lnk_case_tech_config l
+            JOIN pipeline_tech_config cfg ON cfg.id = l.tech_config_id
+            JOIN pipeline_technology t ON t.id = cfg.technology_id
+            WHERE l.test_case_id IN ({placeholders})
+            ORDER BY l.test_case_id ASC, l.pipeline_order ASC;
+            """,
+            chunk,
+        ).fetchall()
+        for r in rows:
+            stacks[int(r["test_case_id"])].append(dict(r))
     return stacks
 
 
@@ -440,11 +442,12 @@ def list_projects() -> list[dict[str, Any]]:
             """
         ).fetchall()
 
-        # Single-pass outlier count per project using primary END_TO_END (or PC_LATENCY) series per run
+        # Single-pass outlier count per project using primary latency series per run
         run_samples: dict[tuple[int, int, str], list[float]] = defaultdict(list)
+        run_stimulus: dict[tuple[int, int], str] = {}
         for m in conn.execute(
             """
-            SELECT tc.project_id, s.test_run_id, s.source_metric, s.latency_ms
+            SELECT tc.project_id, tc.input_stimulus, s.test_run_id, s.source_metric, s.latency_ms
             FROM vw_run_latency_samples s
             JOIN test_run tr ON tr.id = s.test_run_id
             JOIN test_case tc ON tc.id = tr.test_case_id
@@ -452,19 +455,20 @@ def list_projects() -> list[dict[str, Any]]:
               AND s.latency_stage IN ('END_TO_END', 'PC_LATENCY', 'GAME_RENDER_LATENCY');
             """
         ):
-            run_samples[(int(m["project_id"]), int(m["test_run_id"]), str(m["source_metric"]))].append(
-                float(m["latency_ms"])
-            )
+            pid_i, rid_i = int(m["project_id"]), int(m["test_run_id"])
+            run_stimulus[(pid_i, rid_i)] = str(m["input_stimulus"] or "CLICK")
+            run_samples[(pid_i, rid_i, str(m["source_metric"]))].append(float(m["latency_ms"]))
 
-    # Pick one primary metric per (project_id, run_id), preferring OSLTT_TOTAL
+    # Pick the same primary metric per (project_id, run_id) as the Workbench
     metrics_by_run: dict[tuple[int, int], dict[str, list[float]]] = defaultdict(dict)
     for (pid, rid, metric), vals in run_samples.items():
         metrics_by_run[(pid, rid)][metric] = vals
 
     outliers_by_proj: dict[int, int] = defaultdict(int)
-    for (pid, _rid), m_dict in metrics_by_run.items():
-        vals = m_dict["OSLTT_TOTAL"] if "OSLTT_TOTAL" in m_dict else next(iter(m_dict.values()))
-        outliers_by_proj[pid] += count_total_latency_outliers(vals)
+    for (pid, rid), m_dict in metrics_by_run.items():
+        prim = _pick_metric_series(set(m_dict.keys()), run_stimulus.get((pid, rid), "CLICK"))
+        if prim and prim in m_dict:
+            outliers_by_proj[pid] += count_total_latency_outliers(m_dict[prim])
 
     result: list[dict[str, Any]] = []
     for r in rows:
@@ -1725,26 +1729,33 @@ def set_samples_excluded_batch(source_system: str, sample_row_ids: list[int], is
     ids = [int(i) for i in sample_row_ids]
     if not ids:
         return 0
-    placeholders = ", ".join("?" for _ in ids)
+    chunk_size = 500
+    updated_total = 0
+    touched_projects: set[int] = set()
     with get_connection() as conn:
-        cur = conn.execute(
-            f"UPDATE {table} SET is_excluded = ? WHERE id IN ({placeholders});",
-            (int(is_excluded), *ids),
-        )
-        proj_rows = conn.execute(
-            f"""
-            SELECT DISTINCT tc.project_id
-            FROM {table} s
-            JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
-            JOIN test_run tr ON tr.id = lrc.test_run_id
-            JOIN test_case tc ON tc.id = tr.test_case_id
-            WHERE s.id IN ({placeholders});
-            """,
-            ids,
-        ).fetchall()
-        for r in proj_rows:
-            _touch_project(conn, int(r["project_id"]))
-        return int(cur.rowcount)
+        for i in range(0, len(ids), chunk_size):
+            chunk = ids[i : i + chunk_size]
+            placeholders = ", ".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"UPDATE {table} SET is_excluded = ? WHERE id IN ({placeholders});",
+                (int(is_excluded), *chunk),
+            )
+            updated_total += int(cur.rowcount)
+            proj_rows = conn.execute(
+                f"""
+                SELECT DISTINCT tc.project_id
+                FROM {table} s
+                JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
+                JOIN test_run tr ON tr.id = lrc.test_run_id
+                JOIN test_case tc ON tc.id = tr.test_case_id
+                WHERE s.id IN ({placeholders});
+                """,
+                chunk,
+            ).fetchall()
+            touched_projects.update(int(r["project_id"]) for r in proj_rows)
+        for pid in touched_projects:
+            _touch_project(conn, pid)
+        return updated_total
 
 
 def run_exists(run_id: int) -> bool:

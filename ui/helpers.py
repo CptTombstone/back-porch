@@ -417,6 +417,24 @@ def vendor_family_for_tech(name: str | None, vendor: str | None = None) -> str:
     return "OTHER"
 
 
+def contrast_vendor_color(hex_color: str, *, dark_mode: bool = True) -> str:
+    """Keep vivid yellow tones (e.g., LSFG #FFFF00 or shifted variants) legible on light backgrounds."""
+    if dark_mode:
+        return hex_color
+    h = str(hex_color or "").strip().lstrip("#")
+    if len(h) != 6:
+        return hex_color
+    try:
+        r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
+    except ValueError:
+        return hex_color
+    if r > 0.85 and g > 0.80 and b < 0.25:
+        if h.upper() == "FFFF00":
+            return "#B5A400"
+        return f"#{int(r * 181):02X}{int(g * 164):02X}{int(b * 164):02X}"
+    return hex_color
+
+
 def bar_color_for_case(tc: dict[str, Any]) -> str:
     fg_stages = fg_stages_for_case(tc)
     fg_tech = tc.get("fg_technology")
@@ -456,17 +474,38 @@ def confirm_dialog(
 
         with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
             ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
-            ui.button(confirm_label, on_click=_confirm).props("dense no-caps").classes(f"{confirm_cls} px-3")
+            ui.button(confirm_label, color=None, on_click=_confirm).props("dense no-caps").classes(f"{confirm_cls} px-3")
     dlg.open()
 
 
-def status_pill(status: str) -> None:
-    cls_map = {
-        "PLANNED": "ll-badge-neutral",
-        "IN-PROGRESS": "ll-badge-warn",
-        "COMPLETED": "ll-badge-ok",
-    }
-    ui.label(status).classes(f"ll-badge {cls_map.get(status, 'll-badge-neutral')}")
+def segmented_toggle(
+    options: list[tuple[str, str, str | None]],
+    value: str,
+    on_change: Callable[[str], None],
+) -> None:
+    """Render a flat CapFrameX-style segmented button group with seamless joined borders."""
+    last_idx = len(options) - 1
+    with ui.row().classes("items-center gap-0 flex-nowrap"):
+        for idx, (opt_key, opt_label, opt_icon) in enumerate(options):
+            is_active = value == opt_key
+            styles: list[str] = []
+            if idx > 0:
+                styles.append("border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; border-left: none !important;")
+            if idx < last_idx:
+                styles.append("border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important;")
+
+            kwargs: dict[str, Any] = {
+                "color": None,
+                "on_click": lambda k=opt_key: on_change(k),
+            }
+            if opt_icon:
+                kwargs["icon"] = opt_icon
+
+            btn = ui.button(opt_label, **kwargs).props("dense no-caps").classes(
+                ("ll-btn-primary" if is_active else "ll-btn-secondary") + " text-xs px-2"
+            )
+            if styles:
+                btn.style(" ".join(styles))
 
 
 def latency_source_pill(source_info: dict[str, Any] | None) -> None:

@@ -4,7 +4,10 @@ from collections.abc import Iterable
 import math
 from typing import Any
 
+import numpy as np
+
 from analysis.pareto import compute_pareto_frontier
+from ui.helpers import contrast_vendor_color, short_run_label
 from ui.theme import get_chart_palette
 
 
@@ -211,10 +214,105 @@ def build_sd_reference_overlays(
 
 
 def _contrast_series_color(color: str, pal: dict[str, Any]) -> str:
-    """Keep vivid LSFG yellow legible on light backgrounds without altering dark mode."""
-    if not pal.get("is_dark", True) and str(color).strip().upper() == "#FFFF00":
-        return "#B5A400"
-    return color
+    return contrast_vendor_color(color, dark_mode=bool(pal.get("is_dark", True)))
+
+
+def build_group_bars_option(
+    cases_rev: list[dict[str, Any]],
+    labels: list[str],
+    pal: dict[str, Any],
+    colors: list[str],
+) -> dict[str, Any]:
+    """Build an ECharts horizontal bars + custom ±1 SD error bars option for Level 1 (Group)."""
+    bar_data = [
+        {
+            "value": round(float(c["stats"]["geomean"]), 2),
+            "caseId": int(c["id"]),
+            "itemStyle": {"color": _contrast_series_color(colors[idx], pal)},
+        }
+        for idx, c in enumerate(cases_rev)
+    ]
+    err_data = [
+        [
+            idx,
+            round(max(0.0, float(c["stats"]["geomean"]) - float(c["stats"]["stddev"] or 0.0)), 2),
+            round(float(c["stats"]["geomean"]) + float(c["stats"]["stddev"] or 0.0), 2),
+            round(float(c["stats"]["geomean"]), 2),
+            round(float(c["stats"]["stddev"] or 0.0), 1),
+        ]
+        for idx, c in enumerate(cases_rev)
+    ]
+    max_upper = max((row[2] for row in err_data), default=10.0)
+    if max_upper >= 10.0:
+        x_max = float(math.ceil((max_upper * 1.06) / 5.0) * 5.0)
+    else:
+        x_max = round(max(max_upper * 1.15, 1.0), 1)
+
+    render_err_js = (
+        "function(params, api) {"
+        "  const yIdx = api.value(0);"
+        "  const low = api.coord([api.value(1), yIdx]);"
+        "  const high = api.coord([api.value(2), yIdx]);"
+        "  const gm = Number(api.value(3)).toFixed(2);"
+        "  const sd = Number(api.value(4));"
+        "  const lbl = sd > 0 ? (gm + ' ms (±' + sd.toFixed(1) + ')') : (gm + ' ms');"
+        "  const children = ["
+        f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1], x2: high[0], y2: high[1] }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
+        f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1] - 4, x2: low[0], y2: low[1] + 4 }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
+        f"    {{ type: 'line', shape: {{ x1: high[0], y1: high[1] - 4, x2: high[0], y2: high[1] + 4 }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
+        "    { type: 'text', style: {"
+        "        text: lbl, x: high[0] + 8, y: high[1],"
+        f"        fill: '{pal['text']}',"
+        "        font: '600 12px JetBrains Mono, Consolas, monospace',"
+        "        textVerticalAlign: 'middle', textAlign: 'left'"
+        "    } }"
+        "  ];"
+        "  return { type: 'group', children: children };"
+        "}"
+    )
+
+    return {
+        "backgroundColor": pal["surface"],
+        "animationDuration": 180,
+        "grid": {"left": 225, "right": 135, "top": 14, "bottom": 34},
+        "tooltip": echart_tooltip(
+            pal,
+            trigger="axis",
+            axis_pointer={"type": "shadow"},
+        ),
+        "xAxis": echart_value_axis(
+            pal,
+            name="End-to-End Latency (ms) — lower is better",
+            min_val=0,
+            max_val=x_max,
+            show_grid=True,
+            show_axis_line=True,
+            name_location="middle",
+            name_gap=22,
+        ),
+        "yAxis": echart_category_axis(
+            pal,
+            labels,
+            show_tick=False,
+        ),
+        "series": [
+            {
+                "name": "Geomean (ms)",
+                "type": "bar",
+                "barWidth": 18,
+                "data": bar_data,
+                "label": {"show": False},
+            },
+            {
+                "name": "±1 SD",
+                "type": "custom",
+                "data": err_data,
+                "z": 6,
+                "silent": True,
+                ":renderItem": render_err_js,
+            },
+        ],
+    }
 
 
 def build_group_range_option(
@@ -673,4 +771,341 @@ def build_group_tradeoff_option(
         "omitted_count": omitted_count,
         "frontier_ids": pareto.frontier_ids,
         "dominated_by": pareto.dominated_by,
+    }
+
+
+def build_case_timeline_option(
+    runs_with_vals: list[tuple[int, dict[str, Any], list[float], set[int]]],
+    agg: dict[str, Any],
+    pal: dict[str, Any],
+) -> dict[str, Any]:
+    """Build an ECharts multi-run Shots Over Time option with dotted run boundaries for Level 2."""
+    total_active = sum(len(vals) for _, _, vals, _ in runs_with_vals)
+    step = max(1, total_active // 1800)
+
+    line_pts: list[list[float] | None] = []
+    scatter_pts_all: list[dict[str, Any]] = []
+    boundary_marks: list[dict[str, Any]] = []
+    all_y_vals: list[float] = []
+    cursor = 0
+    first_is_hw = (runs_with_vals[0][1].get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
+    base_clr = pal["positive"] if first_is_hw else pal["accent"]
+
+    for run_pos, (orig_idx, r, _vals, diag_outs) in enumerate(runs_with_vals):
+        rid = int(r["id"])
+        run_lbl = f"Run {orig_idx + 1}"
+        out_cnt = len(diag_outs)
+        reasons_map = {
+            int(k): str(v) for k, v in ((r.get("diagnostics") or {}).get("outlier_reasons") or {}).items()
+        }
+        if run_pos > 0:
+            line_pts.append(None)
+            boundary_marks.append(
+                {
+                    "xAxis": cursor - 0.5,
+                    "lineStyle": {"type": "dotted", "color": pal["spine"], "width": 1.5},
+                    "label": {
+                        "position": "insideEndTop",
+                        "formatter": run_lbl,
+                        "color": pal["text_muted"],
+                        "fontFamily": "Segoe UI, Inter, sans-serif",
+                        "fontSize": 11.5,
+                    },
+                }
+            )
+        else:
+            boundary_marks.append(
+                {
+                    "xAxis": 0,
+                    "lineStyle": {"color": "transparent", "width": 0},
+                    "label": {
+                        "position": "insideEndTop",
+                        "formatter": run_lbl,
+                        "color": pal["text_muted"],
+                        "fontFamily": "Segoe UI, Inter, sans-serif",
+                        "fontSize": 11.5,
+                    },
+                }
+            )
+
+        active_ms = [m for m in r["measurements"] if not m.get("is_excluded")][::step]
+        for m in active_ms:
+            val = round(float(m["latency_ms"]), 3)
+            s_rid = int(m.get("sample_row_id", m["id"]))
+            is_out = s_rid in diag_outs
+            pt_clr = (pal["danger"] if out_cnt >= 5 else pal["warning"]) if is_out else base_clr
+            line_pts.append([cursor, val])
+            all_y_vals.append(val)
+            scatter_pts_all.append(
+                {
+                    "value": [cursor, val],
+                    "runId": rid,
+                    "runLabel": run_lbl,
+                    "sampleIndex": int(m["sample_index"]),
+                    "isOutlier": is_out,
+                    "reason": reasons_map.get(s_rid, ""),
+                    "symbolSize": 8 if is_out else (5 if total_active <= 300 else 3.5),
+                    "itemStyle": {
+                        "color": pt_clr,
+                        "borderColor": pal["danger"] if is_out else pt_clr,
+                        "borderWidth": 1,
+                    },
+                }
+            )
+            cursor += 1
+
+    horiz_marks, mark_areas_all, ref_y_vals = build_sd_reference_overlays(
+        pal,
+        median=agg.get("median"),
+        mean=agg.get("mean"),
+        stddev=agg.get("stddev"),
+    )
+    y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.16)
+
+    tl_tooltip_js = (
+        "function(p) {"
+        "  const d = p.data || {};"
+        "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
+        "  const reason = d.reason ? ('<br/><span style=\"color:" + pal["warning"] + "\">' + d.reason + '</span>') : '';"
+        "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px\">'"
+        "    + '<b>' + (d.runLabel || '') + ' · #' + (d.sampleIndex || '') + '</b>: ' + Number(val).toFixed(3) + ' ms'"
+        "    + reason"
+        "    + '<br/><span style=\"color:" + pal["text_muted"] + "\">Click dot to inspect run</span></div>';"
+        "}"
+    )
+
+    tl_line_series: dict[str, Any] = {
+        "name": "Series",
+        "type": "line",
+        "data": line_pts,
+        "connectNulls": False,
+        "showSymbol": False,
+        "lineStyle": {"color": base_clr, "width": 1.3, "opacity": 0.55},
+        "markLine": {"silent": True, "symbol": "none", "data": [*horiz_marks, *boundary_marks]},
+    }
+    if mark_areas_all:
+        tl_line_series["markArea"] = {"silent": True, "data": mark_areas_all}
+
+    return {
+        "backgroundColor": pal["surface"],
+        "animationDuration": 160,
+        "grid": {"left": 58, "right": 24, "top": 24, "bottom": 30},
+        "tooltip": echart_tooltip(pal, formatter_js=tl_tooltip_js),
+        "xAxis": echart_value_axis(
+            pal,
+            name="Sequential Sample # (all runs)",
+            min_val=-0.5,
+            max_val=max(1.0, cursor - 0.5),
+            show_grid=False,
+            show_axis_line=True,
+            name_location="middle",
+            name_gap=20,
+            name_font_size=11.5,
+        ),
+        "yAxis": echart_value_axis(
+            pal,
+            name="Total E2E (ms)" if first_is_hw else "PC Latency (ms)",
+            min_val=y_min,
+            max_val=y_max,
+            show_grid=True,
+        ),
+        "series": [
+            tl_line_series,
+            {
+                "name": "Samples",
+                "type": "scatter",
+                "data": scatter_pts_all,
+                "z": 6,
+            },
+        ],
+    }
+
+
+def build_case_boxplot_option(
+    runs_with_vals: list[tuple[int, dict[str, Any], list[float], set[int]]],
+    pal: dict[str, Any],
+) -> tuple[dict[str, Any], list[int]]:
+    """Build an ECharts run-to-run Boxplot + jittered scatter option for Level 2."""
+    categories: list[str] = []
+    box_data: list[list[float]] = []
+    scatter_data: list[dict[str, Any]] = []
+    run_ids_by_idx: list[int] = []
+
+    for pos, (orig_idx, r, vals, iqr_outs) in enumerate(runs_with_vals):
+        rid = int(r["id"])
+        run_ids_by_idx.append(rid)
+        categories.append(short_run_label(r, orig_idx))
+        arr = np.asarray(vals, dtype=float)
+        q_vals = np.percentile(arr, [0, 25, 50, 75, 100])
+        box_data.append([round(float(v), 2) for v in q_vals])
+
+        is_hw = (r.get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
+        base_color = pal["positive"] if is_hw else pal["accent"]
+        out_cnt = len(iqr_outs)
+        only_outliers = len(vals) > 200
+        for s_i, m in enumerate(r["measurements"]):
+            if m.get("is_excluded"):
+                continue
+            s_rid = int(m.get("sample_row_id", m["id"]))
+            is_out = s_rid in iqr_outs
+            if only_outliers and not is_out:
+                continue
+            jitter = (((pos + 1) * 37 + (s_i + 1) * 53) % 100) / 100.0 - 0.5
+            pt_color = (pal["danger"] if out_cnt >= 5 else pal["warning"]) if is_out else base_color
+            scatter_data.append(
+                {
+                    "value": [round(pos + jitter * 0.22 - 0.25, 3), round(float(m["latency_ms"]), 3)],
+                    "runId": rid,
+                    "itemStyle": {"color": pt_color},
+                }
+            )
+
+    option: dict[str, Any] = {
+        "backgroundColor": pal["surface"],
+        "animationDuration": 180,
+        "grid": {"left": 56, "right": 20, "top": 18, "bottom": 28},
+        "tooltip": echart_tooltip(pal),
+        "xAxis": [
+            echart_category_axis(pal, categories),
+            {
+                "type": "value",
+                "min": -0.5,
+                "max": max(0.5, len(categories) - 0.5),
+                "show": False,
+            },
+        ],
+        "yAxis": echart_value_axis(pal, name="Latency (ms)", scale=True, show_grid=True),
+        "series": [
+            {
+                "name": "Run Distribution",
+                "type": "boxplot",
+                "boxWidth": [20, 44],
+                "data": box_data,
+                "itemStyle": {
+                    "color": "rgba(32, 201, 151, 0.22)",
+                    "borderColor": pal["positive"],
+                    "borderWidth": 1.5,
+                },
+            },
+            {
+                "name": "Samples",
+                "type": "scatter",
+                "xAxisIndex": 1,
+                "symbolSize": 5,
+                "data": scatter_data,
+            },
+        ],
+    }
+    return option, run_ids_by_idx
+
+
+def build_run_scatter_option(
+    measurements: list[dict[str, Any]],
+    stats: dict[str, Any],
+    diag: dict[str, Any],
+    pal: dict[str, Any],
+    *,
+    is_hw_lat: bool,
+    all_out_ids: set[int],
+    out_cnt: int,
+    outlier_reasons: dict[int, str],
+) -> dict[str, Any]:
+    """Build an ECharts shot-by-shot scatter + line + ±1 SD / outlier markLines option for Level 3."""
+    step = max(1, len(measurements) // 1500)
+    plot_m = measurements[::step]
+    x_labels = [f"#{m['sample_index']}" if is_hw_lat else f"F{m['sample_index']}" for m in plot_m]
+    line_data = [None if m.get("is_excluded") else round(float(m["latency_ms"]), 3) for m in plot_m]
+
+    base_clr = pal["positive"] if is_hw_lat else pal["accent"]
+    scatter_pts: list[dict[str, Any]] = []
+    for pos, m in enumerate(plot_m):
+        s_rid = int(m.get("sample_row_id", m["id"]))
+        is_excl = bool(m.get("is_excluded"))
+        is_out = (not is_excl) and (s_rid in all_out_ids)
+        val = round(float(m["latency_ms"]), 3)
+        pt_clr = (
+            pal["text_muted"]
+            if is_excl
+            else ((pal["danger"] if out_cnt >= 5 else pal["warning"]) if is_out else base_clr)
+        )
+        scatter_pts.append(
+            {
+                "value": [pos, val],
+                "sampleRowId": s_rid,
+                "sampleIndex": int(m["sample_index"]),
+                "isExcluded": is_excl,
+                "isOutlier": is_out,
+                "reason": outlier_reasons.get(s_rid, ""),
+                "symbol": "emptyCircle" if is_excl else "circle",
+                "symbolSize": 9 if is_out else (6 if len(plot_m) <= 250 else 4),
+                "itemStyle": {
+                    "color": pt_clr,
+                    "borderColor": pal["danger"] if is_out else pt_clr,
+                    "borderWidth": 1.5 if is_excl else 1,
+                    "opacity": 0.45 if is_excl else 1.0,
+                },
+            }
+        )
+
+    mark_lines, mark_areas, ref_y_vals = build_sd_reference_overlays(
+        pal,
+        median=diag.get("median_ms"),
+        mean=stats.get("mean"),
+        stddev=stats.get("stddev"),
+        upper_fence=diag.get("upper_fence_ms"),
+    )
+    y_min, y_max = compute_y_bounds(
+        (float(m["latency_ms"]) for m in plot_m),
+        extra_vals=ref_y_vals,
+        pad_lo=0.12,
+        pad_hi=0.14,
+    )
+
+    dot_tooltip_js = (
+        "function(p) {"
+        "  const d = p.data || {};"
+        "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
+        "  const status = d.isExcluded ? 'EXCLUDED' : (d.isOutlier ? 'OUTLIER' : 'OK');"
+        "  const reason = d.reason ? ('<br/><span style=\"color:" + pal["warning"] + "\">' + d.reason + '</span>') : '';"
+        "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px\">'"
+        "    + '<b>' + p.name + '</b>: ' + Number(val).toFixed(3) + ' ms'"
+        "    + '<br/>Status: <b>' + status + '</b>' + reason"
+        "    + '<br/><span style=\"color:" + pal["text_muted"] + "\">Click dot to toggle exclude</span></div>';"
+        "}"
+    )
+
+    line_series: dict[str, Any] = {
+        "name": "Series",
+        "type": "line",
+        "data": line_data,
+        "connectNulls": True,
+        "showSymbol": False,
+        "lineStyle": {"color": base_clr, "width": 1.4, "opacity": 0.5},
+        "markLine": {"silent": True, "symbol": "none", "data": mark_lines},
+    }
+    if mark_areas:
+        line_series["markArea"] = {"silent": True, "data": mark_areas}
+
+    return {
+        "backgroundColor": pal["surface"],
+        "animationDuration": 140,
+        "grid": {"left": 58, "right": 26, "top": 24, "bottom": 28},
+        "tooltip": echart_tooltip(pal, formatter_js=dot_tooltip_js),
+        "xAxis": echart_category_axis(pal, x_labels, mono=True, text_muted=True),
+        "yAxis": echart_value_axis(
+            pal,
+            name="Total E2E (ms)" if is_hw_lat else "PC Latency (ms)",
+            min_val=y_min,
+            max_val=y_max,
+            show_grid=True,
+        ),
+        "series": [
+            line_series,
+            {
+                "name": "Samples",
+                "type": "scatter",
+                "data": scatter_pts,
+                "z": 6,
+            },
+        ],
     }

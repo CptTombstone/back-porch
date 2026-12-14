@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-import math
 from typing import Any, Callable
 
 from nicegui import ui
@@ -12,14 +11,13 @@ import services
 from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
 from ui.echart_helpers import (
+    build_case_boxplot_option,
+    build_case_timeline_option,
+    build_group_bars_option,
     build_group_range_option,
     build_group_tradeoff_option,
-    build_sd_reference_overlays,
-    compute_y_bounds,
-    echart_category_axis,
+    build_run_scatter_option,
     echart_palette,
-    echart_tooltip,
-    echart_value_axis,
 )
 from ui.helpers import (
     bar_color_for_case,
@@ -38,6 +36,7 @@ from ui.helpers import (
     latency_source_pill,
     render_matching_sources_banner,
     render_pipeline_tech_tags,
+    segmented_toggle,
     short_run_label,
 )
 
@@ -45,7 +44,7 @@ from ui.helpers import (
 _MAX_INLINE_SAMPLES = 250
 
 
-def _ensure_wb_state(ui_state: dict[str, Any], project_id: int) -> dict[str, Any]:
+def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[str, Any]:
     wb = ui_state.setdefault(
         "wb",
         {
@@ -64,6 +63,7 @@ def _ensure_wb_state(ui_state: dict[str, Any], project_id: int) -> dict[str, Any
     )
     if wb.get("project_id") != project_id:
         wb["project_id"] = project_id
+        wb["search"] = ""
         wb["active_facets"] = {}
         wb["collapsed_groups"] = set()
         wb["collapsed_cases"] = set()
@@ -313,14 +313,64 @@ def _open_import_csv_dialog(
         )
 
         with ui.row().classes("w-full gap-2 pt-2 ll-divider-t"):
-            ui.button("Import OSLTT CSV", icon="upload_file", on_click=pick_osltt).props("dense no-caps").classes(
+            ui.button("Import OSLTT CSV", icon="upload_file", color=None, on_click=pick_osltt).props("dense no-caps").classes(
                 "ll-btn-primary text-xs flex-1"
             )
-            ui.button("Import PresentMon CSV", icon="upload_file", on_click=pick_pm).props("dense no-caps").classes(
+            ui.button("Import PresentMon CSV", icon="upload_file", color=None, on_click=pick_pm).props("dense no-caps").classes(
                 "ll-btn-secondary text-xs flex-1"
             )
 
     dlg.open()
+
+
+def _create_run_attach_pickers(
+    case_id: int,
+    run_id: int,
+    run_dict: dict[str, Any],
+    on_data_changed: Callable[[], None],
+) -> tuple[Callable[[], None] | None, Callable[[], None], Callable[[], None]]:
+    """Create hidden file upload pickers for attaching OSLTT / PresentMon / CapFrameX to an existing run."""
+    def _att_osltt(b: bytes, fn: str) -> None:
+        services.import_osltt_bytes(case_id, b, fn, run_id=run_id)
+        ui.notify(f"Attached OSLTT {fn}", type="positive")
+        on_data_changed()
+
+    def _att_pm(b: bytes, fn: str) -> None:
+        services.import_presentmon_bytes(case_id, b, fn, run_id=run_id)
+        ui.notify(f"Attached PresentMon {fn}", type="positive")
+        on_data_changed()
+
+    def _att_cfx(b: bytes, fn: str) -> None:
+        services.import_capframex_bytes(run_id, b, fn)
+        ui.notify(f"Attached CapFrameX {fn}", type="positive")
+        on_data_changed()
+
+    pick_osltt = (
+        create_hidden_uploader(accept=".csv", on_bytes=_att_osltt, error_prefix="OSLTT import failed")
+        if not run_dict.get("has_osltt")
+        else None
+    )
+    pick_pm = create_hidden_uploader(accept=".csv", on_bytes=_att_pm, error_prefix="PresentMon import failed")
+    pick_cfx = create_hidden_uploader(accept=".json", on_bytes=_att_cfx, error_prefix="CapFrameX import failed")
+    return pick_osltt, pick_pm, pick_cfx
+
+
+def _render_run_attach_menu_items(
+    pickers: tuple[Callable[[], None] | None, Callable[[], None], Callable[[], None]],
+    run_dict: dict[str, Any],
+    *,
+    short_labels: bool = False,
+) -> None:
+    pick_osltt, pick_pm, pick_cfx = pickers
+    pm_name = "PM CSV" if short_labels else "PresentMon CSV"
+    cfx_name = "CFX JSON" if short_labels else "CapFrameX JSON"
+    if pick_osltt is not None:
+        with ui.menu_item(on_click=pick_osltt):
+            ui.label("Attach OSLTT CSV").classes("text-xs")
+    with ui.menu_item(on_click=pick_pm):
+        ui.label(f"{'Replace' if run_dict.get('has_presentmon') else 'Attach'} {pm_name}").classes("text-xs")
+    with ui.menu_item(on_click=pick_cfx):
+        ui.label(f"{'Replace' if run_dict.get('has_capframex') else 'Attach'} {cfx_name}").classes("text-xs")
 
 
 def render_workbench(
@@ -333,7 +383,7 @@ def render_workbench(
     on_send_to_studio: Callable[[list[int]], None],
 ) -> None:
     """Render Tab 2: Master-Detail Workbench (355px Hierarchical Outliner + 3-Level ECharts Detail Pane)."""
-    wb = _ensure_wb_state(ui_state, int(proj["id"]))
+    wb = ensure_wb_state(ui_state, int(proj["id"]))
     ref_data = services.get_reference_data()
     cases, omnibus = services.list_test_cases_with_stats(proj["id"])
     if not ui_state.get("last_template") and cases:
@@ -471,7 +521,7 @@ def render_workbench(
                         if wb["sel"]["level"] == 1:
                             detail_pane.refresh()
 
-                    ui.input(
+                    search_in = ui.input(
                         value=wb["search"],
                         placeholder="Filter cases, tech, QT, runs...",
                         on_change=on_search_change,
@@ -511,6 +561,19 @@ def render_workbench(
                         "ll-btn-secondary px-1 shrink-0"
                     ).tooltip("Collapse Runs")
 
+                def reset_filters() -> None:
+                    wb["active_facets"] = {}
+                    wb["search"] = ""
+                    if search_in.value:
+                        search_in.value = ""
+                    facets_toggle_btn.refresh()
+                    facets_bar.refresh()
+                    facets_panel.refresh()
+                    normalize_selection()
+                    outliner_tree.refresh()
+                    if wb["sel"]["level"] == 1:
+                        detail_pane.refresh()
+
                 @ui.refreshable
                 def facets_bar() -> None:
                     cnt = active_facet_count()
@@ -519,19 +582,7 @@ def render_workbench(
                     vis_count = sum(len(g["cases"]) for g in get_visible_groups())
                     with ui.row().classes("w-full items-center justify-between text-[11px]"):
                         ui.label(f"Filtered: {vis_count} / {len(cases)} cases").classes("ll-num ll-text-accent")
-
-                        def clear_facets() -> None:
-                            wb["active_facets"] = {}
-                            wb["search"] = ""
-                            facets_toggle_btn.refresh()
-                            facets_bar.refresh()
-                            facets_panel.refresh()
-                            outliner_tree.refresh()
-                            if wb["sel"]["level"] == 1:
-                                normalize_selection()
-                                detail_pane.refresh()
-
-                        ui.button("Clear", on_click=clear_facets).props("flat dense no-caps").classes(
+                        ui.button("Clear", on_click=reset_filters).props("flat dense no-caps").classes(
                             "text-[11px] ll-text-accent px-1"
                         )
 
@@ -565,7 +616,7 @@ def render_workbench(
                                         if wb["sel"]["level"] == 1:
                                             detail_pane.refresh()
 
-                                    ui.button(v, on_click=toggle_chip).props("flat dense no-caps").classes(
+                                    ui.button(v, color=None, on_click=toggle_chip).props("flat dense no-caps").classes(
                                         "ll-chip-on" if is_on else "ll-chip-off"
                                     )
 
@@ -583,19 +634,9 @@ def render_workbench(
                             with ui.column().classes("w-full items-center py-8 gap-2"):
                                 ui.label("No matching cases or runs.").classes("text-xs ll-text-muted")
                                 if active_facet_count() > 0 or wb["search"].strip():
-                                    def _reset() -> None:
-                                        wb["active_facets"] = {}
-                                        wb["search"] = ""
-                                        facets_toggle_btn.refresh()
-                                        facets_bar.refresh()
-                                        facets_panel.refresh()
-                                        normalize_selection()
-                                        outliner_tree.refresh()
-                                        detail_pane.refresh()
-
-                                    ui.button("Clear Filters", on_click=_reset).props("dense no-caps").classes(
-                                        "ll-btn-secondary text-xs px-2.5"
-                                    )
+                                    ui.button("Clear Filters", color=None, on_click=reset_filters).props(
+                                        "dense no-caps"
+                                    ).classes("ll-btn-secondary text-xs px-2.5")
                             return
 
                         for grp in groups:
@@ -883,57 +924,24 @@ def render_workbench(
                                 detail_pane.refresh()
 
                         if measured:
-                            with ui.row().classes("items-center gap-0 flex-nowrap"):
-                                ui.button(
-                                    "Bars",
-                                    icon="bar_chart",
-                                    color=None,
-                                    on_click=lambda: set_group_chart_mode("bars"),
-                                ).props("dense no-caps").classes(
-                                    ("ll-btn-primary" if group_mode == "bars" else "ll-btn-secondary")
-                                    + " text-xs px-2"
-                                ).style("border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important;")
-                                ui.button(
-                                    "Range",
-                                    icon="linear_scale",
-                                    color=None,
-                                    on_click=lambda: set_group_chart_mode("range"),
-                                ).props("dense no-caps").classes(
-                                    ("ll-btn-primary" if group_mode == "range" else "ll-btn-secondary")
-                                    + " text-xs px-2"
-                                ).style("border-radius: 0 !important; border-left: none !important;")
-                                ui.button(
-                                    "2D Trade-off",
-                                    icon="scatter_plot",
-                                    color=None,
-                                    on_click=lambda: set_group_chart_mode("tradeoff"),
-                                ).props("dense no-caps").classes(
-                                    ("ll-btn-primary" if group_mode == "tradeoff" else "ll-btn-secondary")
-                                    + " text-xs px-2"
-                                ).style(
-                                    "border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; border-left: none !important;"
-                                )
-
+                            segmented_toggle(
+                                [
+                                    ("bars", "Bars", "bar_chart"),
+                                    ("range", "Range", "linear_scale"),
+                                    ("tradeoff", "2D Trade-off", "scatter_plot"),
+                                ],
+                                group_mode,
+                                set_group_chart_mode,
+                            )
                             if group_mode == "tradeoff":
-                                with ui.row().classes("items-center gap-0 flex-nowrap"):
-                                    ui.button(
-                                        "X: Effective FPS",
-                                        color=None,
-                                        on_click=lambda: set_tradeoff_x_metric("fps"),
-                                    ).props("dense no-caps").classes(
-                                        ("ll-btn-primary" if tradeoff_x == "fps" else "ll-btn-secondary")
-                                        + " text-xs px-2"
-                                    ).style("border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important;")
-                                    ui.button(
-                                        "X: GPU Power (W)",
-                                        color=None,
-                                        on_click=lambda: set_tradeoff_x_metric("gpu_power_w"),
-                                    ).props("dense no-caps").classes(
-                                        ("ll-btn-primary" if tradeoff_x == "gpu_power_w" else "ll-btn-secondary")
-                                        + " text-xs px-2"
-                                    ).style(
-                                        "border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; border-left: none !important;"
-                                    )
+                                segmented_toggle(
+                                    [
+                                        ("fps", "X: Effective FPS", None),
+                                        ("gpu_power_w", "X: GPU Power (W)", None),
+                                    ],
+                                    tradeoff_x,
+                                    set_tradeoff_x_metric,
+                                )
 
                         ui.button(
                             "Send to Chart Studio",
@@ -1024,102 +1032,18 @@ def render_workbench(
                         ui.echart(tradeoff_res["option"], on_point_click=on_tradeoff_click).classes("ll-echart-box")
 
                 else:
-                    bar_data = [
-                        {
-                            "value": round(float(c["stats"]["geomean"]), 2),
-                            "caseId": int(c["id"]),
-                            "itemStyle": {"color": colors_by_id[int(c["id"])]},
-                        }
-                        for c in rev
-                    ]
-                    err_data = [
-                        [
-                            idx,
-                            round(max(0.0, float(c["stats"]["geomean"]) - float(c["stats"]["stddev"] or 0.0)), 2),
-                            round(float(c["stats"]["geomean"]) + float(c["stats"]["stddev"] or 0.0), 2),
-                            round(float(c["stats"]["geomean"]), 2),
-                            round(float(c["stats"]["stddev"] or 0.0), 1),
-                        ]
-                        for idx, c in enumerate(rev)
-                    ]
-                    max_upper = max((row[2] for row in err_data), default=10.0)
-                    if max_upper >= 10.0:
-                        x_max = float(math.ceil((max_upper * 1.06) / 5.0) * 5.0)
-                    else:
-                        x_max = round(max(max_upper * 1.15, 1.0), 1)
-
-                    render_err_js = (
-                        "function(params, api) {"
-                        "  const yIdx = api.value(0);"
-                        "  const low = api.coord([api.value(1), yIdx]);"
-                        "  const high = api.coord([api.value(2), yIdx]);"
-                        "  const gm = Number(api.value(3)).toFixed(2);"
-                        "  const sd = Number(api.value(4));"
-                        "  const lbl = sd > 0 ? (gm + ' ms (±' + sd.toFixed(1) + ')') : (gm + ' ms');"
-                        "  const children = ["
-                        f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1], x2: high[0], y2: high[1] }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
-                        f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1] - 4, x2: low[0], y2: low[1] + 4 }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
-                        f"    {{ type: 'line', shape: {{ x1: high[0], y1: high[1] - 4, x2: high[0], y2: high[1] + 4 }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
-                        "    { type: 'text', style: {"
-                        "        text: lbl, x: high[0] + 8, y: high[1],"
-                        f"        fill: '{pal['text']}',"
-                        "        font: '600 12px JetBrains Mono, Consolas, monospace',"
-                        "        textVerticalAlign: 'middle', textAlign: 'left'"
-                        "    } }"
-                        "  ];"
-                        "  return { type: 'group', children: children };"
-                        "}"
+                    bars_opt = build_group_bars_option(
+                        rev,
+                        labels,
+                        pal,
+                        [colors_by_id[int(c["id"])] for c in rev],
                     )
 
                     def on_bar_click(e: Any) -> None:
                         if isinstance(e.data, dict) and e.data.get("caseId"):
                             select_level2(int(e.data["caseId"]))
 
-                    ui.echart(
-                        {
-                            "backgroundColor": pal["surface"],
-                            "animationDuration": 180,
-                            "grid": {"left": 225, "right": 135, "top": 14, "bottom": 34},
-                            "tooltip": echart_tooltip(
-                                pal,
-                                trigger="axis",
-                                axis_pointer={"type": "shadow"},
-                            ),
-                            "xAxis": echart_value_axis(
-                                pal,
-                                name="End-to-End Latency (ms) — lower is better",
-                                min_val=0,
-                                max_val=x_max,
-                                show_grid=True,
-                                show_axis_line=True,
-                                name_location="middle",
-                                name_gap=22,
-                            ),
-                            "yAxis": echart_category_axis(
-                                pal,
-                                labels,
-                                show_tick=False,
-                            ),
-                            "series": [
-                                {
-                                    "name": "Geomean (ms)",
-                                    "type": "bar",
-                                    "barWidth": 18,
-                                    "data": bar_data,
-                                    "label": {"show": False},
-                                },
-                                {
-                                    "name": "±1 SD",
-                                    "type": "custom",
-                                    "data": err_data,
-                                    "z": 6,
-                                    "silent": True,
-                                    ":renderItem": render_err_js,
-                                },
-                            ],
-                        },
-                        on_point_click=on_bar_click,
-                    ).classes("ll-echart-box")
+                    ui.echart(bars_opt, on_point_click=on_bar_click).classes("ll-echart-box")
 
             # Lower 2-Column Split (~53%): Left Comparison Table (65%) + Right Group Diagnostics (35%)
             baseline = next((c for c in measured if not c.get("has_frame_gen")), measured[0])
@@ -1260,27 +1184,14 @@ def render_workbench(
                                 wb["case_chart_mode"] = mode
                                 detail_pane.refresh()
 
-                        with ui.row().classes("items-center gap-0 flex-nowrap"):
-                            ui.button(
-                                "Boxplot",
-                                icon="candlestick_chart",
-                                color=None,
-                                on_click=lambda: set_case_chart_mode("boxplot"),
-                            ).props("dense no-caps").classes(
-                                ("ll-btn-primary" if chart_mode == "boxplot" else "ll-btn-secondary")
-                                + " text-xs px-2"
-                            ).style("border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important;")
-                            ui.button(
-                                "Shots Over Time",
-                                icon="show_chart",
-                                color=None,
-                                on_click=lambda: set_case_chart_mode("timeline"),
-                            ).props("dense no-caps").classes(
-                                ("ll-btn-primary" if chart_mode == "timeline" else "ll-btn-secondary")
-                                + " text-xs px-2"
-                            ).style(
-                                "border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; border-left: none !important;"
-                            )
+                        segmented_toggle(
+                            [
+                                ("boxplot", "Boxplot", "candlestick_chart"),
+                                ("timeline", "Shots Over Time", "show_chart"),
+                            ],
+                            chart_mode,
+                            set_case_chart_mode,
+                        )
 
                         def on_status_change(e: Any) -> None:
                             services.update_test_case_status(cid, e.value)
@@ -1334,189 +1245,15 @@ def render_workbench(
                     with ui.column().classes("w-full h-full items-center justify-center gap-2"):
                         ui.label(f"No runs recorded for Case #{cid} yet.").classes("text-xs ll-text-muted")
                 elif wb.get("case_chart_mode", "boxplot") == "timeline":
-                    # Multi-run Shots Over Time with dotted vertical run-boundary lines
-                    total_active = sum(len(vals) for _, _, vals, _ in runs_with_vals)
-                    step = max(1, total_active // 1800)
-
-                    line_pts: list[list[float] | None] = []
-                    scatter_pts_all: list[dict[str, Any]] = []
-                    boundary_marks: list[dict[str, Any]] = []
-                    all_y_vals: list[float] = []
-                    cursor = 0
-                    first_is_hw = (runs_with_vals[0][1].get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
-                    base_clr = pal["positive"] if first_is_hw else pal["accent"]
-
-                    for run_pos, (orig_idx, r, _vals, diag_outs) in enumerate(runs_with_vals):
-                        rid = int(r["id"])
-                        run_lbl = f"Run {orig_idx + 1}"
-                        out_cnt = len(diag_outs)
-                        reasons_map = {
-                            int(k): str(v) for k, v in ((r.get("diagnostics") or {}).get("outlier_reasons") or {}).items()
-                        }
-                        if run_pos > 0:
-                            # Break connecting line between runs and draw dotted vertical divider
-                            line_pts.append(None)
-                            boundary_marks.append(
-                                {
-                                    "xAxis": cursor - 0.5,
-                                    "lineStyle": {"type": "dotted", "color": pal["spine"], "width": 1.5},
-                                    "label": {
-                                        "position": "insideEndTop",
-                                        "formatter": run_lbl,
-                                        "color": pal["text_muted"],
-                                        "fontFamily": "Segoe UI, Inter, sans-serif",
-                                        "fontSize": 11.5,
-                                    },
-                                }
-                            )
-                        else:
-                            boundary_marks.append(
-                                {
-                                    "xAxis": 0,
-                                    "lineStyle": {"color": "transparent", "width": 0},
-                                    "label": {
-                                        "position": "insideEndTop",
-                                        "formatter": run_lbl,
-                                        "color": pal["text_muted"],
-                                        "fontFamily": "Segoe UI, Inter, sans-serif",
-                                        "fontSize": 11.5,
-                                    },
-                                }
-                            )
-
-                        active_ms = [m for m in r["measurements"] if not m.get("is_excluded")][::step]
-                        for m in active_ms:
-                            val = round(float(m["latency_ms"]), 3)
-                            s_rid = int(m.get("sample_row_id", m["id"]))
-                            is_out = s_rid in diag_outs
-                            pt_clr = (pal["danger"] if out_cnt >= 5 else pal["warning"]) if is_out else base_clr
-                            line_pts.append([cursor, val])
-                            all_y_vals.append(val)
-                            scatter_pts_all.append(
-                                {
-                                    "value": [cursor, val],
-                                    "runId": rid,
-                                    "runLabel": run_lbl,
-                                    "sampleIndex": int(m["sample_index"]),
-                                    "isOutlier": is_out,
-                                    "reason": reasons_map.get(s_rid, ""),
-                                    "symbolSize": 8 if is_out else (5 if total_active <= 300 else 3.5),
-                                    "itemStyle": {
-                                        "color": pt_clr,
-                                        "borderColor": pal["danger"] if is_out else pt_clr,
-                                        "borderWidth": 1,
-                                    },
-                                }
-                            )
-                            cursor += 1
-
-                    # Pooled Median + ±1 SD band & reference lines across all included runs
-                    horiz_marks, mark_areas_all, ref_y_vals = build_sd_reference_overlays(
-                        pal,
-                        median=agg.get("median"),
-                        mean=agg.get("mean"),
-                        stddev=agg.get("stddev"),
-                    )
-                    y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.16)
+                    tl_opt = build_case_timeline_option(runs_with_vals, agg, pal)
 
                     def on_timeline_click(e: Any) -> None:
                         if isinstance(e.data, dict) and e.data.get("runId"):
                             select_level3(cid, int(e.data["runId"]))
 
-                    tl_tooltip_js = (
-                        "function(p) {"
-                        "  const d = p.data || {};"
-                        "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
-                        "  const reason = d.reason ? ('<br/><span style=\"color:" + pal["warning"] + "\">' + d.reason + '</span>') : '';"
-                        "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px\">'"
-                        "    + '<b>' + (d.runLabel || '') + ' · #' + (d.sampleIndex || '') + '</b>: ' + Number(val).toFixed(3) + ' ms'"
-                        "    + reason"
-                        "    + '<br/><span style=\"color:" + pal["text_muted"] + "\">Click dot to inspect run</span></div>';"
-                        "}"
-                    )
-
-                    tl_line_series: dict[str, Any] = {
-                        "name": "Series",
-                        "type": "line",
-                        "data": line_pts,
-                        "connectNulls": False,
-                        "showSymbol": False,
-                        "lineStyle": {"color": base_clr, "width": 1.3, "opacity": 0.55},
-                        "markLine": {"silent": True, "symbol": "none", "data": [*horiz_marks, *boundary_marks]},
-                    }
-                    if mark_areas_all:
-                        tl_line_series["markArea"] = {"silent": True, "data": mark_areas_all}
-
-                    ui.echart(
-                        {
-                            "backgroundColor": pal["surface"],
-                            "animationDuration": 160,
-                            "grid": {"left": 58, "right": 24, "top": 24, "bottom": 30},
-                            "tooltip": echart_tooltip(pal, formatter_js=tl_tooltip_js),
-                            "xAxis": echart_value_axis(
-                                pal,
-                                name="Sequential Sample # (all runs)",
-                                min_val=-0.5,
-                                max_val=max(1.0, cursor - 0.5),
-                                show_grid=False,
-                                show_axis_line=True,
-                                name_location="middle",
-                                name_gap=20,
-                                name_font_size=11.5,
-                            ),
-                            "yAxis": echart_value_axis(
-                                pal,
-                                name="Total E2E (ms)" if first_is_hw else "PC Latency (ms)",
-                                min_val=y_min,
-                                max_val=y_max,
-                                show_grid=True,
-                            ),
-                            "series": [
-                                tl_line_series,
-                                {
-                                    "name": "Samples",
-                                    "type": "scatter",
-                                    "data": scatter_pts_all,
-                                    "z": 6,
-                                },
-                            ],
-                        },
-                        on_point_click=on_timeline_click,
-                    ).classes("ll-echart-box")
+                    ui.echart(tl_opt, on_point_click=on_timeline_click).classes("ll-echart-box")
                 else:
-                    categories: list[str] = []
-                    box_data: list[list[float]] = []
-                    scatter_data: list[dict[str, Any]] = []
-                    run_ids_by_idx: list[int] = []
-
-                    for pos, (orig_idx, r, vals, iqr_outs) in enumerate(runs_with_vals):
-                        rid = int(r["id"])
-                        run_ids_by_idx.append(rid)
-                        categories.append(short_run_label(r, orig_idx))
-                        arr = np.asarray(vals, dtype=float)
-                        q_vals = np.percentile(arr, [0, 25, 50, 75, 100])
-                        box_data.append([round(float(v), 2) for v in q_vals])
-
-                        is_hw = (r.get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
-                        base_color = pal["positive"] if is_hw else pal["accent"]
-                        out_cnt = len(iqr_outs)
-                        only_outliers = len(vals) > 200
-                        for s_i, m in enumerate(r["measurements"]):
-                            if m.get("is_excluded"):
-                                continue
-                            s_rid = int(m.get("sample_row_id", m["id"]))
-                            is_out = s_rid in iqr_outs
-                            if only_outliers and not is_out:
-                                continue
-                            jitter = (((pos + 1) * 37 + (s_i + 1) * 53) % 100) / 100.0 - 0.5
-                            pt_color = (pal["danger"] if out_cnt >= 5 else pal["warning"]) if is_out else base_color
-                            scatter_data.append(
-                                {
-                                    "value": [round(pos + jitter * 0.22 - 0.25, 3), round(float(m["latency_ms"]), 3)],
-                                    "runId": rid,
-                                    "itemStyle": {"color": pt_color},
-                                }
-                            )
+                    box_opt, run_ids_by_idx = build_case_boxplot_option(runs_with_vals, pal)
 
                     def on_box_click(e: Any) -> None:
                         if isinstance(e.data, dict) and e.data.get("runId"):
@@ -1524,45 +1261,7 @@ def render_workbench(
                         elif isinstance(e.data_index, int) and 0 <= e.data_index < len(run_ids_by_idx):
                             select_level3(cid, run_ids_by_idx[e.data_index])
 
-                    ui.echart(
-                        {
-                            "backgroundColor": pal["surface"],
-                            "animationDuration": 180,
-                            "grid": {"left": 56, "right": 20, "top": 18, "bottom": 28},
-                            "tooltip": echart_tooltip(pal),
-                            "xAxis": [
-                                echart_category_axis(pal, categories),
-                                {
-                                    "type": "value",
-                                    "min": -0.5,
-                                    "max": max(0.5, len(categories) - 0.5),
-                                    "show": False,
-                                },
-                            ],
-                            "yAxis": echart_value_axis(pal, name="Latency (ms)", scale=True, show_grid=True),
-                            "series": [
-                                {
-                                    "name": "Run Distribution",
-                                    "type": "boxplot",
-                                    "boxWidth": [20, 44],
-                                    "data": box_data,
-                                    "itemStyle": {
-                                        "color": "rgba(32, 201, 151, 0.22)",
-                                        "borderColor": pal["positive"],
-                                        "borderWidth": 1.5,
-                                    },
-                                },
-                                {
-                                    "name": "Samples",
-                                    "type": "scatter",
-                                    "xAxisIndex": 1,
-                                    "symbolSize": 5,
-                                    "data": scatter_data,
-                                },
-                            ],
-                        },
-                        on_point_click=on_box_click,
-                    ).classes("ll-echart-box")
+                    ui.echart(box_opt, on_point_click=on_box_click).classes("ll-echart-box")
 
             # Lower 2-Column Split (~53%): Left Consistency & Runs Table (60%) + Right Pooled Pipeline/Telemetry (40%)
             with ui.element("div").classes("ll-lower-split"):
@@ -1624,28 +1323,7 @@ def render_workbench(
                                     d_txt = f"{(float(gm) - float(first_gm)):+.2f}"
 
                                 # Hidden upload pickers mounted outside menu
-                                def _att_osltt(b: bytes, fn: str, xrid: int = rid) -> None:
-                                    services.import_osltt_bytes(cid, b, fn, run_id=xrid)
-                                    ui.notify(f"Attached OSLTT {fn}", type="positive")
-                                    on_data_changed()
-
-                                def _att_pm(b: bytes, fn: str, xrid: int = rid) -> None:
-                                    services.import_presentmon_bytes(cid, b, fn, run_id=xrid)
-                                    ui.notify(f"Attached PresentMon {fn}", type="positive")
-                                    on_data_changed()
-
-                                def _att_cfx(b: bytes, fn: str, xrid: int = rid) -> None:
-                                    services.import_capframex_bytes(xrid, b, fn)
-                                    ui.notify(f"Attached CapFrameX {fn}", type="positive")
-                                    on_data_changed()
-
-                                p_osltt = (
-                                    create_hidden_uploader(accept=".csv", on_bytes=_att_osltt, error_prefix="OSLTT import failed")
-                                    if not r.get("has_osltt")
-                                    else None
-                                )
-                                p_pm = create_hidden_uploader(accept=".csv", on_bytes=_att_pm, error_prefix="PresentMon import failed")
-                                p_cfx = create_hidden_uploader(accept=".json", on_bytes=_att_cfx, error_prefix="CapFrameX import failed")
+                                run_pickers = _create_run_attach_pickers(cid, rid, r, on_data_changed)
 
                                 with ui.row().classes(
                                     "w-full ll-flat-row items-center px-2.5 py-1.5 flex-nowrap gap-2 text-xs cursor-pointer"
@@ -1680,13 +1358,7 @@ def render_workbench(
                                             "flat round dense size=xs"
                                         ).classes("ll-btn-ghost"):
                                             with ui.menu():
-                                                if p_osltt is not None:
-                                                    with ui.menu_item(on_click=p_osltt):
-                                                        ui.label("Attach OSLTT CSV").classes("text-xs")
-                                                with ui.menu_item(on_click=p_pm):
-                                                    ui.label("Replace PM CSV" if r.get("has_presentmon") else "Attach PM CSV").classes("text-xs")
-                                                with ui.menu_item(on_click=p_cfx):
-                                                    ui.label("Replace CFX JSON" if r.get("has_capframex") else "Attach CFX JSON").classes("text-xs")
+                                                _render_run_attach_menu_items(run_pickers, r, short_labels=True)
 
                         # Pairwise Mann-Whitney U (Holm-adjusted) compact grid
                         if consistency.get("pairwise"):
@@ -1746,7 +1418,11 @@ def render_workbench(
                                         "ll-num text-[11px] ll-text-info font-semibold"
                                     )
 
-                        ref_run = next((r for r in runs if r.get("hw_telemetry") or r.get("frame_time") or r.get("pm_frametime")), None)
+                        ref_run = max(
+                            (r for r in runs if r.get("hw_telemetry") or r.get("frame_time") or r.get("pm_frametime")),
+                            key=lambda r: (bool(r.get("hw_telemetry")), bool(r.get("frame_time")), bool(r.get("pm_frametime"))),
+                            default=None,
+                        )
                         if ref_run:
                             _render_telemetry_cells(_telemetry_cells_from_run(ref_run))
                         else:
@@ -1801,28 +1477,7 @@ def render_workbench(
                 on_data_changed()
 
             # Hidden uploaders for quick attach from Level 3
-            def _att_osltt(b: bytes, fn: str) -> None:
-                services.import_osltt_bytes(cid, b, fn, run_id=run_id)
-                ui.notify(f"Attached OSLTT {fn}", type="positive")
-                on_data_changed()
-
-            def _att_pm(b: bytes, fn: str) -> None:
-                services.import_presentmon_bytes(cid, b, fn, run_id=run_id)
-                ui.notify(f"Attached PresentMon {fn}", type="positive")
-                on_data_changed()
-
-            def _att_cfx(b: bytes, fn: str) -> None:
-                services.import_capframex_bytes(run_id, b, fn)
-                ui.notify(f"Attached CapFrameX {fn}", type="positive")
-                on_data_changed()
-
-            pick_osltt = (
-                create_hidden_uploader(accept=".csv", on_bytes=_att_osltt, error_prefix="OSLTT import failed")
-                if not r.get("has_osltt")
-                else None
-            )
-            pick_pm = create_hidden_uploader(accept=".csv", on_bytes=_att_pm, error_prefix="PresentMon import failed")
-            pick_cfx = create_hidden_uploader(accept=".json", on_bytes=_att_cfx, error_prefix="CapFrameX import failed")
+            run_pickers = _create_run_attach_pickers(cid, run_id, r, on_data_changed)
 
             # Header
             with ui.element("div").classes("ll-detail-header"):
@@ -1868,13 +1523,7 @@ def render_workbench(
                             "ll-btn-ghost"
                         ).tooltip("Attach files"):
                             with ui.menu():
-                                if pick_osltt is not None:
-                                    with ui.menu_item(on_click=pick_osltt):
-                                        ui.label("Attach OSLTT CSV").classes("text-xs")
-                                with ui.menu_item(on_click=pick_pm):
-                                    ui.label("Replace PresentMon CSV" if r.get("has_presentmon") else "Attach PresentMon CSV").classes("text-xs")
-                                with ui.menu_item(on_click=pick_cfx):
-                                    ui.label("Replace CapFrameX JSON" if r.get("has_capframex") else "Attach CapFrameX JSON").classes("text-xs")
+                                _render_run_attach_menu_items(run_pickers, r, short_labels=False)
 
                         ui.button(
                             f"Back to Case #{cid}",
@@ -1889,55 +1538,15 @@ def render_workbench(
                     with ui.column().classes("w-full h-full items-center justify-center"):
                         ui.label("No latency samples in this run.").classes("text-xs ll-text-muted")
                 else:
-                    # Decimate display only if extremely large PresentMon trace (> 1500 frames)
-                    step = max(1, len(measurements) // 1500)
-                    plot_m = measurements[::step]
-                    x_labels = [f"#{m['sample_index']}" if is_hw_lat else f"F{m['sample_index']}" for m in plot_m]
-                    line_data = [None if m.get("is_excluded") else round(float(m["latency_ms"]), 3) for m in plot_m]
-
-                    base_clr = pal["positive"] if is_hw_lat else pal["accent"]
-                    scatter_pts: list[dict[str, Any]] = []
-                    for pos, m in enumerate(plot_m):
-                        s_rid = int(m.get("sample_row_id", m["id"]))
-                        is_excl = bool(m.get("is_excluded"))
-                        is_out = (not is_excl) and (s_rid in all_out_ids)
-                        val = round(float(m["latency_ms"]), 3)
-                        pt_clr = (
-                            pal["text_muted"]
-                            if is_excl
-                            else ((pal["danger"] if out_cnt >= 5 else pal["warning"]) if is_out else base_clr)
-                        )
-                        scatter_pts.append(
-                            {
-                                "value": [pos, val],
-                                "sampleRowId": s_rid,
-                                "sampleIndex": int(m["sample_index"]),
-                                "isExcluded": is_excl,
-                                "isOutlier": is_out,
-                                "reason": outlier_reasons.get(s_rid, ""),
-                                "symbol": "emptyCircle" if is_excl else "circle",
-                                "symbolSize": 9 if is_out else (6 if len(plot_m) <= 250 else 4),
-                                "itemStyle": {
-                                    "color": pt_clr,
-                                    "borderColor": pal["danger"] if is_out else pt_clr,
-                                    "borderWidth": 1.5 if is_excl else 1,
-                                    "opacity": 0.45 if is_excl else 1.0,
-                                },
-                            }
-                        )
-
-                    mark_lines, mark_areas, ref_y_vals = build_sd_reference_overlays(
+                    scatter_opt = build_run_scatter_option(
+                        measurements,
+                        r["stats"],
+                        diag,
                         pal,
-                        median=med_val,
-                        mean=r["stats"].get("mean"),
-                        stddev=r["stats"].get("stddev"),
-                        upper_fence=iqr_fence,
-                    )
-                    y_min, y_max = compute_y_bounds(
-                        (float(m["latency_ms"]) for m in plot_m),
-                        extra_vals=ref_y_vals,
-                        pad_lo=0.12,
-                        pad_hi=0.14,
+                        is_hw_lat=is_hw_lat,
+                        all_out_ids=all_out_ids,
+                        out_cnt=out_cnt,
+                        outlier_reasons=outlier_reasons,
                     )
 
                     def on_dot_click(e: Any) -> None:
@@ -1948,57 +1557,7 @@ def render_workbench(
                                 int(e.data.get("sampleIndex", 0)),
                             )
 
-                    dot_tooltip_js = (
-                        "function(p) {"
-                        "  const d = p.data || {};"
-                        "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
-                        "  const status = d.isExcluded ? 'EXCLUDED' : (d.isOutlier ? 'OUTLIER' : 'OK');"
-                        "  const reason = d.reason ? ('<br/><span style=\"color:" + pal["warning"] + "\">' + d.reason + '</span>') : '';"
-                        "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px\">'"
-                        "    + '<b>' + p.name + '</b>: ' + Number(val).toFixed(3) + ' ms'"
-                        "    + '<br/>Status: <b>' + status + '</b>' + reason"
-                        "    + '<br/><span style=\"color:" + pal["text_muted"] + "\">Click dot to toggle exclude</span></div>';"
-                        "}"
-                    )
-
-                    line_series: dict[str, Any] = {
-                        "name": "Series",
-                        "type": "line",
-                        "data": line_data,
-                        "connectNulls": True,
-                        "showSymbol": False,
-                        "lineStyle": {"color": base_clr, "width": 1.4, "opacity": 0.5},
-                        "markLine": {"silent": True, "symbol": "none", "data": mark_lines},
-                    }
-                    if mark_areas:
-                        line_series["markArea"] = {"silent": True, "data": mark_areas}
-
-                    ui.echart(
-                        {
-                            "backgroundColor": pal["surface"],
-                            "animationDuration": 140,
-                            "grid": {"left": 58, "right": 26, "top": 24, "bottom": 28},
-                            "tooltip": echart_tooltip(pal, formatter_js=dot_tooltip_js),
-                            "xAxis": echart_category_axis(pal, x_labels, mono=True, text_muted=True),
-                            "yAxis": echart_value_axis(
-                                pal,
-                                name="Total E2E (ms)" if is_hw_lat else "PC Latency (ms)",
-                                min_val=y_min,
-                                max_val=y_max,
-                                show_grid=True,
-                            ),
-                            "series": [
-                                line_series,
-                                {
-                                    "name": "Samples",
-                                    "type": "scatter",
-                                    "data": scatter_pts,
-                                    "z": 6,
-                                },
-                            ],
-                        },
-                        on_point_click=on_dot_click,
-                    ).classes("ll-echart-box")
+                    ui.echart(scatter_opt, on_point_click=on_dot_click).classes("ll-echart-box")
 
             # Lower 2-Column Split (~54%): Left Derived Overhead & Telemetry (45%) + Right Samples Grid (55%)
             with ui.element("div").classes("ll-lower-split"):

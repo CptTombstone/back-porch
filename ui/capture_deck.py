@@ -125,7 +125,7 @@ def open_watcher_settings_dialog(
                         "Uses Windows SendInput (with extended-key scan codes). "
                         "Use 'Start Only' when PM/CFX stops on its own timer; 'Toggle' sends it again on AUTO FINISHED."
                     ).classes("text-[11px] ll-text-subtle flex-1")
-                    ui.button("Test Hotkey (2s)", icon="keyboard", on_click=do_test_hotkey).props(
+                    ui.button("Test Hotkey (2s)", icon="keyboard", color=None, on_click=do_test_hotkey).props(
                         "dense no-caps"
                     ).classes("ll-btn-secondary text-xs px-2.5 shrink-0")
 
@@ -343,7 +343,7 @@ def _render_hw_controls_section(
             refresh_deck()
 
         with ui.row().classes("w-full gap-1.5 flex-nowrap"):
-            ui.button("Stop & Save", icon="stop", on_click=do_stop_save).props("dense no-caps").classes(
+            ui.button("Stop & Save", icon="stop", color=None, on_click=do_stop_save).props("dense no-caps").classes(
                 "ll-btn-primary text-xs flex-1"
             )
             ui.button("Abort", icon="close", on_click=do_abort).props("flat dense no-caps").classes(

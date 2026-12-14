@@ -20,6 +20,7 @@ from ui.helpers import (
     VENDOR_COLORS,
     bar_color_for_case,
     collect_common_props,
+    contrast_vendor_color,
     extract_stage_facet_tokens,
     fg_factor_label,
     fg_stages_for_case,
@@ -1275,7 +1276,7 @@ def _draw_overlay_axis(
     ov_xs = [i for i, _ in ov_valid]
     ov_ys = [v for _, v in ov_valid]
 
-    ov_max = max(ov_ys, default=10.0) * 1.22
+    ov_max = max(1.0, max(ov_ys, default=10.0) * 1.22)
     if ov_spec.get("pct_scale"):
         ov_max = max(112.0, ov_max)
     ax2.set_ylim(0, ov_max)
@@ -1451,7 +1452,7 @@ def _draw_horizontal_bars(
             vals, y_pos, xerr=sds, fmt="none", ecolor=pal["err_bar"], elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
         )
 
-    max_x = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.15
+    max_x = max(1.0, max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.15)
     if spec.get("pct_scale"):
         max_x = max(105.0, max_x)
     ax.set_xlim(0, max_x)
@@ -1490,13 +1491,14 @@ def _draw_vertical_bars(
 ) -> None:
     pal = get_chart_palette(cfg.dark_mode)
     spec = METRIC_SPECS[cfg.metric]
-    grouped_cases, app_zones = _group_cases_by_app(cases)
-    plot_cases, vals, sds = _prepare_bar_series(grouped_cases, cfg.metric, cfg.latency_stage)
-    if not plot_cases:
+    raw_cases, raw_vals, raw_sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
+    if not raw_cases:
         _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.", pal)
         return
-    plot_cases, app_zones = _group_cases_by_app(plot_cases)
-    _, vals, sds = _prepare_bar_series(plot_cases, cfg.metric, cfg.latency_stage)
+    val_sd_by_id = {tc["id"]: (v, s) for tc, v, s in zip(raw_cases, raw_vals, raw_sds)}
+    plot_cases, app_zones = _group_cases_by_app(raw_cases)
+    vals = [val_sd_by_id[tc["id"]][0] for tc in plot_cases]
+    sds = [val_sd_by_id[tc["id"]][1] for tc in plot_cases]
     label_common_set = (common_set | {"tested_app"}) if app_zones else common_set
 
     ax = _setup_canvas(fig, pal)
@@ -1515,7 +1517,7 @@ def _draw_vertical_bars(
             x_pos, vals, yerr=sds, fmt="none", ecolor=pal["err_bar"], elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
         )
 
-    auto_y_hi = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.18
+    auto_y_hi = max(1.0, max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.18)
     if spec.get("pct_scale"):
         auto_y_hi = max(110.0, auto_y_hi)
     y_lo, y_hi = _resolve_y_limits(0.0, auto_y_hi, cfg)
@@ -1594,10 +1596,7 @@ def _draw_range_plot(
     minus_sd = [max(0.0, a - s) for a, s in zip(avgs, sds)]
 
     vendor_colors = resolve_vendor_colors(plot_cases, cfg)
-    vendor_edges = [
-        "#B5A400" if (not cfg.dark_mode and vc.upper() == "#FFFF00") else vc
-        for vc in vendor_colors
-    ]
+    vendor_edges = [contrast_vendor_color(vc, dark_mode=cfg.dark_mode) for vc in vendor_colors]
 
     ax.vlines(x_pos, mins, maxs, colors=pal["spine"], linestyles="--", linewidth=1.2, alpha=0.85, zorder=2)
     for x, mn, mx, avg, psd, msd, vc, ve in zip(
@@ -1612,7 +1611,7 @@ def _draw_range_plot(
         ax.scatter([x], [mx], color=pal["danger"], edgecolors=pal["ax_bg"], linewidths=0.8, s=42, zorder=5)
         ax.scatter([x], [avg], color=vc, edgecolors=pal["ax_bg"], linewidths=1.0, marker="D", s=62, zorder=6)
 
-    auto_y_hi = max(maxs + plus_sd, default=10.0) * 1.15
+    auto_y_hi = max(1.0, max(maxs + plus_sd, default=10.0) * 1.15)
     y_lo, y_hi = _resolve_y_limits(0.0, auto_y_hi, cfg)
     ax.set_ylim(y_lo, y_hi)
     ax.set_xlim(-0.7, max(len(plot_cases) - 0.3, 0.7))
