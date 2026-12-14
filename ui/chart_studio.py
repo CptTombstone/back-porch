@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import math
 import re
 from typing import Any
 
@@ -15,6 +16,7 @@ from ui.chart_renderers import (
     build_omnibus_pills,
     case_facets,
     case_label_lines,
+    compute_auto_y_limits,
     draw_chart,
     extract_metric,
     figure_size,
@@ -157,11 +159,27 @@ def render_chart_studio_workspace(
             )
         draw_chart(fig, chosen, c_set, auto_pills, cfg)
 
+    def _nice_range_bounds(auto_lo: float, auto_hi: float, cur_lo: float, cur_hi: float, is_pct: bool) -> tuple[float, float, float]:
+        raw_top = max(auto_hi * (1.15 if is_pct else 1.5), cur_hi, 10.0)
+        if is_pct:
+            raw_top = max(100.0, raw_top)
+        if raw_top <= 20:
+            step, mult = 0.5, 2.0
+        elif raw_top <= 150:
+            step, mult = 1.0, 10.0
+        elif raw_top <= 1000:
+            step, mult = 5.0, 25.0
+        else:
+            step, mult = 50.0, 250.0
+        track_max = float(math.ceil(raw_top / mult) * mult)
+        track_min = min(0.0, float(math.floor(min(auto_lo, cur_lo) / step) * step))
+        return track_min, track_max, step
+
     with ui.row().classes("w-full min-h-0 flex-nowrap gap-0").style(f"height: {height_css};"):
-        # 1. Left Control Sidebar (~290px)
+        # 1. Left Control Sidebar (responsive width so dropdown labels stay fully readable)
         with ui.element("div").classes(
-            "w-[295px] shrink-0 h-full overflow-y-auto p-3 space-y-2.5 ll-surface-alt ll-border-r"
-        ):
+            "shrink-0 h-full overflow-y-auto p-3 space-y-2.5 ll-surface-alt ll-border-r"
+        ).style("width: clamp(340px, 23vw, 400px);"):
                 with ui.grid(columns=2).classes("w-full gap-2"):
                     chart_type_sel = ui.select(
                         {
@@ -174,13 +192,20 @@ def render_chart_studio_workspace(
                         value=cfg.chart_type,
                         label="Chart Template",
                         on_change=lambda e: _update("chart_type", e.value),
-                    ).props("dense outlined")
+                    ).props("dense outlined").classes("col-span-2")
 
                     sort_sel = ui.select(
                         {"asc": "Lowest First", "desc": "Highest First", "id": "Test Case ID"},
                         value=state["sort_order"],
                         label="Sort Order",
                         on_change=lambda e: _update("sort_order", e.value),
+                    ).props("dense outlined")
+
+                    ui.select(
+                        {True: "Dark", False: "Light"},
+                        value=cfg.dark_mode,
+                        label="Chart Theme",
+                        on_change=lambda e: _update("dark_mode", bool(e.value)),
                     ).props("dense outlined")
 
                     scaling_group_sel = ui.select(
@@ -263,14 +288,7 @@ def render_chart_studio_workspace(
                         value=cfg.bar_style,
                         label="Bar Style",
                         on_change=lambda e: _update("bar_style", e.value),
-                    ).props("dense outlined")
-
-                    ui.select(
-                        {True: "Dark", False: "Light"},
-                        value=cfg.dark_mode,
-                        label="Chart Theme",
-                        on_change=lambda e: _update("dark_mode", bool(e.value)),
-                    ).props("dense outlined")
+                    ).props("dense outlined").classes("col-span-2")
 
                 connect_chk = ui.checkbox(
                     "Connect overlay points with line",
@@ -282,16 +300,121 @@ def render_chart_studio_workspace(
                 scaling_opts_row = ui.row().classes("w-full items-center gap-3 flex-wrap")
                 with scaling_opts_row:
                     ui.checkbox(
-                        "Show values",
+                        "Show point values",
                         value=cfg.scaling_show_values,
                         on_change=lambda e: _update("scaling_show_values", bool(e.value)),
                     ).props("dense").classes("text-xs ll-text")
-                    ui.checkbox(
-                        "Start Y at 0",
-                        value=cfg.scaling_zero_y,
-                        on_change=lambda e: _update("scaling_zero_y", bool(e.value)),
-                    ).props("dense").classes("text-xs ll-text")
                 scaling_opts_row.set_visibility(False)
+
+                @ui.refreshable
+                def y_axis_range_section() -> None:
+                    chosen = get_ordered_cases()
+                    if not chosen or cfg.chart_type not in ("vbars", "range", "scaling"):
+                        return
+                    c_set, _ = get_combined_common_props(chosen, ref_data)
+                    auto_lims = compute_auto_y_limits(chosen, c_set, cfg)
+                    if not auto_lims:
+                        return
+                    auto_lo, auto_hi = auto_lims
+                    cur_lo = float(cfg.y_min) if cfg.y_min is not None else auto_lo
+                    cur_hi = float(cfg.y_max) if cfg.y_max is not None else auto_hi
+                    spec = METRIC_SPECS[cfg.metric]
+                    unit = spec["suffix"].strip()
+                    is_custom = cfg.y_min is not None or cfg.y_max is not None
+                    track_min, track_max, step = _nice_range_bounds(
+                        auto_lo, auto_hi, cur_lo, cur_hi, bool(spec.get("pct_scale"))
+                    )
+                    syncing = {"flag": False}
+
+                    with ui.column().classes("w-full gap-1.5 pt-2 pb-1 ll-divider-t"):
+                        with ui.row().classes("w-full items-center justify-between"):
+                            ui.label(f"Y-Axis Range ({unit})" if unit else "Y-Axis Range").classes(
+                                "ll-section-label"
+                            )
+                            if is_custom:
+                                def reset_y_auto() -> None:
+                                    cfg.y_min = None
+                                    cfg.y_max = None
+                                    y_axis_range_section.refresh()
+                                    preview.refresh()
+
+                                ui.button("Auto", on_click=reset_y_auto).props("flat dense no-caps").classes(
+                                    "ll-btn-ghost text-[11px] px-1.5"
+                                )
+
+                        range_slider = ui.range(
+                            min=track_min,
+                            max=track_max,
+                            step=step,
+                            value={"min": round(cur_lo, 1), "max": round(cur_hi, 1)},
+                        ).props("dense color=primary").classes("w-full px-1")
+
+                        with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
+                            min_in = ui.number(
+                                value=round(cur_lo, 1),
+                                step=step,
+                                format="%.1f" if step < 1 else "%.0f",
+                            ).props(f'dense outlined input-class="text-center ll-num" suffix="{unit}"').classes("flex-1 min-w-0")
+                            ui.label("–").classes("ll-text-muted text-xs shrink-0")
+                            max_in = ui.number(
+                                value=round(cur_hi, 1),
+                                step=step,
+                                format="%.1f" if step < 1 else "%.0f",
+                            ).props(f'dense outlined input-class="text-center ll-num" suffix="{unit}"').classes("flex-1 min-w-0")
+
+                        def _on_slider_move(e: Any) -> None:
+                            if syncing["flag"] or not isinstance(e.value, dict):
+                                return
+                            syncing["flag"] = True
+                            try:
+                                lo = round(float(e.value.get("min", cur_lo)), 1)
+                                hi = round(float(e.value.get("max", cur_hi)), 1)
+                                min_in.value = lo
+                                max_in.value = hi
+                            finally:
+                                syncing["flag"] = False
+
+                        def _on_slider_release(e: Any) -> None:
+                            val = e.args if isinstance(e.args, dict) else range_slider.value
+                            if not isinstance(val, dict):
+                                return
+                            lo = round(float(val.get("min", cur_lo)), 1)
+                            hi = round(float(val.get("max", cur_hi)), 1)
+                            if hi <= lo:
+                                hi = round(lo + step, 1)
+                            cfg.y_min = lo
+                            cfg.y_max = hi
+                            y_axis_range_section.refresh()
+                            preview.refresh()
+
+                        def _on_number_edit(_e: Any) -> None:
+                            if syncing["flag"]:
+                                return
+                            try:
+                                lo = float(min_in.value) if min_in.value is not None else auto_lo
+                                hi = float(max_in.value) if max_in.value is not None else auto_hi
+                            except (TypeError, ValueError):
+                                return
+                            if hi <= lo:
+                                return
+                            cfg.y_min = round(lo, 1)
+                            cfg.y_max = round(hi, 1)
+                            if hi > track_max or lo < track_min:
+                                y_axis_range_section.refresh()
+                            else:
+                                syncing["flag"] = True
+                                try:
+                                    range_slider.value = {"min": cfg.y_min, "max": cfg.y_max}
+                                finally:
+                                    syncing["flag"] = False
+                            preview.refresh()
+
+                        range_slider.on_value_change(_on_slider_move)
+                        range_slider.on("change", _on_slider_release)
+                        min_in.on_value_change(_on_number_edit)
+                        max_in.on_value_change(_on_number_edit)
+
+                y_axis_range_section()
 
                 ui.input("Chart Title", value=cfg.title, on_change=lambda e: _update("title", e.value)).props(
                     "dense outlined"
@@ -403,8 +526,8 @@ def render_chart_studio_workspace(
 
         # 3. Right Sidebar: Matching Cases
         with ui.element("div").classes(
-            "w-[340px] shrink-0 h-full overflow-y-auto p-3 space-y-2 ll-surface-alt ll-border-l"
-        ):
+            "shrink-0 h-full overflow-y-auto p-3 space-y-2 ll-surface-alt ll-border-l"
+        ).style("width: clamp(310px, 21vw, 370px);"):
                 @ui.refreshable
                 def cases_editor() -> None:
                     filtered = sort_cases(get_filtered_cases())
@@ -518,6 +641,7 @@ def render_chart_studio_workspace(
                 subtitle_in.value = cfg.subtitle
             if refresh_filters:
                 filters_section.refresh()
+            y_axis_range_section.refresh()
             cases_editor.refresh()
             preview.refresh()
 
@@ -527,9 +651,15 @@ def render_chart_studio_workspace(
             else:
                 setattr(cfg, key, value)
 
+            if key in {"chart_type", "metric", "latency_stage"}:
+                cfg.y_min = None
+                cfg.y_max = None
+
             if key == "overlay_metric" and value != "none" and cfg.chart_type == "bars":
                 cfg.chart_type = "vbars"
                 chart_type_sel.value = "vbars"
+                cfg.y_min = None
+                cfg.y_max = None
             if key == "chart_type" and value == "range" and not METRIC_SPECS[cfg.metric]["is_latency"]:
                 cfg.metric = "geomean"
                 primary_sel.value = "geomean"
@@ -556,6 +686,8 @@ def render_chart_studio_workspace(
             connect_chk.set_visibility(cfg.chart_type == "vbars" and cfg.overlay_metric != "none")
             subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
 
+            if key in {"chart_type", "metric", "latency_stage", "scaling_baseline_mode", "scaling_group_by", "overlay_metric"}:
+                y_axis_range_section.refresh()
             if key in {"chart_type", "waterfall_layout", "waterfall_case_id", "bar_style", "sort_order", "metric", "latency_stage"}:
                 cases_editor.refresh()
             preview.refresh()

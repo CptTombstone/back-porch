@@ -14,7 +14,16 @@ from stats import (
     mad_raw,
     mad_sigma,
 )
-from ui.chart_renderers import ChartConfig, case_facets, draw_chart, figure_size, get_combined_common_props
+from ui.chart_renderers import (
+    ChartConfig,
+    case_facets,
+    case_label_lines,
+    compute_auto_y_limits,
+    draw_chart,
+    figure_size,
+    get_combined_common_props,
+    get_common_fg_props,
+)
 from ui.echart_helpers import (
     build_sd_reference_overlays,
     compute_y_bounds,
@@ -299,6 +308,16 @@ class RefactorInvariantTests(unittest.TestCase):
                 cid += 1
 
         comb_set, auto_pills = get_combined_common_props(cases, ref_data)
+        auto_lims = compute_auto_y_limits(
+            cases,
+            comb_set,
+            ChartConfig(chart_type="scaling", metric="gpu_load_pct"),
+        )
+        self.assertIsNotNone(auto_lims)
+        assert auto_lims is not None
+        self.assertLess(auto_lims[0], 50.0)
+        self.assertGreater(auto_lims[1], 76.1)
+
         for base_mode in ("reference", "anchor", "off"):
             for style in ("smooth", "linear"):
                 cfg = ChartConfig(
@@ -307,6 +326,8 @@ class RefactorInvariantTests(unittest.TestCase):
                     title="LSFG 3.1 vs 4.0 GPU Load Scaling",
                     scaling_curve_style=style,
                     scaling_baseline_mode=base_mode,
+                    y_min=0.0 if base_mode == "off" else None,
+                    y_max=100.0 if base_mode == "off" else None,
                     dark_mode=True,
                 )
                 w, h = figure_size("scaling", len(cases))
@@ -316,6 +337,143 @@ class RefactorInvariantTests(unittest.TestCase):
                 buf = io.BytesIO()
                 fig.savefig(buf, format="png", dpi=150)
                 self.assertTrue(buf.getvalue().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_per_tech_version_pills_and_multistage_rows(self) -> None:
+        cases = [
+            {
+                "id": 79,
+                "fg_technology": "Reflex 2 Frame Warp (Mod)",
+                "fg_app_version": "310.7.0.0",
+                "fg_model_version": None,
+                "tech_stack": [
+                    {"technology_name": "Reflex", "generates_frames": 0},
+                    {"technology_name": "Reflex 2 Frame Warp (Mod)", "generates_frames": 1, "app_version": "310.7.0.0"},
+                ],
+            },
+            {
+                "id": 80,
+                "fg_technology": "DLSS-FG",
+                "fg_app_version": None,
+                "fg_model_version": "310.9.16.0",
+                "tech_stack": [
+                    {"technology_name": "Reflex", "generates_frames": 0},
+                    {"technology_name": "DLSS-FG", "generates_frames": 1, "model_version": "310.9.16.0"},
+                ],
+            },
+            {
+                "id": 81,
+                "fg_technology": "Reflex 2 Frame Warp (Mod)",
+                "fg_app_version": "310.7.0.0",
+                "fg_model_version": None,
+                "tech_stack": [
+                    {"technology_name": "Reflex", "generates_frames": 0},
+                    {"technology_name": "DLSS-FG", "generates_frames": 1, "model_version": "310.9.16.0"},
+                    {"technology_name": "Reflex 2 Frame Warp (Mod)", "generates_frames": 1, "app_version": "310.7.0.0"},
+                ],
+            },
+        ]
+        c_set, pills = get_common_fg_props(cases)
+        self.assertIn("Reflex 2: 310.7.0.0", pills)
+        self.assertIn("DLSS-FG: 310.9.16.0", pills)
+        self.assertFalse(any(p.startswith("App Ver:") for p in pills))
+
+        # When both versions are hoisted, multi-stage row label does not repeat them
+        lbl_81 = case_label_lines(cases[2], c_set | {"tested_app", "input_stimulus", "cap", "lat_tech"})
+        self.assertNotIn("310.7.0.0", " ".join(lbl_81))
+        self.assertNotIn("310.9.16.0", " ".join(lbl_81))
+
+        # Single-tech subset (only Reflex 2) still says 'Reflex 2: 310.7.0.0'
+        _, r2_pills = get_common_fg_props([cases[0]])
+        self.assertEqual(r2_pills, ["Reflex 2: 310.7.0.0"])
+
+    def test_stepped_waterfall_order_warp_arrow_and_json_pill_filter(self) -> None:
+        ref_data = {"system_profiles": [], "operating_systems": []}
+        warp_case = {
+            "id": 79,
+            "tested_app": "Cyberpunk 2077",
+            "display_model": "OLED 165Hz",
+            "tested_resolution_w": 5120,
+            "tested_resolution_h": 2160,
+            "tested_refresh_rate_hz": 165,
+            "tested_v_sync_condition": "TRIPLE_BUFFER",
+            "tested_v_sync_provider": "DRIVER",
+            "tested_vrr_condition": 1,
+            "tested_framerate_cap": 158,
+            "tested_framerate_cap_provider": "DRIVER",
+            "tested_latency_reduction_tech": "Reflex",
+            "input_stimulus": "MOUSE_MOVE",
+            "input_action": "(L) Small Move",
+            "app_settings_json": '{"data": [{"group_name": "/controls/fpp"}], "upscaler": "DLSS"}',
+            "fg_technology": "Reflex 2 Frame Warp (Mod)",
+            "fg_app_version": "310.7.0.0",
+            "tech_stack": [
+                {
+                    "technology_name": "Reflex 2 Frame Warp (Mod)",
+                    "mechanism": "REPROJECTION_WARP",
+                    "generates_frames": 1,
+                    "app_version": "310.7.0.0",
+                }
+            ],
+            "stats": {"count": 89, "geomean": 24.5, "mean": 24.56, "median": 24.4, "stddev": 2.1},
+            "pipeline_breakdown": {
+                "mode": "PAIRED",
+                "paired_runs": 3,
+                "osltt_shots": 89,
+                "pm_source_label": "PresentMon PC Latency (SW)",
+                "pm_samples": 2566,
+                "hid_ms": 0.01,
+                "e2e_ms": 24.56,
+                "pm_pc_ms": 29.46,
+                "display_raw_ms": -4.92,
+                "os_sampling_ms": 7.56,
+                "game_cpu_ms": 8.97,
+                "render_ms": 12.77,
+                "flip_wait_ms": 0.16,
+            },
+        }
+
+        c_set, pills = get_combined_common_props([warp_case], ref_data)
+        self.assertFalse(any("group_name" in p or p.startswith("data:") for p in pills))
+        self.assertIn("upscaler: DLSS", pills)
+        self.assertIn("Reflex 2: 310.7.0.0", pills)
+
+        cfg = ChartConfig(
+            chart_type="waterfall",
+            waterfall_layout="stepped",
+            waterfall_case_id=79,
+            title="Reflex 2 Waterfall",
+            dark_mode=True,
+        )
+        fig = Figure(figsize=figure_size("waterfall", 1, "stepped"), dpi=150)
+        FigureCanvasAgg(fig)
+        draw_chart(fig, [warp_case], c_set, pills, cfg)
+
+        ax = fig.axes[0]
+        # Top-to-bottom orientation: y_bottom > y_top (HID Input at y=0 top, Measured E2E at bottom)
+        y_bottom, y_top = ax.get_ylim()
+        self.assertGreater(y_bottom, y_top)
+        ytick_labels = [t.get_text() for t in ax.get_yticklabels()]
+        self.assertTrue(ytick_labels[0].startswith("HID Input"))
+        self.assertTrue(ytick_labels[-1].startswith("Measured E2E"))
+        self.assertFalse(any("Frame Warp Savings" in lbl for lbl in ytick_labels))
+
+        all_texts = [t.get_text() for t in ax.texts] + [t.get_text() for t in fig.texts]
+        self.assertTrue(any("Unwarped Render Pipeline (PM):" in txt for txt in all_texts))
+        self.assertTrue(any("4.92 ms net E2E reduction" in txt for txt in all_texts))
+        self.assertTrue(any("display scanout + pixel response" in txt for txt in all_texts))
+
+        # Stacked breakdown must still render the Render + GPU (PM) value (12.8) when Frame Warp overlaps it
+        cfg_stacked = ChartConfig(
+            chart_type="waterfall",
+            waterfall_layout="stacked",
+            title="Reflex 2 Stacked",
+            dark_mode=True,
+        )
+        fig_s = Figure(figsize=figure_size("waterfall", 1, "stacked"), dpi=150)
+        FigureCanvasAgg(fig_s)
+        draw_chart(fig_s, [warp_case], c_set, pills, cfg_stacked)
+        stacked_texts = [t.get_text() for t in fig_s.axes[0].texts]
+        self.assertIn("12.8", stacked_texts)
 
 
 if __name__ == "__main__":

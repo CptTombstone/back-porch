@@ -338,10 +338,19 @@ def get_common_project_props(
     if app_settings_list and all(app_settings_list):
         shared_keys = sorted(set.intersection(*(set(d.keys()) for d in app_settings_list)))
         for k in shared_keys:
-            vals = {str(d[k]) for d in app_settings_list}
+            raw_vals = [d[k] for d in app_settings_list]
+            # Skip nested JSON blobs (lists/dicts like Cyberpunk UserSettings 'data') that would overflow header pills
+            if any(isinstance(v, (dict, list)) for v in raw_vals):
+                continue
+            vals = {str(v).strip() for v in raw_vals}
             if len(vals) == 1:
+                v_str = next(iter(vals))
+                if not v_str or v_str[0] in ("{", "["):
+                    continue
+                if len(v_str) > 36:
+                    v_str = v_str[:33] + "..."
                 common_set.add(f"app_setting:{k}")
-                header_labels.append(f"{k}: {next(iter(vals))}")
+                header_labels.append(f"{k}: {v_str}")
 
     return common_set, header_labels
 
@@ -511,8 +520,12 @@ def _render_stage_param_tags(stage: dict[str, Any]) -> None:
         ui.label(f"FS={ex['flow_scale']}%").classes("ll-tag ll-tag-mono ll-tag-neutral")
 
     for k, v in ex.items():
-        if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, ""):
-            ui.label(f"{k}={v}").classes("ll-tag ll-tag-mono ll-tag-neutral")
+        if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, "") and not isinstance(v, (dict, list)):
+            v_str = str(v).strip()
+            if v_str and v_str[0] not in ("{", "["):
+                if len(v_str) > 24:
+                    v_str = v_str[:21] + "..."
+                ui.label(f"{k}={v_str}").classes("ll-tag ll-tag-mono ll-tag-neutral")
 
 
 def render_pipeline_tech_tags(tc: dict[str, Any]) -> None:

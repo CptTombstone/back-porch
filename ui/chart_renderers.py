@@ -137,7 +137,8 @@ class ChartConfig:
     scaling_curve_style: str = "smooth"  # 'smooth' | 'linear'
     scaling_baseline_mode: str = "reference"  # 'reference' | 'anchor' | 'off'
     scaling_show_values: bool = True
-    scaling_zero_y: bool = False
+    y_min: float | None = None
+    y_max: float | None = None
     dark_mode: bool = True
     custom_labels: dict[int, str] = field(default_factory=dict)
     custom_colors: dict[int, str] = field(default_factory=dict)
@@ -222,23 +223,100 @@ def case_facets(tc: dict[str, Any]) -> dict[str, str]:
     return facets
 
 
+def _short_tech_pill_name(tech_name: str | None) -> str:
+    """Return a concise technology prefix for version pills (e.g. 'Reflex 2', 'DLSS-FG', 'LSFG')."""
+    raw = str(tech_name or "").strip()
+    up = raw.upper()
+    if "REFLEX 2" in up:
+        return "Reflex 2"
+    if up == "LSFG":
+        return "LSFG"
+    return raw
+
+
+def _case_fg_stages_or_fallback(tc: dict[str, Any]) -> list[dict[str, Any]]:
+    stages = fg_stages_for_case(tc)
+    if stages:
+        return stages
+    if tc.get("fg_technology"):
+        return [
+            {
+                "technology_name": tc.get("fg_technology"),
+                "app_version": tc.get("fg_app_version"),
+                "model_version": tc.get("fg_model_version"),
+                "quality_preset": tc.get("fg_quality_preset"),
+                "extra_params": tc.get("fg_extra_params"),
+            }
+        ]
+    return []
+
+
 def get_common_fg_props(cases: list[dict[str, Any]]) -> tuple[set[str], list[str]]:
-    fg_cases = [c for c in cases if c.get("fg_technology")]
+    fg_cases = [c for c in cases if _case_fg_stages_or_fallback(c)]
     if not fg_cases:
         return set(), []
+
+    common_set: set[str] = set()
+    pills: list[str] = []
+
+    # Hoist app_version and model_version per technology so multi-tech charts & multi-stage rows stay unambiguous
+    stages_by_tech: dict[str, list[dict[str, Any]]] = {}
+    for tc in fg_cases:
+        for st in _case_fg_stages_or_fallback(tc):
+            t_name = str(st.get("technology_name") or "").strip()
+            if t_name:
+                stages_by_tech.setdefault(t_name, []).append(st)
+
+    hoisted_app_vals: set[str] = set()
+    hoisted_model_vals: set[str] = set()
+    all_have_app_hoisted = True
+    all_have_model_hoisted = True
+
+    for t_name, st_list in stages_by_tech.items():
+        short_name = _short_tech_pill_name(t_name)
+        is_lsfg = t_name.upper() == "LSFG"
+
+        app_vals = [str(st.get("app_version") or "").strip() for st in st_list]
+        app_hoisted = bool(app_vals) and all(app_vals) and len(set(app_vals)) == 1
+        if app_hoisted:
+            ver = app_vals[0]
+            common_set.add(f"tech_app_ver:{t_name}")
+            hoisted_app_vals.add(ver)
+            pills.append(f"LS: {ver}" if is_lsfg else f"{short_name}: {ver}")
+        else:
+            all_have_app_hoisted = False
+
+        model_vals = [str(st.get("model_version") or "").strip() for st in st_list]
+        model_hoisted = bool(model_vals) and all(model_vals) and len(set(model_vals)) == 1
+        if model_hoisted:
+            ver = model_vals[0]
+            common_set.add(f"tech_model_ver:{t_name}")
+            hoisted_model_vals.add(ver)
+            if is_lsfg:
+                pills.append(f"LSFG: {ver}")
+            elif app_hoisted:
+                pills.append(f"{short_name} Model: {ver}")
+            else:
+                pills.append(f"{short_name}: {ver}")
+        else:
+            all_have_model_hoisted = False
+
+    if stages_by_tech and all_have_app_hoisted and len(hoisted_app_vals) == 1:
+        common_set.add("fg_app_version")
+    if stages_by_tech and all_have_model_hoisted and len(hoisted_model_vals) == 1:
+        common_set.add("fg_model_version")
 
     def _ex(tc: dict[str, Any], key: str) -> Any:
         return parse_extra(tc.get("fg_extra_params")).get(key)
 
     specs = [
-        ("fg_app_version", "App Ver", lambda tc: fg_version_parts(tc.get("fg_technology"), tc.get("fg_app_version"), None)[0]),
-        ("fg_model_version", "Model", lambda tc: fg_version_parts(tc.get("fg_technology"), None, tc.get("fg_model_version"))[1]),
         ("fg_quality_preset", "Preset", lambda tc: str(tc["fg_quality_preset"]) if tc.get("fg_quality_preset") else None),
         ("fg_capture_api", "Capture", lambda tc: str(_ex(tc, "capture_api")).upper() if _ex(tc, "capture_api") else None),
         ("fg_queue_target", None, lambda tc: f"QT={_ex(tc, 'queue_target')}" if _ex(tc, "queue_target") not in (None, "") else None),
         ("fg_flow_scale", None, lambda tc: f"FS={_ex(tc, 'flow_scale')}%" if _ex(tc, "flow_scale") not in (None, "") else None),
     ]
-    return collect_common_props(fg_cases, specs)
+    extra_set, extra_pills = collect_common_props(fg_cases, specs)
+    return common_set | extra_set, pills + extra_pills
 
 
 def get_combined_common_props(
@@ -254,11 +332,29 @@ def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
     """Build concise multi-line label for a test case using only varying properties."""
     lines = [fg_title(tc)]
 
-    app_ver = None if "fg_app_version" in common_set else tc.get("fg_app_version")
-    model_ver = None if "fg_model_version" in common_set else tc.get("fg_model_version")
-    ver = format_fg_version_tag(tc.get("fg_technology"), app_ver, model_ver)
-    if ver:
-        lines.append(ver)
+    stages = _case_fg_stages_or_fallback(tc)
+    multi_stage = len(stages) > 1
+    ver_bits: list[str] = []
+    for st in stages:
+        t_name = str(st.get("technology_name") or "").strip()
+        app_ver = (
+            None
+            if (f"tech_app_ver:{t_name}" in common_set or "fg_app_version" in common_set)
+            else st.get("app_version")
+        )
+        model_ver = (
+            None
+            if (f"tech_model_ver:{t_name}" in common_set or "fg_model_version" in common_set)
+            else st.get("model_version")
+        )
+        ver = format_fg_version_tag(t_name, app_ver, model_ver)
+        if ver:
+            if multi_stage and t_name.upper() != "LSFG":
+                ver_bits.append(f"{_short_tech_pill_name(t_name)}: {ver}")
+            else:
+                ver_bits.append(ver)
+    if ver_bits:
+        lines.append(" · ".join(ver_bits))
     if "fg_quality_preset" not in common_set and tc.get("fg_quality_preset"):
         lines.append(str(tc["fg_quality_preset"]))
 
@@ -271,8 +367,12 @@ def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
     if "fg_flow_scale" not in common_set and ex.get("flow_scale") not in (None, ""):
         ex_bits.append(f"FS={ex['flow_scale']}%")
     for k, v in ex.items():
-        if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, ""):
-            ex_bits.append(f"{k}={v}")
+        if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, "") and not isinstance(v, (dict, list)):
+            v_str = str(v).strip()
+            if v_str and v_str[0] not in ("{", "["):
+                if len(v_str) > 28:
+                    v_str = v_str[:25] + "..."
+                ex_bits.append(f"{k}={v_str}")
     if ex_bits:
         lines.append(" · ".join(ex_bits))
 
@@ -468,6 +568,8 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
 
     for item in pills:
         text, style = item if isinstance(item, tuple) else (item, default_style)
+        if len(text) > 90:
+            text = text[:87] + "..."
         t = fig.text(
             x_in / fig_w,
             start_y - row_idx * row_step,
@@ -710,18 +812,20 @@ def _draw_vertical_bars(
             x_pos, vals, yerr=sds, fmt="none", ecolor=pal["err_bar"], elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
         )
 
-    max_y = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.18
+    auto_y_hi = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.18
     if spec.get("pct_scale"):
-        max_y = max(110.0, max_y)
-    ax.set_ylim(0, max_y)
+        auto_y_hi = max(110.0, auto_y_hi)
+    y_lo, y_hi = _resolve_y_limits(0.0, auto_y_hi, cfg)
+    y_span = max(1e-6, y_hi - y_lo)
+    ax.set_ylim(y_lo, y_hi)
     ax.set_xlim(-0.6, max(len(plot_cases) - 0.4, 0.6))
 
     for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
         cx = bar.get_x() + bar.get_width() / 2.0
-        if val >= max_y * 0.14:
-            text_y, text_color = max_y * 0.035, ("#FFFFFF" if _is_dark_hex(fc) else "#111827")
+        if val >= y_lo + y_span * 0.14:
+            text_y, text_color = y_lo + y_span * 0.035, ("#FFFFFF" if _is_dark_hex(fc) else "#111827")
         else:
-            text_y, text_color = val + sd + max_y * 0.025, pal["text"]
+            text_y, text_color = max(y_lo + y_span * 0.025, val + sd + y_span * 0.025), pal["text"]
         ax.text(
             cx,
             text_y,
@@ -781,7 +885,9 @@ def _draw_range_plot(
     ax.scatter(x_pos, plus_sd, color=pal["warning"], marker="_", s=90, linewidths=2.0, zorder=4)
     ax.scatter(x_pos, minus_sd, color=pal["warning"], marker="_", s=90, linewidths=2.0, zorder=4)
 
-    ax.set_ylim(0, max(maxs + plus_sd, default=10.0) * 1.15)
+    auto_y_hi = max(maxs + plus_sd, default=10.0) * 1.15
+    y_lo, y_hi = _resolve_y_limits(0.0, auto_y_hi, cfg)
+    ax.set_ylim(y_lo, y_hi)
     ax.set_xlim(-0.7, max(len(plot_cases) - 0.3, 0.7))
 
     for x, mn, mx, avg, psd, msd in zip(x_pos, mins, maxs, avgs, plus_sd, minus_sd):
@@ -923,7 +1029,7 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
         forward.extend(_pm_stage_items(bd))
         pm_ref_x = hid + pm_pc
         pm_ref_label = (
-            f"Unwarped PresentMon PC Latency: {pm_pc:.2f} ms"
+            f"Unwarped Render Pipeline (PM): {pm_ref_x:.2f} ms"
             if has_warp
             else f"PresentMon PC Latency: {pm_pc:.2f} ms"
         )
@@ -956,7 +1062,7 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
                 footer_style = "warn"
             stacked_tot_txt = f"{e2e:.2f} ms"
 
-        total_label = "End-to-End Total\n(OSLTT)"
+        total_label = "Measured E2E\n(OSLTT)"
         total_val = e2e
         total_color = _PIPELINE_COLORS["e2e_total"]
         x_label = (
@@ -985,7 +1091,7 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
             forward.append(("display", "Display + Residual\n(OSLTT)", max(0.0, float(bd["osltt_rest_ms"] or 0.0)), _PIPELINE_COLORS["display"]))
         else:
             forward.append(("osltt_unsplit", "PC + Display\n(OSLTT)", max(0.0, float(bd["osltt_rest_ms"] or 0.0)), _PIPELINE_COLORS["osltt_unsplit"]))
-        total_label = "End-to-End Total\n(OSLTT)"
+        total_label = "Measured E2E\n(OSLTT)"
         total_val = e2e
         total_color = _PIPELINE_COLORS["e2e_total"]
         stacked_tot_txt = f"{e2e:.2f} ms"
@@ -1028,61 +1134,118 @@ def _draw_waterfall_stepped(
     for _, lbl, width, color in model["forward"]:
         stages.append((lbl, cursor, width, color, "stage"))
         cursor += width
-    if model["pullback"] is not None:
-        pb_left, pb_width = model["pullback"]
-        stages.append(("Frame Warp Savings\n(Reprojection)", pb_left, pb_width, _PIPELINE_COLORS["warp_savings"], "pullback"))
+    # Do NOT draw Frame Warp as a subtractive bar row — visualize it as a net E2E reduction gap on the Measured E2E row
     stages.append((model["total_label"], 0.0, model["total_val"], model["total_color"], "total"))
 
     ax = _setup_canvas(fig, pal)
     bar_h = 0.56
-    max_x = max((left + width for _, left, width, _, _ in stages), default=10.0) * 1.16
+    pm_ref_x, pm_ref_label = model["pm_ref_x"], model["pm_ref_label"]
+    pullback = model["pullback"]
+    base_max = max(
+        [left + width for _, left, width, _, _ in stages]
+        + ([float(pm_ref_x)] if pm_ref_x is not None else []),
+        default=10.0,
+    )
+    # Leave generous horizontal room on the right for the late-stage reprojection callout when active
+    max_x = base_max * (1.58 if pullback is not None else 1.18)
 
+    total_idx = len(stages) - 1
     for idx, (_, left, width, color, kind) in enumerate(stages):
-        is_total, is_pullback = kind == "total", kind == "pullback"
+        is_total = kind == "total"
         ax.barh(
             idx, width, left=left, height=bar_h, color=color,
-            edgecolor=pal["positive"] if is_total else (pal["info"] if is_pullback else pal["bar_edge"]),
-            linewidth=1.2 if (is_total or is_pullback) else 0.7,
-            hatch="///" if is_pullback else None,
-            alpha=0.88 if is_pullback else 1.0,
+            edgecolor=pal["positive"] if is_total else pal["bar_edge"],
+            linewidth=1.2 if is_total else 0.7,
             zorder=3,
         )
-        if not is_total and idx < len(stages) - 1:
-            next_kind = stages[idx + 1][4]
-            if is_pullback or next_kind != "total":
-                conn_x = left if is_pullback else (left + width)
-                ax.plot(
-                    [conn_x, conn_x], [idx + bar_h / 2.0, idx + 1 - bar_h / 2.0],
-                    color=pal["info"] if is_pullback else pal["spine"],
-                    linestyle="--", linewidth=1.1 if is_pullback else 0.9, zorder=2,
-                )
+        if not is_total and idx < total_idx - 1:
+            conn_x = left + width
+            ax.plot(
+                [conn_x, conn_x], [idx + bar_h / 2.0, idx + 1 - bar_h / 2.0],
+                color=pal["spine"],
+                linestyle="--", linewidth=0.9, zorder=2,
+            )
 
-        val_txt = f"← -{width:.2f} ms" if is_pullback else f"{width:.2f} ms"
-        if width >= max_x * (0.16 if is_pullback else 0.11):
+        val_txt = f"{width:.2f} ms"
+        if width >= max_x * 0.10:
             txt_color = "#FFFFFF" if _is_dark_hex(color) else "#111827"
             ax.text(
                 left + width / 2.0, idx, val_txt, ha="center", va="center",
                 color=txt_color, fontsize=9.5, fontweight="bold", zorder=5,
-                bbox=dict(boxstyle="round,pad=0.14", fc=color, ec="none", alpha=0.88) if is_pullback else None,
             )
         else:
             ax.text(
                 left + width + max_x * 0.012, idx, val_txt, ha="left", va="center",
-                color=pal["info"] if is_pullback else pal["text"], fontsize=9.2, fontweight="bold", zorder=5,
+                color=pal["text"], fontsize=9.2, fontweight="bold", zorder=5,
             )
 
-    ax.axhline(len(stages) - 1.5, color=pal["grid"], linestyle="-", linewidth=1.0, zorder=1)
-    pm_ref_x, pm_ref_label = model["pm_ref_x"], model["pm_ref_label"]
+    # Subtle horizontal dashed divider separating Unwarped Render Pipeline (top) from Measured E2E Output (bottom)
+    divider_y = total_idx - 0.5
+    ax.axhline(
+        divider_y,
+        color=pal["spine"] if pullback is not None else pal["grid"],
+        linestyle="--" if pullback is not None else "-",
+        linewidth=1.1 if pullback is not None else 1.0,
+        alpha=0.85,
+        zorder=1,
+    )
+
     if pm_ref_x is not None and pm_ref_label:
-        ax.axvline(pm_ref_x, color=pal["accent"], linestyle=":", linewidth=1.1, alpha=0.85, zorder=2)
-        ha_ref = "right" if pm_ref_x > max_x * 0.35 else "left"
-        dx_ref = -max_x * 0.01 if ha_ref == "right" else max_x * 0.01
-        ax.text(pm_ref_x + dx_ref, -0.58, pm_ref_label, ha=ha_ref, va="bottom", color=pal["info_text"], fontsize=8.5, fontweight="bold")
+        ax.axvline(
+            pm_ref_x,
+            color=pal["accent"] if pullback is None else pal["info"],
+            linestyle="--" if pullback is not None else ":",
+            linewidth=1.3 if pullback is not None else 1.1,
+            alpha=0.88,
+            zorder=2,
+        )
+        ha_ref = "right" if pm_ref_x > max_x * 0.38 else "left"
+        dx_ref = -max_x * 0.012 if ha_ref == "right" else max_x * 0.012
+        ax.text(
+            pm_ref_x + dx_ref,
+            -0.58,
+            pm_ref_label,
+            ha=ha_ref,
+            va="bottom",
+            color=pal["info_text"],
+            fontsize=8.6,
+            fontweight="bold",
+        )
+
+    # Frame Warp dimension arrow in the gap between Measured E2E bar end and Unwarped Render Pipeline dashed line
+    if pullback is not None:
+        pb_left, pb_width = pullback
+        pb_right = pb_left + pb_width
+        ax.annotate(
+            "",
+            xy=(pb_left, total_idx),
+            xytext=(pb_right, total_idx),
+            arrowprops=dict(
+                arrowstyle="<->",
+                color=pal["info"],
+                lw=1.8,
+                shrinkA=2,
+                shrinkB=2,
+            ),
+            zorder=6,
+        )
+        ax.text(
+            pb_right + max_x * 0.016,
+            total_idx,
+            f"{pb_width:.2f} ms net E2E reduction\n(late-stage reprojection)",
+            ha="left",
+            va="center",
+            color=pal["info_text"],
+            fontsize=8.6,
+            fontweight="bold",
+            zorder=6,
+        )
 
     ax.set_yticks(np.arange(len(stages)))
     ax.set_yticklabels([s[0] for s in stages], color=pal["text"], fontsize=9)
     ax.set_xlim(0, max_x)
-    ax.set_ylim(len(stages) - 0.35, -0.88 if pm_ref_x is not None else -0.55)
+    # Set un-inverted limits BEFORE _style_axes(horizontal=True) which calls ax.invert_yaxis() once -> HID at top, E2E at bottom
+    ax.set_ylim(-0.92 if pm_ref_x is not None else -0.55, len(stages) - 0.35)
     _style_axes(ax, pal, horizontal=True, xlabel=model["x_label"], x_fontsize=9.0)
 
     focus_summary = " · ".join(case_label_lines(tc, common_set))
@@ -1142,13 +1305,32 @@ def _draw_waterfall_stacked(
                 idx, width, left=left, height=bar_h, color=color, edgecolor=pal["bar_edge"],
                 linewidth=0.7, hatch="//" if key == "osltt_unsplit" else None, zorder=3,
             )
+            seg_end = left + width
             seg_mid = left + width / 2.0
-            covered_by_warp = pb is not None and seg_mid >= (pb[0] - max_x * 0.025)
-            if width >= max_x * 0.08 and not covered_by_warp:
-                ax.text(
-                    seg_mid, idx, f"{width:.1f}", ha="center", va="center",
-                    color="#FFFFFF" if _is_dark_hex(color) else "#111827", fontsize=8.5, fontweight="bold", zorder=5,
-                )
+            txt_color = "#FFFFFF" if _is_dark_hex(color) else "#111827"
+            if width >= max_x * 0.08:
+                if pb is not None and seg_end > pb[0]:
+                    # Segment is partially/fully overlapped by the Frame Warp pullback overlay:
+                    # center the label inside the unobscured left portion when wide enough, otherwise
+                    # draw it with a clean pill backdrop above the hatch so Render + GPU is always readable.
+                    vis_w = max(0.0, pb[0] - left)
+                    if vis_w >= max_x * 0.055:
+                        ax.text(
+                            left + vis_w / 2.0, idx, f"{width:.1f}", ha="center", va="center",
+                            color=txt_color, fontsize=8.5, fontweight="bold", zorder=5,
+                        )
+                    else:
+                        ax.text(
+                            seg_mid, idx, f"{width:.1f}", ha="center", va="center",
+                            color=txt_color, fontsize=8.3, fontweight="bold",
+                            bbox=dict(boxstyle="round,pad=0.12", fc=color, ec="none", alpha=0.92),
+                            zorder=8,
+                        )
+                else:
+                    ax.text(
+                        seg_mid, idx, f"{width:.1f}", ha="center", va="center",
+                        color=txt_color, fontsize=8.5, fontweight="bold", zorder=5,
+                    )
             left += width
 
         if pb is not None:
@@ -1370,6 +1552,68 @@ def _assign_scaling_colors(
     return colors
 
 
+def _resolve_y_limits(auto_lo: float, auto_hi: float, cfg: ChartConfig) -> tuple[float, float]:
+    y_lo = float(cfg.y_min) if cfg.y_min is not None else float(auto_lo)
+    y_hi = float(cfg.y_max) if cfg.y_max is not None else float(auto_hi)
+    if y_hi <= y_lo:
+        y_hi = y_lo + 1.0
+    return y_lo, y_hi
+
+
+def compute_auto_y_limits(
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    cfg: ChartConfig,
+) -> tuple[float, float] | None:
+    """Compute the default Matplotlib (y_min, y_max) bounds for Y-axis value charts."""
+    if not cases or cfg.chart_type not in ("vbars", "range", "scaling"):
+        return None
+
+    spec = METRIC_SPECS[cfg.metric]
+    if cfg.chart_type == "vbars":
+        plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
+        if not plot_cases:
+            return None
+        hi = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.18
+        if spec.get("pct_scale"):
+            hi = max(110.0, hi)
+        return 0.0, round(hi, 1)
+
+    if cfg.chart_type == "range":
+        lat_metric = cfg.metric if cfg.metric in ("geomean", "mean", "median") else "geomean"
+        stats_list = [st for tc in cases if (st := active_latency_stats(tc, cfg.latency_stage))]
+        if not stats_list:
+            return None
+        avgs = [float(st.get(lat_metric) or st.get("geomean") or 0.0) for st in stats_list]
+        sds = [float(st.get("stddev") or 0.0) for st in stats_list]
+        maxs = [float(st["max"]) if st.get("max") is not None else a + s for st, a, s in zip(stats_list, avgs, sds)]
+        plus_sd = [a + s for a, s in zip(avgs, sds)]
+        hi = max(maxs + plus_sd, default=10.0) * 1.15
+        return 0.0, round(hi, 1)
+
+    # scaling
+    valid_pairs: list[tuple[dict[str, Any], float, float]] = []
+    for tc in cases:
+        yv = extract_metric(tc, cfg.metric, cfg.latency_stage)
+        xm = _extract_fg_multiplier(tc)
+        if yv is not None and xm is not None:
+            valid_pairs.append((tc, xm, float(yv)))
+    fg_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if tc.get("fg_technology")]
+    if not fg_pairs:
+        return None
+    base_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if not tc.get("fg_technology")]
+    all_y = [yv for _, _, yv in fg_pairs]
+    if cfg.scaling_baseline_mode in ("reference", "anchor") and base_pairs:
+        all_y.extend(yv for _, _, yv in base_pairs)
+    y_min_raw, y_max_raw = min(all_y), max(all_y)
+    y_span = max(1.0, y_max_raw - y_min_raw)
+    lo = max(0.0, y_min_raw - y_span * 0.24)
+    hi = y_max_raw + y_span * 0.22
+    if spec.get("pct_scale") and hi > 100.0 and y_max_raw <= 100.0:
+        hi = min(105.0, max(100.0, y_max_raw + y_span * 0.12))
+    return round(lo, 1), round(hi, 1)
+
+
 def _draw_scaling_curves(
     fig: Figure,
     cases: list[dict[str, Any]],
@@ -1481,14 +1725,11 @@ def _draw_scaling_curves(
     y_min_raw = min(all_y)
     y_max_raw = max(all_y)
     y_span = max(1.0, y_max_raw - y_min_raw)
-    if cfg.scaling_zero_y:
-        y_lo = 0.0
-        y_hi = max(y_max_raw * 1.14, y_max_raw + y_span * 0.14)
-    else:
-        y_lo = max(0.0, y_min_raw - y_span * 0.24)
-        y_hi = y_max_raw + y_span * 0.22
-    if spec.get("pct_scale") and y_hi > 100.0 and y_max_raw <= 100.0:
-        y_hi = min(105.0, max(100.0, y_max_raw + y_span * 0.12))
+    auto_y_lo = max(0.0, y_min_raw - y_span * 0.24)
+    auto_y_hi = y_max_raw + y_span * 0.22
+    if spec.get("pct_scale") and auto_y_hi > 100.0 and y_max_raw <= 100.0:
+        auto_y_hi = min(105.0, max(100.0, y_max_raw + y_span * 0.12))
+    y_lo, y_hi = _resolve_y_limits(auto_y_lo, auto_y_hi, cfg)
     ax.set_ylim(y_lo, y_hi)
     final_y_span = max(1e-6, y_hi - y_lo)
 
