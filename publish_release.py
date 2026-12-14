@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import csv
 from datetime import datetime, timezone
 import io
@@ -108,13 +109,10 @@ def _build_snapshot_db(src_db: Path, snap_db: Path, project_ids: list[int] | Non
                 "No projects are marked is_published = 1. Mark at least one project published first."
             )
 
-        dst_conn = sqlite3.connect(snap_db)
-        try:
+        with closing(sqlite3.connect(snap_db)) as dst_conn:
             src_conn.backup(dst_conn)
-        finally:
-            dst_conn.close()
 
-    with sqlite3.connect(snap_db) as c:
+    with closing(sqlite3.connect(snap_db)) as c:
         c.execute("PRAGMA foreign_keys = ON;")
         placeholders = ", ".join("?" for _ in published_ids)
         c.execute(f"DELETE FROM project WHERE id NOT IN ({placeholders});", published_ids)
@@ -123,6 +121,7 @@ def _build_snapshot_db(src_db: Path, snap_db: Path, project_ids: list[int] | Non
         )
         c.commit()
         c.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        c.execute("PRAGMA journal_mode = DELETE;")
         c.execute("VACUUM;")
         c.commit()
 
@@ -141,7 +140,7 @@ def _collect_exports(
     snap_db: Path,
 ) -> tuple[bytes, bytes, bytes, list[dict[str, Any]], list[dict[str, Any]]]:
     """Build test_cases.csv, test_runs.csv, and latency_samples.csv from the filtered snapshot DB."""
-    with sqlite3.connect(snap_db) as conn:
+    with closing(sqlite3.connect(snap_db)) as conn:
         conn.row_factory = sqlite3.Row
 
         stack_map: dict[int, str] = {}
