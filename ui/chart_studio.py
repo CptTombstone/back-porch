@@ -11,9 +11,9 @@ from nicegui import ui
 from ui.chart_renderers import (
     ChartConfig,
     METRIC_SPECS,
-    PillItem,
+    PILL_GROUPS,
     TELEMETRY_KEYS,
-    build_omnibus_pills,
+    build_grouped_subtitle_pills,
     case_facets,
     case_label_lines,
     compute_auto_y_limits,
@@ -144,19 +144,15 @@ def render_chart_studio_workspace(
         return chosen
 
     def render_into(fig: Figure, chosen: list[dict[str, Any]]) -> None:
-        c_set, common_pills = get_combined_common_props(_props_cases_for_mode(chosen), ref_data)
-        auto_pills: list[PillItem] = list(common_pills)
-        if cfg.chart_type != "waterfall" and METRIC_SPECS[cfg.metric]["is_latency"]:
-            auto_pills.extend(
-                build_omnibus_pills(
-                    chosen,
-                    total_measured=len(measured),
-                    target_runs_per_case=int(proj.get("target_runs_per_case") or 3),
-                    latency_stage=cfg.latency_stage,
-                    fallback_omnibus=omnibus,
-                    dark_mode=cfg.dark_mode,
-                )
-            )
+        c_set, auto_pills = build_grouped_subtitle_pills(
+            _props_cases_for_mode(chosen),
+            ref_data,
+            cfg,
+            total_measured=len(measured),
+            target_runs_per_case=int(proj.get("target_runs_per_case") or 3),
+            fallback_omnibus=omnibus,
+            omnibus_cases=chosen,
+        )
         draw_chart(fig, chosen, c_set, auto_pills, cfg)
 
     def _nice_range_bounds(auto_lo: float, auto_hi: float, cur_lo: float, cur_hi: float, is_pct: bool) -> tuple[float, float, float]:
@@ -427,6 +423,27 @@ def render_chart_studio_workspace(
                     on_change=lambda e: _update("subtitle_mode", e.value),
                 ).props("dense outlined").classes("w-full")
 
+                @ui.refreshable
+                def pill_groups_section() -> None:
+                    if cfg.subtitle_mode != "auto":
+                        return
+                    with ui.column().classes("w-full gap-1"):
+                        ui.label("Visible Pill Groups").classes("text-[11px] ll-text-subtle")
+                        with ui.row().classes("w-full gap-1 flex-wrap"):
+                            for gid, glabel in PILL_GROUPS:
+                                is_on = gid in cfg.pill_groups
+
+                                def _toggle_grp(group_id: str = gid) -> None:
+                                    cfg.pill_groups.symmetric_difference_update({group_id})
+                                    pill_groups_section.refresh()
+                                    preview.refresh()
+
+                                ui.button(glabel, color=None, on_click=_toggle_grp).props(
+                                    "flat dense no-caps"
+                                ).classes("ll-chip-on" if is_on else "ll-chip-off")
+
+                pill_groups_section()
+
                 subtitle_in = ui.textarea(
                     "Custom Subtitle", value=cfg.subtitle, on_change=lambda e: _update("subtitle", e.value)
                 ).props("dense outlined rows=2").classes("w-full")
@@ -685,6 +702,8 @@ def render_chart_studio_workspace(
             stage_sel.set_visibility(not is_waterfall and METRIC_SPECS[cfg.metric]["is_latency"])
             connect_chk.set_visibility(cfg.chart_type == "vbars" and cfg.overlay_metric != "none")
             subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
+            if key == "subtitle_mode":
+                pill_groups_section.refresh()
 
             if key in {"chart_type", "metric", "latency_stage", "scaling_baseline_mode", "scaling_group_by", "overlay_metric"}:
                 y_axis_range_section.refresh()

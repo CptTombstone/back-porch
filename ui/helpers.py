@@ -374,23 +374,52 @@ def extract_stage_facet_tokens(stage: dict[str, Any]) -> dict[str, str]:
     return tokens
 
 
+VENDOR_COLORS: dict[str, str] = {
+    "NVIDIA": "#76B900",  # Official NVIDIA Green RGB(118, 185, 0)
+    "AMD": "#ED1C24",     # Official AMD Red
+    "INTEL": "#0071C5",   # Official Intel Blue
+    "LSFG": "#FFFF00",    # Lossless Scaling Yellow
+    "OTHER": "#20C997",
+}
+
+
+def vendor_family_for_tech(name: str | None, vendor: str | None = None) -> str:
+    """Resolve canonical vendor family ('NVIDIA', 'AMD', 'INTEL', 'LSFG', 'OTHER') from vendor/tech name."""
+    v_up = str(vendor or "").upper()
+    if "NVIDIA" in v_up:
+        return "NVIDIA"
+    if "AMD" in v_up:
+        return "AMD"
+    if "INTEL" in v_up:
+        return "INTEL"
+    if "LOSSLESS" in v_up:
+        return "LSFG"
+
+    n_up = str(name or "").upper()
+    if any(tok in n_up for tok in ("REFLEX", "DLSS", "SMOOTH", "WARP", "NVIDIA", "LLM", "ULLM")):
+        return "NVIDIA"
+    if "LSFG" in n_up or n_up.startswith("LS:") or n_up.startswith("LS "):
+        return "LSFG"
+    if any(tok in n_up for tok in ("FSR", "AFMF", "ANTI-LAG", "AMD")):
+        return "AMD"
+    if any(tok in n_up for tok in ("XEFG", "XESS", "XELL", "INTEL")):
+        return "INTEL"
+    return "OTHER"
+
+
 def bar_color_for_case(tc: dict[str, Any]) -> str:
+    fg_stages = fg_stages_for_case(tc)
     fg_tech = tc.get("fg_technology")
-    if not fg_tech:
+    if not fg_tech and not fg_stages:
         return "#90A4AE" if tc.get("tested_latency_reduction_tech") else "#78909C"
-    tech = str(fg_tech).upper()
-    for token, color in (
-        ("REFLEX 2", "#00ACC1"),
-        ("DLSS", "#7CB342"),
-        ("SMOOTH", "#689F38"),
-        ("FSR", "#E53935"),
-        ("LSFG", "#F5A623"),
-        ("AFMF", "#FB8C00"),
-        ("XEFG", "#2196F3"),
-    ):
-        if token in tech:
-            return color
-    return "#20C997"
+
+    vendor = None
+    if fg_stages:
+        # Prefer the last active FG/warp stage's DB vendor field when available
+        vendor = fg_stages[-1].get("vendor")
+        fg_tech = fg_tech or fg_stages[-1].get("technology_name")
+    family = vendor_family_for_tech(fg_tech, vendor=vendor)
+    return VENDOR_COLORS.get(family, VENDOR_COLORS["OTHER"])
 
 
 # --- Shared UI Widgets & Metadata Renderers ---

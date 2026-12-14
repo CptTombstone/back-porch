@@ -16,6 +16,8 @@ from stats import (
 )
 from ui.chart_renderers import (
     ChartConfig,
+    PILL_GROUPS,
+    build_grouped_subtitle_pills,
     case_facets,
     case_label_lines,
     compute_auto_y_limits,
@@ -32,7 +34,7 @@ from ui.echart_helpers import (
     echart_tooltip,
     echart_value_axis,
 )
-from ui.helpers import extract_stage_facet_tokens, get_common_project_props
+from ui.helpers import VENDOR_COLORS, bar_color_for_case, extract_stage_facet_tokens, get_common_project_props
 
 
 class RefactorInvariantTests(unittest.TestCase):
@@ -474,6 +476,101 @@ class RefactorInvariantTests(unittest.TestCase):
         draw_chart(fig_s, [warp_case], c_set, pills, cfg_stacked)
         stacked_texts = [t.get_text() for t in fig_s.axes[0].texts]
         self.assertIn("12.8", stacked_texts)
+
+    def test_grouped_compound_subtitle_pills_and_toggles(self) -> None:
+        ref_data = {
+            "system_profiles": [{"id": 1, "gpu": "RTX 5090", "cpu": "Ryzen 7 9800X3D"}],
+            "operating_systems": [{"id": 1, "type": "Windows", "distro": "11 Pro", "version": "26300"}],
+        }
+        base_case = {
+            "id": 79,
+            "tested_app": "Cyberpunk 2077 (RT Overdrive)",
+            "display_model": "LG 45GX950",
+            "tested_resolution_w": 5120,
+            "tested_resolution_h": 2160,
+            "tested_refresh_rate_hz": 165,
+            "tested_v_sync_condition": "TRIPLE_BUFFER",
+            "tested_v_sync_provider": "DRIVER",
+            "tested_vrr_condition": 1,
+            "tested_framerate_cap": 158,
+            "tested_framerate_cap_provider": "DRIVER",
+            "tested_latency_reduction_tech": "Reflex",
+            "input_stimulus": "MOUSE_MOVE",
+            "input_action": "(L) Small Move",
+            "system_profile_id": 1,
+            "operating_system_id": 1,
+            "app_settings_json": (
+                '{"path_tracing": true, "motion_blur": false, "fov": 100, '
+                '"crowd_density": "High", "window_mode": "BorderlessWindowed", '
+                '"data": [{"group_name": "/video"}]}'
+            ),
+            "fg_technology": "Reflex 2 Frame Warp (Mod)",
+            "fg_app_version": "310.7.0.0",
+            "tech_stack": [
+                {"technology_name": "DLSS-FG", "generates_frames": 1, "model_version": "310.9.16.0"},
+                {"technology_name": "Reflex 2 Frame Warp (Mod)", "generates_frames": 1, "app_version": "310.7.0.0"},
+            ],
+            "latency_source": {"measurement_class": "HARDWARE_MEASUREMENT", "label": "OSLTT"},
+            "stats": {"count": 30, "geomean": 24.5, "mean": 24.6, "median": 24.4, "stddev": 2.0},
+            "_omnibus_group": {"shots": [24.0 + i * 0.1 for i in range(15)], "run_medians": [24.2, 24.5, 24.7], "run_count": 3},
+        }
+        case_b = {
+            **base_case,
+            "id": 80,
+            "stats": {"count": 30, "geomean": 35.0, "mean": 35.1, "median": 35.0, "stddev": 2.0},
+            "_omnibus_group": {"shots": [35.0 + i * 0.1 for i in range(15)], "run_medians": [34.8, 35.0, 35.2], "run_count": 3},
+        }
+
+        self.assertEqual(len(PILL_GROUPS), 6)
+        cfg_all = ChartConfig(chart_type="bars", metric="geomean", dark_mode=True)
+        c_set, pills = build_grouped_subtitle_pills([base_case, case_b], ref_data, cfg_all, total_measured=2)
+        texts = [p[0] if isinstance(p, tuple) else p for p in pills]
+
+        self.assertTrue(any(t.startswith("App: Cyberpunk 2077 (RT Overdrive) · Input: (L) Small Move") for t in texts))
+        self.assertTrue(any("Display: LG 45GX950 5120x2160 165Hz · VRR ON · V-Sync: TRIPLE_BUFFER (DRIVER) · Cap: 158 FPS (DRIVER)" == t for t in texts))
+        settings_pill = next(t for t in texts if t.startswith("Settings: "))
+        self.assertIn("Path Tracing", settings_pill)
+        self.assertNotIn("Path Tracing: True", settings_pill)
+        self.assertNotIn("Motion Blur", settings_pill)
+        self.assertIn("FOV: 100", settings_pill)
+        self.assertIn("Crowd Density: High", settings_pill)
+        self.assertIn("Window Mode: Borderless", settings_pill)
+        self.assertNotIn("BorderlessWindowed", settings_pill)
+        self.assertNotIn("group_name", settings_pill)
+        self.assertTrue(any(t == "System: RTX 5090 / Ryzen 7 9800X3D · Windows 11 Pro 26300" for t in texts))
+        nv_item = next(
+            p
+            for p in pills
+            if isinstance(p, tuple) and "DLSS-FG 310.9.16.0" in p[0] and "Reflex 2 310.7.0.0" in p[0]
+        )
+        self.assertEqual(nv_item[1]["ec"], "#76B900")  # Official NVIDIA green RGB(118, 185, 0)
+        kw_item = next(p for p in pills if isinstance(p, tuple) and p[0].startswith("KW: Samples p"))
+        self.assertIn("Run Medians", kw_item[0])
+
+        # Disabling app_settings and stats removes only those pills while preserving common_set
+        cfg_sub = ChartConfig(
+            chart_type="bars",
+            metric="geomean",
+            pill_groups={"workload", "display_sync", "system_os", "tech_versions"},
+            dark_mode=True,
+        )
+        c_set2, pills2 = build_grouped_subtitle_pills([base_case, case_b], ref_data, cfg_sub, total_measured=2)
+        texts2 = [p[0] if isinstance(p, tuple) else p for p in pills2]
+        self.assertEqual(c_set, c_set2)
+        self.assertFalse(any(t.startswith("Settings: ") for t in texts2))
+        self.assertFalse(any(t.startswith("KW:") for t in texts2))
+        self.assertEqual(len(texts2), 4)  # workload, display_sync, system_os, unified NVIDIA tech pill
+
+        # Verify official brand vendor colors across all 4 vendors
+        self.assertEqual(VENDOR_COLORS["NVIDIA"], "#76B900")
+        self.assertEqual(VENDOR_COLORS["AMD"], "#ED1C24")
+        self.assertEqual(VENDOR_COLORS["INTEL"], "#0071C5")
+        self.assertEqual(VENDOR_COLORS["LSFG"], "#FFFF00")
+        self.assertEqual(bar_color_for_case({"fg_technology": "Reflex 2 Frame Warp (Mod)"}), "#76B900")
+        self.assertEqual(bar_color_for_case({"fg_technology": "DLSS-FG"}), "#76B900")
+        self.assertEqual(bar_color_for_case({"fg_technology": "FSR-FG"}), "#ED1C24")
+        self.assertEqual(bar_color_for_case({"fg_technology": "XeFG"}), "#0071C5")
+        self.assertEqual(bar_color_for_case({"fg_technology": "LSFG"}), "#FFFF00")
 
 
 if __name__ == "__main__":

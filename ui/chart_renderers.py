@@ -13,6 +13,7 @@ from scipy.interpolate import PchipInterpolator
 
 from stats import compute_project_omnibus
 from ui.helpers import (
+    VENDOR_COLORS,
     bar_color_for_case,
     collect_common_props,
     extract_stage_facet_tokens,
@@ -27,6 +28,7 @@ from ui.helpers import (
     has_reprojection_warp,
     parse_extra,
     stimulus_label,
+    vendor_family_for_tech,
 )
 from ui.theme import get_chart_palette
 
@@ -119,6 +121,16 @@ TELEMETRY_KEYS = (
 
 PillItem = str | tuple[str, dict[str, str]]
 
+PILL_GROUPS: tuple[tuple[str, str], ...] = (
+    ("workload", "Workload"),
+    ("display_sync", "Display & Sync"),
+    ("app_settings", "App Settings"),
+    ("system_os", "System & OS"),
+    ("tech_versions", "Tech Versions"),
+    ("stats", "Stats"),
+)
+DEFAULT_PILL_GROUPS: tuple[str, ...] = tuple(k for k, _ in PILL_GROUPS)
+
 
 @dataclass
 class ChartConfig:
@@ -131,6 +143,7 @@ class ChartConfig:
     title: str = ""
     subtitle: str = ""
     subtitle_mode: str = "auto"
+    pill_groups: set[str] = field(default_factory=lambda: set(DEFAULT_PILL_GROUPS))
     waterfall_layout: str = "stepped"  # 'stepped' | 'stacked'
     waterfall_case_id: int | None = None
     scaling_group_by: str = "auto"  # 'auto' | 'model_version' | 'app_version' | 'quality_preset' | 'capture_api' | 'queue_target'
@@ -391,6 +404,261 @@ def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
     return lines
 
 
+_SETTING_ACRONYMS: dict[str, str] = {
+    "ao": "AO",
+    "api": "API",
+    "cpu": "CPU",
+    "dlss": "DLSS",
+    "dof": "DOF",
+    "fov": "FOV",
+    "fps": "FPS",
+    "fsr": "FSR",
+    "fxaa": "FXAA",
+    "gpu": "GPU",
+    "hdr": "HDR",
+    "ingame": "In-Game",
+    "lod": "LOD",
+    "lsfg": "LSFG",
+    "msaa": "MSAA",
+    "os": "OS",
+    "ram": "RAM",
+    "rt": "RT",
+    "rtx": "RTX",
+    "smaa": "SMAA",
+    "ssao": "SSAO",
+    "ssr": "SSR",
+    "taa": "TAA",
+    "vram": "VRAM",
+    "vrr": "VRR",
+    "vsync": "V-Sync",
+}
+
+
+def format_setting_key(key: str) -> str:
+    """Convert snake_case setting keys into clean human-readable labels."""
+    words = [w for w in str(key).strip().replace("-", "_").split("_") if w]
+    out: list[str] = []
+    for w in words:
+        lw = w.lower()
+        out.append(_SETTING_ACRONYMS.get(lw, w.capitalize()))
+    return " ".join(out)
+
+
+_COMPACT_SETTING_VALUES: dict[str, str] = {
+    "borderlesswindowed": "Borderless",
+    "borderless windowed": "Borderless",
+    "borderless_windowed": "Borderless",
+    "windowedfullscreen": "Borderless",
+    "windowed fullscreen": "Borderless",
+    "fullscreenwindowed": "Borderless",
+    "fullscreen windowed": "Borderless",
+    "exclusivefullscreen": "Fullscreen",
+    "exclusive fullscreen": "Fullscreen",
+    "enabled": "On",
+    "disabled": "Off",
+}
+
+
+def _format_app_setting_entry(key: str, raw_val: Any) -> str | None:
+    """Format one shared Application.settings_json scalar entry into a concise subtitle token."""
+    if isinstance(raw_val, (dict, list)) or raw_val is None:
+        return None
+    if isinstance(raw_val, bool):
+        return format_setting_key(key) if raw_val else None
+
+    v_str = str(raw_val).strip()
+    if not v_str or v_str[0] in ("{", "["):
+        return None
+    low = v_str.lower()
+    if low == "true":
+        return format_setting_key(key)
+    if low == "false":
+        return None
+    v_str = _COMPACT_SETTING_VALUES.get(low, v_str)
+    if len(v_str) > 36:
+        v_str = v_str[:33] + "..."
+    return f"{format_setting_key(key)}: {v_str}"
+
+
+def _vendor_pill_style(family: str, *, dark_mode: bool) -> dict[str, str]:
+    dark_styles = {
+        "NVIDIA": {"fc": "#1B2908", "ec": VENDOR_COLORS["NVIDIA"], "color": "#A3E635"},
+        "AMD": {"fc": "#331215", "ec": VENDOR_COLORS["AMD"], "color": "#FCA5A5"},
+        "INTEL": {"fc": "#0B2238", "ec": VENDOR_COLORS["INTEL"], "color": "#7CC4FA"},
+        "LSFG": {"fc": "#2E2E08", "ec": VENDOR_COLORS["LSFG"], "color": "#FFFF66"},
+        "OTHER": {"fc": "#12322A", "ec": VENDOR_COLORS["OTHER"], "color": "#5EEAD4"},
+    }
+    light_styles = {
+        "NVIDIA": {"fc": "#F1F8E6", "ec": VENDOR_COLORS["NVIDIA"], "color": "#3F6212"},
+        "AMD": {"fc": "#FDECEC", "ec": VENDOR_COLORS["AMD"], "color": "#991B1B"},
+        "INTEL": {"fc": "#E6F2FA", "ec": VENDOR_COLORS["INTEL"], "color": "#004B87"},
+        "LSFG": {"fc": "#FEFCE8", "ec": "#C9B800", "color": "#713F12"},
+        "OTHER": {"fc": "#E0F2F1", "ec": "#0D9488", "color": "#115E59"},
+    }
+    table = dark_styles if dark_mode else light_styles
+    return table.get(family, table["OTHER"])
+
+
+def _fmt_p_clause(p: float | None) -> str:
+    s = fmt_p(p)
+    return f"p {s}" if s.startswith("<") else f"p = {s}"
+
+
+def build_grouped_subtitle_pills(
+    cases: list[dict[str, Any]],
+    ref_data: dict[str, list[dict[str, Any]]],
+    cfg: ChartConfig,
+    *,
+    total_measured: int | None = None,
+    target_runs_per_case: int = 3,
+    fallback_omnibus: dict[str, Any] | None = None,
+    omnibus_cases: list[dict[str, Any]] | None = None,
+) -> tuple[set[str], list[PillItem]]:
+    """Build up to 6 provenance-grouped compound subtitle pills filtered by cfg.pill_groups.
+
+    Always returns the full `common_set` (regardless of pill visibility toggles) so row/bar labels
+    remain concise and consistent.
+    """
+    if not cases:
+        return set(), []
+
+    proj_set, _ = get_common_project_props(cases, ref_data)
+    fg_set, fg_pills = get_common_fg_props(cases)
+    common_set = proj_set | fg_set
+    enabled = cfg.pill_groups
+
+    first = cases[0]
+    sys_by_id = {s["id"]: s for s in ref_data.get("system_profiles", [])}
+    os_by_id = {o["id"]: o for o in ref_data.get("operating_systems", [])}
+    pills: list[PillItem] = []
+
+    # 1. workload: App title + preset + Input stimulus
+    if "workload" in enabled:
+        parts: list[str] = []
+        if "tested_app" in proj_set and first.get("tested_app"):
+            parts.append(f"App: {first['tested_app']}")
+        if "input_stimulus" in proj_set:
+            parts.append(f"Input: {stimulus_label(first.get('input_stimulus'), first.get('input_action'))}")
+        if parts:
+            pills.append(" · ".join(parts))
+
+    # 2. display_sync: Display name/res/Hz + VRR + V-Sync + FPS Cap
+    if "display_sync" in enabled:
+        parts = []
+        if "display_hz" in proj_set:
+            res = (
+                f"{first['tested_resolution_w']}x{first['tested_resolution_h']} "
+                if first.get("tested_resolution_w") and first.get("tested_resolution_h")
+                else ""
+            )
+            parts.append(f"Display: {first['display_model']} {res}{first['tested_refresh_rate_hz']:g}Hz")
+        if "vrr" in proj_set:
+            parts.append(f"VRR {'ON' if first.get('tested_vrr_condition') else 'OFF'}")
+        if "vsync" in proj_set:
+            cond = first["tested_v_sync_condition"]
+            prov = first.get("tested_v_sync_provider")
+            vs_txt = f"{cond} ({prov})" if (prov and cond != "OFF") else cond
+            parts.append(f"V-Sync: {vs_txt}")
+        if "cap" in proj_set:
+            cap_txt = format_cap(
+                first.get("tested_framerate_cap"),
+                first.get("tested_framerate_cap_provider"),
+                prefix="",
+                suffix=" FPS",
+            )
+            parts.append(f"Cap: {cap_txt}")
+        if parts:
+            pills.append(" · ".join(parts))
+
+    # 3. app_settings: Flattened shared Application.settings_json entries
+    if "app_settings" in enabled:
+        app_settings_list = [parse_extra(tc.get("app_settings_json")) for tc in cases]
+        if app_settings_list and all(app_settings_list):
+            shared_keys = sorted(set.intersection(*(set(d.keys()) for d in app_settings_list)))
+            setting_tokens: list[str] = []
+            for k in shared_keys:
+                raw_vals = [d[k] for d in app_settings_list]
+                if any(isinstance(v, (dict, list)) for v in raw_vals):
+                    continue
+                if len({str(v).strip() for v in raw_vals}) == 1:
+                    tok = _format_app_setting_entry(k, raw_vals[0])
+                    if tok:
+                        setting_tokens.append(tok)
+            if setting_tokens:
+                pills.append("Settings: " + " · ".join(setting_tokens))
+
+    # 4. system_os: System Profile + OS
+    if "system_os" in enabled:
+        parts = []
+        if "sys_profile" in proj_set:
+            s = sys_by_id.get(first.get("system_profile_id"))
+            if s:
+                parts.append(f"System: {s['gpu']} / {s['cpu']}")
+        if "os" in proj_set:
+            o = os_by_id.get(first.get("operating_system_id"))
+            if o:
+                os_str = " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p)
+                if os_str:
+                    parts.append(os_str if parts else f"OS: {os_str}")
+        if parts:
+            pills.append(" · ".join(parts))
+
+    # 5. tech_versions: Shared pipeline tech versions & common FG/latency stage settings (vendor-colored)
+    if "tech_versions" in enabled:
+        # Build lookup from short tech name -> DB vendor when available
+        vendor_by_short: dict[str, str] = {}
+        primary_fg_stage: dict[str, Any] | None = None
+        for tc in cases:
+            for st in _case_fg_stages_or_fallback(tc):
+                t_name = str(st.get("technology_name") or "").strip()
+                if t_name and st.get("vendor"):
+                    vendor_by_short[_short_tech_pill_name(t_name).upper()] = str(st["vendor"])
+                if primary_fg_stage is None:
+                    primary_fg_stage = st
+
+        default_family = (
+            vendor_family_for_tech(primary_fg_stage.get("technology_name"), primary_fg_stage.get("vendor"))
+            if primary_fg_stage
+            else "OTHER"
+        )
+
+        grouped_tech: dict[str, list[str]] = {}
+        if "lat_tech" in proj_set and first.get("tested_latency_reduction_tech"):
+            lt = str(first["tested_latency_reduction_tech"])
+            fam = vendor_family_for_tech(lt)
+            grouped_tech.setdefault(fam, []).append(lt)
+
+        for p in fg_pills:
+            if ": " in p and not p.startswith(("Capture:", "Preset:")):
+                k_part, v_part = p.split(": ", 1)
+                fam = vendor_family_for_tech(k_part, vendor_by_short.get(k_part.upper()))
+                grouped_tech.setdefault(fam, []).append(f"{k_part} {v_part}")
+            else:
+                grouped_tech.setdefault(default_family, []).append(p)
+
+        for fam, parts_list in grouped_tech.items():
+            if parts_list:
+                style = _vendor_pill_style(fam, dark_mode=cfg.dark_mode)
+                pills.append(("Tech: " + " · ".join(parts_list), style))
+
+    # 6. stats: Combined Kruskal-Wallis stats pill (teal-accented when significant) + stage/source badge
+    if "stats" in enabled and cfg.chart_type != "waterfall" and METRIC_SPECS[cfg.metric]["is_latency"]:
+        om_cases = omnibus_cases if omnibus_cases is not None else cases
+        tot_m = total_measured if total_measured is not None else len(om_cases)
+        pills.extend(
+            build_omnibus_pills(
+                om_cases,
+                total_measured=tot_m,
+                target_runs_per_case=target_runs_per_case,
+                latency_stage=cfg.latency_stage,
+                fallback_omnibus=fallback_omnibus,
+                dark_mode=cfg.dark_mode,
+            )
+        )
+
+    return common_set, pills
+
+
 def build_omnibus_pills(
     chosen: list[dict[str, Any]],
     total_measured: int,
@@ -437,17 +705,21 @@ def build_omnibus_pills(
     if om.get("cases_with_data", 0) < 2:
         return pills
 
-    def _p_style(p: float | None) -> dict[str, str]:
-        if p is None:
-            return neutral_style
-        return ok_style if p < 0.05 else warn_style
-
-    prefix = "Subset KW" if len(chosen) < total_measured else "Project KW"
     shot_p = om["shot_level"]["p_value"]
-    pills.append((f"{prefix} (samples): p = {fmt_p(shot_p)}", _p_style(shot_p)))
     run_p = om["run_level"]["p_value"]
+    prefix = "Subset KW" if len(chosen) < total_measured else "KW"
+    clauses = [f"Samples {_fmt_p_clause(shot_p)}"]
     if run_p is not None:
-        pills.append((f"Run-Median KW: p = {fmt_p(run_p)}", _p_style(run_p)))
+        clauses.append(f"Run Medians {_fmt_p_clause(run_p)}")
+
+    if shot_p is None:
+        kw_style = neutral_style
+    elif shot_p < 0.05:
+        kw_style = ok_style
+    else:
+        kw_style = warn_style
+
+    pills.append((f"{prefix}: " + " · ".join(clauses), kw_style))
     return pills
 
 
@@ -550,7 +822,26 @@ def _draw_empty_message(fig: Figure, title: str, message: str, pal: dict[str, st
     fig.suptitle(title, color=pal["text"], fontsize=13.5, fontweight="bold", y=0.95)
 
 
+def _wrap_pill_text(text: str, max_chars: int) -> str:
+    """Wrap a long compound ' · '-delimited pill onto clean multi-line breaks without mid-token splits."""
+    if len(text) <= max_chars or " · " not in text:
+        return text
+    tokens = text.split(" · ")
+    lines: list[str] = []
+    cur = tokens[0]
+    for tok in tokens[1:]:
+        candidate = f"{cur} · {tok}"
+        if len(candidate) <= max_chars:
+            cur = candidate
+        else:
+            lines.append(cur)
+            cur = tok
+    lines.append(cur)
+    return "\n".join(lines)
+
+
 def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]) -> float:
+    """Render subtitle pills using proportional sans-serif font and greedy First-Fit row packing."""
     if not pills:
         return 0.92
     if not hasattr(fig.canvas, "get_renderer"):
@@ -558,27 +849,23 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
     renderer = fig.canvas.get_renderer()
 
     fig_w, fig_h = fig.get_size_inches()
-    left_in, right_limit_in = 0.35, fig_w - 0.35
-    fontsize, pad_frac, gap_in = 8.0, 0.24, 0.09
+    left_in, right_limit_in = 0.32, fig_w - 0.32
+    avail_w_in = max(2.0, right_limit_in - left_in)
+    fontsize, pad_frac, gap_in = 7.7, 0.22, 0.065
     bbox_pad_in = 2.0 * (pad_frac * fontsize / 72.0)
     default_style = {"fc": pal["chip_bg"], "ec": pal["chip_ec"], "color": pal["chip_text"]}
 
-    row_step, start_y = 0.27 / fig_h, 0.905
-    x_in, row_idx = left_in, 0
-
-    for item in pills:
-        text, style = item if isinstance(item, tuple) else (item, default_style)
-        if len(text) > 90:
-            text = text[:87] + "..."
+    def _measure(text: str, style: dict[str, str]) -> tuple[Any, float, float]:
         t = fig.text(
-            x_in / fig_w,
-            start_y - row_idx * row_step,
+            0.0,
+            0.0,
             text,
             ha="left",
-            va="center",
+            va="top",
             color=style["color"],
             fontsize=fontsize,
-            family="monospace",
+            family="sans-serif",
+            linespacing=1.28,
             bbox=dict(
                 boxstyle=f"round,pad={pad_frac},rounding_size=0.12",
                 fc=style["fc"],
@@ -586,14 +873,55 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
                 lw=0.8,
             ),
         )
-        pill_w_in = (t.get_window_extent(renderer=renderer).width / fig.dpi) + bbox_pad_in
-        if x_in > left_in and (x_in + pill_w_in) > right_limit_in:
-            row_idx += 1
-            x_in = left_in
-            t.set_position((x_in / fig_w, start_y - row_idx * row_step))
-        x_in += pill_w_in + gap_in
+        bb = t.get_window_extent(renderer=renderer)
+        return t, (bb.width / fig.dpi) + bbox_pad_in, (bb.height / fig.dpi) + bbox_pad_in
 
-    return max(0.72, start_y - (row_idx + 1) * row_step + 0.01)
+    # Measure each pill; only wrap onto multiple lines if actual rendered width exceeds avail_w_in
+    measured_pills: list[tuple[Any, float, float]] = []
+    for item in pills:
+        raw_text, style = item if isinstance(item, tuple) else (item, default_style)
+        t, w_in, h_in = _measure(raw_text, style)
+        if w_in > avail_w_in and " · " in raw_text:
+            # Wrap cleanly on ' · ' boundaries using measured proportional scale
+            scale = avail_w_in / max(w_in, 1e-6)
+            target_chars = max(40, int(len(raw_text) * scale * 0.94))
+            wrapped = _wrap_pill_text(raw_text, target_chars)
+            if wrapped != raw_text:
+                t.remove()
+                t, w_in, h_in = _measure(wrapped, style)
+        measured_pills.append((t, w_in, h_in))
+
+    # Greedy First-Fit bin-packing across rows
+    rows: list[list[tuple[Any, float, float]]] = []
+    row_used_w: list[float] = []
+    for entry in measured_pills:
+        _, w_in, _ = entry
+        placed = False
+        for r_idx in range(len(rows)):
+            needed = w_in + (gap_in if rows[r_idx] else 0.0)
+            if row_used_w[r_idx] + needed <= avail_w_in:
+                rows[r_idx].append(entry)
+                row_used_w[r_idx] += needed
+                placed = True
+                break
+        if not placed:
+            rows.append([entry])
+            row_used_w.append(w_in)
+
+    # Position packed rows tightly from top down
+    row_gap_in = 0.055
+    row_top_in = fig_h * 0.926
+    for row in rows:
+        x_in = left_in
+        row_h = max(h for _, _, h in row)
+        for t, w_in, _ in row:
+            t.set_position((x_in / fig_w, row_top_in / fig_h))
+            x_in += w_in + gap_in
+        row_top_in -= row_h + row_gap_in
+
+    # Tighten vertical gap between final pill row and top of plot axes (tight_layout adds its own outer pad)
+    bottom_in = row_top_in + row_gap_in + 0.06
+    return max(0.68, min(0.93, bottom_in / fig_h))
 
 
 def _finalize_figure(
