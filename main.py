@@ -3,258 +3,455 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from nicegui import ui
+from nicegui import run, ui
 
 from capture.watcher import get_capture_manager
 from db import init_db
+import publish_release as release_exporter
 import services
-from ui.capture_deck import build_capture_deck
-from ui.case_dialog import open_case_dialog
-from ui.chart_studio import open_chart_studio
-from ui.charts import render_project_comparison_chart
-from ui.helpers import (
-    build_osltt_label,
-    confirm_dialog,
-    copy_to_clipboard,
-    fg_title,
-    fmt,
-    format_cap,
-    latency_source_pill,
-    render_fg_pills,
-    status_pill,
+from ui.capture_deck import create_capture_drawer
+from ui.chart_studio import render_chart_studio_workspace
+from ui.helpers import confirm_dialog, fg_title
+from ui.refs_dialog import render_refs_workspace
+from ui.theme import install_theme
+from ui.workbench import render_workbench
+
+
+_NAV_TABS: tuple[tuple[str, str], ...] = (
+    ("projects", "1. Projects"),
+    ("workbench", "2. Workbench"),
+    ("chart_studio", "3. Chart Studio"),
+    ("library", "4. Library & DB"),
 )
-from ui.refs_dialog import open_refs_dialog
-from ui.runs_drawer import render_runs_drawer
-
-
-_SORT_FIELDS = [
-    ("id", "ID"),
-    ("app", "App"),
-    ("fg", "Pipeline Tech"),
-    ("runs", "Runs"),
-    ("geomean", "Geomean"),
-    ("stddev", "StdDev"),
-    ("status", "Status"),
-]
-_STATUS_RANK = {"IN-PROGRESS": 0, "PLANNED": 1, "COMPLETED": 2}
-
-_RESPONSIVE_CASE_LIST_CSS = """
-<style>
-.tc-list {
-    container-type: inline-size;
-    container-name: tc-list;
-}
-.tc-header-grid {
-    display: grid;
-    width: 100%;
-    min-width: 0;
-    align-items: center;
-    column-gap: 0.75rem;
-    row-gap: 0.45rem;
-    grid-template-columns: 2.25rem minmax(0, 1fr);
-    grid-template-areas:
-        "id app"
-        "fg fg"
-        "disp disp"
-        "label label"
-        "meta meta";
-}
-.tc-id    { grid-area: id; min-width: 0; }
-.tc-app   { grid-area: app; min-width: 0; }
-.tc-label { grid-area: label; min-width: 0; }
-.tc-disp  { grid-area: disp; min-width: 0; }
-.tc-fg    { grid-area: fg; min-width: 0; }
-.tc-meta  {
-    grid-area: meta;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 0.5rem 0.75rem;
-    padding-top: 0.45rem;
-    border-top: 1px solid rgba(30, 41, 59, 0.85);
-}
-
-@container tc-list (min-width: 600px) {
-    .tc-header-grid {
-        grid-template-columns: 2.25rem minmax(0, 1fr) minmax(0, 1fr);
-        grid-template-areas:
-            "id app fg"
-            ".  disp label"
-            "meta meta meta";
-    }
-}
-
-@container tc-list (min-width: 880px) {
-    .tc-header-grid {
-        grid-template-columns: 2.25rem minmax(9rem, 1fr) minmax(9rem, 1.4fr) auto;
-        grid-template-areas:
-            "id app fg meta"
-            ".  disp label label";
-    }
-    .tc-meta {
-        justify-content: flex-end;
-        flex-wrap: nowrap;
-        gap: 0.75rem;
-        padding-top: 0;
-        border-top: none;
-    }
-}
-
-@container tc-list (min-width: 1300px) {
-    .tc-header-grid {
-        column-gap: 0.9rem;
-        grid-template-columns:
-            2.4rem
-            minmax(9.5rem, 1.05fr)
-            minmax(13rem, 1.7fr)
-            minmax(10.5rem, 1.05fr)
-            minmax(11.5rem, 1.55fr)
-            auto;
-        grid-template-areas: "id app label disp fg meta";
-    }
-    .tc-meta {
-        gap: 1rem;
-    }
-}
-</style>
-"""
 
 
 @ui.page("/")
 def main_page() -> None:
-    ui.dark_mode(True)
-    ui.add_head_html(_RESPONSIVE_CASE_LIST_CSS)
-    ui.query("body").classes("bg-slate-950 text-slate-100")
-
+    dark_ctrl = install_theme(dark=True)
     capture_mgr = get_capture_manager()
 
     state: dict[str, Any] = {
+        "dark_mode": True,
+        "active_tab": "workbench",
+        "capture_drawer_open": False,
         "projects": services.list_projects(),
         "project_id": None,
-        "sort_by": "id",
-        "sort_asc": True,
-        "expanded_case_ids": set(),
-        "open_shot_inspectors": set(),
+        "db_status": services.get_db_status_summary(),
         "last_template": None,
+        "studio_focus_case_ids": None,
         "last_event_seq": capture_mgr.latest_event_seq(),
     }
     if state["projects"]:
         state["project_id"] = state["projects"][0]["id"]
 
-    def open_new_project_dialog() -> None:
-        with ui.dialog() as dlg, ui.card().classes("w-full max-w-md bg-slate-900 border border-slate-700 p-5 gap-3"):
-            ui.label("New Project").classes("text-lg font-bold text-slate-100")
-            name_in = ui.input("Name *").props("dense outlined").classes("w-full")
-            desc_in = ui.textarea("Description").props("dense outlined rows=2").classes("w-full")
-            with ui.row().classes("w-full gap-3"):
-                runs_in = ui.number("Target Runs / Case", value=3, min=1).props("dense outlined").classes("flex-1")
-                shots_in = ui.number("Min Valid Shots / Run", value=30, min=1).props("dense outlined").classes("flex-1")
+    right_drawer: Any = None
 
-            def create() -> None:
+    def set_capture_drawer(open_flag: bool) -> None:
+        state["capture_drawer_open"] = bool(open_flag)
+        if right_drawer is not None:
+            right_drawer.set_value(state["capture_drawer_open"])
+        capture_ui.render_header_button.refresh()
+
+    def toggle_capture_drawer() -> None:
+        set_capture_drawer(not state["capture_drawer_open"])
+
+    def switch_tab(tab_id: str) -> None:
+        if state["active_tab"] == tab_id:
+            return
+        if tab_id != "chart_studio":
+            state["studio_focus_case_ids"] = None
+        state["active_tab"] = tab_id
+        nav_tabs.refresh()
+        main_view.refresh()
+
+    def select_project(pid: int | None, *, open_workbench: bool = False) -> None:
+        if pid is None:
+            return
+        state["project_id"] = int(pid)
+        state["last_template"] = None
+        state["studio_focus_case_ids"] = None
+        if open_workbench:
+            state["active_tab"] = "workbench"
+            nav_tabs.refresh()
+        header_project_select.refresh()
+        main_view.refresh()
+
+    def refresh_all() -> None:
+        state["projects"] = services.list_projects()
+        state["db_status"] = services.get_db_status_summary()
+        if state["project_id"] and not any(p["id"] == state["project_id"] for p in state["projects"]):
+            state["project_id"] = state["projects"][0]["id"] if state["projects"] else None
+        elif state["project_id"] is None and state["projects"]:
+            state["project_id"] = state["projects"][0]["id"]
+        header_project_select.refresh()
+        capture_ui.refresh_deck()
+        status_bar.refresh()
+        main_view.refresh()
+
+    def toggle_theme() -> None:
+        state["dark_mode"] = not state["dark_mode"]
+        dark_ctrl.set_value(state["dark_mode"])
+        theme_toggle_btn.refresh()
+        main_view.refresh()
+
+    def jump_to_case(cid: int) -> None:
+        tc_brief = services.get_test_case_brief(cid)
+        if tc_brief and tc_brief.get("project_id") != state["project_id"]:
+            state["project_id"] = int(tc_brief["project_id"])
+            header_project_select.refresh()
+        wb = state.setdefault(
+            "wb",
+            {
+                "project_id": state["project_id"],
+                "group_by": "app-cap-tech",
+                "search": "",
+                "facets_open": False,
+                "active_facets": {},
+                "collapsed_groups": set(),
+                "collapsed_cases": set(),
+                "sel": {"level": 2, "group_key": None, "case_id": int(cid), "run_id": None},
+            },
+        )
+        wb["project_id"] = state["project_id"]
+        wb["collapsed_cases"].discard(int(cid))
+        wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": int(cid), "run_id": None}
+        state["active_tab"] = "workbench"
+        nav_tabs.refresh()
+        main_view.refresh()
+
+    def send_group_to_studio(visible_case_ids: list[int]) -> None:
+        state["studio_focus_case_ids"] = set(int(i) for i in visible_case_ids) if visible_case_ids else None
+        state["active_tab"] = "chart_studio"
+        nav_tabs.refresh()
+        main_view.refresh()
+        ui.notify(f"Loaded {len(visible_case_ids)} case(s) into Chart Studio", type="info")
+
+    def open_project_dialog(editing_proj: dict[str, Any] | None = None) -> None:
+        is_edit = editing_proj is not None
+        with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-md p-5 gap-3"):
+            with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+                ui.label(f"Edit Project #{editing_proj['id']}" if is_edit else "New Project").classes(
+                    "text-base font-semibold ll-text"
+                )
+                ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+
+            name_in = ui.input("Name *", value=(editing_proj or {}).get("name") or "").props("dense outlined").classes("w-full")
+            desc_in = ui.textarea("Description", value=(editing_proj or {}).get("description") or "").props(
+                "dense outlined rows=2"
+            ).classes("w-full")
+            with ui.row().classes("w-full gap-3"):
+                runs_in = ui.number(
+                    "Target Runs / Case", value=(editing_proj or {}).get("target_runs_per_case", 3), min=1
+                ).props("dense outlined").classes("flex-1")
+                shots_in = ui.number(
+                    "Min Valid Shots / Run", value=(editing_proj or {}).get("min_valid_shots_per_run", 30), min=1
+                ).props("dense outlined").classes("flex-1")
+
+            def save_proj() -> None:
                 name_val = (name_in.value or "").strip()
                 if not name_val:
                     ui.notify("Project name is required", type="warning")
                     return
-                pid = services.create_project(
-                    name=name_val,
-                    description=desc_in.value,
-                    target_runs_per_case=max(1, int(runs_in.value or 3)),
-                    min_valid_shots_per_run=max(1, int(shots_in.value or 30)),
-                )
-                dlg.close()
-                state["projects"] = services.list_projects()
-                select_project(pid)
+                t_runs = max(1, int(runs_in.value or 3))
+                m_shots = max(1, int(shots_in.value or 30))
+                if is_edit:
+                    services.update_project(
+                        int(editing_proj["id"]),
+                        name=name_val,
+                        description=desc_in.value,
+                        target_runs_per_case=t_runs,
+                        min_valid_shots_per_run=m_shots,
+                    )
+                    dlg.close()
+                    ui.notify(f'Updated project "{name_val}"', type="positive")
+                    refresh_all()
+                else:
+                    pid = services.create_project(
+                        name=name_val,
+                        description=desc_in.value,
+                        target_runs_per_case=t_runs,
+                        min_valid_shots_per_run=m_shots,
+                    )
+                    dlg.close()
+                    state["projects"] = services.list_projects()
+                    select_project(pid, open_workbench=True)
+                    status_bar.refresh()
 
-            with ui.row().classes("w-full justify-end gap-2 pt-2"):
-                ui.button("Cancel", on_click=dlg.close).props("flat no-caps").classes("text-slate-400")
-                ui.button("Create", on_click=create).props("no-caps").classes("bg-emerald-600 text-white")
+            with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
+                ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+                ui.button("Save Changes" if is_edit else "Create Project", on_click=save_proj).props(
+                    "dense no-caps"
+                ).classes("ll-btn-primary px-3.5")
+
+        dlg.open()
+
+    def open_new_project_dialog() -> None:
+        open_project_dialog(None)
+
+    def open_publish_release_dialog() -> None:
+        published = [p for p in state["projects"] if p.get("is_published")]
+        total_cases = sum(int(p.get("test_case_count") or 0) for p in published)
+        total_runs = sum(int(p.get("run_count") or 0) for p in published)
+
+        with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-lg p-5 gap-3"):
+            with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+                ui.label("Publish Cumulative Release ZIP").classes("text-base font-semibold ll-text")
+                ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+
+            if not published:
+                with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-warn text-xs"):
+                    ui.icon("warning_amber", size="16px").classes("ll-text-warning shrink-0")
+                    ui.label("No projects are marked Publish yet. Check at least one project in the table first.").classes(
+                        "ll-text"
+                    )
+                with ui.row().classes("w-full justify-end pt-2 ll-divider-t"):
+                    ui.button("Close", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+                dlg.open()
+                return
+
+            with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-ok text-xs"):
+                ui.icon("inventory_2", size="16px").classes("ll-text-positive shrink-0")
+                ui.label(
+                    f"Cumulative Bundle: {len(published)} published project(s) · {total_cases} cases · {total_runs} runs"
+                ).classes("ll-text font-medium ll-num")
+
+            with ui.column().classes("w-full gap-0.5 text-xs ll-text-muted"):
+                ui.label("Included Projects (is_published = 1)").classes("ll-section-label mb-1")
+                for p in published:
+                    ui.label(f"• {p['name']} ({p['test_case_count']} cases, {p.get('run_count', 0)} runs)").classes("ll-text")
+
+            tag_in = ui.input("Release Tag *", value="dataset-v1", placeholder="e.g. dataset-v1").props(
+                "dense outlined"
+            ).classes("w-full ll-num")
+            notes_in = ui.textarea(
+                "Release Notes (optional)", placeholder="Summary of hardware rig, display/cap settings, and tested games"
+            ).props("dense outlined rows=2").classes("w-full")
+            raw_chk = ui.checkbox(
+                "Include matched raw PresentMon / CapFrameX watch-folder captures", value=True
+            ).props("dense").classes("text-xs ll-text")
+
+            status_lbl = ui.label("").classes("text-xs ll-text-muted ll-num")
+            status_lbl.set_visibility(False)
+
+            async def generate_zip() -> None:
+                tag_val = (tag_in.value or "").strip()
+                if not tag_val:
+                    ui.notify("Release tag is required", type="warning")
+                    return
+                gen_btn.disable()
+                status_lbl.text = "Building compacted SQLite snapshot, CSVs, and ZIP archive..."
+                status_lbl.set_visibility(True)
+                try:
+                    out_path = await run.io_bound(
+                        release_exporter.publish_release,
+                        tag_val,
+                        include_raw_captures=bool(raw_chk.value),
+                        notes=(notes_in.value or "").strip(),
+                    )
+                    ui.notify(f"Exported {out_path.name} ({out_path.stat().st_size / (1024 * 1024):.1f} MB)", type="positive")
+                    dlg.close()
+                except Exception as exc:
+                    ui.notify(f"Release export failed: {exc}", type="negative")
+                    status_lbl.text = f"Error: {exc}"
+                    gen_btn.enable()
+
+            with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
+                ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+                gen_btn = ui.button("Generate Release ZIP", icon="archive", on_click=generate_zip).props(
+                    "dense no-caps"
+                ).classes("ll-btn-primary px-3.5")
 
         dlg.open()
 
     def delete_project(proj: dict[str, Any]) -> None:
         def _do_delete() -> None:
             services.delete_project(proj["id"])
-            state["projects"] = services.list_projects()
-            state["project_id"] = state["projects"][0]["id"] if state["projects"] else None
-            state["expanded_case_ids"].clear()
-            project_list.refresh()
-            refresh_deck()
-            workspace.refresh()
+            refresh_all()
 
         confirm_dialog(f'Delete project "{proj["name"]}" and all its test cases?', _do_delete)
 
-    # --- Sidebar: Projects ---
-    with ui.left_drawer(value=True).classes("bg-slate-900/50 border-r border-slate-800 p-4") as left_drawer:
-        ui.label("PROJECTS").classes("text-xs font-semibold tracking-wider text-slate-400 mb-3")
+    capture_ui = create_capture_drawer(
+        capture_mgr,
+        state,
+        on_workspace_refresh=lambda: main_view.refresh(),
+        on_status_refresh=lambda: status_bar.refresh(),
+        on_toggle_drawer=toggle_capture_drawer,
+        on_set_drawer=set_capture_drawer,
+        on_jump_to_case=jump_to_case,
+    )
 
-        @ui.refreshable
-        def project_list() -> None:
-            if not state["projects"]:
-                ui.label("No projects yet.").classes("text-xs text-slate-500")
-                return
-            for p in state["projects"]:
-                active = p["id"] == state["project_id"]
-                cls = (
-                    "w-full text-left px-3 py-2 rounded text-sm mb-1.5 bg-emerald-900/50 text-emerald-300 border border-emerald-700/60"
-                    if active
-                    else "w-full text-left px-3 py-2 rounded text-sm mb-1.5 hover:bg-slate-800 text-slate-300"
+    # --- 1. Top Header Bar (44px, #1976D2, 4 Primary Navigation Tabs + Global Controls) ---
+    with ui.header().classes("ll-header items-center justify-between flex-nowrap"):
+        with ui.row().classes("items-center gap-0 flex-nowrap h-full"):
+            with ui.row().classes("items-center gap-1.5 pr-3 mr-1 flex-nowrap"):
+                ui.icon("show_chart", size="18px").classes("text-white")
+                ui.label("Latency Lab").classes("text-[14px] font-semibold tracking-tight text-white whitespace-nowrap")
+
+            @ui.refreshable
+            def nav_tabs() -> None:
+                with ui.row().classes("items-center gap-0 flex-nowrap h-full"):
+                    for tid, lbl in _NAV_TABS:
+                        cls = "ll-header-tab ll-header-tab--active" if state["active_tab"] == tid else "ll-header-tab"
+                        ui.button(lbl, on_click=lambda t=tid: switch_tab(t)).props(
+                            "flat dense no-caps color=white"
+                        ).classes(cls)
+
+            nav_tabs()
+
+        with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+            @ui.refreshable
+            def header_project_select() -> None:
+                if not state["projects"]:
+                    ui.button("+ New Project", on_click=open_new_project_dialog).props(
+                        "flat dense no-caps color=white"
+                    ).classes("ll-btn-header text-xs px-2.5")
+                    return
+                opts = {p["id"]: p["name"] for p in state["projects"]}
+                cur = state["project_id"] if state["project_id"] in opts else next(iter(opts))
+                ui.select(
+                    opts,
+                    value=cur,
+                    on_change=lambda e: select_project(e.value),
+                ).props("dense outlined options-dense").classes("ll-header-select w-56")
+
+            header_project_select()
+
+            capture_ui.render_header_button()
+
+            @ui.refreshable
+            def theme_toggle_btn() -> None:
+                is_dark = state["dark_mode"]
+                ui.button(
+                    "Light" if is_dark else "Dark",
+                    icon="light_mode" if is_dark else "dark_mode",
+                    on_click=toggle_theme,
+                ).props("flat dense no-caps color=white").classes("ll-btn-header text-xs px-2").tooltip(
+                    "Switch to Light Mode" if is_dark else "Switch to Dark Mode"
                 )
-                with ui.button(on_click=lambda pid=p["id"]: select_project(pid)).props(
-                    "flat no-caps align=left"
-                ).classes(cls):
-                    with ui.column().classes("gap-0 w-full"):
-                        ui.label(p["name"]).classes("font-medium truncate")
-                        ui.label(f"{p['test_case_count']} cases").classes("text-xs text-slate-400")
 
-        project_list()
+            theme_toggle_btn()
 
-    # --- Top Bar ---
-    with ui.header().classes("bg-slate-900/90 border-b border-slate-800 px-4 py-3 items-center justify-between"):
-        with ui.row().classes("items-center gap-3"):
-            ui.button(icon="menu", on_click=left_drawer.toggle).props("flat round dense").classes(
-                "text-slate-300"
-            ).tooltip("Toggle Projects Sidebar")
-            ui.label("Latency Lab").classes("text-lg font-bold tracking-tight text-emerald-400")
-            ui.label("OSLTT · PresentMon · CapFrameX").classes(
-                "text-xs text-slate-400 border border-slate-700 rounded px-2 py-0.5"
-            )
-        with ui.row().classes("items-center gap-2"):
-            ui.button(
-                "Hardware, Apps & Tech",
-                on_click=lambda: open_refs_dialog(on_changed=workspace.refresh),
-            ).props("outline no-caps").classes("text-xs text-slate-200 border-slate-700")
-            ui.button("+ New Project", on_click=open_new_project_dialog).props("no-caps").classes(
-                "text-xs bg-emerald-600 text-white"
-            )
+    # --- 2. Global Slide-Out Right Drawer (340px Live Capture Deck) ---
+    def _on_drawer_change(e: Any) -> None:
+        val = bool(e.value)
+        if state["capture_drawer_open"] != val:
+            state["capture_drawer_open"] = val
+            capture_ui.render_header_button.refresh()
 
-    def select_project(pid: int) -> None:
-        state["project_id"] = pid
-        state["expanded_case_ids"].clear()
-        state["last_template"] = None
-        project_list.refresh()
-        workspace.refresh()
+    with ui.right_drawer(
+        value=False,
+        fixed=True,
+        bordered=False,
+    ).props("width=340 breakpoint=1200").on_value_change(_on_drawer_change).classes(
+        "ll-right-drawer p-0 flex flex-col flex-nowrap overflow-hidden"
+    ) as right_drawer:
+        capture_ui.render_drawer_body()
 
-    def set_sort(field: str) -> None:
-        if state["sort_by"] == field:
-            state["sort_asc"] = not state["sort_asc"]
-        else:
-            state["sort_by"] = field
-            state["sort_asc"] = True
-        workspace.refresh()
+    # --- 3. Persistent 26px Bottom Status Bar ---
+    with ui.footer().classes("ll-statusbar items-center justify-between flex-nowrap"):
+        @ui.refreshable
+        def status_bar() -> None:
+            snap = capture_mgr.osltt.snapshot()
+            watching = capture_mgr.is_watching()
+            s = capture_mgr.settings
+            armed_cid = capture_mgr.armed_case_id
+            armed_tc = services.get_test_case_brief(armed_cid) if armed_cid is not None else None
+            db_info = state["db_status"]
 
-    def refresh_all() -> None:
-        state["projects"] = services.list_projects()
-        project_list.refresh()
-        refresh_deck()
-        workspace.refresh()
+            with ui.row().classes("w-full items-center justify-between flex-nowrap gap-2"):
+                with ui.row().classes("items-center gap-1.5 flex-nowrap min-w-0 overflow-hidden"):
+                    if snap.connected:
+                        osltt_dot = (
+                            "var(--ll-warning)" if snap.state in ("ARMED", "RUNNING") else "var(--ll-positive)"
+                        )
+                        state_txt = (
+                            f"Capturing {len(snap.shots)}/{snap.target_shots}"
+                            if snap.state == "RUNNING"
+                            else "Armed"
+                            if snap.state == "ARMED"
+                            else "Ready"
+                        )
+                        osltt_txt = f"OSLTT: {snap.port} ({state_txt})"
+                    else:
+                        osltt_dot = "var(--ll-text-subtle)"
+                        osltt_txt = "OSLTT: Offline"
 
-    # --- Persistent Live Capture Deck (Tier 1 Folder Watcher + Tier 2 OSLTT Serial) ---
-    with ui.column().classes("w-full px-4 pt-3 pb-0"):
-        refresh_deck, refresh_live_progress = build_capture_deck(
-            capture_mgr, state, on_workspace_refresh=refresh_all
+                    with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
+                        "ll-status-btn"
+                    ).tooltip("Toggle Live Capture Drawer"):
+                        with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                            ui.element("span").classes("ll-dot").style(f"background-color: {osltt_dot};")
+                            ui.label(osltt_txt).classes("ll-num whitespace-nowrap")
+
+                    ui.element("span").classes("ll-status-sep")
+
+                    active_srcs = [
+                        lbl
+                        for lbl, path_val in (("OSLTT", s.osltt_dir), ("PM", s.presentmon_dir), ("CFX", s.capframex_dir))
+                        if (path_val or "").strip()
+                    ]
+                    if watching:
+                        w_dot = "var(--ll-positive)"
+                        w_txt = f"Watchers: {' + '.join(active_srcs) or 'Active'} ({capture_mgr.watcher_backend})"
+                    else:
+                        w_dot = "var(--ll-text-subtle)"
+                        w_txt = "Watchers: Off"
+
+                    with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
+                        "ll-status-btn"
+                    ).tooltip("Configure / Toggle Watch Folders"):
+                        with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                            ui.element("span").classes("ll-dot").style(f"background-color: {w_dot};")
+                            ui.label(w_txt).classes("whitespace-nowrap")
+
+                    if armed_tc:
+                        ui.element("span").classes("ll-status-sep")
+                        with ui.button(
+                            on_click=lambda cid=armed_tc["id"]: jump_to_case(cid)
+                        ).props("flat dense no-caps").classes("ll-status-btn").tooltip(
+                            "Jump to armed test case in Workbench"
+                        ):
+                            with ui.row().classes("items-center gap-1 flex-nowrap"):
+                                ui.icon("bolt", size="13px").classes("ll-text-positive")
+                                ui.label(f"Armed: #{armed_tc['id']} {fg_title(armed_tc)}").classes(
+                                    "ll-text-positive font-medium truncate max-w-xs"
+                                )
+
+                with ui.row().classes("items-center gap-2 flex-nowrap shrink-0 ll-num"):
+                    ui.label(
+                        f"SQLite {db_info['journal_mode']} · {db_info['sample_count']:,} samples"
+                    ).classes("ll-text-muted whitespace-nowrap")
+                    ui.element("span").classes("ll-status-sep")
+                    ui.label("Latency Lab v2").classes("ll-text-subtle whitespace-nowrap")
+
+        status_bar()
+
+    # --- EventBus Polling Timer (Multi-Tab Safe Sequence Ring Buffer + Level 3 Auto-Select) ---
+    def _auto_select_latest_run(case_id: int | None) -> None:
+        if case_id is None:
+            return
+        tc_brief = services.get_test_case_brief(case_id)
+        if not tc_brief or int(tc_brief["project_id"]) != state["project_id"]:
+            return
+        run_data = services.list_test_runs(case_id)
+        if not run_data["runs"]:
+            return
+        newest_rid = int(run_data["runs"][-1]["id"])
+        wb = state.setdefault(
+            "wb",
+            {
+                "project_id": state["project_id"],
+                "group_by": "app-cap-tech",
+                "search": "",
+                "facets_open": False,
+                "active_facets": {},
+                "collapsed_groups": set(),
+                "collapsed_cases": set(),
+                "sel": {"level": 3, "group_key": None, "case_id": int(case_id), "run_id": newest_rid},
+            },
         )
+        wb["collapsed_cases"].discard(int(case_id))
+        wb["sel"] = {"level": 3, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": newest_rid}
 
     def drain_capture_events() -> None:
         new_seq, events = capture_mgr.events_since(state["last_event_seq"])
@@ -265,9 +462,9 @@ def main_page() -> None:
         need_workspace_refresh = False
         need_deck_refresh = False
         need_progress_refresh = False
+        ingested_case_id: int | None = None
 
         for ev in events:
-
             src = ev.get("source")
             kind = ev.get("kind")
 
@@ -277,6 +474,8 @@ def main_page() -> None:
                     ui.notify(msg, type=ev.get("level", "info"))
                 if ev.get("refresh"):
                     need_workspace_refresh = True
+                    if kind == "ingested" and capture_mgr.armed_case_id is not None:
+                        ingested_case_id = int(capture_mgr.armed_case_id)
                 else:
                     need_deck_refresh = True
             elif src == "OSLTT_SERIAL":
@@ -286,6 +485,8 @@ def main_page() -> None:
                     need_deck_refresh = True
                 elif kind == "run_saved":
                     need_workspace_refresh = True
+                    if ev.get("test_case_id") is not None:
+                        ingested_case_id = int(ev["test_case_id"])
                 elif kind == "run_empty":
                     ui.notify(
                         f"OSLTT run ended with 0 valid shots ({ev.get('failed_shots', 0)} missed). Check sensor alignment.",
@@ -296,239 +497,203 @@ def main_page() -> None:
                     ui.notify(ev.get("message") or "OSLTT notice", type="negative" if kind == "error" else "warning")
                     need_deck_refresh = True
 
+        if ingested_case_id is not None:
+            _auto_select_latest_run(ingested_case_id)
+
         if need_workspace_refresh:
             refresh_all()
         elif need_deck_refresh:
-            refresh_deck()
+            capture_ui.refresh_deck()
         elif need_progress_refresh:
-            refresh_live_progress()
+            capture_ui.refresh_live_progress()
 
     ui.timer(0.4, drain_capture_events)
 
-    # --- Main Workspace ---
-    @ui.refreshable
-    def workspace() -> None:
-        proj = next((p for p in state["projects"] if p["id"] == state["project_id"]), None)
-        if not proj:
-            ui.label("Select or create a project to get started.").classes(
-                "text-center text-slate-400 py-20 w-full"
-            )
-            return
+    # --- Tab 1: Projects Portfolio & Release Curation ---
+    def _render_projects_tab() -> None:
+        with ui.column().classes("w-full gap-0"):
+            # Flat CapFrameX Toolbar
+            with ui.row().classes("w-full items-center justify-between px-3 py-2 ll-surface-alt ll-border-b flex-wrap gap-2"):
+                with ui.row().classes("items-baseline gap-2"):
+                    ui.label("Projects Portfolio").classes("ll-section-label")
+                    ui.label(f"({len(state['projects'])} projects)").classes("text-xs ll-text-subtle ll-num")
+                with ui.row().classes("items-center gap-2"):
+                    ui.button("New Project", icon="add", color=None, on_click=open_new_project_dialog).props(
+                        "dense no-caps"
+                    ).classes("ll-btn-secondary text-xs px-2.5")
+                    ui.button("Publish Release ZIP", icon="archive", on_click=open_publish_release_dialog).props(
+                        "dense no-caps"
+                    ).classes("ll-btn-primary text-xs px-3")
 
-        ref_data = services.get_reference_data()
-        cases, omnibus = services.list_test_cases_with_stats(proj["id"])
-        if not state["last_template"] and cases:
-            state["last_template"] = dict(cases[-1])
-
-        def on_case_saved(payload: dict[str, Any]) -> None:
-            state["last_template"] = dict(payload)
-            refresh_all()
-
-        def jump_to_case(cid: int) -> None:
-            state["expanded_case_ids"].add(cid)
-            workspace.refresh()
-            ui.run_javascript(
-                f"""
-                setTimeout(() => {{
-                    const el = document.getElementById('tc-row-{cid}');
-                    if (el) el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
-                }}, 80);
-                """
-            )
-
-        with ui.column().classes("w-full px-4 py-2 gap-5"):
-            with ui.row().classes("w-full items-start justify-between border-b border-slate-800 pb-4 flex-wrap gap-3"):
-                with ui.column().classes("gap-0.5"):
-                    ui.label(proj["name"]).classes("text-2xl font-bold text-slate-100")
-                    if proj.get("description"):
-                        ui.label(proj["description"]).classes("text-sm text-slate-400")
-                    ui.label(
-                        f"Target: {proj['target_runs_per_case']} runs/case · Min {proj['min_valid_shots_per_run']} valid samples/run"
-                    ).classes("text-xs text-slate-500")
-
-                with ui.row().classes("gap-2"):
-                    ui.button(
-                        "+ Add Test Case",
-                        on_click=lambda: open_case_dialog(
-                            proj["id"], ref_data, on_saved=on_case_saved, template_case=state["last_template"]
-                        ),
-                    ).props("no-caps").classes("text-xs bg-emerald-600 text-white")
-
-                    ui.button(
-                        "Chart Studio",
-                        icon="bar_chart",
-                        on_click=lambda: open_chart_studio(proj, cases, ref_data, omnibus=omnibus),
-                    ).props("outline no-caps").classes("text-xs text-sky-300 border-sky-700 bg-sky-950/50")
-
-                    ui.button(
-                        "Delete Project", on_click=lambda: delete_project(proj)
-                    ).props("outline no-caps").classes("text-xs text-rose-300 border-rose-800 bg-rose-950/60")
-
-            render_project_comparison_chart(cases, omnibus, ref_data, on_case_click=jump_to_case)
-
-            with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                ui.label("Test Cases (click any row to expand runs)").classes("text-sm font-semibold text-slate-300")
-                with ui.row().classes("gap-1.5 flex-wrap"):
-                    for field, label in _SORT_FIELDS:
-                        arrow = (" ▲" if state["sort_asc"] else " ▼") if state["sort_by"] == field else ""
-                        ui.button(f"{label}{arrow}", on_click=lambda f=field: set_sort(f)).props(
-                            "dense outline no-caps"
-                        ).classes("text-xs text-slate-300 border-slate-700")
-
-            key_fn = {
-                "id": lambda c: c["id"],
-                "app": lambda c: (c["tested_app"] or "").lower(),
-                "fg": lambda c: fg_title(c).lower(),
-                "runs": lambda c: c["run_count"],
-                "geomean": lambda c: c["stats"]["geomean"] if c["stats"]["geomean"] is not None else 1e9,
-                "stddev": lambda c: c["stats"]["stddev"] if c["stats"]["stddev"] is not None else 1e9,
-                "status": lambda c: _STATUS_RANK.get(c["status"], 99),
-            }[state["sort_by"]]
-            sorted_cases = sorted(cases, key=key_fn, reverse=not state["sort_asc"])
-
-            if not sorted_cases:
-                ui.label('No test cases yet. Click "+ Add Test Case".').classes(
-                    "w-full text-center text-slate-500 py-8"
-                )
+            if not state["projects"]:
+                with ui.column().classes("w-full py-16 items-center gap-3"):
+                    ui.icon("folder_open", size="36px").classes("ll-text-subtle")
+                    ui.label("No projects yet. Create one to start benchmarking.").classes("text-sm ll-text-muted")
+                    ui.button("Create Project", icon="add", on_click=open_new_project_dialog).props(
+                        "dense no-caps"
+                    ).classes("ll-btn-primary text-xs px-3.5")
                 return
 
-            with ui.element("div").classes("tc-list w-full flex flex-col gap-1.5"):
-                for tc in sorted_cases:
-                    _render_case_row(tc, proj, ref_data, state, on_case_saved, refresh_all)
+            with ui.element("div").classes("w-full overflow-x-auto"):
+                with ui.row().classes("w-full ll-table-head px-3 py-2 items-center flex-nowrap gap-3"):
+                    ui.label("Publish").classes("w-16 shrink-0")
+                    ui.label("Project Name & Description").classes("flex-1 min-w-[220px]")
+                    ui.label("Progress").classes("w-40 shrink-0")
+                    ui.label("Runs").classes("w-14 text-right shrink-0")
+                    ui.label("Data Health").classes("w-44 shrink-0")
+                    ui.label("Last Modified").classes("w-28 shrink-0")
+                    ui.label("Action").classes("w-52 text-right shrink-0")
 
-    def _render_case_row(
-        tc: dict[str, Any],
-        proj: dict[str, Any],
-        ref_data: dict[str, list[dict[str, Any]]],
-        state: dict[str, Any],
-        on_case_saved: Any,
-        on_refresh: Any,
-    ) -> None:
-        is_expanded = tc["id"] in state["expanded_case_ids"]
-        is_armed = capture_mgr.armed_case_id == tc["id"]
-        osltt_label = build_osltt_label(tc)
-        loaded = {"done": False}
-        drawer_holder: ui.column | None = None
+                for p in state["projects"]:
+                    pid = int(p["id"])
+                    is_active = pid == state["project_id"]
+                    total_c = int(p.get("test_case_count") or 0)
+                    done_c = int(p.get("completed_case_count") or 0)
+                    pct = int(round((done_c / total_c) * 100)) if total_c > 0 else 0
+                    run_cnt = int(p.get("run_count") or 0)
+                    out_cnt = int(p.get("outlier_count") or 0)
+                    row_style = "box-shadow: inset 3px 0 0 var(--ll-accent);" if is_active else ""
 
-        def load_drawer() -> None:
-            if not loaded["done"] and drawer_holder is not None:
-                loaded["done"] = True
-                with drawer_holder:
-                    render_runs_drawer(tc, proj, on_data_changed=on_refresh, open_inspectors=state['open_shot_inspectors'])
+                    def on_pub_toggle(e: Any, proj_id: int = pid, proj_name: str = p["name"]) -> None:
+                        services.set_project_published(proj_id, bool(e.value))
+                        state["projects"] = services.list_projects()
+                        ui.notify(
+                            f'"{proj_name}" {"marked for" if e.value else "removed from"} public release',
+                            type="info",
+                        )
 
-        def on_toggle(e: Any) -> None:
-            if e.value:
-                state["expanded_case_ids"].add(tc["id"])
-                load_drawer()
-            else:
-                state["expanded_case_ids"].discard(tc["id"])
-
-        def toggle_arm() -> None:
-            if capture_mgr.armed_case_id == tc["id"]:
-                capture_mgr.arm_case(None)
-                ui.notify(f"Disarmed Case #{tc['id']}", type="info")
-            else:
-                capture_mgr.arm_case(tc["id"])
-                ui.notify(f"Armed Case #{tc['id']} for Live Capture", type="positive")
-            refresh_deck()
-            workspace.refresh()
-
-        def delete_case() -> None:
-            def _do_delete() -> None:
-                if capture_mgr.armed_case_id == tc["id"]:
-                    capture_mgr.arm_case(None)
-                services.delete_test_case(tc["id"])
-                state["expanded_case_ids"].discard(tc["id"])
-                ui.notify(f"Deleted test case #{tc['id']}", type="info")
-                on_refresh()
-
-            confirm_dialog(
-                f'Delete test case #{tc["id"]} ({tc["tested_app"]} · {fg_title(tc)}) and all its runs?',
-                _do_delete,
-            )
-
-        border_cls = "border-emerald-600/80 ring-1 ring-emerald-500/30" if is_armed else "border-slate-800"
-        with ui.expansion(value=is_expanded, on_value_change=on_toggle).props(
-            f'id="tc-row-{tc["id"]}"'
-        ).classes(f"w-full bg-slate-900 border {border_cls} rounded-lg scroll-mt-20") as exp:
-            with exp.add_slot("header"):
-                with ui.element("div").classes("tc-header-grid flex-1 pr-2"):
-                    # 1. ID
-                    ui.label(f"#{tc['id']}").classes("tc-id font-mono text-xs text-slate-400 whitespace-nowrap")
-
-                    # 2. App + Lat-Tech / Cap
-                    cap_str = format_cap(
-                        tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"), prefix="Cap: "
-                    )
-                    app_sub = f"{tc.get('tested_latency_reduction_tech') or 'No Lat-Tech'} · {cap_str}"
-                    with ui.element("div").classes("tc-app flex flex-col gap-0"):
-                        ui.label(tc["tested_app"]).classes("text-sm font-medium text-slate-100 truncate").tooltip(tc["tested_app"])
-                        ui.label(app_sub).classes("text-[11px] text-slate-400 truncate").tooltip(app_sub)
-
-                    # 3. Copyable OSLTT Label
                     with ui.row().classes(
-                        "tc-label w-full items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded px-2.5 py-1 flex-nowrap"
-                    ).on("click.stop", lambda: None):
-                        ui.label(osltt_label).classes("font-mono text-[11px] text-slate-300 truncate min-w-0").tooltip(osltt_label)
-                        ui.button("Copy", on_click=lambda: copy_to_clipboard(osltt_label)).props(
-                            "flat dense no-caps"
-                        ).classes("text-[11px] text-emerald-400 shrink-0")
+                        "w-full ll-flat-row items-center px-3 py-2 flex-nowrap gap-3 text-xs"
+                    ).style(row_style):
+                        with ui.row().classes("w-16 shrink-0 items-center"):
+                            ui.checkbox(
+                                value=bool(p.get("is_published")),
+                                on_change=on_pub_toggle,
+                            ).props("dense").tooltip("Include in cumulative GitHub Release ZIP (is_published)")
 
-                    # 4. Display + V-Sync / VRR
-                    disp_title = f"{tc['display_model']} ({tc['tested_refresh_rate_hz']:g} Hz)"
-                    disp_sub = f"V-Sync: {tc['tested_v_sync_condition']} · VRR: {'ON' if tc['tested_vrr_condition'] else 'OFF'}"
-                    with ui.element("div").classes("tc-disp flex flex-col gap-0"):
-                        ui.label(disp_title).classes("text-xs text-slate-300 truncate").tooltip(disp_title)
-                        ui.label(disp_sub).classes("text-[11px] text-slate-500 truncate").tooltip(disp_sub)
-
-                    # 5. Pipeline Tech Title + Pills
-                    with ui.element("div").classes("tc-fg flex flex-col gap-1"):
-                        ui.label(fg_title(tc)).classes("text-xs font-semibold text-slate-200")
-                        render_fg_pills(tc)
-
-                    # 6. Stats, Status & Actions
-                    with ui.element("div").classes("tc-meta font-mono text-xs"):
-                        with ui.row().classes("items-center gap-3 flex-nowrap"):
-                            ui.label(f"{tc['run_count']} / {proj['target_runs_per_case']}").classes(
-                                "w-11 text-right whitespace-nowrap "
-                                + ("text-emerald-400" if tc["run_count"] >= proj["target_runs_per_case"] else "text-amber-400")
+                        with ui.column().classes("flex-1 min-w-[220px] gap-0.5"):
+                            ui.label(p["name"]).classes("text-[13.5px] font-semibold ll-text truncate")
+                            desc_bits: list[str] = []
+                            if p.get("description"):
+                                desc_bits.append(str(p["description"]))
+                            desc_bits.append(
+                                f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} samples/run"
                             )
-                            is_sw = (tc.get("latency_source") or {}).get("measurement_class") == "SOFTWARE_ESTIMATE"
-                            ui.label(f"{fmt(tc['stats']['geomean'])} ms").classes(
-                                ("text-sky-300" if is_sw else "text-emerald-300") + " w-20 text-right whitespace-nowrap"
-                            ).tooltip((tc.get("latency_source") or {}).get("label") or "")
-                            ui.label(f"±{fmt(tc['stats']['stddev'])}").classes(
-                                "text-slate-400 w-14 text-right whitespace-nowrap"
+                            ui.label(" · ".join(desc_bits)).classes("text-xs ll-text-muted truncate")
+
+                        # Flat Progress Bar + completed / total
+                        with ui.row().classes("w-40 shrink-0 items-center gap-2 flex-nowrap"):
+                            with ui.element("div").classes("ll-progress-track"):
+                                ui.element("div").classes("ll-progress-fill").style(f"width: {pct}%;")
+                            ui.label(f"{done_c} / {total_c}").classes("ll-num text-xs ll-text whitespace-nowrap")
+
+                        # Runs Count
+                        ui.label(str(run_cnt)).classes("w-14 text-right shrink-0 ll-num text-xs ll-text")
+
+                        # Data Health Metric
+                        with ui.row().classes("w-44 shrink-0 items-center"):
+                            if total_c == 0:
+                                ui.label("Empty").classes("ll-badge ll-badge-neutral")
+                            elif done_c < total_c:
+                                with ui.row().classes("ll-badge ll-badge-neutral items-center gap-1"):
+                                    ui.icon("radio_button_unchecked", size="12px")
+                                    ui.label(f"In progress ({done_c}/{total_c})")
+                            elif out_cnt > 0:
+                                with ui.row().classes("ll-badge ll-badge-warn ll-num items-center gap-1"):
+                                    ui.icon("warning_amber", size="13px")
+                                    ui.label(f"{out_cnt} outlier{'s' if out_cnt != 1 else ''}")
+                            else:
+                                with ui.row().classes("ll-badge ll-badge-ok items-center gap-1"):
+                                    ui.icon("check_circle", size="13px")
+                                    ui.label("Strong (KW OK)")
+
+                        # Last Modified
+                        ui.label(str(p.get("ts_last_modified") or "—")[:10]).classes(
+                            "w-28 shrink-0 ll-num text-xs ll-text-muted"
+                        )
+
+                        # Actions: Single-line Open Workbench + Edit + Delete
+                        with ui.row().classes("w-52 justify-end items-center gap-1 shrink-0 flex-nowrap"):
+                            ui.button(
+                                "Open Workbench",
+                                on_click=lambda xid=pid: select_project(xid, open_workbench=True),
+                            ).props("dense no-caps icon-right=arrow_forward").classes(
+                                "ll-btn-primary text-xs px-2.5 whitespace-nowrap"
                             )
-                        with ui.row().classes("items-center gap-2 flex-nowrap"):
-                            if is_sw:
-                                latency_source_pill(tc.get("latency_source"))
-                            with ui.element("div").classes("w-24 flex justify-center shrink-0"):
-                                status_pill(tc["status"])
-                            with ui.row().classes("gap-1 shrink-0 flex-nowrap").on("click.stop", lambda: None):
-                                arm_cls = (
-                                    "text-xs bg-emerald-700 text-white px-2 rounded"
-                                    if is_armed
-                                    else "text-xs text-emerald-400"
-                                )
-                                ui.button("Armed" if is_armed else "Arm", on_click=toggle_arm).props(
-                                    "dense no-caps" if is_armed else "flat dense no-caps"
-                                ).classes(arm_cls).tooltip("Set as active target for Folder Watcher & OSLTT Serial")
-                                ui.button(
-                                    "Edit",
-                                    on_click=lambda: open_case_dialog(
-                                        proj["id"], ref_data, on_saved=on_case_saved, editing_case=tc
-                                    ),
-                                ).props("flat dense no-caps").classes("text-xs text-sky-400")
-                                ui.button("Delete", on_click=delete_case).props("flat dense no-caps").classes(
-                                    "text-xs text-rose-400"
-                                )
+                            ui.button(
+                                icon="edit",
+                                on_click=lambda proj=p: open_project_dialog(proj),
+                            ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip("Edit Project")
+                            ui.button(
+                                icon="delete_outline",
+                                on_click=lambda proj=p: delete_project(proj),
+                            ).props("flat round dense size=sm").classes("ll-btn-danger-ghost").tooltip("Delete Project")
 
-            drawer_holder = ui.column().classes("w-full p-4 gap-4 bg-slate-950/50 border-t border-slate-800")
-            if is_expanded:
-                load_drawer()
+    # --- Tab 2: Master-Detail Workbench (Outliner + 3-Level ECharts Analytics) ---
+    def _render_workbench_tab(proj: dict[str, Any] | None) -> None:
+        if not proj:
+            with ui.column().classes("w-full items-center justify-center py-20 gap-3"):
+                ui.icon("folder_open", size="36px").classes("ll-text-subtle")
+                ui.label("Select or create a project to get started.").classes("text-sm ll-text-muted")
+                ui.button("Create Project", icon="add", on_click=open_new_project_dialog).props(
+                    "dense no-caps"
+                ).classes("ll-btn-primary text-xs px-3.5")
+            return
 
-    workspace()
+        render_workbench(
+            proj,
+            state,
+            capture_mgr,
+            on_data_changed=refresh_all,
+            on_smart_arm=capture_ui.smart_arm_case,
+            on_send_to_studio=send_group_to_studio,
+        )
+
+    # --- Tab 3: Chart Studio (Full-Viewport 3-Column Matplotlib Workspace — Zero Feature Loss) ---
+    def _render_chart_studio_tab(proj: dict[str, Any] | None) -> None:
+        if not proj:
+            with ui.column().classes("w-full items-center justify-center py-20 gap-2"):
+                ui.icon("bar_chart", size="36px").classes("ll-text-subtle")
+                ui.label("Select or create a project to open Chart Studio.").classes("text-sm ll-text-muted")
+            return
+        ref_data = services.get_reference_data()
+        cases, omnibus = services.list_test_cases_with_stats(proj["id"])
+        focus_ids = state.get("studio_focus_case_ids")
+        initial_excluded: set[int] | None = None
+        if focus_ids:
+            measured_ids = {int(c["id"]) for c in cases if c["stats"].get("geomean") is not None}
+            if measured_ids & focus_ids:
+                initial_excluded = measured_ids - focus_ids
+
+        render_chart_studio_workspace(
+            proj,
+            cases,
+            ref_data,
+            omnibus=omnibus,
+            dark_mode=state["dark_mode"],
+            height_css="calc(100vh - 70px)",
+            initial_excluded_ids=initial_excluded,
+        )
+
+    # --- Tab 4: Library & DB ---
+    def _render_library_tab() -> None:
+        render_refs_workspace(on_changed=refresh_all, height_css="calc(100vh - 70px)")
+
+    # --- Main Content Switcher ---
+    @ui.refreshable
+    def main_view() -> None:
+        proj = next((p for p in state["projects"] if p["id"] == state["project_id"]), None)
+        tab = state["active_tab"]
+        if tab == "projects":
+            _render_projects_tab()
+        elif tab == "chart_studio":
+            _render_chart_studio_tab(proj)
+        elif tab == "library":
+            _render_library_tab()
+        else:
+            _render_workbench_tab(proj)
+
+    main_view()
 
 
 init_db()

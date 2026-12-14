@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from analysis.patterns import PatternResult, aggregate_case_patterns, classify_run_pattern
 from db import get_connection
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv
@@ -19,6 +20,7 @@ from stats import (
     compute_latency_stats,
     compute_project_omnibus,
     compute_run_consistency,
+    count_total_latency_outliers,
 )
 
 
@@ -425,12 +427,51 @@ def list_projects() -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT p.*,
-                   (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id) AS test_case_count
+                   (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id) AS test_case_count,
+                   (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id AND tc.status = 'COMPLETED') AS completed_case_count,
+                   (
+                       SELECT COUNT(*)
+                       FROM test_run tr
+                       JOIN test_case tc ON tc.id = tr.test_case_id
+                       WHERE tc.project_id = p.id
+                   ) AS run_count
             FROM project p
             ORDER BY p.ts_last_modified DESC, p.id DESC;
             """
         ).fetchall()
-    return [dict(r) for r in rows]
+
+        # Single-pass outlier count per project using primary END_TO_END (or PC_LATENCY) series per run
+        run_samples: dict[tuple[int, int, str], list[float]] = defaultdict(list)
+        for m in conn.execute(
+            """
+            SELECT tc.project_id, s.test_run_id, s.source_metric, s.latency_ms
+            FROM vw_run_latency_samples s
+            JOIN test_run tr ON tr.id = s.test_run_id
+            JOIN test_case tc ON tc.id = tr.test_case_id
+            WHERE s.is_excluded = 0
+              AND s.latency_stage IN ('END_TO_END', 'PC_LATENCY', 'GAME_RENDER_LATENCY');
+            """
+        ):
+            run_samples[(int(m["project_id"]), int(m["test_run_id"]), str(m["source_metric"]))].append(
+                float(m["latency_ms"])
+            )
+
+    # Pick one primary metric per (project_id, run_id), preferring OSLTT_TOTAL
+    metrics_by_run: dict[tuple[int, int], dict[str, list[float]]] = defaultdict(dict)
+    for (pid, rid, metric), vals in run_samples.items():
+        metrics_by_run[(pid, rid)][metric] = vals
+
+    outliers_by_proj: dict[int, int] = defaultdict(int)
+    for (pid, _rid), m_dict in metrics_by_run.items():
+        vals = m_dict["OSLTT_TOTAL"] if "OSLTT_TOTAL" in m_dict else next(iter(m_dict.values()))
+        outliers_by_proj[pid] += count_total_latency_outliers(vals)
+
+    result: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["outlier_count"] = outliers_by_proj.get(int(item["id"]), 0)
+        result.append(item)
+    return result
 
 
 def create_project(
@@ -450,6 +491,33 @@ def create_project(
     }
     with get_connection() as conn:
         return _upsert_row(conn, "project", fields)
+
+
+def update_project(
+    project_id: int,
+    *,
+    name: str,
+    description: str | None = None,
+    target_runs_per_case: int = 3,
+    min_valid_shots_per_run: int = 30,
+) -> None:
+    fields = {
+        "name": name.strip(),
+        "description": (description or "").strip() or None,
+        "target_runs_per_case": max(1, int(target_runs_per_case)),
+        "min_valid_shots_per_run": max(1, int(min_valid_shots_per_run)),
+        "ts_last_modified": _now_iso(),
+    }
+    with get_connection() as conn:
+        _upsert_row(conn, "project", fields, item_id=int(project_id))
+
+
+def set_project_published(project_id: int, is_published: bool) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE project SET is_published = ?, ts_last_modified = ? WHERE id = ?;",
+            (1 if is_published else 0, _now_iso(), int(project_id)),
+        )
 
 
 def delete_project(project_id: int) -> None:
@@ -776,6 +844,19 @@ def list_test_cases_with_stats(
         stimulus_by_case = {int(r["id"]): str(r["input_stimulus"] or "CLICK") for r in rows}
         breakdowns_by_case = _load_pipeline_breakdowns(conn, project_id, stimulus_by_case)
 
+        runs_meta_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for rr in conn.execute(
+            """
+            SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp
+            FROM test_run tr
+            JOIN test_case tc ON tc.id = tr.test_case_id
+            WHERE tc.project_id = ?
+            ORDER BY tr.test_case_id ASC, tr.id ASC;
+            """,
+            (project_id,),
+        ):
+            runs_meta_by_case[int(rr["test_case_id"])].append(dict(rr))
+
     cases: list[dict[str, Any]] = []
     omnibus_groups: list[dict[str, Any]] = []
 
@@ -802,6 +883,36 @@ def list_test_cases_with_stats(
         primary_stats, all_shots, run_medians = _summarize_metric(primary_metric)
         pc_stats, _, _ = _summarize_metric(pc_metric)
         e2e_stats, _, _ = _summarize_metric("OSLTT_TOTAL" if "OSLTT_TOTAL" in avail_keys else None)
+
+        run_summaries: list[dict[str, Any]] = []
+        run_patterns: list[PatternResult] = []
+        primary_by_run = case_metrics.get(primary_metric, {}) if primary_metric else {}
+        for idx, rm in enumerate(runs_meta_by_case.get(cid, []), start=1):
+            rid = int(rm["id"])
+            vals = primary_by_run.get(rid, [])
+            r_st = compute_latency_stats(vals)
+            pat = classify_run_pattern(vals)
+            run_patterns.append(pat)
+            out_cnt = count_total_latency_outliers(vals)
+            ts_raw = str(rm.get("run_timestamp") or "")
+            time_str = ts_raw[11:16] if len(ts_raw) >= 16 else ts_raw[:10]
+            run_summaries.append(
+                {
+                    "id": rid,
+                    "index": idx,
+                    "title": str(rm.get("title") or f"Run {idx}"),
+                    "run_timestamp": ts_raw,
+                    "time_str": time_str or "—",
+                    "geomean": r_st["geomean"],
+                    "stddev": r_st["stddev"],
+                    "count": r_st["count"],
+                    "outlier_count": out_cnt,
+                    "pattern": pat.to_dict(),
+                }
+            )
+        tc["run_summaries"] = run_summaries
+        tc["total_outliers"] = sum(rs["outlier_count"] for rs in run_summaries)
+        tc["pattern"] = aggregate_case_patterns(run_patterns).to_dict() if run_patterns else None
 
         tc["stats"] = primary_stats
         tc["latency_source"] = (
@@ -1228,6 +1339,9 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
 
         run["measurements"] = measurements
         run["stats"] = compute_latency_stats(valid_totals)
+        run_pat = classify_run_pattern(valid_totals)
+        run["pattern"] = run_pat.to_dict()
+        run["_pattern_obj"] = run_pat
         run["latency_source"] = (
             {**_METRIC_META[primary_metric], "source_metric": primary_metric}
             if primary_metric in _METRIC_META
@@ -1281,10 +1395,13 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
             for run in runs:
                 run["is_anomaly"] = run["id"] in flagged
 
+    case_pattern = aggregate_case_patterns([r.pop("_pattern_obj") for r in runs]) if runs else None
+
     return {
         "runs": runs,
         "aggregate_stats": compute_latency_stats(all_valid_totals),
         "run_consistency": compute_run_consistency(runs),
+        "case_pattern": case_pattern.to_dict() if case_pattern else None,
         "matching_sources": matching_sources,
     }
 
@@ -1597,11 +1714,22 @@ def import_capframex_bytes(
 
 
 def set_sample_excluded(source_system: str, sample_row_id: int, is_excluded: bool) -> None:
+    set_samples_excluded_batch(source_system, [sample_row_id], is_excluded)
+
+
+def set_samples_excluded_batch(source_system: str, sample_row_ids: list[int], is_excluded: bool) -> int:
     table = _SOURCE_SAMPLE_TABLE.get(source_system.upper())
     if not table:
         raise ValueError(f"Unsupported sample source_system: {source_system}")
+    ids = [int(i) for i in sample_row_ids]
+    if not ids:
+        return 0
+    placeholders = ", ".join("?" for _ in ids)
     with get_connection() as conn:
-        conn.execute(f"UPDATE {table} SET is_excluded = ? WHERE id = ?;", (int(is_excluded), sample_row_id))
+        cur = conn.execute(
+            f"UPDATE {table} SET is_excluded = ? WHERE id IN ({placeholders});",
+            (int(is_excluded), *ids),
+        )
         proj_rows = conn.execute(
             f"""
             SELECT DISTINCT tc.project_id
@@ -1609,12 +1737,13 @@ def set_sample_excluded(source_system: str, sample_row_id: int, is_excluded: boo
             JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
             JOIN test_run tr ON tr.id = lrc.test_run_id
             JOIN test_case tc ON tc.id = tr.test_case_id
-            WHERE s.id = ?;
+            WHERE s.id IN ({placeholders});
             """,
-            (sample_row_id,),
+            ids,
         ).fetchall()
         for r in proj_rows:
             _touch_project(conn, int(r["project_id"]))
+        return int(cur.rowcount)
 
 
 def run_exists(run_id: int) -> bool:
@@ -1659,3 +1788,19 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
         stacks = _load_tech_stacks_for_cases(conn, [int(test_case_id)])
         _attach_stack_summary(tc, stacks.get(int(test_case_id), []))
         return tc
+
+
+def get_db_status_summary() -> dict[str, Any]:
+    """Return lightweight SQLite journal mode and valid latency sample count for the bottom status bar."""
+    with get_connection() as conn:
+        mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).upper()
+        osltt_n = int(conn.execute("SELECT COUNT(*) FROM sat_osltt_latency WHERE is_excluded = 0;").fetchone()[0])
+        pm_n = int(conn.execute("SELECT COUNT(*) FROM sat_pm_latency WHERE is_excluded = 0;").fetchone()[0])
+        cfx_n = int(conn.execute("SELECT COUNT(*) FROM sat_cfx_latency WHERE is_excluded = 0;").fetchone()[0])
+    return {
+        "journal_mode": mode,
+        "sample_count": osltt_n + pm_n + cfx_n,
+        "osltt_samples": osltt_n,
+        "pm_samples": pm_n,
+        "cfx_samples": cfx_n,
+    }

@@ -6,6 +6,8 @@ from typing import Any, Callable
 
 from nicegui import ui
 
+import services
+
 
 _LAYER_ORDER = {
     "IN_GAME": 1,
@@ -284,26 +286,105 @@ def collect_common_props(
     return common_set, labels
 
 
+def get_common_project_props(
+    cases: list[dict[str, Any]],
+    ref_data: dict[str, list[dict[str, Any]]],
+) -> tuple[set[str], list[str]]:
+    """Identify properties shared across all measured cases to hoist into chart headers."""
+    sys_by_id = {s["id"]: s for s in ref_data.get("system_profiles", [])}
+    os_by_id = {o["id"]: o for o in ref_data.get("operating_systems", [])}
+
+    def _display_hz(tc: dict[str, Any]) -> str:
+        res = (
+            f"{tc['tested_resolution_w']}x{tc['tested_resolution_h']} "
+            if tc.get("tested_resolution_w") and tc.get("tested_resolution_h")
+            else ""
+        )
+        return f"{tc['display_model']} · {res}{tc['tested_refresh_rate_hz']:g}Hz"
+
+    def _vsync(tc: dict[str, Any]) -> str:
+        cond = tc["tested_v_sync_condition"]
+        prov = tc.get("tested_v_sync_provider")
+        return f"{cond} ({prov})" if (prov and cond != "OFF") else cond
+
+    def _sys(tc: dict[str, Any]) -> str | None:
+        s = sys_by_id.get(tc.get("system_profile_id"))
+        return f"{s['gpu']} / {s['cpu']}" if s else None
+
+    def _os(tc: dict[str, Any]) -> str | None:
+        o = os_by_id.get(tc.get("operating_system_id"))
+        return " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p) if o else None
+
+    specs: list[tuple[str, str | None, Callable[[dict[str, Any]], str | None]]] = [
+        ("tested_app", "App", lambda tc: tc.get("tested_app")),
+        ("display_hz", "Display", _display_hz),
+        ("vsync", "V-Sync", _vsync),
+        ("vrr", "VRR", lambda tc: "ON" if tc.get("tested_vrr_condition") else "OFF"),
+        (
+            "cap",
+            "Cap",
+            lambda tc: format_cap(
+                tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"), prefix="", suffix=" FPS"
+            ),
+        ),
+        ("lat_tech", "Lat-Tech", lambda tc: tc.get("tested_latency_reduction_tech") or "None"),
+        ("input_stimulus", "Input", lambda tc: stimulus_label(tc.get("input_stimulus"), tc.get("input_action"))),
+        ("sys_profile", "System", _sys),
+        ("os", "OS", _os),
+    ]
+    common_set, header_labels = collect_common_props(cases, specs)
+
+    app_settings_list = [parse_extra(tc.get("app_settings_json")) for tc in cases]
+    if app_settings_list and all(app_settings_list):
+        shared_keys = sorted(set.intersection(*(set(d.keys()) for d in app_settings_list)))
+        for k in shared_keys:
+            vals = {str(d[k]) for d in app_settings_list}
+            if len(vals) == 1:
+                common_set.add(f"app_setting:{k}")
+                header_labels.append(f"{k}: {next(iter(vals))}")
+
+    return common_set, header_labels
+
+
+def extract_stage_facet_tokens(stage: dict[str, Any]) -> dict[str, str]:
+    """Extract normalized version/preset/extra facet tokens from a single pipeline stage."""
+    tokens: dict[str, str] = {}
+    tech = stage.get("technology_name")
+    app_lbl, model_lbl = fg_version_parts(tech, stage.get("app_version"), stage.get("model_version"), sep=" ")
+    if app_lbl:
+        tokens["app_version"] = app_lbl
+    if model_lbl:
+        tokens["model_version"] = model_lbl
+    if stage.get("quality_preset"):
+        tokens["quality_preset"] = str(stage["quality_preset"])
+    ex = parse_extra(stage.get("extra_params"))
+    if ex.get("capture_api"):
+        tokens["capture_api"] = str(ex["capture_api"]).upper()
+    if ex.get("queue_target") not in (None, ""):
+        tokens["queue_target"] = f"QT={ex['queue_target']}"
+    return tokens
+
+
 def bar_color_for_case(tc: dict[str, Any]) -> str:
     fg_tech = tc.get("fg_technology")
     if not fg_tech:
-        return "#e2e8f0" if tc.get("tested_latency_reduction_tech") else "#cbd5e1"
+        return "#90A4AE" if tc.get("tested_latency_reduction_tech") else "#78909C"
     tech = str(fg_tech).upper()
     for token, color in (
-        ("REFLEX 2", "#22d3ee"),
-        ("DLSS", "#a3e635"),
-        ("SMOOTH", "#84cc16"),
-        ("FSR", "#ef4444"),
-        ("LSFG", "#facc15"),
-        ("AFMF", "#fb923c"),
-        ("XEFG", "#38bdf8"),
+        ("REFLEX 2", "#00ACC1"),
+        ("DLSS", "#7CB342"),
+        ("SMOOTH", "#689F38"),
+        ("FSR", "#E53935"),
+        ("LSFG", "#F5A623"),
+        ("AFMF", "#FB8C00"),
+        ("XEFG", "#2196F3"),
     ):
         if token in tech:
             return color
-    return "#34d399"
+    return "#20C997"
 
 
-# --- Shared UI Widgets & Pill Renderers ---
+# --- Shared UI Widgets & Metadata Renderers ---
 
 
 def copy_to_clipboard(text: str) -> None:
@@ -316,63 +397,28 @@ def confirm_dialog(
     on_confirm: Callable[[], None],
     *,
     confirm_label: str = "Delete",
-    confirm_cls: str = "bg-rose-700 text-white",
+    confirm_cls: str = "ll-btn-danger",
 ) -> None:
-    with ui.dialog() as dlg, ui.card().classes("bg-slate-900 border border-slate-700 p-5 gap-4"):
-        ui.label(message).classes("text-sm text-slate-200")
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog p-5 gap-4 max-w-md"):
+        ui.label(message).classes("text-sm ll-text")
 
         def _confirm() -> None:
             dlg.close()
             on_confirm()
 
-        with ui.row().classes("w-full justify-end gap-2"):
-            ui.button("Cancel", on_click=dlg.close).props("flat no-caps").classes("text-slate-400")
-            ui.button(confirm_label, on_click=_confirm).props("no-caps").classes(confirm_cls)
+        with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
+            ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+            ui.button(confirm_label, on_click=_confirm).props("dense no-caps").classes(f"{confirm_cls} px-3")
     dlg.open()
 
 
-def _heat_style(t: float) -> str:
-    clamped = max(0.0, min(1.0, t))
-    if clamped < 0.5:
-        k = clamped / 0.5
-        r, g, b = round(37 + k * 208), round(130 + k * 28), round(246 - k * 235)
-    else:
-        k = (clamped - 0.5) / 0.5
-        r, g, b = round(245 - k * 6), round(158 - k * 90), round(11 + k * 57)
-    return (
-        f"background-color: rgba({r},{g},{b},0.18); "
-        f"border-color: rgba({r},{g},{b},0.55); "
-        f"color: rgb({min(255, r + 55)},{min(255, g + 55)},{min(255, b + 55)});"
-    )
-
-
-def _version_style(seed: str, offset: int = 0) -> str:
-    h = 0
-    for ch in seed:
-        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
-    hue = (abs(h) * 73 + offset) % 360
-    return (
-        f"background-color: hsla({hue},78%,52%,0.16); "
-        f"border-color: hsla({hue},82%,62%,0.52); "
-        f"color: hsl({hue},90%,74%);"
-    )
-
-
-def neutral_pill(text: str) -> None:
-    ui.label(text).classes(
-        "px-1.5 py-0.5 rounded border font-mono text-[10px] bg-slate-800/80 border-slate-700 text-slate-300"
-    )
-
-
 def status_pill(status: str) -> None:
-    styles = {
-        "PLANNED": "bg-slate-800 text-slate-300 border-slate-700",
-        "IN-PROGRESS": "bg-amber-950 text-amber-300 border-amber-800",
-        "COMPLETED": "bg-emerald-950 text-emerald-300 border-emerald-800",
+    cls_map = {
+        "PLANNED": "ll-badge-neutral",
+        "IN-PROGRESS": "ll-badge-warn",
+        "COMPLETED": "ll-badge-ok",
     }
-    ui.label(status).classes(
-        f"text-xs px-2 py-0.5 rounded border {styles.get(status, styles['PLANNED'])}"
-    )
+    ui.label(status).classes(f"ll-badge {cls_map.get(status, 'll-badge-neutral')}")
 
 
 def latency_source_pill(source_info: dict[str, Any] | None) -> None:
@@ -380,97 +426,207 @@ def latency_source_pill(source_info: dict[str, Any] | None) -> None:
         return
     is_hw = source_info.get("measurement_class") == "HARDWARE_MEASUREMENT"
     if is_hw:
-        ui.label("HW E2E").classes(
-            "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold bg-emerald-950/80 border-emerald-700/70 text-emerald-300"
-        ).tooltip(source_info.get("label") or "Hardware End-to-End Measurement")
+        ui.label("HW E2E").classes("ll-badge ll-badge-ok ll-num").tooltip(
+            source_info.get("label") or "Hardware End-to-End Measurement"
+        )
     else:
-        ui.label("SW PC").classes(
-            "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold bg-sky-950/80 border-sky-700/70 text-sky-300"
-        ).tooltip(source_info.get("label") or "Software PC Latency Estimate")
+        ui.label("SW PC").classes("ll-badge ll-badge-info ll-num").tooltip(
+            source_info.get("label") or "Software PC Latency Estimate"
+        )
 
 
-def _render_single_stage_pills(stage: dict[str, Any], show_name: bool = False) -> None:
+def _version_tag_cls(seed: str) -> str:
+    h = 0
+    for ch in seed:
+        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+    return f"ll-tag-v{h % 5}"
+
+
+def _tech_tag_cls(stage: dict[str, Any] | None, tc: dict[str, Any]) -> str:
+    if not stage:
+        tech = str(tc.get("fg_technology") or "").upper()
+        if not tech:
+            return "ll-tag-baseline"
+        mode = str(tc.get("fg_mode") or "").upper()
+        mult = tc.get("fg_multiplier")
+    else:
+        if is_warp_tech(stage):
+            return "ll-tag-warp"
+        tech = str(stage.get("technology_name") or "").upper()
+        mode = str(stage.get("mode") or "").upper()
+        mult = stage.get("multiplier")
+
+    if "REFLEX 2" in tech or "WARP" in tech:
+        return "ll-tag-warp"
+    if "LSFG" in tech:
+        try:
+            m_val = float(mult) if mult is not None else 0.0
+        except (TypeError, ValueError):
+            m_val = 0.0
+        if mode == "FIXED" and m_val <= 2.0 and m_val > 0.0:
+            return "ll-tag-lsfg-x2"
+        return "ll-tag-lsfg-high"
+    if "DLSS" in tech or "SMOOTH" in tech:
+        return "ll-tag-dlss"
+    if "FSR" in tech or "AFMF" in tech:
+        return "ll-tag-amd"
+    if "XEFG" in tech:
+        return "ll-tag-intel"
+    return "ll-tag-other"
+
+
+def _render_stage_param_tags(stage: dict[str, Any]) -> None:
     tech = stage.get("technology_name")
     if not tech:
         return
 
-    if show_name:
-        cls = (
-            "bg-cyan-500/15 border-cyan-400/50 text-cyan-300"
-            if (stage.get("reduces_latency") and stage.get("generates_frames"))
-            else "bg-indigo-500/15 border-indigo-400/50 text-indigo-300"
-            if stage.get("reduces_latency")
-            else "bg-amber-500/15 border-amber-400/50 text-amber-300"
-        )
-        ui.label(tech_stage_short(stage)).classes(
-            f"px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold {cls}"
-        )
-
     app_lbl, model_lbl = fg_version_parts(tech, stage.get("app_version"), stage.get("model_version"), sep=" ")
     if app_lbl:
-        ui.label(app_lbl).classes(
-            "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-        ).style(_version_style(f"{tech}:app:{stage['app_version']}", 0))
-
+        app_seed = f"{tech}:app:{stage.get('app_version')}"
+        ui.label(app_lbl).classes(f"ll-tag ll-tag-mono {_version_tag_cls(app_seed)}")
     if model_lbl:
-        ui.label(model_lbl).classes(
-            "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-        ).style(_version_style(f"{tech}:model:{stage['model_version']}", 140))
+        model_seed = f"{tech}:model:{stage.get('model_version')}"
+        ui.label(model_lbl).classes(f"ll-tag ll-tag-mono {_version_tag_cls(model_seed)}")
 
     if stage.get("quality_preset"):
-        neutral_pill(str(stage["quality_preset"]))
+        preset = str(stage["quality_preset"])
+        p_cls = "ll-tag-perf" if "perf" in preset.lower() else "ll-tag-neutral"
+        ui.label(preset).classes(f"ll-tag {p_cls}")
 
     ex = parse_extra(stage.get("extra_params"))
     if ex.get("capture_api"):
         api_val = str(ex["capture_api"]).upper()
-        api_cls = {
-            "DXGI": "bg-emerald-500/15 border-emerald-400/50 text-emerald-300",
-            "WGC": "bg-fuchsia-500/15 border-fuchsia-400/50 text-fuchsia-300",
-        }.get(api_val)
-        if api_cls:
-            ui.label(api_val).classes(
-                f"px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold {api_cls}"
-            )
-        else:
-            neutral_pill(api_val)
+        api_cls = {"DXGI": "ll-tag-dxgi", "WGC": "ll-tag-wgc"}.get(api_val, "ll-tag-neutral")
+        ui.label(api_val).classes(f"ll-tag ll-tag-mono {api_cls}")
 
     if ex.get("queue_target") not in (None, ""):
         try:
-            qt = float(ex["queue_target"])
-            ui.label(f"QT={ex['queue_target']}").classes(
-                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-            ).style(_heat_style(qt / 2.0))
+            qt = int(float(ex["queue_target"]))
+            qt_cls = "ll-tag-qt0" if qt <= 0 else ("ll-tag-qt1" if qt == 1 else "ll-tag-qt2")
         except (TypeError, ValueError):
-            neutral_pill(f"QT={ex['queue_target']}")
+            qt_cls = "ll-tag-neutral"
+        ui.label(f"QT={ex['queue_target']}").classes(f"ll-tag ll-tag-mono {qt_cls}")
 
     if ex.get("flow_scale") not in (None, ""):
-        try:
-            fs = float(ex["flow_scale"])
-            ui.label(f"FS={ex['flow_scale']}%").classes(
-                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
-            ).style(_heat_style(1.0 - fs / 100.0))
-        except (TypeError, ValueError):
-            neutral_pill(f"FS={ex['flow_scale']}%")
+        ui.label(f"FS={ex['flow_scale']}%").classes("ll-tag ll-tag-mono ll-tag-neutral")
 
     for k, v in ex.items():
         if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, ""):
-            neutral_pill(f"{k}={v}")
+            ui.label(f"{k}={v}").classes("ll-tag ll-tag-mono ll-tag-neutral")
 
 
-def render_fg_pills(tc: dict[str, Any]) -> None:
-    """Render badges for all active frame-gen / warp stages (plus non-default input stimulus)."""
+def render_pipeline_tech_tags(tc: dict[str, Any]) -> None:
+    """Render compact, flat color-coded tags for the PIPELINE TECH column for rapid matrix scannability."""
     fg_stages = fg_stages_for_case(tc)
     stim = str(tc.get("input_stimulus") or "CLICK").upper()
     show_stim = stim != "CLICK"
 
-    if not fg_stages and not show_stim:
-        return
-
     with ui.row().classes("gap-1 flex-wrap items-center"):
+        if not fg_stages:
+            primary_cls = _tech_tag_cls(None, tc)
+            ui.label(fg_title(tc)).classes(f"ll-tag {primary_cls}")
+        else:
+            for st in fg_stages:
+                ui.label(tech_stage_short(st)).classes(f"ll-tag {_tech_tag_cls(st, tc)}")
+                _render_stage_param_tags(st)
+
         if show_stim:
-            ui.label(stimulus_label(stim, tc.get("input_action"))).classes(
-                "px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold bg-violet-500/15 border-violet-400/50 text-violet-300"
+            ui.label(stimulus_label(stim, tc.get("input_action"))).classes("ll-tag ll-tag-stim")
+
+
+async def _read_upload_bytes(e: Any) -> tuple[bytes, str]:
+    """Read uploaded bytes compatibly across NiceGUI 2.x, 3.x, and 4.x."""
+    if hasattr(e, "content"):
+        return e.content.read(), e.name
+    return await e.file.read(), e.file.name
+
+
+def create_hidden_uploader(
+    *,
+    accept: str,
+    on_bytes: Callable[[bytes, str], None],
+    error_prefix: str,
+) -> Callable[[], None]:
+    """Create a hidden ui.upload element and return a callback that opens its file picker."""
+    uploader_ref: list[Any] = []
+
+    async def _on_upload(e: Any) -> None:
+        try:
+            raw_bytes, filename = await _read_upload_bytes(e)
+            on_bytes(raw_bytes, filename)
+        except Exception as exc:
+            ui.notify(f"{error_prefix}: {exc}", type="negative")
+        finally:
+            if uploader_ref:
+                try:
+                    uploader_ref[0].reset()
+                except Exception:
+                    pass
+
+    uploader = ui.upload(auto_upload=True, on_upload=_on_upload).props(f'accept="{accept}"').classes("hidden")
+    uploader_ref.append(uploader)
+    return lambda: uploader.run_method("pickFiles")
+
+
+def _format_date_span(first_ts: str | None, last_ts: str | None) -> str:
+    d1, d2 = (str(first_ts)[:10] if first_ts else ""), (str(last_ts)[:10] if last_ts else "")
+    return f"{d1} to {d2}" if (d1 and d2 and d1 != d2) else (d2 or d1)
+
+
+def render_matching_sources_banner(
+    tc: dict[str, Any],
+    matching_sources: list[dict[str, Any]],
+    on_data_changed: Callable[[], None],
+) -> None:
+    """Render a zero-copy link banner for matching runs found in other projects."""
+    if not matching_sources:
+        return
+    with ui.column().classes("w-full ll-callout ll-callout-info gap-2"):
+        with ui.row().classes("items-center gap-1.5"):
+            ui.icon("link", size="15px").classes("ll-text-info")
+            ui.label("Matching Runs in Other Projects (Zero-Copy Link)").classes("ll-section-label ll-text-info")
+
+        for src in matching_sources:
+            span = _format_date_span(src.get("first_run_ts"), src.get("last_run_ts"))
+            extras = [
+                f"{src[k]} {lbl}"
+                for k, lbl in (("new_pm_count", "PresentMon"), ("new_cfx_count", "CapFrameX"))
+                if src.get(k)
+            ]
+            extra_txt = f" · {' + '.join(extras)}" if extras else ""
+            date_txt = f" · {span}" if span else ""
+            count_txt = (
+                f"{src['new_runs']} new of {src['total_runs']} runs"
+                if src["new_runs"] < src["total_runs"]
+                else f"{src['new_runs']} {'run' if src['new_runs'] == 1 else 'runs'}"
             )
-        multi_fg = len(fg_stages) > 1
-        for st in fg_stages:
-            _render_single_stage_pills(st, show_name=multi_fg)
+
+            def handle_link(src_id: int = src["test_case_id"], src_proj: str = src["project_name"]) -> None:
+                try:
+                    res = services.link_runs_from_case(src_id, tc["id"])
+                    if res["linked"] > 0:
+                        skip_note = f" ({res['skipped']} already linked)" if res["skipped"] else ""
+                        ui.notify(
+                            f"Linked {res['linked']} run(s) from '{src_proj}' (#{src_id}){skip_note}",
+                            type="positive",
+                        )
+                        if tc.get("status") == "PLANNED":
+                            tc["status"] = "IN-PROGRESS"
+                        on_data_changed()
+                    else:
+                        ui.notify("All matching captures are already linked to this test case.", type="info")
+                except Exception as exc:
+                    ui.notify(f"Link failed: {exc}", type="negative")
+
+            with ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"):
+                with ui.row().classes("items-center gap-2 text-xs flex-wrap"):
+                    ui.label(src["project_name"]).classes("font-semibold ll-text")
+                    ui.label(f"Case #{src['test_case_id']}").classes("ll-num ll-text-info")
+                    ui.label(f"{count_txt}{extra_txt}{date_txt}").classes("ll-text-muted")
+
+                ui.button(
+                    f"Link {src['new_runs']} {'Run' if src['new_runs'] == 1 else 'Runs'}",
+                    icon="link",
+                    color=None,
+                    on_click=handle_link,
+                ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")

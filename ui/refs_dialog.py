@@ -72,11 +72,11 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
         ),
         save_fn=services.save_application,
         columns=(
-            ("Title", "w-48", lambda a: a["title"], "font-medium text-slate-200 truncate"),
-            ("Preset", "w-32", lambda a: a.get("preset_name") or "—", "text-emerald-300 truncate"),
-            ("Version", "w-24", lambda a: a.get("version") or "—", "font-mono text-slate-400"),
-            ("Executable", "w-40", lambda a: a.get("executable_name") or "—", "font-mono text-slate-400 truncate"),
-            ("Settings JSON", "flex-1", lambda a: a.get("settings_json") or "—", "font-mono text-slate-400 truncate"),
+            ("Title", "w-48", lambda a: a["title"], "font-medium ll-text truncate"),
+            ("Preset", "w-32", lambda a: a.get("preset_name") or "—", "ll-text-accent truncate"),
+            ("Version", "w-24", lambda a: a.get("version") or "—", "ll-num ll-text-muted"),
+            ("Executable", "w-40", lambda a: a.get("executable_name") or "—", "ll-num ll-text-muted truncate"),
+            ("Settings JSON", "flex-1", lambda a: a.get("settings_json") or "—", "ll-num ll-text-subtle truncate"),
         ),
     ),
     "display": RefTabSpec(
@@ -96,11 +96,11 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
         ),
         save_fn=services.save_display,
         columns=(
-            ("Model", "flex-1", lambda d: d["model"], "font-medium text-slate-200"),
-            ("Panel", "w-28", lambda d: d["display_panel_type"], ""),
-            ("Resolution", "w-28", lambda d: f"{d['max_resolution_w']}x{d['max_resolution_h']}", "font-mono"),
-            ("Max Hz", "w-20", lambda d: f"{d['max_refresh_rate']:g}", "font-mono"),
-            ("VRR", "w-48", lambda d: f"{d['vrr_type']} ({d['vrr_min_hz']:g}+ Hz)" if d.get("vrr_min_hz") is not None else d["vrr_type"], "text-slate-400 truncate"),
+            ("Model", "flex-1", lambda d: d["model"], "font-medium ll-text"),
+            ("Panel", "w-28", lambda d: d["display_panel_type"], "ll-text-muted"),
+            ("Resolution", "w-28", lambda d: f"{d['max_resolution_w']}x{d['max_resolution_h']}", "ll-num ll-text"),
+            ("Max Hz", "w-20", lambda d: f"{d['max_refresh_rate']:g}", "ll-num ll-text"),
+            ("VRR", "w-48", lambda d: f"{d['vrr_type']} ({d['vrr_min_hz']:g}+ Hz)" if d.get("vrr_min_hz") is not None else d["vrr_type"], "ll-text-muted truncate"),
         ),
     ),
     "system": RefTabSpec(
@@ -116,9 +116,9 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
         ),
         save_fn=services.save_system_profile,
         columns=(
-            ("CPU", "flex-1", lambda s: s["cpu"], ""),
-            ("GPU", "flex-1", lambda s: s["gpu"], "font-medium text-slate-200"),
-            ("Driver", "w-36", lambda s: s["gpu_driver"], "font-mono text-slate-400"),
+            ("CPU", "flex-1", lambda s: s["cpu"], "ll-text"),
+            ("GPU", "flex-1", lambda s: s["gpu"], "font-medium ll-text"),
+            ("Driver", "w-36", lambda s: s["gpu_driver"], "ll-num ll-text-muted"),
         ),
     ),
     "os": RefTabSpec(
@@ -134,9 +134,9 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
         ),
         save_fn=services.save_operating_system,
         columns=(
-            ("Type", "w-28", lambda o: o["type"], "font-medium text-slate-200"),
-            ("Distro", "flex-1", lambda o: o.get("distro") or "—", ""),
-            ("Version", "flex-1", lambda o: o["version"], "font-mono text-slate-400"),
+            ("Type", "w-28", lambda o: o["type"], "font-medium ll-text"),
+            ("Distro", "flex-1", lambda o: o.get("distro") or "—", "ll-text-muted"),
+            ("Version", "flex-1", lambda o: o["version"], "ll-num ll-text-muted"),
         ),
     ),
     "peripheral": RefTabSpec(
@@ -153,76 +153,68 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
         ),
         save_fn=services.save_peripheral,
         columns=(
-            ("Model", "flex-1", lambda p: p["model"], "font-medium text-slate-200"),
-            ("Type", "w-28", lambda p: p["type"], ""),
-            ("Connection", "w-28", lambda p: p["connection_method"], ""),
-            ("Polling", "w-24", lambda p: f"{p['polling_rate_hz']} Hz" if p.get("polling_rate_hz") else "—", "font-mono text-slate-400"),
+            ("Model", "flex-1", lambda p: p["model"], "font-medium ll-text"),
+            ("Type", "w-28", lambda p: p["type"], "ll-text-muted"),
+            ("Connection", "w-28", lambda p: p["connection_method"], "ll-text-muted"),
+            ("Polling", "w-24", lambda p: f"{p['polling_rate_hz']} Hz" if p.get("polling_rate_hz") else "—", "ll-num ll-text-muted"),
         ),
     ),
 }
 
 
-def open_refs_dialog(on_changed: Callable[[], None], initial_tab: str = "app") -> None:
-    """Open the tabbed Hardware, Applications & Pipeline Tech Configs modal."""
+def render_refs_workspace(
+    on_changed: Callable[[], None],
+    initial_tab: str = "app",
+    *,
+    height_css: str = "calc(100vh - 70px)",
+) -> None:
+    """Render the tabbed Hardware, Applications & Pipeline Tech catalog inline (Tab 4 or modal)."""
     state: dict[str, Any] = {"tab": initial_tab, "editing_id": None, "cloning_item": None}
 
-    with ui.dialog() as dialog, ui.card().classes(
-        "bg-slate-900 border border-slate-700 p-5 flex flex-col flex-nowrap gap-3"
-    ).style("width: 1140px; max-width: 94vw; height: 84vh;"):
-        with ui.row().classes("w-full items-center justify-between shrink-0"):
-            ui.label("Hardware, Apps & Pipeline Tech").classes("text-lg font-bold text-slate-100")
-            ui.button(icon="close", on_click=dialog.close).props("flat round dense").classes("text-slate-400")
+    @ui.refreshable
+    def modal_content() -> None:
+        ref_data = services.get_reference_data()
 
-        @ui.refreshable
-        def modal_content() -> None:
-            ref_data = services.get_reference_data()
+        def switch_tab(tab_id: str) -> None:
+            state.update(tab=tab_id, editing_id=None, cloning_item=None)
+            modal_content.refresh()
 
-            def switch_tab(tab_id: str) -> None:
-                state.update(tab=tab_id, editing_id=None, cloning_item=None)
+        def get_source(collection_key: str) -> dict[str, Any] | None:
+            if state["editing_id"] is not None:
+                return next((x for x in ref_data[collection_key] if x["id"] == state["editing_id"]), None)
+            return state["cloning_item"]
+
+        def handle_delete(table: str, item_id: int) -> None:
+            try:
+                services.delete_reference_item(table, item_id)
+                if state["editing_id"] == item_id:
+                    state["editing_id"] = None
+                ui.notify("Deleted", type="info")
                 modal_content.refresh()
+                on_changed()
+            except Exception as exc:
+                ui.notify(f"Cannot delete (likely referenced by a test case): {exc}", type="negative")
 
-            def get_source(collection_key: str) -> dict[str, Any] | None:
-                if state["editing_id"] is not None:
-                    return next((x for x in ref_data[collection_key] if x["id"] == state["editing_id"]), None)
-                return state["cloning_item"]
+        with ui.column().classes("w-full flex-nowrap gap-3 p-4").style(f"height: {height_css};"):
+            with ui.row().classes("w-full gap-1 ll-border-b shrink-0 flex-wrap"):
+                for tid, label in _TABS_CONFIG:
+                    cls = "ll-tab ll-tab--active" if state["tab"] == tid else "ll-tab"
+                    ui.button(label, on_click=lambda t=tid: switch_tab(t)).props("flat dense no-caps").classes(cls)
 
-            def handle_delete(table: str, item_id: int) -> None:
-                try:
-                    services.delete_reference_item(table, item_id)
-                    if state["editing_id"] == item_id:
-                        state["editing_id"] = None
-                    ui.notify("Deleted", type="info")
-                    modal_content.refresh()
-                    on_changed()
-                except Exception as exc:
-                    ui.notify(f"Cannot delete (likely referenced by a test case): {exc}", type="negative")
+            if state["tab"] == "tech":
+                _render_tech_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
+            else:
+                _render_generic_ref_tab(
+                    _GENERIC_TAB_SPECS[state["tab"]],
+                    ref_data,
+                    get_source,
+                    state,
+                    handle_delete,
+                    modal_content.refresh,
+                    on_changed,
+                )
 
-            with ui.column().classes("w-full flex-nowrap gap-3").style("height: calc(84vh - 96px);"):
-                with ui.row().classes("w-full gap-1 border-b border-slate-800 pb-1 shrink-0 flex-wrap"):
-                    for tid, label in _TABS_CONFIG:
-                        cls = (
-                            "text-xs font-medium bg-slate-800 text-emerald-300 border-b-2 border-emerald-400"
-                            if state["tab"] == tid
-                            else "text-xs text-slate-400 hover:text-slate-200"
-                        )
-                        ui.button(label, on_click=lambda t=tid: switch_tab(t)).props("flat dense no-caps").classes(cls)
-
-                if state["tab"] == "tech":
-                    _render_tech_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
-                else:
-                    _render_generic_ref_tab(
-                        _GENERIC_TAB_SPECS[state["tab"]],
-                        ref_data,
-                        get_source,
-                        state,
-                        handle_delete,
-                        modal_content.refresh,
-                        on_changed,
-                    )
-
-        modal_content()
-
-    dialog.open()
+    modal_content()
 
 
 def _form_header(title: str, state: dict[str, Any], on_cancel: Callable[[], None]) -> None:
@@ -233,9 +225,9 @@ def _form_header(title: str, state: dict[str, Any], on_cancel: Callable[[], None
             label = f"New {title} (Copied from Row)"
         else:
             label = f"New {title}"
-        ui.label(label).classes("text-xs font-semibold uppercase tracking-wider text-emerald-400")
+        ui.label(label).classes("ll-section-label")
         if state["editing_id"] or state["cloning_item"]:
-            ui.button("Clear / Cancel", on_click=on_cancel).props("flat dense no-caps").classes("text-xs text-slate-400")
+            ui.button("Clear / Cancel", on_click=on_cancel).props("flat dense no-caps").classes("text-xs ll-btn-ghost px-2")
 
 
 def _make_form_actions(
@@ -292,29 +284,29 @@ def _render_ref_table(
     on_delete: Callable[[str, int], None],
     row_tooltip: str | None = "Click row to copy into form",
 ) -> None:
-    with ui.element("div").classes("w-full flex-1 min-h-0 border border-slate-800 rounded-lg overflow-y-auto"):
-        with ui.row().classes("w-full bg-slate-800 text-slate-400 text-xs uppercase px-3 py-2 font-semibold sticky top-0 z-10"):
+    with ui.element("div").classes("w-full flex-1 min-h-0 ll-panel overflow-y-auto"):
+        with ui.row().classes("w-full ll-table-head px-3 py-1.5 sticky top-0 z-10 flex-nowrap"):
             for header, width_cls, _, _ in columns:
                 ui.label(header).classes(width_cls)
-            ui.label("Actions").classes("w-28 text-right")
+            ui.label("Actions").classes("w-20 text-right shrink-0")
 
         for item in items:
             iid = item["id"]
             row = ui.row().classes(
-                "w-full items-center text-xs px-3 py-2 border-t border-slate-800 cursor-pointer hover:bg-slate-800/50"
+                "w-full items-center text-xs px-3 py-1.5 ll-divider-t cursor-pointer ll-row-hover flex-nowrap"
             ).on("click", lambda _e, xid=iid: on_clone(xid))
             if row_tooltip:
                 row.tooltip(row_tooltip)
             with row:
                 for _, width_cls, getter, extra_cls in columns:
                     ui.label(getter(item)).classes(f"{width_cls} {extra_cls}".strip())
-                with ui.row().classes("w-28 justify-end gap-2").on("click.stop", lambda: None):
-                    ui.button("Edit", on_click=lambda xid=iid: on_edit(xid)).props("flat dense no-caps").classes(
-                        "text-xs text-sky-400"
-                    )
-                    ui.button("Delete", on_click=lambda xid=iid: on_delete(table_name, xid)).props(
-                        "flat dense no-caps"
-                    ).classes("text-xs text-rose-400")
+                with ui.row().classes("w-20 justify-end gap-0.5 shrink-0").on("click.stop", lambda: None):
+                    ui.button(icon="edit", on_click=lambda xid=iid: on_edit(xid)).props(
+                        "flat round dense size=xs"
+                    ).classes("ll-btn-ghost").tooltip("Edit")
+                    ui.button(icon="delete_outline", on_click=lambda xid=iid: on_delete(table_name, xid)).props(
+                        "flat round dense size=xs"
+                    ).classes("ll-btn-danger-ghost").tooltip("Delete")
 
 
 def _parse_json_object(raw: str, label: str) -> tuple[bool, dict[str, Any] | None]:
@@ -348,7 +340,7 @@ def _render_generic_ref_tab(
         item = get_source(spec.collection_key) or {}
         controls: dict[str, Any] = {}
 
-        with ui.card().classes("w-full bg-slate-950/60 border border-slate-800 p-4 gap-3 shrink-0"):
+        with ui.column().classes("w-full pb-3 ll-divider-b gap-2.5 shrink-0"):
             _form_header(spec.form_title, state, cancel_edit)
             with ui.grid(columns=spec.grid_cols).classes("w-full gap-2.5"):
                 for f in spec.fields:
@@ -410,7 +402,7 @@ def _render_generic_ref_tab(
                 )
 
             btn_lbl = f"Update {spec.entity_label}" if state["editing_id"] else f"Add {spec.entity_label}"
-            ui.button(btn_lbl, on_click=save).props("no-caps").classes("bg-emerald-600 text-white text-xs w-fit")
+            ui.button(btn_lbl, on_click=save).props("dense no-caps").classes("ll-btn-primary text-xs px-3.5 w-fit")
 
     cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, spec.collection_key, state, form_section.refresh)
     form_section()
@@ -449,7 +441,7 @@ def _render_tech_tab(
         known_keys = {"capture_api", "queue_target", "flow_scale", "draw_ahead", "input_delay", "warp_generated_frames"}
         other_extra = {k: v for k, v in extra.items() if k not in known_keys}
 
-        with ui.card().classes("w-full bg-slate-950/60 border border-slate-800 p-4 gap-3 shrink-0"):
+        with ui.column().classes("w-full pb-3 ll-divider-b gap-2.5 shrink-0"):
             _form_header("Pipeline Tech Config", state, cancel_edit)
             with ui.grid(columns=4).classes("w-full gap-2.5"):
                 tech_sel = ui.select(tech_opts, value=default_tech, label="Technology").props("dense outlined").classes("col-span-2")
@@ -461,12 +453,12 @@ def _render_tech_tab(
                 mult_in = ui.number("Multiplier", value=(item or {}).get("multiplier"), min=0.5, step=0.5, placeholder="e.g. 2 or 4").props("dense outlined")
                 target_in = ui.number("Target FPS", value=(item or {}).get("target_fps"), min=1, placeholder="e.g. 144").props("dense outlined")
 
-            with ui.grid(columns=3).classes("w-full gap-2.5 bg-slate-900/60 border border-slate-800 rounded p-2.5") as lsfg_box:
+            with ui.grid(columns=3).classes("w-full gap-2.5 ll-callout p-2.5") as lsfg_box:
                 api_sel = ui.select({"": "None", "DXGI": "DXGI", "WGC": "WGC"}, value=extra.get("capture_api") or "", label="Capture API").props("dense outlined")
                 qt_sel = ui.select({"": "None", 0: "0", 1: "1", 2: "2"}, value=extra.get("queue_target") if extra.get("queue_target") is not None else "", label="Queue Target").props("dense outlined")
                 flow_in = ui.number("Flow Scale (%)", value=extra.get("flow_scale"), min=25, max=100, placeholder="e.g. 100").props("dense outlined")
 
-            with ui.grid(columns=3).classes("w-full gap-2.5 bg-cyan-950/20 border border-cyan-900/60 rounded p-2.5") as r2_box:
+            with ui.grid(columns=3).classes("w-full gap-2.5 ll-callout ll-callout-info p-2.5") as r2_box:
                 da_in = ui.number("Draw Ahead", value=extra.get("draw_ahead"), step=0.1, placeholder="e.g. 0.5").props("dense outlined")
                 id_in = ui.number("Input Delay (ms)", value=extra.get("input_delay"), step=0.5, placeholder="Optional").props("dense outlined")
                 wgf_val = "true" if extra.get("warp_generated_frames") is True else "false" if extra.get("warp_generated_frames") is False else ""
@@ -476,7 +468,7 @@ def _render_tech_tab(
                 "Additional Extra Params JSON (optional)",
                 value=json.dumps(other_extra, sort_keys=True) if other_extra else "",
                 placeholder='e.g. {"inpainting": "fast"}',
-            ).props("dense outlined").classes("w-full font-mono")
+            ).props("dense outlined").classes("w-full ll-num")
 
             def sync_visibility() -> None:
                 tech = tech_by_id.get(tech_sel.value) or {}
@@ -539,19 +531,19 @@ def _render_tech_tab(
                     on_changed,
                 )
 
-            ui.button("Update Tech Config" if state["editing_id"] else "Add Tech Config", on_click=save).props("no-caps").classes(
-                "bg-emerald-600 text-white text-xs w-fit"
+            ui.button("Update Tech Config" if state["editing_id"] else "Add Tech Config", on_click=save).props("dense no-caps").classes(
+                "ll-btn-primary text-xs px-3.5 w-fit"
             )
 
     cancel_edit, start_edit, start_clone = _make_form_actions(ref_data, "pipeline_tech_configs", state, form_section.refresh)
     form_section()
     _render_ref_table(
         columns=[
-            ("Tech", "w-44", lambda c: c["technology_name"], "font-medium text-slate-200 truncate"),
-            ("Layer", "w-28", lambda c: c.get("integration_layer") or "—", "text-slate-400 text-[11px]"),
-            ("App / Model", "w-28", lambda c: " / ".join(p for p in (c.get("app_version"), c.get("model_version")) if p) or "—", "text-slate-300"),
-            ("Mode / Factor", "w-28", lambda c: fg_factor_label(c["mode"], c.get("multiplier"), c.get("target_fps"), adaptive_prefix="Target ") or c["mode"], "font-mono text-emerald-300"),
-            ("Extra Params", "flex-1", lambda c: ", ".join(f"{k}: {v}" for k, v in parse_extra(c.get("extra_params")).items()) or "—", "font-mono text-slate-400 truncate"),
+            ("Tech", "w-44", lambda c: c["technology_name"], "font-medium ll-text truncate"),
+            ("Layer", "w-28", lambda c: c.get("integration_layer") or "—", "ll-text-muted text-[11px]"),
+            ("App / Model", "w-28", lambda c: " / ".join(p for p in (c.get("app_version"), c.get("model_version")) if p) or "—", "ll-text"),
+            ("Mode / Factor", "w-28", lambda c: fg_factor_label(c["mode"], c.get("multiplier"), c.get("target_fps"), adaptive_prefix="Target ") or c["mode"], "ll-num ll-text-accent"),
+            ("Extra Params", "flex-1", lambda c: ", ".join(f"{k}: {v}" for k, v in parse_extra(c.get("extra_params")).items()) or "—", "ll-num ll-text-muted truncate"),
         ],
         items=ref_data["pipeline_tech_configs"],
         table_name="pipeline_tech_config",

@@ -44,17 +44,25 @@ _BD_BADGE = {
 }
 
 
-def open_chart_studio(
+def render_chart_studio_workspace(
     proj: dict[str, Any],
     cases: list[dict[str, Any]],
     ref_data: dict[str, list[dict[str, Any]]],
     omnibus: dict[str, Any] | None = None,
-) -> None:
-    """Open the Matplotlib Chart Studio & PNG Export modal."""
+    *,
+    dark_mode: bool = True,
+    height_css: str = "calc(100vh - 70px)",
+    initial_excluded_ids: set[int] | None = None,
+) -> bool:
+    """Render the full 3-column Matplotlib Chart Studio workspace inline (Tab 3 or modal)."""
     measured = [c for c in cases if c["stats"].get("geomean") is not None]
     if not measured:
-        ui.notify("Import at least one OSLTT or PresentMon run before opening Chart Studio.", type="warning")
-        return
+        with ui.column().classes("w-full items-center justify-center py-20 gap-2"):
+            ui.icon("bar_chart", size="36px").classes("ll-text-subtle")
+            ui.label("Import at least one OSLTT or PresentMon run to use Chart Studio.").classes(
+                "text-sm ll-text-muted"
+            )
+        return False
 
     has_baselines = any(not c.get("fg_technology") for c in measured)
     facets_by_id = {c["id"]: case_facets(c) for c in measured}
@@ -78,13 +86,14 @@ def open_chart_studio(
         title=f"{proj['name']} — Latency Comparison",
         subtitle=" · ".join(header_labels),
         waterfall_case_id=default_wf_case["id"] if default_wf_case else None,
+        dark_mode=dark_mode,
         custom_colors={c["id"]: bar_color_for_case(c) for c in measured},
     )
     state: dict[str, Any] = {
         "sort_order": "asc",
         "filters": {key: set() for key, _ in _FACET_SPECS},
         "include_baseline": True,
-        "excluded_ids": set(),
+        "excluded_ids": set(initial_excluded_ids or ()),
     }
 
     def get_filtered_cases() -> list[dict[str, Any]]:
@@ -143,26 +152,16 @@ def open_chart_studio(
                     target_runs_per_case=int(proj.get("target_runs_per_case") or 3),
                     latency_stage=cfg.latency_stage,
                     fallback_omnibus=omnibus,
+                    dark_mode=cfg.dark_mode,
                 )
             )
         draw_chart(fig, chosen, c_set, auto_pills, cfg)
 
-    with ui.dialog() as dialog, ui.card().classes(
-        "bg-slate-900 border border-slate-700 p-5 flex flex-col flex-nowrap gap-3"
-    ).style("width: 96vw; max-width: 96vw; height: 93vh;"):
-        with ui.row().classes("w-full items-center justify-between border-b border-slate-800 pb-2 shrink-0"):
-            with ui.row().classes("items-center gap-3"):
-                ui.label("Chart Studio").classes("text-lg font-bold text-emerald-400")
-                ui.label("Matplotlib · 300 DPI PNG Export").classes(
-                    "text-xs text-slate-400 border border-slate-700 rounded px-2 py-0.5"
-                )
-            ui.button(icon="close", on_click=dialog.close).props("flat round dense").classes("text-slate-400")
-
-        with ui.row().classes("w-full flex-1 min-h-0 flex-nowrap gap-4"):
-            # 1. Left Sidebar
-            with ui.element("div").classes(
-                "w-[340px] shrink-0 h-full overflow-y-auto pr-3 space-y-3 border-r border-slate-800"
-            ):
+    with ui.row().classes("w-full min-h-0 flex-nowrap gap-0").style(f"height: {height_css};"):
+        # 1. Left Control Sidebar (~290px)
+        with ui.element("div").classes(
+            "w-[295px] shrink-0 h-full overflow-y-auto p-3 space-y-2.5 ll-surface-alt ll-border-r"
+        ):
                 with ui.grid(columns=2).classes("w-full gap-2"):
                     chart_type_sel = ui.select(
                         {
@@ -224,17 +223,24 @@ def open_chart_studio(
                     ).props("dense outlined").classes("col-span-2")
 
                     bar_style_sel = ui.select(
-                        {"vendor": "Vendor Colors", "gray_fg_border": "Gray + Yellow FG", "custom": "Custom Colors"},
+                        {"vendor": "Vendor Colors", "gray_fg_border": "Gray + Amber FG", "custom": "Custom Colors"},
                         value=cfg.bar_style,
                         label="Bar Style",
                         on_change=lambda e: _update("bar_style", e.value),
-                    ).props("dense outlined").classes("col-span-2")
+                    ).props("dense outlined")
+
+                    ui.select(
+                        {True: "Dark", False: "Light"},
+                        value=cfg.dark_mode,
+                        label="Chart Theme",
+                        on_change=lambda e: _update("dark_mode", bool(e.value)),
+                    ).props("dense outlined")
 
                 connect_chk = ui.checkbox(
                     "Connect overlay points with line",
                     value=cfg.connect_overlay,
                     on_change=lambda e: _update("connect_overlay", bool(e.value)),
-                ).props("dense").classes("text-xs text-slate-300")
+                ).props("dense").classes("text-xs ll-text")
                 connect_chk.set_visibility(False)
 
                 ui.input("Chart Title", value=cfg.title, on_change=lambda e: _update("title", e.value)).props(
@@ -269,15 +275,15 @@ def open_chart_studio(
                     suffix = f"waterfall_{cfg.waterfall_layout}" if cfg.chart_type == "waterfall" else cfg.chart_type
                     ui.download(buf.getvalue(), filename=f"{safe_name}_{suffix}.png")
 
-                ui.button("Download PNG (300 DPI)", icon="download", on_click=download_png).props("no-caps").classes(
-                    "w-full bg-emerald-600 text-white text-xs"
+                ui.button("Download PNG (300 DPI)", icon="download", on_click=download_png).props("dense no-caps").classes(
+                    "w-full ll-btn-primary text-xs"
                 )
 
                 @ui.refreshable
                 def filters_section() -> None:
                     has_active = any(state["filters"].values()) or (has_baselines and not state["include_baseline"])
-                    with ui.row().classes("w-full items-center justify-between pt-2 border-t border-slate-800"):
-                        ui.label("CONDITION FILTERS").classes("text-xs font-semibold tracking-wider text-slate-400")
+                    with ui.row().classes("w-full items-center justify-between pt-2.5 ll-divider-t"):
+                        ui.label("Condition Filters").classes("ll-section-label")
                         if has_active:
                             def clear_filters() -> None:
                                 for s in state["filters"].values():
@@ -286,18 +292,18 @@ def open_chart_studio(
                                 _sync(refresh_filters=True)
 
                             ui.button("Clear Filters", on_click=clear_filters).props("flat dense no-caps").classes(
-                                "text-[11px] text-amber-300"
+                                "text-[11px] ll-text-warning"
                             )
 
-                    pill_on = "text-[11px] px-2 py-0.5 rounded border bg-emerald-950/80 text-emerald-300 border-emerald-600"
-                    pill_off = "text-[11px] px-2 py-0.5 rounded border bg-slate-950 text-slate-400 border-slate-800 hover:border-slate-600"
+                    pill_on = "ll-chip-on"
+                    pill_off = "ll-chip-off"
 
                     for key, label in _FACET_SPECS:
                         if vals := available_facets.get(key):
                             if key == "stimulus" and len(vals) <= 1:
                                 continue
                             with ui.column().classes("w-full gap-1"):
-                                ui.label(label).classes("text-[11px] text-slate-500")
+                                ui.label(label).classes("text-[11px] ll-text-subtle")
                                 with ui.row().classes("w-full gap-1 flex-wrap"):
                                     for v in vals:
                                         def toggle_facet(k: str = key, val: str = v) -> None:
@@ -310,7 +316,7 @@ def open_chart_studio(
 
                         if key == "app" and has_baselines:
                             with ui.column().classes("w-full gap-1"):
-                                ui.label("Baseline Reference").classes("text-[11px] text-slate-500")
+                                ui.label("Baseline Reference").classes("text-[11px] ll-text-subtle")
 
                                 def toggle_baseline() -> None:
                                     state["include_baseline"] = not state["include_baseline"]
@@ -322,27 +328,27 @@ def open_chart_studio(
 
                 filters_section()
 
-            # 2. Center: Live Preview
-            with ui.element("div").classes(
-                "flex-1 min-w-0 h-full overflow-auto bg-slate-950/60 border border-slate-800 rounded-lg p-4 flex items-center justify-center"
-            ):
-                @ui.refreshable
-                def preview() -> None:
-                    chosen = get_ordered_cases()
-                    if not chosen:
-                        ui.label("Select at least one test case.").classes("text-slate-400 py-16 text-sm")
-                        return
-                    with ui.matplotlib(
-                        figsize=figure_size(cfg.chart_type, len(chosen), cfg.waterfall_layout)
-                    ).figure as fig:
-                        render_into(fig, chosen)
+        # 2. Center: Live Preview
+        with ui.element("div").classes(
+            "flex-1 min-w-0 h-full overflow-auto ll-surface-inset p-4 flex items-center justify-center"
+        ):
+            @ui.refreshable
+            def preview() -> None:
+                chosen = get_ordered_cases()
+                if not chosen:
+                    ui.label("Select at least one test case.").classes("ll-text-muted py-16 text-sm")
+                    return
+                with ui.matplotlib(
+                    figsize=figure_size(cfg.chart_type, len(chosen), cfg.waterfall_layout)
+                ).figure as fig:
+                    render_into(fig, chosen)
 
-                preview()
+            preview()
 
-            # 3. Right Sidebar: Matching Cases
-            with ui.element("div").classes(
-                "w-[440px] shrink-0 h-full overflow-y-auto pl-3 space-y-2 border-l border-slate-800"
-            ):
+        # 3. Right Sidebar: Matching Cases
+        with ui.element("div").classes(
+            "w-[340px] shrink-0 h-full overflow-y-auto p-3 space-y-2 ll-surface-alt ll-border-l"
+        ):
                 @ui.refreshable
                 def cases_editor() -> None:
                     filtered = sort_cases(get_filtered_cases())
@@ -351,10 +357,8 @@ def open_chart_studio(
                     show_colors = cfg.chart_type in ("bars", "vbars") and cfg.bar_style == "custom"
                     is_stepped_wf = cfg.chart_type == "waterfall" and cfg.waterfall_layout == "stepped"
 
-                    with ui.row().classes("w-full items-center justify-between pb-1 border-b border-slate-800"):
-                        ui.label(f"MATCHING CASES ({len(active_cases)}/{len(filtered)})").classes(
-                            "text-xs font-semibold tracking-wider text-slate-400"
-                        )
+                    with ui.row().classes("w-full items-center justify-between pb-1.5 ll-divider-b"):
+                        ui.label(f"Matching Cases ({len(active_cases)}/{len(filtered)})").classes("ll-section-label")
 
                         def reset_labels() -> None:
                             cfg.custom_labels.clear()
@@ -362,14 +366,14 @@ def open_chart_studio(
                             preview.refresh()
 
                         ui.button("Reset Labels", on_click=reset_labels).props("flat dense no-caps").classes(
-                            "text-[11px] text-slate-400 hover:text-slate-200"
+                            "ll-btn-ghost text-[11px] px-1.5"
                         )
 
                     if not filtered:
-                        ui.label("No test cases match the active filters.").classes("text-xs text-amber-300/80 py-2")
+                        ui.label("No test cases match the active filters.").classes("text-xs ll-text-warning py-2")
                         return
 
-                    with ui.column().classes("w-full gap-2 pt-1"):
+                    with ui.column().classes("w-full gap-0"):
                         for tc in filtered:
                             cid = tc["id"]
                             included = cid not in state["excluded_ids"]
@@ -381,7 +385,7 @@ def open_chart_studio(
                             bd = tc.get("pipeline_breakdown")
                             bd_tag = _BD_BADGE.get(bd["mode"], "") if bd else ""
 
-                            with ui.card().classes("w-full bg-slate-950/70 border border-slate-800 p-2.5 gap-2"):
+                            with ui.column().classes("w-full py-2 ll-divider-b last:border-b-0 gap-1.5"):
                                 with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
                                     def on_toggle(e: Any, case_id: int = cid) -> None:
                                         (state["excluded_ids"].discard if e.value else state["excluded_ids"].add)(case_id)
@@ -389,19 +393,17 @@ def open_chart_studio(
 
                                     ui.checkbox(
                                         f"#{cid} {fg_title(tc)} ({m_str})", value=included, on_change=on_toggle
-                                    ).props("dense").classes("text-xs text-slate-200 min-w-0 truncate")
+                                    ).props("dense").classes("text-xs ll-text min-w-0 truncate")
 
                                     if cfg.chart_type == "waterfall" and bd_tag:
                                         badge_cls = (
-                                            "bg-emerald-950/80 text-emerald-300 border-emerald-700/70"
+                                            "ll-badge-ok"
                                             if bd["mode"] == "PAIRED"
-                                            else "bg-cyan-950/80 text-cyan-300 border-cyan-700/70"
+                                            else "ll-badge-info"
                                             if bd["mode"] == "PM_ONLY"
-                                            else "bg-slate-800 text-slate-300 border-slate-700"
+                                            else "ll-badge-neutral"
                                         )
-                                        ui.label(bd_tag).classes(
-                                            f"font-mono text-[10px] px-1.5 py-0.5 rounded border shrink-0 {badge_cls}"
-                                        )
+                                        ui.label(bd_tag).classes(f"ll-badge ll-num shrink-0 {badge_cls}")
 
                                     if is_stepped_wf and included:
                                         is_focused = cfg.waterfall_case_id == cid
@@ -417,7 +419,7 @@ def open_chart_studio(
                                             on_click=focus_case,
                                         ).props("flat dense no-caps").classes(
                                             "text-[11px] shrink-0 "
-                                            + ("text-emerald-300 font-semibold" if is_focused else "text-sky-400")
+                                            + ("ll-text-positive font-semibold" if is_focused else "ll-text-accent")
                                         )
 
                                     if show_colors:
@@ -428,7 +430,7 @@ def open_chart_studio(
                                         ui.color_input(
                                             value=cfg.custom_colors.get(cid, bar_color_for_case(tc)),
                                             on_change=on_color,
-                                        ).props("dense outlined").classes("w-36 shrink-0 font-mono text-xs")
+                                        ).props("dense outlined").classes("w-36 shrink-0 ll-num text-xs")
 
                                 if included and not is_stepped_wf:
                                     def on_label_change(e: Any, case_id: int = cid) -> None:
@@ -437,7 +439,7 @@ def open_chart_studio(
 
                                     ui.textarea(value=current_lbl, on_change=on_label_change).props(
                                         "dense outlined autogrow"
-                                    ).classes("w-full text-[11px] font-mono")
+                                    ).classes("w-full text-[11px] ll-num")
 
                 cases_editor()
 
@@ -494,4 +496,4 @@ def open_chart_studio(
                 cases_editor.refresh()
             preview.refresh()
 
-    dialog.open()
+    return True

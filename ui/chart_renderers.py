@@ -11,20 +11,22 @@ from matplotlib.figure import Figure
 import numpy as np
 
 from stats import compute_project_omnibus
-from ui.charts import get_common_project_props
 from ui.helpers import (
     bar_color_for_case,
     collect_common_props,
+    extract_stage_facet_tokens,
     fg_factor_label,
     fg_title,
     fg_version_parts,
     fmt_p,
     format_cap,
     format_fg_version_tag,
-    parse_extra,
+    get_common_project_props,
     has_reprojection_warp,
+    parse_extra,
     stimulus_label,
 )
+from ui.theme import get_chart_palette
 
 
 METRIC_SPECS: dict[str, dict[str, Any]] = {
@@ -129,6 +131,7 @@ class ChartConfig:
     subtitle_mode: str = "auto"
     waterfall_layout: str = "stepped"  # 'stepped' | 'stacked'
     waterfall_case_id: int | None = None
+    dark_mode: bool = True
     custom_labels: dict[int, str] = field(default_factory=dict)
     custom_colors: dict[int, str] = field(default_factory=dict)
 
@@ -194,23 +197,21 @@ def case_facets(tc: dict[str, Any]) -> dict[str, str]:
         return facets
 
     facets["fg_tech"] = str(tc["fg_technology"])
-    app_lbl, model_lbl = fg_version_parts(
-        tc.get("fg_technology"), tc.get("fg_app_version"), tc.get("fg_model_version"), sep=" "
+    stage_tokens = extract_stage_facet_tokens(
+        {
+            "technology_name": tc.get("fg_technology"),
+            "app_version": tc.get("fg_app_version"),
+            "model_version": tc.get("fg_model_version"),
+            "extra_params": tc.get("fg_extra_params"),
+        }
     )
-    if app_lbl:
-        facets["app_version"] = app_lbl
-    if model_lbl:
-        facets["model_version"] = model_lbl
+    for key in ("app_version", "model_version", "capture_api", "queue_target"):
+        if key in stage_tokens:
+            facets[key] = stage_tokens[key]
 
     factor = fg_factor_label(tc.get("fg_mode"), tc.get("fg_multiplier"), tc.get("fg_target_fps"))
     if factor:
         facets["factor"] = factor
-
-    ex = parse_extra(tc.get("fg_extra_params"))
-    if ex.get("capture_api"):
-        facets["capture_api"] = str(ex["capture_api"]).upper()
-    if ex.get("queue_target") not in (None, ""):
-        facets["queue_target"] = f"QT={ex['queue_target']}"
     return facets
 
 
@@ -289,13 +290,21 @@ def build_omnibus_pills(
     target_runs_per_case: int,
     latency_stage: str = "AUTO",
     fallback_omnibus: dict[str, Any] | None = None,
+    *,
+    dark_mode: bool = True,
 ) -> list[PillItem]:
+    pal = get_chart_palette(dark_mode)
+    ok_style = {"fc": pal["ok_bg"], "ec": pal["ok_ec"], "color": pal["ok_text"]}
+    info_style = {"fc": pal["info_bg"], "ec": pal["info_ec"], "color": pal["info_text"]}
+    warn_style = {"fc": pal["warn_bg"], "ec": pal["warn_ec"], "color": pal["warn_text"]}
+    neutral_style = {"fc": pal["chip_bg"], "ec": pal["chip_ec"], "color": pal["chip_text"]}
+
     pills: list[PillItem] = []
 
     if latency_stage == "END_TO_END":
-        pills.append(("Stage: Hardware E2E (OSLTT)", {"fc": "#022c22", "ec": "#047857", "color": "#6ee7b7"}))
+        pills.append(("Stage: Hardware E2E (OSLTT)", ok_style))
     elif latency_stage == "PC_LATENCY":
-        pills.append(("Stage: PC Latency (Software)", {"fc": "#082f49", "ec": "#0369a1", "color": "#7dd3fc"}))
+        pills.append(("Stage: PC Latency (Software)", info_style))
     else:
         classes = {
             (c.get("latency_source") or {}).get("measurement_class")
@@ -303,9 +312,9 @@ def build_omnibus_pills(
             if c.get("latency_source")
         }
         if len(classes) > 1:
-            pills.append(("⚠ Mixed HW E2E + SW PC Latency", {"fc": "#451a03", "ec": "#d97706", "color": "#fde68a"}))
+            pills.append(("Mixed HW E2E + SW PC Latency", warn_style))
         elif classes == {"SOFTWARE_ESTIMATE"}:
-            pills.append(("Source: Software PC Latency", {"fc": "#082f49", "ec": "#0369a1", "color": "#7dd3fc"}))
+            pills.append(("Source: Software PC Latency", info_style))
 
     if len(chosen) < 2 or latency_stage != "AUTO":
         return pills
@@ -323,10 +332,8 @@ def build_omnibus_pills(
 
     def _p_style(p: float | None) -> dict[str, str]:
         if p is None:
-            return {"fc": "#1e293b", "ec": "#475569", "color": "#94a3b8"}
-        if p < 0.05:
-            return {"fc": "#022c22", "ec": "#047857", "color": "#6ee7b7"}
-        return {"fc": "#451a03", "ec": "#b45309", "color": "#fcd34d"}
+            return neutral_style
+        return ok_style if p < 0.05 else warn_style
 
     prefix = "Subset KW" if len(chosen) < total_measured else "Project KW"
     shot_p = om["shot_level"]["p_value"]
@@ -369,62 +376,72 @@ def _bar_colors(
     cases: list[dict[str, Any]],
     bar_style: str,
     custom_colors: dict[int, str],
+    pal: dict[str, str],
 ) -> tuple[list[str], list[str], list[float]]:
     if bar_style == "gray_fg_border":
         return (
-            ["#8c8c8c" for _ in cases],
-            ["#facc15" if tc.get("fg_technology") else "#d4d4d8" for tc in cases],
-            [2.2 if tc.get("fg_technology") else 1.0 for tc in cases],
+            [pal["baseline_bar"] for _ in cases],
+            [pal["warning"] if tc.get("fg_technology") else pal["spine"] for tc in cases],
+            [2.0 if tc.get("fg_technology") else 0.9 for tc in cases],
         )
     face_colors = [
         custom_colors.get(tc["id"], bar_color_for_case(tc)) if bar_style == "custom" else bar_color_for_case(tc)
         for tc in cases
     ]
-    return face_colors, ["#ffffff" for _ in cases], [0.8 for _ in cases]
+    return face_colors, [pal["bar_edge"] for _ in cases], [0.7 for _ in cases]
 
 
-def _setup_canvas(fig: Figure, bg: str = "#2b2b2b", ax_bg: str = "#333333") -> Axes:
+def _setup_canvas(fig: Figure, pal: dict[str, str]) -> Axes:
     fig.clear()
-    fig.patch.set_facecolor(bg)
+    fig.patch.set_facecolor(pal["bg"])
     ax = fig.add_subplot(111)
-    ax.set_facecolor(ax_bg)
+    ax.set_facecolor(pal["ax_bg"])
     return ax
 
 
-def _style_axes(ax: Axes, *, horizontal: bool, xlabel: str = "", ylabel: str = "", labelpad: float = 8.0, x_fontsize: float = 9.5) -> None:
+def _style_axes(
+    ax: Axes,
+    pal: dict[str, str],
+    *,
+    horizontal: bool,
+    xlabel: str = "",
+    ylabel: str = "",
+    labelpad: float = 8.0,
+    x_fontsize: float = 9.5,
+) -> None:
     if horizontal:
         ax.invert_yaxis()
-        ax.xaxis.grid(True, color="#525252", linestyle="-", linewidth=0.7, zorder=0)
-        ax.tick_params(axis="x", colors="#d4d4d8", labelsize=9)
+        ax.xaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
+        ax.tick_params(axis="x", colors=pal["text_muted"], labelsize=9)
         ax.tick_params(axis="y", length=0, pad=8)
         for spine in ("top", "right", "bottom"):
             ax.spines[spine].set_visible(False)
-        ax.spines["left"].set_color("#a3a3a3")
+        ax.spines["left"].set_color(pal["spine"])
         if xlabel:
-            ax.set_xlabel(xlabel, color="#d4d4d8", fontsize=x_fontsize, labelpad=labelpad)
+            ax.set_xlabel(xlabel, color=pal["text_muted"], fontsize=x_fontsize, labelpad=labelpad)
     else:
-        ax.yaxis.grid(True, color="#525252", linestyle="-", linewidth=0.7, zorder=0)
+        ax.yaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
         ax.tick_params(axis="x", length=0, pad=8)
-        ax.tick_params(axis="y", colors="#d4d4d8", labelsize=9)
+        ax.tick_params(axis="y", colors=pal["text_muted"], labelsize=9)
         for spine in ("top", "right", "left"):
             ax.spines[spine].set_visible(False)
-        ax.spines["bottom"].set_color("#d4d4d8")
+        ax.spines["bottom"].set_color(pal["spine"])
         if ylabel:
-            ax.set_ylabel(ylabel, color="#d4d4d8", fontsize=x_fontsize, labelpad=labelpad)
+            ax.set_ylabel(ylabel, color=pal["text_muted"], fontsize=x_fontsize, labelpad=labelpad)
     ax.set_axisbelow(True)
 
 
-def _draw_empty_message(fig: Figure, title: str, message: str) -> None:
-    ax = _setup_canvas(fig)
-    ax.text(0.5, 0.5, message, ha="center", va="center", color="#cbd5e1", fontsize=11)
+def _draw_empty_message(fig: Figure, title: str, message: str, pal: dict[str, str]) -> None:
+    ax = _setup_canvas(fig, pal)
+    ax.text(0.5, 0.5, message, ha="center", va="center", color=pal["text_muted"], fontsize=11)
     ax.set_xticks([])
     ax.set_yticks([])
     for spine in ax.spines.values():
         spine.set_visible(False)
-    fig.suptitle(title, color="#f8fafc", fontsize=14, fontweight="bold", y=0.95)
+    fig.suptitle(title, color=pal["text"], fontsize=13.5, fontweight="bold", y=0.95)
 
 
-def _draw_subtitle_pills(fig: Figure, pills: list[PillItem]) -> float:
+def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]) -> float:
     if not pills:
         return 0.92
     if not hasattr(fig.canvas, "get_renderer"):
@@ -433,9 +450,9 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem]) -> float:
 
     fig_w, fig_h = fig.get_size_inches()
     left_in, right_limit_in = 0.35, fig_w - 0.35
-    fontsize, pad_frac, gap_in = 8.0, 0.26, 0.10
+    fontsize, pad_frac, gap_in = 8.0, 0.24, 0.09
     bbox_pad_in = 2.0 * (pad_frac * fontsize / 72.0)
-    default_style = {"fc": "#1e293b", "ec": "#475569", "color": "#cbd5e1"}
+    default_style = {"fc": pal["chip_bg"], "ec": pal["chip_ec"], "color": pal["chip_text"]}
 
     row_step, start_y = 0.27 / fig_h, 0.905
     x_in, row_idx = left_in, 0
@@ -452,10 +469,10 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem]) -> float:
             fontsize=fontsize,
             family="monospace",
             bbox=dict(
-                boxstyle=f"round,pad={pad_frac},rounding_size=0.20",
+                boxstyle=f"round,pad={pad_frac},rounding_size=0.12",
                 fc=style["fc"],
                 ec=style["ec"],
-                lw=0.9,
+                lw=0.8,
             ),
         )
         pill_w_in = (t.get_window_extent(renderer=renderer).width / fig.dpi) + bbox_pad_in
@@ -473,20 +490,21 @@ def _finalize_figure(
     ax: Axes,
     cfg: ChartConfig,
     auto_pills: list[PillItem],
+    pal: dict[str, str],
     footer_note: str | None = None,
     footer_style: dict[str, str] | None = None,
 ) -> None:
-    fig.suptitle(cfg.title, color="#f8fafc", fontsize=14, fontweight="bold", y=0.97)
+    fig.suptitle(cfg.title, color=pal["text"], fontsize=13.5, fontweight="bold", y=0.97)
     if cfg.subtitle_mode == "auto":
-        top_rect = _draw_subtitle_pills(fig, auto_pills)
+        top_rect = _draw_subtitle_pills(fig, auto_pills, pal)
     else:
         if cfg.subtitle:
             wrapped = "\n".join(textwrap.fill(line, width=92) for line in cfg.subtitle.splitlines())
-            ax.set_title(wrapped, color="#cbd5e1", fontsize=9.2, pad=12)
+            ax.set_title(wrapped, color=pal["text_muted"], fontsize=9.2, pad=12)
         top_rect = 0.92
     bottom_rect = 0.0
     if footer_note:
-        st = footer_style or {"fc": "#451a03", "ec": "#b45309", "color": "#fde68a"}
+        st = footer_style or {"fc": pal["warn_bg"], "ec": pal["warn_ec"], "color": pal["warn_text"]}
         fig.text(
             0.5,
             0.018,
@@ -496,7 +514,7 @@ def _finalize_figure(
             color=st["color"],
             fontsize=8.2,
             bbox=dict(
-                boxstyle="round,pad=0.28,rounding_size=0.20",
+                boxstyle="round,pad=0.26,rounding_size=0.12",
                 fc=st["fc"],
                 ec=st["ec"],
                 lw=0.8,
@@ -528,6 +546,7 @@ def _draw_overlay_axis(
     plot_cases: list[dict[str, Any]],
     overlay_metric: str,
     connect_overlay: bool,
+    pal: dict[str, str],
 ) -> None:
     if not overlay_metric or overlay_metric == "none" or overlay_metric not in METRIC_SPECS:
         return
@@ -553,13 +572,13 @@ def _draw_overlay_axis(
     ax2.plot(
         ov_xs,
         ov_ys,
-        color="#f97316",
+        color=pal["overlay"],
         linestyle="-" if connect_overlay else "none",
-        linewidth=2.4,
+        linewidth=2.2,
         marker="^",
-        markersize=8.5,
-        markerfacecolor="#f97316",
-        markeredgecolor="#fff7ed",
+        markersize=8.0,
+        markerfacecolor=pal["overlay"],
+        markeredgecolor=pal["bg"],
         markeredgewidth=0.9,
         label=ov_spec["label"],
         zorder=6,
@@ -572,25 +591,25 @@ def _draw_overlay_axis(
             textcoords="offset points",
             ha="center",
             va="bottom",
-            color="#fff7ed",
-            fontsize=9,
+            color=pal["overlay_text"],
+            fontsize=8.8,
             fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.20", fc="#2b2b2b", ec="#f97316", lw=0.9, alpha=0.88),
+            bbox=dict(boxstyle="round,pad=0.18", fc=pal["bg"], ec=pal["overlay"], lw=0.9, alpha=0.92),
             zorder=7,
         )
 
-    ax2.tick_params(axis="y", colors="#fed7aa", labelsize=9)
+    ax2.tick_params(axis="y", colors=pal["warning"], labelsize=9)
     for spine in ("top", "left", "bottom"):
         ax2.spines[spine].set_visible(False)
-    ax2.spines["right"].set_color("#f97316")
+    ax2.spines["right"].set_color(pal["overlay"])
     ax2.spines["right"].set_alpha(0.6)
-    ax2.set_ylabel(ov_spec["v_axis"], color="#fed7aa", fontsize=9.5, labelpad=10)
+    ax2.set_ylabel(ov_spec["v_axis"], color=pal["warning"], fontsize=9.5, labelpad=10)
     ax2.legend(
         loc="upper left",
         frameon=True,
-        facecolor="#2b2b2b",
-        edgecolor="#525252",
-        labelcolor="#f8fafc",
+        facecolor=pal["bg"],
+        edgecolor=pal["grid"],
+        labelcolor=pal["text"],
         fontsize=8.5,
     )
 
@@ -605,23 +624,24 @@ def _draw_horizontal_bars(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
+    pal = get_chart_palette(cfg.dark_mode)
     spec = METRIC_SPECS[cfg.metric]
     plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
     if not plot_cases:
-        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.")
+        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.", pal)
         return
 
-    ax = _setup_canvas(fig)
+    ax = _setup_canvas(fig, pal)
     y_pos = np.arange(len(plot_cases))
     labels = [_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases]
-    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg.bar_style, cfg.custom_colors)
+    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg.bar_style, cfg.custom_colors, pal)
 
     bars = ax.barh(
         y_pos, vals, height=0.58, color=face_colors, edgecolor=edge_colors, linewidth=line_widths, zorder=3
     )
     if spec["is_latency"]:
         ax.errorbar(
-            vals, y_pos, xerr=sds, fmt="none", ecolor="#dc2626", elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
+            vals, y_pos, xerr=sds, fmt="none", ecolor=pal["err_bar"], elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
         )
 
     max_x = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.15
@@ -632,9 +652,9 @@ def _draw_horizontal_bars(
     for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
         inside_x = val - sd - max_x * 0.015
         if inside_x >= max_x * 0.12:
-            text_x, ha, text_color = inside_x, "right", ("#ffffff" if _is_dark_hex(fc) else "#111827")
+            text_x, ha, text_color = inside_x, "right", ("#FFFFFF" if _is_dark_hex(fc) else "#111827")
         else:
-            text_x, ha, text_color = val + sd + max_x * 0.015, "left", "#f8fafc"
+            text_x, ha, text_color = val + sd + max_x * 0.015, "left", pal["text"]
         ax.text(
             text_x,
             bar.get_y() + bar.get_height() / 2.0,
@@ -648,10 +668,10 @@ def _draw_horizontal_bars(
         )
 
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(labels, color="#e5e7eb", fontsize=9)
-    _style_axes(ax, horizontal=True, xlabel=spec["axis"])
+    ax.set_yticklabels(labels, color=pal["text"], fontsize=9)
+    _style_axes(ax, pal, horizontal=True, xlabel=spec["axis"])
 
-    _finalize_figure(fig, ax, cfg, auto_pills)
+    _finalize_figure(fig, ax, cfg, auto_pills, pal)
 
 
 def _draw_vertical_bars(
@@ -661,23 +681,24 @@ def _draw_vertical_bars(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
+    pal = get_chart_palette(cfg.dark_mode)
     spec = METRIC_SPECS[cfg.metric]
     plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
     if not plot_cases:
-        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.")
+        _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.", pal)
         return
 
-    ax = _setup_canvas(fig)
+    ax = _setup_canvas(fig, pal)
     x_pos = np.arange(len(plot_cases))
     labels = [_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases]
-    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg.bar_style, cfg.custom_colors)
+    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg.bar_style, cfg.custom_colors, pal)
 
     bars = ax.bar(
         x_pos, vals, width=0.52, color=face_colors, edgecolor=edge_colors, linewidth=line_widths, zorder=3
     )
     if spec["is_latency"]:
         ax.errorbar(
-            x_pos, vals, yerr=sds, fmt="none", ecolor="#dc2626", elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
+            x_pos, vals, yerr=sds, fmt="none", ecolor=pal["err_bar"], elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
         )
 
     max_y = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.18
@@ -689,9 +710,9 @@ def _draw_vertical_bars(
     for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
         cx = bar.get_x() + bar.get_width() / 2.0
         if val >= max_y * 0.14:
-            text_y, text_color = max_y * 0.035, ("#ffffff" if _is_dark_hex(fc) else "#111827")
+            text_y, text_color = max_y * 0.035, ("#FFFFFF" if _is_dark_hex(fc) else "#111827")
         else:
-            text_y, text_color = val + sd + max_y * 0.025, "#f8fafc"
+            text_y, text_color = val + sd + max_y * 0.025, pal["text"]
         ax.text(
             cx,
             text_y,
@@ -705,11 +726,11 @@ def _draw_vertical_bars(
         )
 
     ax.set_xticks(x_pos)
-    ax.set_xticklabels(labels, color="#e5e7eb", fontsize=8.5)
-    _style_axes(ax, horizontal=False, ylabel=spec["v_axis"])
+    ax.set_xticklabels(labels, color=pal["text"], fontsize=8.5)
+    _style_axes(ax, pal, horizontal=False, ylabel=spec["v_axis"])
 
-    _draw_overlay_axis(ax, plot_cases, cfg.overlay_metric, cfg.connect_overlay)
-    _finalize_figure(fig, ax, cfg, auto_pills)
+    _draw_overlay_axis(ax, plot_cases, cfg.overlay_metric, cfg.connect_overlay, pal)
+    _finalize_figure(fig, ax, cfg, auto_pills, pal)
 
 
 def _draw_range_plot(
@@ -719,15 +740,16 @@ def _draw_range_plot(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
+    pal = get_chart_palette(cfg.dark_mode)
     lat_metric = cfg.metric if cfg.metric in ("geomean", "mean", "median") else "geomean"
     plot_pairs = [(tc, st) for tc in cases if (st := active_latency_stats(tc, cfg.latency_stage))]
     if not plot_pairs:
-        _draw_empty_message(fig, cfg.title, "No selected cases have latency data for this stage.")
+        _draw_empty_message(fig, cfg.title, "No selected cases have latency data for this stage.", pal)
         return
 
     plot_cases = [tc for tc, _ in plot_pairs]
     stats_list = [st for _, st in plot_pairs]
-    ax = _setup_canvas(fig, bg="#2f3337", ax_bg="#3a3f44")
+    ax = _setup_canvas(fig, pal)
 
     x_pos = np.arange(len(plot_cases))
     avgs = [float(st.get(lat_metric) or st.get("geomean") or 0.0) for st in stats_list]
@@ -743,12 +765,12 @@ def _draw_range_plot(
     plus_sd = [a + s for a, s in zip(avgs, sds)]
     minus_sd = [max(0.0, a - s) for a, s in zip(avgs, sds)]
 
-    ax.vlines(x_pos, mins, maxs, colors="#9ca3af", linestyles="--", linewidth=1.2, zorder=2)
-    ax.scatter(x_pos, mins, color="#22c55e", s=34, zorder=4)
-    ax.scatter(x_pos, maxs, color="#ef4444", s=34, zorder=4)
-    ax.scatter(x_pos, avgs, color="#22d3ee", marker="D", s=46, zorder=5)
-    ax.scatter(x_pos, plus_sd, color="#facc15", marker="_", s=90, linewidths=2.0, zorder=4)
-    ax.scatter(x_pos, minus_sd, color="#facc15", marker="_", s=90, linewidths=2.0, zorder=4)
+    ax.vlines(x_pos, mins, maxs, colors=pal["spine"], linestyles="--", linewidth=1.2, zorder=2)
+    ax.scatter(x_pos, mins, color=pal["positive"], s=34, zorder=4)
+    ax.scatter(x_pos, maxs, color=pal["danger"], s=34, zorder=4)
+    ax.scatter(x_pos, avgs, color=pal["accent"], marker="D", s=46, zorder=5)
+    ax.scatter(x_pos, plus_sd, color=pal["warning"], marker="_", s=90, linewidths=2.0, zorder=4)
+    ax.scatter(x_pos, minus_sd, color=pal["warning"], marker="_", s=90, linewidths=2.0, zorder=4)
 
     ax.set_ylim(0, max(maxs + plus_sd, default=10.0) * 1.15)
     ax.set_xlim(-0.7, max(len(plot_cases) - 0.3, 0.7))
@@ -756,52 +778,52 @@ def _draw_range_plot(
     for x, mn, mx, avg, psd, msd in zip(x_pos, mins, maxs, avgs, plus_sd, minus_sd):
         ax.annotate(
             f"{mx:.2f}", (x, mx), xytext=(0, 8), textcoords="offset points",
-            ha="center", va="bottom", color="#f8fafc", fontsize=8.5, fontweight="bold",
-            bbox=dict(boxstyle="square,pad=0.25", fc="#3a3f44", ec="#ef4444", lw=1.2),
+            ha="center", va="bottom", color=pal["text"], fontsize=8.5, fontweight="bold",
+            bbox=dict(boxstyle="square,pad=0.22", fc=pal["surface"], ec=pal["danger"], lw=1.1),
         )
         ax.annotate(
             f"{mn:.2f}", (x, mn), xytext=(0, -10), textcoords="offset points",
-            ha="center", va="top", color="#f8fafc", fontsize=8.5, fontweight="bold",
-            bbox=dict(boxstyle="square,pad=0.25", fc="#3a3f44", ec="#22c55e", lw=1.2),
+            ha="center", va="top", color=pal["text"], fontsize=8.5, fontweight="bold",
+            bbox=dict(boxstyle="square,pad=0.22", fc=pal["surface"], ec=pal["positive"], lw=1.1),
         )
         ax.annotate(
             f"{avg:.2f}", (x, avg), xytext=(10, 0), textcoords="offset points",
-            ha="left", va="center", color="#0f172a", fontsize=8.5, fontweight="bold",
-            bbox=dict(boxstyle="square,pad=0.25", fc="#22d3ee", ec="#06b6d4", lw=1.0),
+            ha="left", va="center", color="#FFFFFF", fontsize=8.5, fontweight="bold",
+            bbox=dict(boxstyle="square,pad=0.22", fc=pal["accent"], ec=pal["accent"], lw=1.0),
         )
         if psd - avg > 0.01:
             for y_sd in (psd, msd):
                 ax.annotate(
                     f"{y_sd:.2f}", (x, y_sd), xytext=(-9, 0), textcoords="offset points",
-                    ha="right", va="center", color="#e5e7eb", fontsize=8,
+                    ha="right", va="center", color=pal["text_muted"], fontsize=8,
                 )
 
     ax.set_xticks(x_pos)
-    ax.set_xticklabels([_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases], color="#e5e7eb", fontsize=8.5)
-    ax.tick_params(axis="x", length=4, colors="#9ca3af", pad=6)
-    ax.tick_params(axis="y", colors="#d4d4d8", labelsize=9)
-    ax.yaxis.grid(True, color="#525860", linestyle="-", linewidth=0.7, zorder=0)
+    ax.set_xticklabels([_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases], color=pal["text"], fontsize=8.5)
+    ax.tick_params(axis="x", length=4, colors=pal["spine"], pad=6)
+    ax.tick_params(axis="y", colors=pal["text_muted"], labelsize=9)
+    ax.yaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
     ax.set_axisbelow(True)
     for spine in ("top", "right"):
         ax.spines[spine].set_visible(False)
-    ax.spines["left"].set_color("#9ca3af")
-    ax.spines["bottom"].set_color("#9ca3af")
+    ax.spines["left"].set_color(pal["spine"])
+    ax.spines["bottom"].set_color(pal["spine"])
 
     total_n = sum(st.get("count") or 0 for st in stats_list)
     stage_lbl = "PC Latency (ms)" if cfg.latency_stage == "PC_LATENCY" else "System Latency (ms)"
-    ax.set_ylabel(f"{stage_lbl} · Total n = {total_n}", color="#d4d4d8", fontsize=9.5)
+    ax.set_ylabel(f"{stage_lbl} · Total n = {total_n}", color=pal["text_muted"], fontsize=9.5)
 
     legend_handles = [
-        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor="#ef4444", markersize=6, label="Longest"),
-        plt.Line2D([0], [0], marker="_", color="#facc15", markersize=8, lw=2, linestyle="none", label="±Std Dev"),
-        plt.Line2D([0], [0], marker="D", color="none", markerfacecolor="#22d3ee", markersize=6, label=lat_metric.capitalize()),
-        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor="#22c55e", markersize=6, label="Shortest"),
+        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=pal["danger"], markersize=6, label="Longest"),
+        plt.Line2D([0], [0], marker="_", color=pal["warning"], markersize=8, lw=2, linestyle="none", label="±Std Dev"),
+        plt.Line2D([0], [0], marker="D", color="none", markerfacecolor=pal["accent"], markersize=6, label=lat_metric.capitalize()),
+        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=pal["positive"], markersize=6, label="Shortest"),
     ]
     ax.legend(
         handles=legend_handles, loc="upper right", frameon=True,
-        facecolor="#2f3337", edgecolor="#525860", labelcolor="#e5e7eb", fontsize=8.5,
+        facecolor=pal["bg"], edgecolor=pal["grid"], labelcolor=pal["text"], fontsize=8.5,
     )
-    _finalize_figure(fig, ax, cfg, auto_pills)
+    _finalize_figure(fig, ax, cfg, auto_pills, pal)
 
 
 
@@ -818,11 +840,14 @@ _PIPELINE_COLORS: dict[str, str] = {
     "pc_total": "#38bdf8",
 }
 
-_FOOTER_STYLES: dict[str, dict[str, str]] = {
-    "warp": {"fc": "#082f49", "ec": "#0284c7", "color": "#7dd3fc"},
-    "info": {"fc": "#1e293b", "ec": "#475569", "color": "#cbd5e1"},
-    "warn": {"fc": "#451a03", "ec": "#b45309", "color": "#fde68a"},
-}
+def _footer_style_for(kind: str | None, pal: dict[str, str]) -> dict[str, str] | None:
+    if kind == "warp":
+        return {"fc": pal["info_bg"], "ec": pal["info_ec"], "color": pal["info_text"]}
+    if kind == "info":
+        return {"fc": pal["chip_bg"], "ec": pal["chip_ec"], "color": pal["chip_text"]}
+    if kind == "warn":
+        return {"fc": pal["warn_bg"], "ec": pal["warn_ec"], "color": pal["warn_text"]}
+    return None
 
 _STACKED_LEGEND_SPECS: tuple[tuple[str, str, str], ...] = (
     ("hid", "HID Input (OSLTT)", _PIPELINE_COLORS["hid"]),
@@ -904,7 +929,7 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
                 f"Frame Warp reduced measured E2E by {saved:.2f} ms below unwarped PresentMon PC Latency "
                 f"(true reprojection gain also offsets display scanout + pixel response)"
             )
-            footer_style = _FOOTER_STYLES["warp"]
+            footer_style = "warp"
             stacked_tot_txt = f"{e2e:.2f} ms (-{saved:.1f} ms Warp)"
         else:
             saved = abs(disp_raw)
@@ -913,13 +938,13 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
                     f"HID + PresentMon PC Latency exceeds OSLTT E2E by {saved:.2f} ms "
                     f"(within statistical aggregation / PCL estimate variance)"
                 )
-                footer_style = _FOOTER_STYLES["info"]
+                footer_style = "info"
             else:
                 footer_note = (
                     f"Note: HID + PresentMon PC Latency exceeds OSLTT E2E by {saved:.2f} ms "
                     f"(check for untagged reprojection/warp or capture sync drift)"
                 )
-                footer_style = _FOOTER_STYLES["warn"]
+                footer_style = "warn"
             stacked_tot_txt = f"{e2e:.2f} ms"
 
         total_label = "End-to-End Total\n(OSLTT)"
@@ -982,9 +1007,10 @@ def _draw_waterfall_stepped(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
+    pal = get_chart_palette(cfg.dark_mode)
     tc = pick_waterfall_case(cases, cfg.waterfall_case_id)
     if not tc or not tc.get("pipeline_breakdown"):
-        _draw_empty_message(fig, cfg.title, "No selected cases have OSLTT or PresentMon pipeline breakdown data.")
+        _draw_empty_message(fig, cfg.title, "No selected cases have OSLTT or PresentMon pipeline breakdown data.", pal)
         return
 
     model = _build_pipeline_model(tc)
@@ -998,7 +1024,7 @@ def _draw_waterfall_stepped(
         stages.append(("Frame Warp Savings\n(Reprojection)", pb_left, pb_width, _PIPELINE_COLORS["warp_savings"], "pullback"))
     stages.append((model["total_label"], 0.0, model["total_val"], model["total_color"], "total"))
 
-    ax = _setup_canvas(fig)
+    ax = _setup_canvas(fig, pal)
     bar_h = 0.56
     max_x = max((left + width for _, left, width, _, _ in stages), default=10.0) * 1.16
 
@@ -1006,8 +1032,8 @@ def _draw_waterfall_stepped(
         is_total, is_pullback = kind == "total", kind == "pullback"
         ax.barh(
             idx, width, left=left, height=bar_h, color=color,
-            edgecolor="#a7f3d0" if is_total else ("#cffafe" if is_pullback else "#ffffff"),
-            linewidth=1.2 if (is_total or is_pullback) else 0.8,
+            edgecolor=pal["positive"] if is_total else (pal["info"] if is_pullback else pal["bar_edge"]),
+            linewidth=1.2 if (is_total or is_pullback) else 0.7,
             hatch="///" if is_pullback else None,
             alpha=0.88 if is_pullback else 1.0,
             zorder=3,
@@ -1018,13 +1044,13 @@ def _draw_waterfall_stepped(
                 conn_x = left if is_pullback else (left + width)
                 ax.plot(
                     [conn_x, conn_x], [idx + bar_h / 2.0, idx + 1 - bar_h / 2.0],
-                    color="#22d3ee" if is_pullback else "#737373",
+                    color=pal["info"] if is_pullback else pal["spine"],
                     linestyle="--", linewidth=1.1 if is_pullback else 0.9, zorder=2,
                 )
 
         val_txt = f"← -{width:.2f} ms" if is_pullback else f"{width:.2f} ms"
         if width >= max_x * (0.16 if is_pullback else 0.11):
-            txt_color = "#ffffff" if _is_dark_hex(color) else "#0f172a"
+            txt_color = "#FFFFFF" if _is_dark_hex(color) else "#111827"
             ax.text(
                 left + width / 2.0, idx, val_txt, ha="center", va="center",
                 color=txt_color, fontsize=9.5, fontweight="bold", zorder=5,
@@ -1033,29 +1059,37 @@ def _draw_waterfall_stepped(
         else:
             ax.text(
                 left + width + max_x * 0.012, idx, val_txt, ha="left", va="center",
-                color="#67e8f9" if is_pullback else "#f8fafc", fontsize=9.2, fontweight="bold", zorder=5,
+                color=pal["info"] if is_pullback else pal["text"], fontsize=9.2, fontweight="bold", zorder=5,
             )
 
-    ax.axhline(len(stages) - 1.5, color="#525252", linestyle="-", linewidth=1.0, zorder=1)
+    ax.axhline(len(stages) - 1.5, color=pal["grid"], linestyle="-", linewidth=1.0, zorder=1)
     pm_ref_x, pm_ref_label = model["pm_ref_x"], model["pm_ref_label"]
     if pm_ref_x is not None and pm_ref_label:
-        ax.axvline(pm_ref_x, color="#38bdf8", linestyle=":", linewidth=1.1, alpha=0.8, zorder=2)
+        ax.axvline(pm_ref_x, color=pal["accent"], linestyle=":", linewidth=1.1, alpha=0.85, zorder=2)
         ha_ref = "right" if pm_ref_x > max_x * 0.35 else "left"
         dx_ref = -max_x * 0.01 if ha_ref == "right" else max_x * 0.01
-        ax.text(pm_ref_x + dx_ref, -0.58, pm_ref_label, ha=ha_ref, va="bottom", color="#7dd3fc", fontsize=8.5, fontweight="bold")
+        ax.text(pm_ref_x + dx_ref, -0.58, pm_ref_label, ha=ha_ref, va="bottom", color=pal["info_text"], fontsize=8.5, fontweight="bold")
 
     ax.set_yticks(np.arange(len(stages)))
-    ax.set_yticklabels([s[0] for s in stages], color="#e5e7eb", fontsize=9)
+    ax.set_yticklabels([s[0] for s in stages], color=pal["text"], fontsize=9)
     ax.set_xlim(0, max_x)
     ax.set_ylim(len(stages) - 0.35, -0.88 if pm_ref_x is not None else -0.55)
-    _style_axes(ax, horizontal=True, xlabel=model["x_label"], x_fontsize=9.0)
+    _style_axes(ax, pal, horizontal=True, xlabel=model["x_label"], x_fontsize=9.0)
 
     focus_summary = " · ".join(case_label_lines(tc, common_set))
     wf_pills: list[PillItem] = [
-        (f"Case #{tc['id']}: {focus_summary}", {"fc": "#022c22", "ec": "#047857", "color": "#6ee7b7"}),
+        (f"Case #{tc['id']}: {focus_summary}", {"fc": pal["ok_bg"], "ec": pal["ok_ec"], "color": pal["ok_text"]}),
         *auto_pills,
     ]
-    _finalize_figure(fig, ax, cfg, wf_pills, footer_note=model["footer_note"], footer_style=model["footer_style"])
+    _finalize_figure(
+        fig,
+        ax,
+        cfg,
+        wf_pills,
+        pal,
+        footer_note=model["footer_note"],
+        footer_style=_footer_style_for(model["footer_style"], pal),
+    )
 
 
 def _draw_waterfall_stacked(
@@ -1065,12 +1099,13 @@ def _draw_waterfall_stacked(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
+    pal = get_chart_palette(cfg.dark_mode)
     plot_cases = [c for c in cases if c.get("pipeline_breakdown")]
     if not plot_cases:
-        _draw_empty_message(fig, cfg.title, "No selected cases have pipeline breakdown data.")
+        _draw_empty_message(fig, cfg.title, "No selected cases have pipeline breakdown data.", pal)
         return
 
-    ax = _setup_canvas(fig)
+    ax = _setup_canvas(fig, pal)
     models = [_build_pipeline_model(tc) for tc in plot_cases]
     used_keys: set[str] = set()
     for m in models:
@@ -1095,15 +1130,15 @@ def _draw_waterfall_stacked(
             if width <= 0.001:
                 continue
             ax.barh(
-                idx, width, left=left, height=bar_h, color=color, edgecolor="#2b2b2b",
-                linewidth=0.8, hatch="//" if key == "osltt_unsplit" else None, zorder=3,
+                idx, width, left=left, height=bar_h, color=color, edgecolor=pal["bar_edge"],
+                linewidth=0.7, hatch="//" if key == "osltt_unsplit" else None, zorder=3,
             )
             seg_mid = left + width / 2.0
             covered_by_warp = pb is not None and seg_mid >= (pb[0] - max_x * 0.025)
             if width >= max_x * 0.08 and not covered_by_warp:
                 ax.text(
                     seg_mid, idx, f"{width:.1f}", ha="center", va="center",
-                    color="#ffffff" if _is_dark_hex(color) else "#0f172a", fontsize=8.5, fontweight="bold", zorder=5,
+                    color="#FFFFFF" if _is_dark_hex(color) else "#111827", fontsize=8.5, fontweight="bold", zorder=5,
                 )
             left += width
 
@@ -1111,27 +1146,27 @@ def _draw_waterfall_stacked(
             e2e_x, saved_w = pb[0], max(0.0, left - pb[0])
             if saved_w > 0.05:
                 ax.barh(
-                    idx, saved_w, left=e2e_x, height=bar_h, color="#082f49", edgecolor="#22d3ee",
-                    linewidth=1.3, hatch="///", alpha=0.68, zorder=6,
+                    idx, saved_w, left=e2e_x, height=bar_h, color=pal["info_bg"], edgecolor=pal["info_ec"],
+                    linewidth=1.3, hatch="///", alpha=0.72, zorder=6,
                 )
-                ax.plot([e2e_x, e2e_x], [idx - bar_h / 2.0 - 0.07, idx + bar_h / 2.0 + 0.07], color="#34d399", linewidth=2.4, zorder=7)
+                ax.plot([e2e_x, e2e_x], [idx - bar_h / 2.0 - 0.07, idx + bar_h / 2.0 + 0.07], color=pal["positive"], linewidth=2.4, zorder=7)
                 if saved_w >= max_x * 0.12:
                     ax.text(
                         e2e_x + saved_w / 2.0, idx, f"← -{saved_w:.1f}", ha="center", va="center",
-                        color="#cffafe", fontsize=8.5, fontweight="bold",
-                        bbox=dict(boxstyle="round,pad=0.14", fc="#082f49", ec="none", alpha=0.88), zorder=8,
+                        color=pal["info_text"], fontsize=8.5, fontweight="bold",
+                        bbox=dict(boxstyle="round,pad=0.14", fc=pal["info_bg"], ec="none", alpha=0.92), zorder=8,
                     )
 
         end_x = max(left, m["total_val"])
         ax.text(
             end_x + max_x * 0.012, idx, m["stacked_tot_txt"], ha="left", va="center",
-            color="#67e8f9" if pb is not None else "#f8fafc", fontsize=9.2, fontweight="bold", zorder=7,
+            color=pal["info_text"] if pb is not None else pal["text"], fontsize=9.2, fontweight="bold", zorder=7,
         )
 
     ax.set_yticks(np.arange(len(plot_cases)))
-    ax.set_yticklabels([_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases], color="#e5e7eb", fontsize=9)
+    ax.set_yticklabels([_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases], color=pal["text"], fontsize=9)
     ax.set_xlim(0, max_x)
-    _style_axes(ax, horizontal=True, xlabel="Pipeline Stage Breakdown (Mean ms · lower is better)")
+    _style_axes(ax, pal, horizontal=True, xlabel="Pipeline Stage Breakdown (Mean ms · lower is better)")
 
     legend_handles = []
     for key, leg_lbl, color in _STACKED_LEGEND_SPECS:
@@ -1139,19 +1174,19 @@ def _draw_waterfall_stacked(
             continue
         display_lbl = "Game CPU (PM)" if (key == "game_cpu" and any_split_os) else leg_lbl
         if key == "warp_savings":
-            legend_handles.append(plt.Rectangle((0, 0), 1, 1, facecolor="#082f49", edgecolor="#22d3ee", hatch="///", label=display_lbl))
+            legend_handles.append(plt.Rectangle((0, 0), 1, 1, facecolor=pal["info_bg"], edgecolor=pal["info_ec"], hatch="///", label=display_lbl))
         else:
             legend_handles.append(
-                plt.Rectangle((0, 0), 1, 1, facecolor=color, edgecolor="#2b2b2b", hatch="//" if key == "osltt_unsplit" else None, label=display_lbl)
+                plt.Rectangle((0, 0), 1, 1, facecolor=color, edgecolor=pal["bar_edge"], hatch="//" if key == "osltt_unsplit" else None, label=display_lbl)
             )
     if legend_handles:
         ax.legend(
             handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 1.02),
-            ncol=min(len(legend_handles), 4), frameon=True, facecolor="#2b2b2b",
-            edgecolor="#525252", labelcolor="#e5e7eb", fontsize=8.2,
+            ncol=min(len(legend_handles), 4), frameon=True, facecolor=pal["bg"],
+            edgecolor=pal["grid"], labelcolor=pal["text"], fontsize=8.2,
         )
 
-    _finalize_figure(fig, ax, cfg, auto_pills)
+    _finalize_figure(fig, ax, cfg, auto_pills, pal)
 
 
 def _draw_pipeline_waterfall(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 from typing import Any
 
@@ -192,12 +193,77 @@ def _classify_run_variance(
     }
 
 
-def _mad_sigma(arr: np.ndarray) -> float:
+def mad_raw(arr: np.ndarray) -> float:
+    """Compute unscaled median absolute deviation (MAD) of a 1-D array."""
     if arr.size < 2:
         return 0.0
     med = float(np.median(arr))
-    mad = float(np.median(np.abs(arr - med)))
-    return 1.4826 * mad if mad > 0 else float(np.std(arr, ddof=1))
+    return float(np.median(np.abs(arr - med)))
+
+
+def mad_sigma(arr: np.ndarray) -> float:
+    """Compute robust standard-deviation estimate via MAD (falling back to sample SD)."""
+    if arr.size < 2:
+        return 0.0
+    raw = mad_raw(arr)
+    return 1.4826 * raw if raw > 0 else float(np.std(arr, ddof=1))
+
+
+def detect_total_latency_outliers(values: Sequence[float] | np.ndarray) -> dict[str, Any]:
+    """Evaluate IQR + 3σ MAD outlier fences on total latency values."""
+    arr = np.asarray(values, dtype=float)
+    n = int(arr.size)
+    if n < 4:
+        empty = np.zeros(n, dtype=bool)
+        med = float(np.median(arr)) if n > 0 else None
+        return {
+            "median": med,
+            "q1": None,
+            "q3": None,
+            "iqr": None,
+            "upper_fence": None,
+            "lower_fence": None,
+            "mad_sigma": None,
+            "mad_thresh": None,
+            "high_iqr_mask": empty,
+            "low_iqr_mask": empty,
+            "robust_mask": empty,
+            "outlier_mask": empty,
+            "count": 0,
+        }
+
+    q1, med, q3 = np.percentile(arr, [25, 50, 75])
+    iqr = float(q3 - q1)
+    eff_iqr = max(iqr, 1.5)
+    upper_fence = float(q3 + 1.5 * eff_iqr)
+    lower_fence = float(q1 - 1.5 * eff_iqr)
+    sigma = mad_sigma(arr)
+    mad_thresh = max(3.0 * sigma, 3.0) if sigma > 0 else float("inf")
+
+    high_iqr = arr > upper_fence
+    low_iqr = arr < lower_fence
+    robust = (np.abs(arr - float(med)) > mad_thresh) if sigma > 0 else np.zeros(n, dtype=bool)
+    combined = high_iqr | low_iqr | robust
+    return {
+        "median": float(med),
+        "q1": float(q1),
+        "q3": float(q3),
+        "iqr": iqr,
+        "upper_fence": upper_fence,
+        "lower_fence": lower_fence,
+        "mad_sigma": sigma,
+        "mad_thresh": mad_thresh,
+        "high_iqr_mask": high_iqr,
+        "low_iqr_mask": low_iqr,
+        "robust_mask": robust,
+        "outlier_mask": combined,
+        "count": int(np.sum(combined)),
+    }
+
+
+def count_total_latency_outliers(values: Sequence[float] | np.ndarray) -> int:
+    """Count total-latency outliers using the shared IQR + 3σ MAD criteria."""
+    return int(detect_total_latency_outliers(values)["count"])
 
 
 def _sample_latency(m: dict[str, Any]) -> float:
@@ -249,49 +315,79 @@ def analyze_run_shots(
         return {
             "flags": flags,
             "outlier_shot_ids": outlier_shot_ids,
+            "outlier_reasons": {},
             "upper_fence_ms": None,
+            "lower_fence_ms": None,
+            "median_ms": float(np.median([_sample_latency(m) for m in active])) if active else None,
+            "mad_sigma_ms": None,
             "skew_gap_pct": None,
         }
 
     totals = np.asarray([_sample_latency(m) for m in active], dtype=float)
-    q1, median, q3 = np.percentile(totals, [25, 50, 75])
-    iqr = float(q3 - q1)
-    upper_fence = float(q3 + 1.5 * iqr)
+    out_info = detect_total_latency_outliers(totals)
+    median = float(out_info["median"])
+    iqr = float(out_info["iqr"])
+    upper_fence = float(out_info["upper_fence"])
+    lower_fence = float(out_info["lower_fence"])
+    sigma = float(out_info["mad_sigma"])
+    mad_thresh = float(out_info["mad_thresh"])
+    high_iqr_mask = out_info["high_iqr_mask"]
+    low_iqr_mask = out_info["low_iqr_mask"]
+    robust_mask = out_info["robust_mask"]
 
     pos_totals = totals[totals > 0]
     geom = float(gmean(pos_totals)) if pos_totals.size > 0 else float(np.mean(totals))
     skew_gap_pct = float((geom - median) / median * 100.0) if median > 0 else 0.0
-    sigma = _mad_sigma(totals)
 
     clicks = np.asarray([float(m.get("click_time_ms") or 0.0) for m in active], dtype=float) if is_hardware else None
     procs = np.asarray([float(m.get("processing_latency_ms") or 0.0) for m in active], dtype=float) if is_hardware else None
     disps = np.asarray([float(m.get("display_latency_ms") or 0.0) for m in active], dtype=float) if is_hardware else None
     click_med = float(np.median(clicks)) if clicks is not None else 0.0
-    click_sigma = _mad_sigma(clicks) if clicks is not None else 0.0
+    click_sigma = mad_sigma(clicks) if clicks is not None else 0.0
 
+    outlier_reasons: dict[int, str] = {}
     all_high_fence = True
     for idx, m in enumerate(active):
         val = float(totals[idx])
-        is_fence_outlier = iqr > 0 and val > upper_fence
-        is_robust_outlier = sigma > 0 and abs(val - median) > 3.0 * sigma
+        is_high_iqr = bool(high_iqr_mask[idx])
+        is_low_iqr = bool(low_iqr_mask[idx])
+        is_robust_outlier = bool(robust_mask[idx])
         is_click_outlier = False
         bad_component = val <= 0
+        clk = prc = dsp = 0.0
 
         if is_hardware and clicks is not None and procs is not None and disps is not None:
             clk, prc, dsp = float(clicks[idx]), float(procs[idx]), float(disps[idx])
-            is_click_outlier = clk < 0 or (click_sigma > 0 and abs(clk - click_med) > 3.5 * click_sigma)
+            # Only flag genuine HID stalls (>= 2.0 ms deviation), never sub-millisecond USB microframe jitter
+            is_click_outlier = clk < 0 or abs(clk - click_med) > max(2.0, 5.0 * click_sigma)
             bad_component = bad_component or (
                 dsp <= 0
                 or prc < 0
                 or (clk > 0 and prc > 0 and dsp > 0 and val < max(clk, prc, dsp) * 0.9)
             )
 
-        if is_fence_outlier or is_robust_outlier or is_click_outlier or bad_component:
-            if not is_fence_outlier:
+        reasons: list[str] = []
+        if is_high_iqr:
+            reasons.append(f"Total {val:.2f} ms > IQR upper fence ({upper_fence:.2f} ms)")
+        elif is_low_iqr:
+            reasons.append(f"Total {val:.2f} ms < IQR lower fence ({lower_fence:.2f} ms)")
+        if is_robust_outlier:
+            reasons.append(
+                f"Total {val:.2f} ms deviates > 3σ MAD from median {median:.2f} ms (|Δ|={abs(val - median):.2f} > {mad_thresh:.2f} ms)"
+            )
+        if is_click_outlier:
+            reasons.append(f"HID click stall ({clk:.2f} ms vs median {click_med:.2f} ms)")
+        if bad_component:
+            reasons.append(f"Invalid latency component (total={val:.2f} ms, display={dsp:.2f} ms)")
+
+        if reasons:
+            if not is_high_iqr:
                 all_high_fence = False
             row_id = m.get("sample_row_id") if m.get("sample_row_id") is not None else m.get("id")
             if row_id is not None:
-                outlier_shot_ids.append(int(row_id))
+                rid_int = int(row_id)
+                outlier_shot_ids.append(rid_int)
+                outlier_reasons[rid_int] = "; ".join(reasons)
 
     if outlier_shot_ids:
         noun = "outlier/anomalous sample" if len(outlier_shot_ids) == 1 else "outlier/anomalous samples"
@@ -384,7 +480,11 @@ def analyze_run_shots(
     return {
         "flags": flags,
         "outlier_shot_ids": outlier_shot_ids,
+        "outlier_reasons": outlier_reasons,
         "upper_fence_ms": upper_fence,
+        "lower_fence_ms": lower_fence,
+        "median_ms": float(median),
+        "mad_sigma_ms": float(sigma),
         "skew_gap_pct": skew_gap_pct,
     }
 

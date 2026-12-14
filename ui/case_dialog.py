@@ -107,19 +107,21 @@ def open_case_dialog(
     ]
 
     with ui.dialog() as dialog, ui.card().classes(
-        "bg-slate-900 border border-slate-700 p-5 gap-4"
-    ).style("width: 900px; max-width: 92vw;"):
-        with ui.row().classes("w-full items-center justify-between"):
+        "ll-dialog p-5 gap-4"
+    ).style("width: 880px; max-width: 92vw;"):
+        with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
             ui.label(f"Edit Test Case #{editing_case['id']}" if is_edit else "Add Test Case").classes(
-                "text-lg font-bold text-slate-100"
+                "text-base font-semibold ll-text"
             )
-            if not is_edit and template_case:
-                hint = (
-                    f"Copied from #{template_case['id']} {template_case.get('tested_app', '')}"
-                    if template_case.get("id")
-                    else "Pre-filled from last case"
-                )
-                ui.label(hint).classes("text-xs text-emerald-400")
+            with ui.row().classes("items-center gap-2"):
+                if not is_edit and template_case:
+                    hint = (
+                        f"Copied from #{template_case['id']} {template_case.get('tested_app', '')}"
+                        if template_case.get("id")
+                        else "Pre-filled from last case"
+                    )
+                    ui.label(hint).classes("text-xs ll-text-accent")
+                ui.button(icon="close", on_click=dialog.close).props("flat round dense size=sm").classes("ll-btn-ghost")
 
         with ui.column().classes("w-full overflow-y-auto max-h-[74vh] pr-2 gap-3"):
             with ui.grid(columns=2).classes("w-full gap-3"):
@@ -156,12 +158,12 @@ def open_case_dialog(
                 periph_sel = ui.select(periph_opts, value=_selected("peripheral_id", periph_opts), label="Peripheral").props("dense outlined").classes("col-span-2")
 
             # Composable Pipeline Tech Stack Builder
-            with ui.card().classes("w-full bg-slate-950/70 border border-slate-800 p-3 gap-2.5"):
+            with ui.column().classes("w-full pt-3 ll-divider-t gap-2.5"):
                 with ui.row().classes("w-full items-center justify-between"):
-                    ui.label("PIPELINE TECH STACK (Latency Tech · Frame Gen · Reflex 2 Warp)").classes(
-                        "text-[11px] font-semibold tracking-wider text-emerald-400"
+                    ui.label("Pipeline Tech Stack (Latency Tech · Frame Gen · Frame Warp)").classes(
+                        "ll-section-label"
                     )
-                    ui.label("Empty = Pure Baseline").classes("text-[11px] text-slate-500")
+                    ui.label("Empty = Pure Baseline").classes("text-[11px] ll-text-subtle")
 
                 if tech_opts:
                     with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
@@ -170,7 +172,7 @@ def open_case_dialog(
                             value=next(iter(tech_opts)),
                             label="Add Pipeline Stage",
                             with_input=True,
-                        ).props("dense outlined").classes("flex-1 font-mono")
+                        ).props("dense outlined").classes("flex-1")
 
                         def add_stage() -> None:
                             cid = add_sel.value
@@ -187,22 +189,22 @@ def open_case_dialog(
                             )
                             stack_list.refresh()
 
-                        ui.button("+ Add", on_click=add_stage).props("no-caps").classes(
-                            "bg-emerald-700 text-white text-xs shrink-0"
+                        ui.button("Add Stage", icon="add", on_click=add_stage).props("dense no-caps").classes(
+                            "ll-btn-secondary text-xs px-2.5 shrink-0"
                         )
                 else:
-                    ui.label("No Pipeline Tech Configs created yet. Add them in 'Hardware & Configs'.").classes(
-                        "text-xs text-slate-500"
+                    ui.label("No Pipeline Tech Configs created yet. Add them in 'Hardware, Apps & Tech'.").classes(
+                        "text-xs ll-text-subtle"
                     )
 
                 @ui.refreshable
                 def stack_list() -> None:
                     if not active_stack_ids:
                         ui.label("Pure Baseline (no latency tech, frame gen, or frame warp active)").classes(
-                            "text-xs text-slate-500 italic py-1"
+                            "text-xs ll-text-subtle py-1"
                         )
                         return
-                    with ui.column().classes("w-full gap-1.5"):
+                    with ui.column().classes("w-full gap-0 ll-panel"):
                         for idx, cid in enumerate(active_stack_ids):
                             cfg = tech_by_id.get(cid)
                             if not cfg:
@@ -223,15 +225,15 @@ def open_case_dialog(
                                 stack_list.refresh()
 
                             with ui.row().classes(
-                                "w-full items-center justify-between gap-2 bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 flex-nowrap"
+                                "w-full items-center justify-between gap-2 px-2.5 py-1.5 ll-divider-b last:border-b-0 flex-nowrap"
                             ):
                                 with ui.row().classes("items-center gap-2 min-w-0 flex-nowrap"):
-                                    ui.label(f"{idx + 1}.").classes("font-mono text-xs text-emerald-400 w-5 shrink-0")
-                                    ui.label(tech_config_option(cfg)).classes("font-mono text-xs text-slate-200 truncate")
-                                with ui.row().classes("gap-1 shrink-0 flex-nowrap"):
-                                    ui.button(icon="arrow_upward", on_click=move_up).props("flat round dense size=xs").classes("text-slate-400")
-                                    ui.button(icon="arrow_downward", on_click=move_down).props("flat round dense size=xs").classes("text-slate-400")
-                                    ui.button(icon="close", on_click=remove_stage).props("flat round dense size=xs").classes("text-rose-400")
+                                    ui.label(f"{idx + 1}.").classes("ll-num text-xs ll-text-accent w-5 shrink-0")
+                                    ui.label(tech_config_option(cfg)).classes("text-xs ll-text truncate")
+                                with ui.row().classes("gap-0.5 shrink-0 flex-nowrap"):
+                                    ui.button(icon="arrow_upward", on_click=move_up).props("flat round dense size=xs").classes("ll-btn-ghost")
+                                    ui.button(icon="arrow_downward", on_click=move_down).props("flat round dense size=xs").classes("ll-btn-ghost")
+                                    ui.button(icon="close", on_click=remove_stage).props("flat round dense size=xs").classes("ll-btn-danger-ghost")
 
                 stack_list()
 
@@ -301,10 +303,10 @@ def open_case_dialog(
             except Exception as exc:
                 ui.notify(str(exc), type="negative")
 
-        with ui.row().classes("w-full justify-end gap-2 pt-2 border-t border-slate-800"):
-            ui.button("Cancel", on_click=dialog.close).props("flat no-caps").classes("text-slate-400")
-            ui.button("Save Changes" if is_edit else "Create Test Case", on_click=save).props("no-caps").classes(
-                "bg-emerald-600 text-white"
+        with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
+            ui.button("Cancel", on_click=dialog.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+            ui.button("Save Changes" if is_edit else "Create Test Case", on_click=save).props("dense no-caps").classes(
+                "ll-btn-primary px-3.5"
             )
 
     dialog.open()
