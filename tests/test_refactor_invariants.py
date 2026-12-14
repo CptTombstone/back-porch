@@ -25,6 +25,7 @@ from ui.chart_renderers import (
     figure_size,
     get_combined_common_props,
     get_common_fg_props,
+    resolve_vendor_colors,
 )
 from ui.echart_helpers import (
     build_sd_reference_overlays,
@@ -388,6 +389,51 @@ class RefactorInvariantTests(unittest.TestCase):
         _, r2_pills = get_common_fg_props([cases[0]])
         self.assertEqual(r2_pills, ["Reflex 2: 310.7.0.0"])
 
+        # Shared single-letter DLSS-FG preset ('C') pools into the Tech pill as '(Preset C)'
+        cases_preset_same = [
+            {
+                "id": 80,
+                "fg_technology": "DLSS-FG",
+                "fg_model_version": "310.9.16.0",
+                "fg_quality_preset": "C",
+                "tech_stack": [
+                    {"technology_name": "DLSS-FG", "generates_frames": 1, "model_version": "310.9.16.0", "quality_preset": "C"},
+                ],
+            },
+            {
+                "id": 81,
+                "fg_technology": "Reflex 2 Frame Warp (Mod)",
+                "fg_app_version": "310.7.0.0",
+                "tech_stack": [
+                    {"technology_name": "DLSS-FG", "generates_frames": 1, "model_version": "310.9.16.0", "quality_preset": "C"},
+                    {"technology_name": "Reflex 2 Frame Warp (Mod)", "generates_frames": 1, "app_version": "310.7.0.0"},
+                ],
+            },
+        ]
+        ps_set, ps_pills = get_common_fg_props(cases_preset_same)
+        self.assertIn("DLSS-FG: 310.9.16.0 (Preset C)", ps_pills)
+        lbl_80 = case_label_lines(cases_preset_same[0], ps_set | {"tested_app", "input_stimulus", "cap", "lat_tech"})
+        self.assertNotIn("C", lbl_80)
+        self.assertNotIn("Preset C", lbl_80)
+
+        # Varying single-letter presets render as 'Preset C' / 'Preset D' on individual labels
+        cases_preset_diff = [
+            cases_preset_same[0],
+            {
+                "id": 83,
+                "fg_technology": "DLSS-FG",
+                "fg_model_version": "310.9.16.0",
+                "fg_quality_preset": "D",
+                "tech_stack": [
+                    {"technology_name": "DLSS-FG", "generates_frames": 1, "model_version": "310.9.16.0", "quality_preset": "D"},
+                ],
+            },
+        ]
+        pd_set, pd_pills = get_common_fg_props(cases_preset_diff)
+        self.assertFalse(any("Preset" in p for p in pd_pills))
+        self.assertIn("Preset C", case_label_lines(cases_preset_diff[0], pd_set | {"tested_app", "input_stimulus", "cap", "lat_tech"}))
+        self.assertIn("Preset D", case_label_lines(cases_preset_diff[1], pd_set | {"tested_app", "input_stimulus", "cap", "lat_tech"}))
+
     def test_stepped_waterfall_order_warp_arrow_and_json_pill_filter(self) -> None:
         ref_data = {"system_profiles": [], "operating_systems": []}
         warp_case = {
@@ -546,6 +592,7 @@ class RefactorInvariantTests(unittest.TestCase):
         self.assertEqual(nv_item[1]["ec"], "#76B900")  # Official NVIDIA green RGB(118, 185, 0)
         kw_item = next(p for p in pills if isinstance(p, tuple) and p[0].startswith("KW: Samples p"))
         self.assertIn("Run Medians", kw_item[0])
+        self.assertIn("n = 60", kw_item[0])
 
         # Disabling app_settings and stats removes only those pills while preserving common_set
         cfg_sub = ChartConfig(
@@ -571,6 +618,180 @@ class RefactorInvariantTests(unittest.TestCase):
         self.assertEqual(bar_color_for_case({"fg_technology": "FSR-FG"}), "#ED1C24")
         self.assertEqual(bar_color_for_case({"fg_technology": "XeFG"}), "#0071C5")
         self.assertEqual(bar_color_for_case({"fg_technology": "LSFG"}), "#FFFF00")
+
+        # Multi-vendor case (NVIDIA Reflex + LSFG) produces ONE unified Tech pill with vendor gradient
+        lsfg_reflex_case = {
+            **base_case,
+            "id": 99,
+            "tested_latency_reduction_tech": "Reflex",
+            "fg_technology": "LSFG",
+            "fg_app_version": "3.3.0",
+            "fg_model_version": "4.0",
+            "fg_extra_params": '{"capture_api": "WGC", "queue_target": 0}',
+            "tech_stack": [
+                {"technology_name": "Reflex", "vendor": "NVIDIA", "generates_frames": 0},
+                {
+                    "technology_name": "LSFG",
+                    "vendor": "Lossless Scaling",
+                    "generates_frames": 1,
+                    "app_version": "3.3.0",
+                    "model_version": "4.0",
+                    "extra_params": '{"capture_api": "WGC", "queue_target": 0}',
+                },
+            ],
+        }
+        _, mv_pills = build_grouped_subtitle_pills([lsfg_reflex_case], ref_data, cfg_all, total_measured=1)
+        tech_pills = [p for p in mv_pills if isinstance(p, tuple) and p[0].startswith("Tech: ")]
+        self.assertEqual(len(tech_pills), 1)
+        t_txt, t_style = tech_pills[0]
+        self.assertIn("Reflex", t_txt)
+        self.assertIn("LS 3.3.0", t_txt)
+        self.assertEqual(t_style["grad_ec"], ["#76B900", "#FFFF00"])
+        self.assertEqual(len(t_style["grad_fc"]), 2)
+
+        # Verify gradient pill draws cleanly to PNG without warnings or errors
+        fig_g = Figure(figsize=figure_size("bars", 1), dpi=150)
+        FigureCanvasAgg(fig_g)
+        draw_chart(fig_g, [lsfg_reflex_case], c_set, mv_pills, cfg_all)
+        buf_g = io.BytesIO()
+        fig_g.savefig(buf_g, format="png", dpi=150)
+        self.assertTrue(buf_g.getvalue().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_multi_app_background_bands_and_strip_xtick_app(self) -> None:
+        ref_data = {"system_profiles": [], "operating_systems": []}
+        base_fields = {
+            "display_model": "OLED 330Hz",
+            "tested_resolution_w": 2560,
+            "tested_resolution_h": 1080,
+            "tested_refresh_rate_hz": 330,
+            "tested_v_sync_condition": "OFF",
+            "tested_vrr_condition": 1,
+            "tested_framerate_cap": 50,
+            "tested_framerate_cap_provider": "APP",
+            "tested_latency_reduction_tech": None,
+            "input_stimulus": "CLICK",
+            "fg_technology": "LSFG",
+            "fg_mode": "FIXED",
+            "fg_multiplier": 4.0,
+            "tech_stack": [{"technology_name": "LSFG", "generates_frames": 1, "mode": "FIXED", "multiplier": 4.0}],
+            "stage_stats": {},
+        }
+        cases = [
+            {
+                **base_fields,
+                "id": 1,
+                "tested_app": "Aperture Grille BtW",
+                "stats": {"count": 30, "geomean": 27.5, "mean": 27.6, "median": 27.4, "min": 14.0, "max": 41.0, "stddev": 6.0},
+            },
+            {
+                **base_fields,
+                "id": 2,
+                "tested_app": "Cyberpunk 2077",
+                "stats": {"count": 30, "geomean": 64.0, "mean": 64.1, "median": 63.9, "min": 52.0, "max": 77.0, "stddev": 6.0},
+            },
+        ]
+        cfg = ChartConfig(chart_type="range", title="Multi-App Range", dark_mode=True)
+        c_set, pills = build_grouped_subtitle_pills(cases, ref_data, cfg, total_measured=2)
+        fig = Figure(figsize=figure_size("range", len(cases)), dpi=150)
+        FigureCanvasAgg(fig)
+        draw_chart(fig, cases, c_set, pills, cfg)
+
+        ax = fig.axes[0]
+        ax_texts = [" ".join(t.get_text().split()) for t in ax.texts]
+        self.assertTrue(any("Aperture Grille BtW" in t for t in ax_texts))
+        self.assertTrue(any("Cyberpunk 2077" in t for t in ax_texts))
+        xtick_texts = [t.get_text() for t in ax.get_xticklabels()]
+        self.assertFalse(any("Aperture Grille" in t or "Cyberpunk 2077" in t for t in xtick_texts))
+
+    def test_procedural_vendor_color_shift_hue_and_luminosity(self) -> None:
+        cases = [
+            {"id": 1, "fg_technology": None, "tech_stack": []},  # Baseline
+            {
+                "id": 2,
+                "fg_technology": "LSFG",
+                "fg_app_version": "3.2.2",
+                "fg_model_version": "3.1",
+                "fg_multiplier": 2.0,
+                "tech_stack": [
+                    {"technology_name": "LSFG", "vendor": "Lossless Scaling", "generates_frames": 1, "app_version": "3.2.2", "model_version": "3.1", "multiplier": 2.0}
+                ],
+            },
+            {
+                "id": 3,
+                "fg_technology": "LSFG",
+                "fg_app_version": "3.3.0",
+                "fg_model_version": "4.0",
+                "fg_multiplier": 2.0,
+                "tech_stack": [
+                    {"technology_name": "LSFG", "vendor": "Lossless Scaling", "generates_frames": 1, "app_version": "3.3.0", "model_version": "4.0", "multiplier": 2.0}
+                ],
+            },
+            {
+                "id": 4,
+                "fg_technology": "LSFG",
+                "fg_app_version": "3.3.0",
+                "fg_model_version": "4.0",
+                "fg_multiplier": 4.0,
+                "tech_stack": [
+                    {"technology_name": "LSFG", "vendor": "Lossless Scaling", "generates_frames": 1, "app_version": "3.3.0", "model_version": "4.0", "multiplier": 4.0}
+                ],
+            },
+        ]
+
+        # Off -> all LSFG cases keep exact #FFFF00
+        off_clrs = resolve_vendor_colors(cases, ChartConfig(vendor_color_shift=False))
+        self.assertEqual(off_clrs[1:], ["#FFFF00", "#FFFF00", "#FFFF00"])
+
+        for mode in ("hue", "saturation", "luminosity"):
+            for direction in (-1, 0, 1):
+                shifted = resolve_vendor_colors(
+                    cases,
+                    ChartConfig(
+                        vendor_color_shift=True,
+                        vendor_shift_mode=mode,
+                        vendor_shift_direction=direction,
+                        vendor_shift_magnitude=0.5,
+                    ),
+                )
+                # Baseline untouched
+                self.assertEqual(shifted[0], off_clrs[0])
+                # Different LSFG versions get distinct colors across all 3 HSL modes & all 3 directions
+                self.assertNotEqual(shifted[1], shifted[2], f"Failed for mode={mode}, dir={direction}")
+                # Same version across X2 and X4 keeps identical shifted color
+                self.assertEqual(shifted[2], shifted[3])
+
+        # Opposite hue directions yield distinct shifted targets
+        hue_neg = resolve_vendor_colors(
+            cases,
+            ChartConfig(vendor_color_shift=True, vendor_shift_mode="hue", vendor_shift_direction=-1, vendor_shift_magnitude=0.5),
+        )
+        hue_pos = resolve_vendor_colors(
+            cases,
+            ChartConfig(vendor_color_shift=True, vendor_shift_mode="hue", vendor_shift_direction=1, vendor_shift_magnitude=0.5),
+        )
+        self.assertNotEqual(hue_neg[2], hue_pos[2])
+
+        # Stacked NVIDIA combo (DLSS-FG + Reflex 2) shifts cleanly from single DLSS-FG
+        nv_cases = [
+            {
+                "id": 80,
+                "fg_technology": "DLSS-FG",
+                "tech_stack": [{"technology_name": "DLSS-FG", "vendor": "NVIDIA", "generates_frames": 1}],
+            },
+            {
+                "id": 81,
+                "fg_technology": "Reflex 2 Frame Warp (Mod)",
+                "tech_stack": [
+                    {"technology_name": "DLSS-FG", "vendor": "NVIDIA", "generates_frames": 1},
+                    {"technology_name": "Reflex 2 Frame Warp (Mod)", "vendor": "NVIDIA/Community", "generates_frames": 1},
+                ],
+            },
+        ]
+        nv_shifted = resolve_vendor_colors(
+            nv_cases,
+            ChartConfig(vendor_color_shift=True, vendor_shift_mode="hue", vendor_shift_magnitude=0.5),
+        )
+        self.assertNotEqual(nv_shifted[0], nv_shifted[1])
 
 
 if __name__ == "__main__":

@@ -286,6 +286,89 @@ def render_chart_studio_workspace(
                         on_change=lambda e: _update("bar_style", e.value),
                     ).props("dense outlined").classes("col-span-2")
 
+                @ui.refreshable
+                def color_shift_section() -> None:
+                    show_shift = (cfg.chart_type == "range") or (
+                        cfg.chart_type in ("bars", "vbars") and cfg.bar_style == "vendor"
+                    )
+                    if not show_shift:
+                        return
+                    dir_labels = {
+                        "hue": {-1: "− (Warmer / CCW)", 0: "± (Centered)", 1: "+ (Cooler / CW)"},
+                        "saturation": {-1: "− (Desaturate)", 0: "± (Spread)", 1: "+ (Ramp Up)"},
+                        "luminosity": {-1: "− (Darker)", 0: "± (Spread)", 1: "+ (Lighter)"},
+                    }
+                    active_dir_map = dir_labels.get(cfg.vendor_shift_mode, {-1: "−", 0: "±", 1: "+"})
+
+                    with ui.column().classes(
+                        "w-full gap-2 p-2.5 rounded ll-surface-inset ll-border"
+                    ):
+                        with ui.row().classes("w-full items-center justify-between"):
+                            ui.label("Procedural Color Shift").classes("ll-section-label")
+                            ui.switch(
+                                value=cfg.vendor_color_shift,
+                                on_change=lambda e: _update("vendor_color_shift", bool(e.value)),
+                            ).props("dense color=primary")
+
+                        if cfg.vendor_color_shift:
+                            with ui.column().classes("w-full gap-2 pt-1.5 ll-divider-t"):
+                                ui.toggle(
+                                    {"hue": "Hue", "saturation": "Saturation", "luminosity": "Luminosity"},
+                                    value=cfg.vendor_shift_mode,
+                                    on_change=lambda e: _update("vendor_shift_mode", e.value),
+                                ).props("dense no-caps unelevated spread size=sm").classes("w-full text-[11px]")
+
+                                with ui.column().classes("w-full gap-0.5"):
+                                    dir_lbl = ui.label(
+                                        f"Direction: {active_dir_map.get(int(cfg.vendor_shift_direction), '±')}"
+                                    ).classes("text-[11px] ll-text-subtle ll-num")
+                                    dir_slider = ui.slider(
+                                        min=-1,
+                                        max=1,
+                                        step=1,
+                                        value=int(cfg.vendor_shift_direction),
+                                    ).props("dense snap markers color=primary").classes("w-full px-1")
+
+                                with ui.column().classes("w-full gap-0.5"):
+                                    mag_lbl = ui.label(
+                                        f"Magnitude: {int(round(cfg.vendor_shift_magnitude * 100))}%"
+                                    ).classes("text-[11px] ll-text-subtle ll-num")
+                                    mag_slider = ui.slider(
+                                        min=0.05,
+                                        max=1.0,
+                                        step=0.05,
+                                        value=cfg.vendor_shift_magnitude,
+                                    ).props("dense color=primary").classes("w-full px-1")
+
+                                def _on_dir_move(e: Any) -> None:
+                                    if e.value is not None:
+                                        dir_lbl.text = f"Direction: {active_dir_map.get(int(e.value), '±')}"
+
+                                def _on_dir_release(e: Any) -> None:
+                                    val = e.args if isinstance(e.args, (int, float)) else dir_slider.value
+                                    if val is not None:
+                                        cfg.vendor_shift_direction = int(round(float(val)))
+                                        dir_lbl.text = f"Direction: {active_dir_map.get(cfg.vendor_shift_direction, '±')}"
+                                        preview.refresh()
+
+                                def _on_mag_move(e: Any) -> None:
+                                    if e.value is not None:
+                                        mag_lbl.text = f"Magnitude: {int(round(float(e.value) * 100))}%"
+
+                                def _on_mag_release(e: Any) -> None:
+                                    val = e.args if isinstance(e.args, (int, float)) else mag_slider.value
+                                    if val is not None:
+                                        cfg.vendor_shift_magnitude = round(float(val), 2)
+                                        mag_lbl.text = f"Magnitude: {int(round(cfg.vendor_shift_magnitude * 100))}%"
+                                        preview.refresh()
+
+                                dir_slider.on_value_change(_on_dir_move)
+                                dir_slider.on("change", _on_dir_release)
+                                mag_slider.on_value_change(_on_mag_move)
+                                mag_slider.on("change", _on_mag_release)
+
+                color_shift_section()
+
                 connect_chk = ui.checkbox(
                     "Connect overlay points with line",
                     value=cfg.connect_overlay,
@@ -705,6 +788,8 @@ def render_chart_studio_workspace(
             if key == "subtitle_mode":
                 pill_groups_section.refresh()
 
+            if key in {"chart_type", "bar_style", "vendor_color_shift", "vendor_shift_mode", "vendor_shift_direction"}:
+                color_shift_section.refresh()
             if key in {"chart_type", "metric", "latency_stage", "scaling_baseline_mode", "scaling_group_by", "overlay_metric"}:
                 y_axis_range_section.refresh()
             if key in {"chart_type", "waterfall_layout", "waterfall_case_id", "bar_style", "sort_order", "metric", "latency_stage"}:

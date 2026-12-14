@@ -355,6 +355,16 @@ def get_common_project_props(
     return common_set, header_labels
 
 
+def format_quality_preset(raw: str | None) -> str | None:
+    """Format a stage quality_preset for display (e.g. single-letter DLSS preset 'C' -> 'Preset C')."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if len(s) == 1 and s.isalpha():
+        return f"Preset {s.upper()}"
+    return s
+
+
 def extract_stage_facet_tokens(stage: dict[str, Any]) -> dict[str, str]:
     """Extract normalized version/preset/extra facet tokens from a single pipeline stage."""
     tokens: dict[str, str] = {}
@@ -364,8 +374,8 @@ def extract_stage_facet_tokens(stage: dict[str, Any]) -> dict[str, str]:
         tokens["app_version"] = app_lbl
     if model_lbl:
         tokens["model_version"] = model_lbl
-    if stage.get("quality_preset"):
-        tokens["quality_preset"] = str(stage["quality_preset"])
+    if preset := format_quality_preset(stage.get("quality_preset")):
+        tokens["quality_preset"] = preset
     ex = parse_extra(stage.get("extra_params"))
     if ex.get("capture_api"):
         tokens["capture_api"] = str(ex["capture_api"]).upper()
@@ -398,7 +408,7 @@ def vendor_family_for_tech(name: str | None, vendor: str | None = None) -> str:
     n_up = str(name or "").upper()
     if any(tok in n_up for tok in ("REFLEX", "DLSS", "SMOOTH", "WARP", "NVIDIA", "LLM", "ULLM")):
         return "NVIDIA"
-    if "LSFG" in n_up or n_up.startswith("LS:") or n_up.startswith("LS "):
+    if "LSFG" in n_up or n_up == "LS" or n_up.startswith("LS:") or n_up.startswith("LS "):
         return "LSFG"
     if any(tok in n_up for tok in ("FSR", "AFMF", "ANTI-LAG", "AMD")):
         return "AMD"
@@ -526,8 +536,7 @@ def _render_stage_param_tags(stage: dict[str, Any]) -> None:
         model_seed = f"{tech}:model:{stage.get('model_version')}"
         ui.label(model_lbl).classes(f"ll-tag ll-tag-mono {_version_tag_cls(model_seed)}")
 
-    if stage.get("quality_preset"):
-        preset = str(stage["quality_preset"])
+    if preset := format_quality_preset(stage.get("quality_preset")):
         p_cls = "ll-tag-perf" if "perf" in preset.lower() else "ll-tag-neutral"
         ui.label(preset).classes(f"ll-tag {p_cls}")
 

@@ -1396,12 +1396,13 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
                 run["is_anomaly"] = run["id"] in flagged
 
     case_pattern = aggregate_case_patterns([r.pop("_pattern_obj") for r in runs]) if runs else None
+    case_pattern_dict = case_pattern.to_dict() if case_pattern else None
 
     return {
         "runs": runs,
         "aggregate_stats": compute_latency_stats(all_valid_totals),
-        "run_consistency": compute_run_consistency(runs),
-        "case_pattern": case_pattern.to_dict() if case_pattern else None,
+        "run_consistency": compute_run_consistency(runs, case_pattern=case_pattern_dict),
+        "case_pattern": case_pattern_dict,
         "matching_sources": matching_sources,
     }
 

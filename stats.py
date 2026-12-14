@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-import math
 from typing import Any
 
 import numpy as np
-from scipy.stats import gmean, kruskal, mannwhitneyu, spearmanr
+from scipy.stats import gmean, kruskal, mannwhitneyu
 
 
 def _safe_kruskal(arrays: list[np.ndarray]) -> tuple[float | None, float | None]:
@@ -21,7 +20,7 @@ def _safe_kruskal(arrays: list[np.ndarray]) -> tuple[float | None, float | None]
 
 
 def compute_latency_stats(values: list[float]) -> dict[str, Any]:
-    """Compute count, geomean, mean, median, min, max, stddev, and p95 for finite latency values."""
+    """Compute count, geomean, mean, median, min, max, stddev, p5, and p95 for finite latency values."""
     arr = np.asarray(values, dtype=float) if values else np.array([], dtype=float)
     arr = arr[np.isfinite(arr)]
     if arr.size == 0:
@@ -33,6 +32,7 @@ def compute_latency_stats(values: list[float]) -> dict[str, Any]:
             "min": None,
             "max": None,
             "stddev": None,
+            "p5": None,
             "p95": None,
         }
 
@@ -45,152 +45,113 @@ def compute_latency_stats(values: list[float]) -> dict[str, Any]:
         "min": float(np.min(arr)),
         "max": float(np.max(arr)),
         "stddev": float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0,
+        "p5": float(np.percentile(arr, 5)),
         "p95": float(np.percentile(arr, 95)),
     }
 
 
-def _check_low_sample_guardrail(
-    run_medians: list[dict[str, Any]],
-    omnibus_p: float | None,
+def _extract_pattern_info(case_pattern: Any) -> tuple[str, str, dict[str, Any]]:
+    """Extract (code, short_metric, details) from a PatternResult dataclass or serialized dict."""
+    if case_pattern is None:
+        return "", "", {}
+    if isinstance(case_pattern, dict):
+        return (
+            str(case_pattern.get("code") or ""),
+            str(case_pattern.get("short_metric") or ""),
+            dict(case_pattern.get("details") or {}),
+        )
+    return (
+        str(getattr(case_pattern, "code", "") or ""),
+        str(getattr(case_pattern, "short_metric", "") or ""),
+        dict(getattr(case_pattern, "details", None) or {}),
+    )
+
+
+def build_consistency_banner(
+    kw_p: float | None,
+    n_runs: int,
+    median_span_ms: float,
+    case_pattern: Any = None,
+    *,
+    is_consistent: bool | None = None,
 ) -> dict[str, Any] | None:
-    n = len(run_medians)
-    if n < 2 or n >= 4:
+    """Build a generic, pattern-aware Run-to-Run Consistency diagnostic banner for Level 2.
+
+    Returns a dict with keys (kind, severity, badge, summary, advice), or None when runs
+    are consistent, stable, and tightly grouped.
+    """
+    if n_runs < 2:
         return None
 
-    meds = [r["median"] for r in run_medians]
-    spread = float(max(meds) - min(meds))
-    miss_pct = (0.5 ** (n - 1)) * 100.0
-    borderline = spread >= 2.5 or (omnibus_p is not None and omnibus_p < 0.20)
+    consistent = (kw_p is None or kw_p >= 0.05) if is_consistent is None else bool(is_consistent)
+    span = max(0.0, float(median_span_ms))
 
-    if borderline:
-        p_txt = f"{omnibus_p:.4f}" if omnibus_p is not None else "n/a"
+    # 1. Significant run-to-run variance
+    if not consistent:
+        return {
+            "kind": "inconsistent",
+            "severity": "warning",
+            "badge": "Run-to-Run Drift",
+            "summary": f"Run medians span {span:.1f} ms and differ significantly.",
+            "advice": "Check for background load, thermal/power shifts, or state changes between runs.",
+        }
+
+    code, short_metric, details = _extract_pattern_info(case_pattern)
+
+    # 2. Consistent aggregate runs, but periodic intra-run phase drift
+    if code == "sawtooth_drift":
+        wrap_ms = details.get("wrap_amplitude_ms")
+        wrap_txt = (
+            f"~{float(wrap_ms):.1f} ms wrap"
+            if wrap_ms is not None
+            else (short_metric or "periodic oscillation")
+        )
+        return {
+            "kind": "sawtooth_drift",
+            "severity": "warning",
+            "badge": "Phase Drift Detected",
+            "summary": (
+                f"Aggregate runs agree, but individual runs exhibit periodic phase drift "
+                f"({wrap_txt}), so per-shot latency oscillates even though run medians align."
+            ),
+            "advice": "",
+        }
+
+    # 3. Consistent aggregate runs, but bimodal two-band clustering
+    if code == "bimodal":
+        return {
+            "kind": "bimodal",
+            "severity": "info",
+            "badge": "Bimodal Clustering",
+            "summary": "Aggregate runs agree, but samples cluster into two distinct latency bands.",
+            "advice": "Add 1–2 runs (re-initializing the test pipeline between runs) to confirm the split.",
+        }
+
+    # 4. Consistent aggregate runs, but intra-run spikes or step regime shift
+    if code in ("spikes", "regime_shift"):
+        badge = "Intra-Run Spikes" if code == "spikes" else "Intra-Run Regime Shift"
+        return {
+            "kind": code,
+            "severity": "warning",
+            "badge": badge,
+            "summary": "Aggregate runs agree, but intra-run anomalies were detected.",
+            "advice": "Inspect individual runs to review affected samples or telemetry.",
+        }
+
+    # 5. Consistent & stable (or insufficient waveform samples), low run count with borderline spread
+    borderline = span >= 2.5 or (kw_p is not None and kw_p < 0.20 and span >= 1.0)
+    if n_runs < 4 and borderline:
+        p_txt = f"{kw_p:.4f}" if kw_p is not None else "n/a"
         return {
             "kind": "low_sample_borderline",
             "severity": "info",
-            "badge": f"Low Sample · Borderline Spread (n={n})",
-            "summary": (
-                f"Runs pass KW (p = {p_txt}), but medians span {spread:.1f} ms and "
-                f"n={n} still has a {miss_pct:.0f}% chance of missing a 50/50 bimodal split."
-            ),
-            "advice": (
-                "Add 2–3 more runs (toggling capture/scaling off and on between runs) "
-                "to confirm this isn't a lucky phase streak."
-            ),
+            "badge": f"Low Sample · Borderline Spread (n={n_runs})",
+            "summary": f"Runs pass KW (p = {p_txt}), but medians span {span:.1f} ms across only {n_runs} runs.",
+            "advice": "Add 1–2 more runs to tighten confidence.",
         }
 
-    return {
-        "kind": "low_sample",
-        "severity": "info",
-        "badge": f"Low Sample Size (n={n})",
-        "summary": (
-            f"Runs agree so far, but n={n} has a {miss_pct:.0f}% chance of "
-            f"missing an intermittent 50/50 phase-locked state."
-        ),
-        "advice": "For capture/FG tests, 5–6 runs provide much stronger confidence.",
-    }
-
-
-def _classify_run_variance(
-    run_medians: list[dict[str, Any]],
-    pairwise: list[dict[str, Any]],
-) -> dict[str, Any] | None:
-    n = len(run_medians)
-    if n < 3:
-        return None
-
-    sig_pairs = [p for p in pairwise if p.get("significant")]
-    if not sig_pairs:
-        return None
-
-    min_outlier_links = max(2, math.ceil((n - 1) / 2))
-    for candidate in run_medians:
-        cid = candidate["id"]
-        cand_sig = [p for p in sig_pairs if p["run_a_id"] == cid or p["run_b_id"] == cid]
-        other_sig = [p for p in sig_pairs if p["run_a_id"] != cid and p["run_b_id"] != cid]
-        if not other_sig and len(cand_sig) >= min_outlier_links:
-            others_med = float(np.median([r["median"] for r in run_medians if r["id"] != cid]))
-            diff = candidate["median"] - others_med
-            return {
-                "kind": "single_outlier",
-                "badge": "Single Outlier Run",
-                "summary": (
-                    f"Only '{candidate['title']}' ({candidate['median']:.2f} ms, "
-                    f"{diff:+.2f} ms vs others) differs significantly — remaining {n - 1} runs are consistent."
-                ),
-                "advice": "Inspect sensor placement or frame-time telemetry for this run, or replace it.",
-            }
-
-    ordered_meds = np.array([r["median"] for r in run_medians], dtype=float)
-    spread = float(np.max(ordered_meds) - np.min(ordered_meds))
-    if n >= 4 and spread >= 3.0:
-        rho, _ = spearmanr(np.arange(n), ordered_meds)
-        if not np.isnan(rho) and abs(rho) >= 0.85:
-            direction = "upward" if rho > 0 else "downward"
-            delta = float(ordered_meds[-1] - ordered_meds[0])
-            return {
-                "kind": "chronological_drift",
-                "badge": "Chronological Drift",
-                "summary": (
-                    f"Latency drifted {direction} across runs ({delta:+.2f} ms from first to last, "
-                    f"Spearman ρ = {rho:+.2f})."
-                ),
-                "advice": "Check GPU/CPU temperatures, clocks, or background processes between runs.",
-            }
-
-    if n >= 4:
-        sorted_runs = sorted(run_medians, key=lambda r: r["median"])
-        vals = np.array([r["median"] for r in sorted_runs], dtype=float)
-        total_ss = float(np.sum((vals - np.mean(vals)) ** 2))
-
-        if total_ss > 0:
-            best_split = min(
-                range(2, n - 1),
-                key=lambda i: float(
-                    np.sum((vals[:i] - np.mean(vals[:i])) ** 2)
-                    + np.sum((vals[i:] - np.mean(vals[i:])) ** 2)
-                ),
-                default=None,
-            )
-            if best_split is not None:
-                low_vals, high_vals = vals[:best_split], vals[best_split:]
-                within = float(
-                    np.sum((low_vals - np.mean(low_vals)) ** 2)
-                    + np.sum((high_vals - np.mean(high_vals)) ** 2)
-                )
-                r_squared = 1.0 - (within / total_ss)
-                low_mean, high_mean = float(np.mean(low_vals)), float(np.mean(high_vals))
-                separation = high_mean - low_mean
-
-                low_ids = {r["id"] for r in sorted_runs[:best_split]}
-                high_ids = {r["id"] for r in sorted_runs[best_split:]}
-                within_cluster_sig = any(
-                    (p["run_a_id"] in low_ids and p["run_b_id"] in low_ids)
-                    or (p["run_a_id"] in high_ids and p["run_b_id"] in high_ids)
-                    for p in sig_pairs
-                )
-
-                if r_squared >= 0.88 and separation >= 4.0 and not within_cluster_sig:
-                    return {
-                        "kind": "multi_state",
-                        "badge": "Possible Bimodal / Multi-State Split",
-                        "summary": (
-                            f"Runs separate into 2 internally consistent tiers: "
-                            f"~{low_mean:.1f} ms ({len(low_vals)} runs) vs "
-                            f"~{high_mean:.1f} ms ({len(high_vals)} runs) · "
-                            f"Δ {separation:.1f} ms (R² = {r_squared:.2f})."
-                        ),
-                        "advice": (
-                            "Could indicate phase-locking, queue-depth shifts, or an uncontrolled variable — "
-                            "verify with frame-time telemetry before assuming it's noise."
-                        ),
-                    }
-
-    return {
-        "kind": "general_variance",
-        "badge": "Unstructured Variance",
-        "summary": f"Run medians span {spread:.2f} ms without a single outlier or clean two-state split.",
-        "advice": "Check frame-time telemetry for unstable pacing or background interference.",
-    }
+    # 6. Consistent, stable, and tight spread -> omit banner
+    return None
 
 
 def mad_raw(arr: np.ndarray) -> float:
@@ -526,7 +487,10 @@ def compute_project_omnibus(
     }
 
 
-def compute_run_consistency(runs: list[dict[str, Any]]) -> dict[str, Any]:
+def compute_run_consistency(
+    runs: list[dict[str, Any]],
+    case_pattern: Any = None,
+) -> dict[str, Any]:
     valid_runs: list[tuple[dict[str, Any], np.ndarray]] = []
     for r in runs:
         vals = [
@@ -542,6 +506,7 @@ def compute_run_consistency(runs: list[dict[str, Any]]) -> dict[str, Any]:
             "run_count": len(valid_runs),
             "omnibus_p": None,
             "is_consistent": True,
+            "median_span_ms": 0.0,
             "pairwise": [],
             "pattern": None,
         }
@@ -579,22 +544,22 @@ def compute_run_consistency(runs: list[dict[str, Any]]) -> dict[str, Any]:
     is_consistent = (omnibus_p is None or omnibus_p >= 0.05) and not any(
         p["significant"] for p in raw_pairs
     )
-    run_medians = [
-        {"id": r["id"], "title": r["title"], "median": float(np.median(arr))}
-        for r, arr in valid_runs
-    ]
+    meds = [float(np.median(arr)) for _, arr in valid_runs]
+    median_span_ms = float(max(meds) - min(meds))
 
-    if not is_consistent:
-        pattern = _classify_run_variance(run_medians, raw_pairs)
-        if pattern:
-            pattern["severity"] = "warning"
-    else:
-        pattern = _check_low_sample_guardrail(run_medians, omnibus_p)
+    banner = build_consistency_banner(
+        omnibus_p,
+        len(valid_runs),
+        median_span_ms,
+        case_pattern=case_pattern,
+        is_consistent=is_consistent,
+    )
 
     return {
         "run_count": len(valid_runs),
         "omnibus_p": omnibus_p,
         "is_consistent": is_consistent,
+        "median_span_ms": median_span_ms,
         "pairwise": raw_pairs,
-        "pattern": pattern,
+        "pattern": banner,
     }

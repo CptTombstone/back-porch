@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import colorsys
 from dataclasses import dataclass, field
 import textwrap
 from typing import Any
@@ -7,7 +8,10 @@ from typing import Any
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.collections import LineCollection, PatchCollection
+from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
+from matplotlib.patches import FancyBboxPatch, Rectangle
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
@@ -24,6 +28,7 @@ from ui.helpers import (
     fmt_p,
     format_cap,
     format_fg_version_tag,
+    format_quality_preset,
     get_common_project_props,
     has_reprojection_warp,
     parse_extra,
@@ -140,6 +145,10 @@ class ChartConfig:
     overlay_metric: str = "none"
     connect_overlay: bool = True
     bar_style: str = "vendor"
+    vendor_color_shift: bool = False
+    vendor_shift_mode: str = "hue"  # 'hue' | 'saturation' | 'luminosity'
+    vendor_shift_direction: int = 1  # -1 (negative) | 0 (centered ±) | 1 (positive)
+    vendor_shift_magnitude: float = 0.45
     title: str = ""
     subtitle: str = ""
     subtitle_mode: str = "auto"
@@ -282,12 +291,15 @@ def get_common_fg_props(cases: list[dict[str, Any]]) -> tuple[set[str], list[str
 
     hoisted_app_vals: set[str] = set()
     hoisted_model_vals: set[str] = set()
+    hoisted_preset_vals: set[str] = set()
     all_have_app_hoisted = True
     all_have_model_hoisted = True
+    all_have_preset_hoisted = True
 
     for t_name, st_list in stages_by_tech.items():
         short_name = _short_tech_pill_name(t_name)
         is_lsfg = t_name.upper() == "LSFG"
+        tech_pill_start = len(pills)
 
         app_vals = [str(st.get("app_version") or "").strip() for st in st_list]
         app_hoisted = bool(app_vals) and all(app_vals) and len(set(app_vals)) == 1
@@ -314,16 +326,30 @@ def get_common_fg_props(cases: list[dict[str, Any]]) -> tuple[set[str], list[str
         else:
             all_have_model_hoisted = False
 
+        preset_vals = [format_quality_preset(st.get("quality_preset")) for st in st_list]
+        preset_hoisted = bool(preset_vals) and all(preset_vals) and len(set(preset_vals)) == 1
+        if preset_hoisted:
+            preset_lbl = str(preset_vals[0])
+            common_set.add(f"tech_preset:{t_name}")
+            hoisted_preset_vals.add(preset_lbl)
+            if len(pills) > tech_pill_start:
+                pills[-1] = f"{pills[-1]} ({preset_lbl})"
+            else:
+                pills.append(f"{short_name}: {preset_lbl}")
+        else:
+            all_have_preset_hoisted = False
+
     if stages_by_tech and all_have_app_hoisted and len(hoisted_app_vals) == 1:
         common_set.add("fg_app_version")
     if stages_by_tech and all_have_model_hoisted and len(hoisted_model_vals) == 1:
         common_set.add("fg_model_version")
+    if stages_by_tech and all_have_preset_hoisted and len(hoisted_preset_vals) == 1:
+        common_set.add("fg_quality_preset")
 
     def _ex(tc: dict[str, Any], key: str) -> Any:
         return parse_extra(tc.get("fg_extra_params")).get(key)
 
     specs = [
-        ("fg_quality_preset", "Preset", lambda tc: str(tc["fg_quality_preset"]) if tc.get("fg_quality_preset") else None),
         ("fg_capture_api", "Capture", lambda tc: str(_ex(tc, "capture_api")).upper() if _ex(tc, "capture_api") else None),
         ("fg_queue_target", None, lambda tc: f"QT={_ex(tc, 'queue_target')}" if _ex(tc, "queue_target") not in (None, "") else None),
         ("fg_flow_scale", None, lambda tc: f"FS={_ex(tc, 'flow_scale')}%" if _ex(tc, "flow_scale") not in (None, "") else None),
@@ -348,6 +374,7 @@ def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
     stages = _case_fg_stages_or_fallback(tc)
     multi_stage = len(stages) > 1
     ver_bits: list[str] = []
+    preset_bits: list[str] = []
     for st in stages:
         t_name = str(st.get("technology_name") or "").strip()
         app_ver = (
@@ -366,10 +393,15 @@ def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
                 ver_bits.append(f"{_short_tech_pill_name(t_name)}: {ver}")
             else:
                 ver_bits.append(ver)
+
+        if f"tech_preset:{t_name}" not in common_set and "fg_quality_preset" not in common_set:
+            p_lbl = format_quality_preset(st.get("quality_preset"))
+            if p_lbl:
+                preset_bits.append(f"{_short_tech_pill_name(t_name)} {p_lbl}" if multi_stage else p_lbl)
     if ver_bits:
         lines.append(" · ".join(ver_bits))
-    if "fg_quality_preset" not in common_set and tc.get("fg_quality_preset"):
-        lines.append(str(tc["fg_quality_preset"]))
+    if preset_bits:
+        lines.append(" · ".join(preset_bits))
 
     ex = parse_extra(tc.get("fg_extra_params"))
     ex_bits = []
@@ -603,9 +635,8 @@ def build_grouped_subtitle_pills(
         if parts:
             pills.append(" · ".join(parts))
 
-    # 5. tech_versions: Shared pipeline tech versions & common FG/latency stage settings (vendor-colored)
+    # 5. tech_versions: Single unified Tech pill (single vendor color, or smooth multi-vendor gradient)
     if "tech_versions" in enabled:
-        # Build lookup from short tech name -> DB vendor when available
         vendor_by_short: dict[str, str] = {}
         primary_fg_stage: dict[str, Any] | None = None
         for tc in cases:
@@ -622,24 +653,35 @@ def build_grouped_subtitle_pills(
             else "OTHER"
         )
 
-        grouped_tech: dict[str, list[str]] = {}
+        ordered_tokens: list[tuple[str, str]] = []
         if "lat_tech" in proj_set and first.get("tested_latency_reduction_tech"):
             lt = str(first["tested_latency_reduction_tech"])
-            fam = vendor_family_for_tech(lt)
-            grouped_tech.setdefault(fam, []).append(lt)
+            ordered_tokens.append((vendor_family_for_tech(lt), lt))
 
         for p in fg_pills:
             if ": " in p and not p.startswith(("Capture:", "Preset:")):
                 k_part, v_part = p.split(": ", 1)
                 fam = vendor_family_for_tech(k_part, vendor_by_short.get(k_part.upper()))
-                grouped_tech.setdefault(fam, []).append(f"{k_part} {v_part}")
+                ordered_tokens.append((fam, f"{k_part} {v_part}"))
             else:
-                grouped_tech.setdefault(default_family, []).append(p)
+                ordered_tokens.append((default_family, p))
 
-        for fam, parts_list in grouped_tech.items():
-            if parts_list:
-                style = _vendor_pill_style(fam, dark_mode=cfg.dark_mode)
-                pills.append(("Tech: " + " · ".join(parts_list), style))
+        if ordered_tokens:
+            families = list(dict.fromkeys(fam for fam, _ in ordered_tokens))
+            pill_text = "Tech: " + " · ".join(tok for _, tok in ordered_tokens)
+            if len(families) == 1:
+                style = _vendor_pill_style(families[0], dark_mode=cfg.dark_mode)
+            else:
+                pal_cur = get_chart_palette(cfg.dark_mode)
+                v_styles = [_vendor_pill_style(fam, dark_mode=cfg.dark_mode) for fam in families]
+                style = {
+                    "fc": v_styles[0]["fc"],
+                    "ec": v_styles[0]["ec"],
+                    "color": pal_cur["text"],
+                    "grad_fc": [s["fc"] for s in v_styles],
+                    "grad_ec": [s["ec"] for s in v_styles],
+                }
+            pills.append((pill_text, style))
 
     # 6. stats: Combined Kruskal-Wallis stats pill (teal-accented when significant) + stage/source badge
     if "stats" in enabled and cfg.chart_type != "waterfall" and METRIC_SPECS[cfg.metric]["is_latency"]:
@@ -675,11 +717,19 @@ def build_omnibus_pills(
     neutral_style = {"fc": pal["chip_bg"], "ec": pal["chip_ec"], "color": pal["chip_text"]}
 
     pills: list[PillItem] = []
+    total_n = sum(
+        int(st.get("count") or 0)
+        for c in chosen
+        if (st := active_latency_stats(c, latency_stage))
+    )
+    n_clause = f"n = {total_n:,}" if total_n > 0 else ""
 
     if latency_stage == "END_TO_END":
-        pills.append(("Stage: Hardware E2E (OSLTT)", ok_style))
+        lbl = f"Stage: Hardware E2E (OSLTT) · {n_clause}" if n_clause else "Stage: Hardware E2E (OSLTT)"
+        pills.append((lbl, ok_style))
     elif latency_stage == "PC_LATENCY":
-        pills.append(("Stage: PC Latency (Software)", info_style))
+        lbl = f"Stage: PC Latency (Software) · {n_clause}" if n_clause else "Stage: PC Latency (Software)"
+        pills.append((lbl, info_style))
     else:
         classes = {
             (c.get("latency_source") or {}).get("measurement_class")
@@ -692,6 +742,8 @@ def build_omnibus_pills(
             pills.append(("Source: Software PC Latency", info_style))
 
     if len(chosen) < 2 or latency_stage != "AUTO":
+        if latency_stage == "AUTO" and n_clause:
+            pills.append((f"Samples: {n_clause}", ok_style))
         return pills
 
     groups = [c["_omnibus_group"] for c in chosen if c.get("_omnibus_group")]
@@ -700,9 +752,13 @@ def build_omnibus_pills(
     elif fallback_omnibus and len(chosen) == total_measured:
         om = fallback_omnibus
     else:
+        if n_clause:
+            pills.append((f"Samples: {n_clause}", ok_style))
         return pills
 
     if om.get("cases_with_data", 0) < 2:
+        if n_clause:
+            pills.append((f"Samples: {n_clause}", ok_style))
         return pills
 
     shot_p = om["shot_level"]["p_value"]
@@ -711,6 +767,8 @@ def build_omnibus_pills(
     clauses = [f"Samples {_fmt_p_clause(shot_p)}"]
     if run_p is not None:
         clauses.append(f"Run Medians {_fmt_p_clause(run_p)}")
+    if n_clause:
+        clauses.append(n_clause)
 
     if shot_p is None:
         kw_style = neutral_style
@@ -753,22 +811,162 @@ def _is_dark_hex(hex_color: str) -> bool:
     return (0.299 * r + 0.587 * g + 0.114 * b) < 140
 
 
+def _hex_to_rgb01(hex_color: str) -> tuple[float, float, float]:
+    h = hex_color.lstrip("#")
+    if len(h) != 6:
+        return (0.5, 0.5, 0.5)
+    return int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
+
+
+def _rgb01_to_hex(r: float, g: float, b: float) -> str:
+    ri = max(0, min(255, int(round(r * 255.0))))
+    gi = max(0, min(255, int(round(g * 255.0))))
+    bi = max(0, min(255, int(round(b * 255.0))))
+    return f"#{ri:02X}{gi:02X}{bi:02X}"
+
+
+def _case_vendor_variant_key(tc: dict[str, Any]) -> tuple[tuple[str, str, str, str], ...]:
+    """Semantic variant key per FG/warp case: distinguishes stacked techs & different versions/presets."""
+    stages = _case_fg_stages_or_fallback(tc)
+    return tuple(
+        (
+            str(st.get("technology_name") or "").strip().upper(),
+            str(st.get("app_version") or "").strip(),
+            str(st.get("model_version") or "").strip(),
+            str(format_quality_preset(st.get("quality_preset")) or "").strip(),
+        )
+        for st in stages
+    )
+
+
+def _shift_hex_color(
+    base_hex: str,
+    *,
+    variant_idx: int,
+    variant_count: int,
+    mode: str,
+    magnitude: float,
+    direction: int = 1,
+) -> str:
+    if variant_count <= 1 or magnitude <= 0.0:
+        return base_hex
+
+    r, g, b = _hex_to_rgb01(base_hex)
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    mag = max(0.0, min(1.0, float(magnitude)))
+    frac = variant_idx / float(variant_count - 1)  # 0.0 .. 1.0
+    dir_sign = -1 if int(direction) < 0 else (1 if int(direction) > 0 else 0)
+
+    if mode == "saturation":
+        span = 0.72 * mag
+        if dir_sign < 0:
+            # Anchor variant 0 at base_S, desaturate subsequent variants downward
+            lo_s = max(0.12, s - span)
+            new_s = s - frac * (s - lo_s)
+        elif dir_sign > 0:
+            # Ramp upward toward max saturation (if base is already near 1.0, start muted and rise to base)
+            hi_s = min(1.0, s + span)
+            lo_s = max(0.12, hi_s - span)
+            new_s = lo_s + frac * (hi_s - lo_s)
+        else:
+            # Centered spread around base_S (shifting window inward if near 0 or 1 so full span stays visible)
+            half = 0.5 * span
+            hi_s = min(1.0, s + half)
+            lo_s = max(0.12, hi_s - span)
+            hi_s = min(1.0, lo_s + span)
+            new_s = lo_s + frac * (hi_s - lo_s)
+        nr, ng, nb = colorsys.hls_to_rgb(h, l, max(0.08, min(1.0, new_s)))
+        return _rgb01_to_hex(nr, ng, nb)
+
+    if mode == "luminosity":
+        span = 0.32 * mag
+        if dir_sign < 0:
+            lo_l = max(0.18, l - span)
+            new_l = l - frac * (l - lo_l)
+        elif dir_sign > 0:
+            hi_l = min(0.80, l + span)
+            new_l = l + frac * (hi_l - l)
+        else:
+            half = 0.5 * span
+            hi_l = min(0.80, l + half)
+            lo_l = max(0.18, hi_l - span)
+            hi_l = min(0.80, lo_l + span)
+            new_l = lo_l + frac * (hi_l - lo_l)
+        nr, ng, nb = colorsys.hls_to_rgb(h, max(0.18, min(0.80, new_l)), s)
+        return _rgb01_to_hex(nr, ng, nb)
+
+    # Hue shift (up to ~65 deg total span at 100% magnitude)
+    max_dh = 0.18 * mag
+    if dir_sign == 0:
+        new_h = (h + (frac - 0.5) * max_dh) % 1.0
+    else:
+        new_h = (h + dir_sign * max_dh * frac) % 1.0
+    nr, ng, nb = colorsys.hls_to_rgb(new_h, l, s)
+    return _rgb01_to_hex(nr, ng, nb)
+
+
+def resolve_vendor_colors(cases: list[dict[str, Any]], cfg: ChartConfig) -> list[str]:
+    """Return per-case vendor colors, optionally applying procedural hue/luminosity shifts for variants."""
+    base_colors = [bar_color_for_case(tc) for tc in cases]
+    if not cfg.vendor_color_shift or cfg.vendor_shift_magnitude <= 0.0:
+        return base_colors
+
+    # Collect unique semantic variants per FG base color (Baselines stay neutral slate gray)
+    variants_by_hex: dict[str, list[tuple[tuple[str, str, str, str], ...]]] = {}
+    case_vkeys: list[tuple[tuple[str, str, str, str], ...] | None] = []
+    for tc, bhex in zip(cases, base_colors):
+        vkey = _case_vendor_variant_key(tc)
+        if not vkey:
+            case_vkeys.append(None)
+            continue
+        case_vkeys.append(vkey)
+        bucket = variants_by_hex.setdefault(bhex.upper(), [])
+        if vkey not in bucket:
+            bucket.append(vkey)
+
+    # Sort variants deterministically: single-stage before stacked multi-stage, then lexicographically
+    rank_by_hex: dict[str, dict[tuple[tuple[str, str, str, str], ...], int]] = {}
+    for hx, vlist in variants_by_hex.items():
+        ordered = sorted(vlist, key=lambda vk: (len(vk), vk))
+        rank_by_hex[hx] = {vk: i for i, vk in enumerate(ordered)}
+
+    out: list[str] = []
+    for bhex, vkey in zip(base_colors, case_vkeys):
+        if vkey is None:
+            out.append(bhex)
+            continue
+        ranks = rank_by_hex.get(bhex.upper(), {})
+        if len(ranks) <= 1:
+            out.append(bhex)
+            continue
+        out.append(
+            _shift_hex_color(
+                bhex,
+                variant_idx=ranks[vkey],
+                variant_count=len(ranks),
+                mode=cfg.vendor_shift_mode,
+                magnitude=cfg.vendor_shift_magnitude,
+                direction=cfg.vendor_shift_direction,
+            )
+        )
+    return out
+
+
 def _bar_colors(
     cases: list[dict[str, Any]],
-    bar_style: str,
-    custom_colors: dict[int, str],
+    cfg: ChartConfig,
     pal: dict[str, str],
 ) -> tuple[list[str], list[str], list[float]]:
-    if bar_style == "gray_fg_border":
+    if cfg.bar_style == "gray_fg_border":
         return (
             [pal["baseline_bar"] for _ in cases],
             [pal["warning"] if tc.get("fg_technology") else pal["spine"] for tc in cases],
             [2.0 if tc.get("fg_technology") else 0.9 for tc in cases],
         )
-    face_colors = [
-        custom_colors.get(tc["id"], bar_color_for_case(tc)) if bar_style == "custom" else bar_color_for_case(tc)
-        for tc in cases
-    ]
+    if cfg.bar_style == "custom":
+        face_colors = [cfg.custom_colors.get(tc["id"], bar_color_for_case(tc)) for tc in cases]
+    else:
+        face_colors = resolve_vendor_colors(cases, cfg)
     return face_colors, [pal["bar_edge"] for _ in cases], [0.7 for _ in cases]
 
 
@@ -840,6 +1038,67 @@ def _wrap_pill_text(text: str, max_chars: int) -> str:
     return "\n".join(lines)
 
 
+def _add_gradient_pill_artists(
+    fig: Figure,
+    x_in: float,
+    top_in: float,
+    w_in: float,
+    h_in: float,
+    grad_fc: list[str],
+    grad_ec: list[str],
+    *,
+    rounding_in: float = 0.025,
+) -> None:
+    """Draw a smooth horizontal gradient fill + gradient rounded border in figure-inch coordinates."""
+    y_bot = top_in - h_in
+    clip_patch = FancyBboxPatch(
+        (x_in, y_bot),
+        w_in,
+        h_in,
+        boxstyle=f"round,pad=0.0,rounding_size={rounding_in}",
+        facecolor="none",
+        edgecolor="none",
+        transform=fig.dpi_scale_trans,
+        zorder=2,
+    )
+    fig.add_artist(clip_patch)
+
+    # Seamless horizontal gradient fill clipped cleanly to the rounded pill path
+    n_slices = 64
+    dx = w_in / n_slices
+    cmap_fc = LinearSegmentedColormap.from_list("pill_grad_fc", grad_fc)
+    rects = [Rectangle((x_in + i * dx, y_bot), dx * 1.04, h_in) for i in range(n_slices)]
+    fill_clrs = [cmap_fc(i / max(1, n_slices - 1)) for i in range(n_slices)]
+    pc = PatchCollection(
+        rects,
+        facecolors=fill_clrs,
+        edgecolors="none",
+        antialiased=False,
+        transform=fig.dpi_scale_trans,
+        zorder=3,
+    )
+    pc.set_clip_path(clip_patch)
+    fig.add_artist(pc)
+
+    # Smooth horizontal gradient along the rounded border perimeter
+    raw_path = clip_patch.get_path()
+    pts = clip_patch.get_patch_transform().transform(raw_path.interpolated(24).vertices)
+    if len(pts) >= 2:
+        segs = np.stack([pts[:-1], pts[1:]], axis=1)
+        mid_xs = 0.5 * (segs[:, 0, 0] + segs[:, 1, 0])
+        t_vals = np.clip((mid_xs - x_in) / max(w_in, 1e-6), 0.0, 1.0)
+        cmap_ec = LinearSegmentedColormap.from_list("pill_grad_ec", grad_ec)
+        lc = LineCollection(
+            segs,
+            colors=[cmap_ec(float(tv)) for tv in t_vals],
+            linewidths=0.95,
+            antialiased=True,
+            transform=fig.dpi_scale_trans,
+            zorder=4,
+        )
+        fig.add_artist(lc)
+
+
 def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]) -> float:
     """Render subtitle pills using proportional sans-serif font and greedy First-Fit row packing."""
     if not pills:
@@ -852,10 +1111,11 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
     left_in, right_limit_in = 0.32, fig_w - 0.32
     avail_w_in = max(2.0, right_limit_in - left_in)
     fontsize, pad_frac, gap_in = 7.7, 0.22, 0.065
-    bbox_pad_in = 2.0 * (pad_frac * fontsize / 72.0)
-    default_style = {"fc": pal["chip_bg"], "ec": pal["chip_ec"], "color": pal["chip_text"]}
+    pad_in = (pad_frac * fontsize) / 72.0
+    bbox_pad_in = 2.0 * pad_in
+    default_style: dict[str, Any] = {"fc": pal["chip_bg"], "ec": pal["chip_ec"], "color": pal["chip_text"]}
 
-    def _measure(text: str, style: dict[str, str]) -> tuple[Any, float, float]:
+    def _measure(text: str, style: dict[str, Any]) -> tuple[Any, float, float]:
         t = fig.text(
             0.0,
             0.0,
@@ -866,6 +1126,7 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
             fontsize=fontsize,
             family="sans-serif",
             linespacing=1.28,
+            zorder=5,
             bbox=dict(
                 boxstyle=f"round,pad={pad_frac},rounding_size=0.12",
                 fc=style["fc"],
@@ -877,25 +1138,24 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
         return t, (bb.width / fig.dpi) + bbox_pad_in, (bb.height / fig.dpi) + bbox_pad_in
 
     # Measure each pill; only wrap onto multiple lines if actual rendered width exceeds avail_w_in
-    measured_pills: list[tuple[Any, float, float]] = []
+    measured_pills: list[tuple[Any, float, float, dict[str, Any]]] = []
     for item in pills:
         raw_text, style = item if isinstance(item, tuple) else (item, default_style)
         t, w_in, h_in = _measure(raw_text, style)
         if w_in > avail_w_in and " · " in raw_text:
-            # Wrap cleanly on ' · ' boundaries using measured proportional scale
             scale = avail_w_in / max(w_in, 1e-6)
             target_chars = max(40, int(len(raw_text) * scale * 0.94))
             wrapped = _wrap_pill_text(raw_text, target_chars)
             if wrapped != raw_text:
                 t.remove()
                 t, w_in, h_in = _measure(wrapped, style)
-        measured_pills.append((t, w_in, h_in))
+        measured_pills.append((t, w_in, h_in, style))
 
     # Greedy First-Fit bin-packing across rows
-    rows: list[list[tuple[Any, float, float]]] = []
+    rows: list[list[tuple[Any, float, float, dict[str, Any]]]] = []
     row_used_w: list[float] = []
     for entry in measured_pills:
-        _, w_in, _ = entry
+        _, w_in, _, _ = entry
         placed = False
         for r_idx in range(len(rows)):
             needed = w_in + (gap_in if rows[r_idx] else 0.0)
@@ -913,9 +1173,21 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
     row_top_in = fig_h * 0.926
     for row in rows:
         x_in = left_in
-        row_h = max(h for _, _, h in row)
-        for t, w_in, _ in row:
+        row_h = max(h for _, _, h, _ in row)
+        for t, w_in, h_in, style in row:
             t.set_position((x_in / fig_w, row_top_in / fig_h))
+            if style.get("grad_fc") and style.get("grad_ec"):
+                t.set_bbox(None)
+                # Shift gradient pill box by pad_in so text sits centered inside it (matching FancyBboxPatch pad)
+                _add_gradient_pill_artists(
+                    fig,
+                    x_in - pad_in,
+                    row_top_in + pad_in,
+                    w_in,
+                    h_in,
+                    list(style["grad_fc"]),
+                    list(style["grad_ec"]),
+                )
             x_in += w_in + gap_in
         row_top_in -= row_h + row_gap_in
 
@@ -1044,13 +1316,109 @@ def _draw_overlay_axis(
     ax2.spines["right"].set_alpha(0.6)
     ax2.set_ylabel(ov_spec["v_axis"], color=pal["warning"], fontsize=9.5, labelpad=10)
     ax2.legend(
-        loc="upper left",
+        loc="lower right",
+        bbox_to_anchor=(1.0, 1.015),
         frameon=True,
-        facecolor=pal["bg"],
+        facecolor=pal["surface"],
         edgecolor=pal["grid"],
         labelcolor=pal["text"],
         fontsize=8.5,
     )
+
+
+def _group_cases_by_app(
+    cases: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[tuple[str, int, int]]]:
+    """When 2+ distinct apps are plotted, group cases into contiguous app bands preserving intra-app order."""
+    app_names = [str(tc.get("tested_app") or "").strip() for tc in cases]
+    unique_apps = list(dict.fromkeys(a for a in app_names if a))
+    if len(unique_apps) < 2:
+        return cases, []
+
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for tc, app in zip(cases, app_names):
+        buckets.setdefault(app, []).append(tc)
+
+    ordered: list[dict[str, Any]] = []
+    zones: list[tuple[str, int, int]] = []
+    for app, grp in buckets.items():
+        start = len(ordered)
+        ordered.extend(grp)
+        end = len(ordered) - 1
+        zones.append((app, start, end))
+    return ordered, zones
+
+
+def _draw_app_background_bands(
+    ax: Axes,
+    zones: list[tuple[str, int, int]],
+    col_lows: list[float],
+    col_highs: list[float],
+    y_lo: float,
+    y_hi: float,
+    pal: dict[str, Any],
+) -> None:
+    """Render alternating background bands, vertical dashed dividers, and non-overlapping app watermarks."""
+    if len(zones) < 2:
+        return
+
+    xlim_lo, xlim_hi = ax.get_xlim()
+    y_span = max(1e-6, y_hi - y_lo)
+    band_tint = "#242429" if pal["is_dark"] else "#EFEFF4"
+    band_alpha = 0.52 if pal["is_dark"] else 0.72
+
+    for z_idx, (app_name, x0, x1) in enumerate(zones):
+        b_left = xlim_lo if z_idx == 0 else (x0 - 0.5)
+        b_right = xlim_hi if z_idx == len(zones) - 1 else (x1 + 0.5)
+
+        if z_idx % 2 == 1:
+            ax.axvspan(b_left, b_right, facecolor=band_tint, edgecolor="none", alpha=band_alpha, zorder=0)
+        if z_idx > 0:
+            ax.axvline(x0 - 0.5, color=pal["spine"], linestyle="--", linewidth=1.2, alpha=0.8, zorder=1)
+
+        if not app_name:
+            continue
+
+        z_min = min(col_lows[x0 : x1 + 1])
+        z_max = max(col_highs[x0 : x1 + 1])
+        # Reserve vertical clearance for max/min value badges above/below the data points
+        top_clear = z_max + 0.095 * y_span
+        bot_clear = z_min - 0.095 * y_span
+        top_room = y_hi - top_clear
+        bot_room = bot_clear - y_lo
+
+        width_cols = x1 - x0 + 1
+        cx = 0.5 * (x0 + x1)
+        wrap_w = max(14, int(width_cols * 8.5))
+        wm_text = textwrap.fill(app_name, width=wrap_w)
+        n_lines = wm_text.count("\n") + 1
+        fs = 14.5 if width_cols >= 4 else (12.0 if width_cols >= 2 else 9.5)
+        min_room = (0.12 + 0.04 * (n_lines - 1)) * y_span
+
+        if top_room >= bot_room and top_room >= min_room:
+            wy = top_clear + top_room * 0.52
+            wm_alpha = 0.44 if pal["is_dark"] else 0.38
+        elif bot_room >= min_room:
+            wy = y_lo + bot_room * 0.48
+            wm_alpha = 0.44 if pal["is_dark"] else 0.38
+        else:
+            # Fallback if zone fills most of the Y range: place softly near top
+            wy = y_hi - 0.08 * y_span
+            wm_alpha = 0.28 if pal["is_dark"] else 0.25
+
+        ax.text(
+            cx,
+            wy,
+            wm_text,
+            ha="center",
+            va="center",
+            color=pal["text_muted"],
+            alpha=wm_alpha,
+            fontsize=fs,
+            fontweight="bold",
+            linespacing=1.15,
+            zorder=1,
+        )
 
 
 # --- Chart Template Renderers ---
@@ -1073,7 +1441,7 @@ def _draw_horizontal_bars(
     ax = _setup_canvas(fig, pal)
     y_pos = np.arange(len(plot_cases))
     labels = [_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases]
-    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg.bar_style, cfg.custom_colors, pal)
+    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg, pal)
 
     bars = ax.barh(
         y_pos, vals, height=0.58, color=face_colors, edgecolor=edge_colors, linewidth=line_widths, zorder=3
@@ -1122,15 +1490,22 @@ def _draw_vertical_bars(
 ) -> None:
     pal = get_chart_palette(cfg.dark_mode)
     spec = METRIC_SPECS[cfg.metric]
-    plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
+    grouped_cases, app_zones = _group_cases_by_app(cases)
+    plot_cases, vals, sds = _prepare_bar_series(grouped_cases, cfg.metric, cfg.latency_stage)
     if not plot_cases:
         _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.", pal)
         return
+    plot_cases, app_zones = _group_cases_by_app(plot_cases)
+    _, vals, sds = _prepare_bar_series(plot_cases, cfg.metric, cfg.latency_stage)
+    label_common_set = (common_set | {"tested_app"}) if app_zones else common_set
 
     ax = _setup_canvas(fig, pal)
     x_pos = np.arange(len(plot_cases))
-    labels = [_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases]
-    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg.bar_style, cfg.custom_colors, pal)
+    labels = [
+        "\n".join(textwrap.fill(line, width=22) for line in _resolve_label(tc, label_common_set, cfg.custom_labels).splitlines())
+        for tc in plot_cases
+    ]
+    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg, pal)
 
     bars = ax.bar(
         x_pos, vals, width=0.52, color=face_colors, edgecolor=edge_colors, linewidth=line_widths, zorder=3
@@ -1147,6 +1522,15 @@ def _draw_vertical_bars(
     y_span = max(1e-6, y_hi - y_lo)
     ax.set_ylim(y_lo, y_hi)
     ax.set_xlim(-0.6, max(len(plot_cases) - 0.4, 0.6))
+    _draw_app_background_bands(
+        ax,
+        app_zones,
+        [y_lo] * len(plot_cases),
+        [v + s for v, s in zip(vals, sds)],
+        y_lo,
+        y_hi,
+        pal,
+    )
 
     for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
         cx = bar.get_x() + bar.get_width() / 2.0
@@ -1188,8 +1572,11 @@ def _draw_range_plot(
         _draw_empty_message(fig, cfg.title, "No selected cases have latency data for this stage.", pal)
         return
 
-    plot_cases = [tc for tc, _ in plot_pairs]
-    stats_list = [st for _, st in plot_pairs]
+    raw_cases = [tc for tc, _ in plot_pairs]
+    stats_by_id = {tc["id"]: st for tc, st in plot_pairs}
+    plot_cases, app_zones = _group_cases_by_app(raw_cases)
+    stats_list = [stats_by_id[tc["id"]] for tc in plot_cases]
+    label_common_set = (common_set | {"tested_app"}) if app_zones else common_set
     ax = _setup_canvas(fig, pal)
 
     x_pos = np.arange(len(plot_cases))
@@ -1206,44 +1593,64 @@ def _draw_range_plot(
     plus_sd = [a + s for a, s in zip(avgs, sds)]
     minus_sd = [max(0.0, a - s) for a, s in zip(avgs, sds)]
 
-    ax.vlines(x_pos, mins, maxs, colors=pal["spine"], linestyles="--", linewidth=1.2, zorder=2)
-    ax.scatter(x_pos, mins, color=pal["positive"], s=34, zorder=4)
-    ax.scatter(x_pos, maxs, color=pal["danger"], s=34, zorder=4)
-    ax.scatter(x_pos, avgs, color=pal["accent"], marker="D", s=46, zorder=5)
-    ax.scatter(x_pos, plus_sd, color=pal["warning"], marker="_", s=90, linewidths=2.0, zorder=4)
-    ax.scatter(x_pos, minus_sd, color=pal["warning"], marker="_", s=90, linewidths=2.0, zorder=4)
+    vendor_colors = resolve_vendor_colors(plot_cases, cfg)
+    vendor_edges = [
+        "#B5A400" if (not cfg.dark_mode and vc.upper() == "#FFFF00") else vc
+        for vc in vendor_colors
+    ]
+
+    ax.vlines(x_pos, mins, maxs, colors=pal["spine"], linestyles="--", linewidth=1.2, alpha=0.85, zorder=2)
+    for x, mn, mx, avg, psd, msd, vc, ve in zip(
+        x_pos, mins, maxs, avgs, plus_sd, minus_sd, vendor_colors, vendor_edges
+    ):
+        # Solid vendor-colored ±1 SD interval band + end caps
+        if psd - msd > 0.01:
+            ax.plot([x, x], [msd, psd], color=ve, linewidth=3.4, alpha=0.85, solid_capstyle="butt", zorder=3)
+            ax.scatter([x, x], [msd, psd], color=ve, marker="_", s=105, linewidths=2.2, zorder=4)
+
+        ax.scatter([x], [mn], color=pal["positive"], edgecolors=pal["ax_bg"], linewidths=0.8, s=42, zorder=5)
+        ax.scatter([x], [mx], color=pal["danger"], edgecolors=pal["ax_bg"], linewidths=0.8, s=42, zorder=5)
+        ax.scatter([x], [avg], color=vc, edgecolors=pal["ax_bg"], linewidths=1.0, marker="D", s=62, zorder=6)
 
     auto_y_hi = max(maxs + plus_sd, default=10.0) * 1.15
     y_lo, y_hi = _resolve_y_limits(0.0, auto_y_hi, cfg)
     ax.set_ylim(y_lo, y_hi)
     ax.set_xlim(-0.7, max(len(plot_cases) - 0.3, 0.7))
+    _draw_app_background_bands(ax, app_zones, mins, maxs, y_lo, y_hi, pal)
 
-    for x, mn, mx, avg, psd, msd in zip(x_pos, mins, maxs, avgs, plus_sd, minus_sd):
+    for x, mn, mx, avg, psd, msd, vc, ve in zip(
+        x_pos, mins, maxs, avgs, plus_sd, minus_sd, vendor_colors, vendor_edges
+    ):
+        avg_txt_clr = "#FFFFFF" if _is_dark_hex(vc) else "#111827"
         ax.annotate(
             f"{mx:.2f}", (x, mx), xytext=(0, 8), textcoords="offset points",
             ha="center", va="bottom", color=pal["text"], fontsize=8.5, fontweight="bold",
-            bbox=dict(boxstyle="square,pad=0.22", fc=pal["surface"], ec=pal["danger"], lw=1.1),
+            bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=pal["surface"], ec=pal["danger"], lw=1.0),
         )
         ax.annotate(
             f"{mn:.2f}", (x, mn), xytext=(0, -10), textcoords="offset points",
             ha="center", va="top", color=pal["text"], fontsize=8.5, fontweight="bold",
-            bbox=dict(boxstyle="square,pad=0.22", fc=pal["surface"], ec=pal["positive"], lw=1.1),
+            bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=pal["surface"], ec=pal["positive"], lw=1.0),
         )
         ax.annotate(
-            f"{avg:.2f}", (x, avg), xytext=(10, 0), textcoords="offset points",
-            ha="left", va="center", color="#FFFFFF", fontsize=8.5, fontweight="bold",
-            bbox=dict(boxstyle="square,pad=0.22", fc=pal["accent"], ec=pal["accent"], lw=1.0),
+            f"{avg:.2f}", (x, avg), xytext=(11, 0), textcoords="offset points",
+            ha="left", va="center", color=avg_txt_clr, fontsize=8.5, fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=vc, ec=ve, lw=1.0),
         )
         if psd - avg > 0.01:
             for y_sd in (psd, msd):
                 ax.annotate(
-                    f"{y_sd:.2f}", (x, y_sd), xytext=(-9, 0), textcoords="offset points",
+                    f"{y_sd:.2f}", (x, y_sd), xytext=(-10, 0), textcoords="offset points",
                     ha="right", va="center", color=pal["text_muted"], fontsize=8,
                 )
 
     ax.set_xticks(x_pos)
-    ax.set_xticklabels([_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases], color=pal["text"], fontsize=8.5)
-    ax.tick_params(axis="x", length=4, colors=pal["spine"], pad=6)
+    wrapped_xlabels = [
+        "\n".join(textwrap.fill(line, width=22) for line in _resolve_label(tc, label_common_set, cfg.custom_labels).splitlines())
+        for tc in plot_cases
+    ]
+    ax.set_xticklabels(wrapped_xlabels, fontsize=8.5)
+    ax.tick_params(axis="x", length=4, color=pal["spine"], labelcolor=pal["text"], pad=6)
     ax.tick_params(axis="y", colors=pal["text_muted"], labelsize=9)
     ax.yaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
     ax.set_axisbelow(True)
@@ -1256,15 +1663,25 @@ def _draw_range_plot(
     stage_lbl = "PC Latency (ms)" if cfg.latency_stage == "PC_LATENCY" else "System Latency (ms)"
     ax.set_ylabel(f"{stage_lbl} · Total n = {total_n}", color=pal["text_muted"], fontsize=9.5)
 
+    fg_vendor_edges = [ve for tc, ve in zip(plot_cases, vendor_edges) if tc.get("fg_technology")]
+    uniq_fg_clrs = list(dict.fromkeys(fg_vendor_edges))
+    legend_v_clr = uniq_fg_clrs[0] if len(uniq_fg_clrs) == 1 else pal["accent"]
     legend_handles = [
         plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=pal["danger"], markersize=6, label="Longest"),
-        plt.Line2D([0], [0], marker="_", color=pal["warning"], markersize=8, lw=2, linestyle="none", label="±Std Dev"),
-        plt.Line2D([0], [0], marker="D", color="none", markerfacecolor=pal["accent"], markersize=6, label=lat_metric.capitalize()),
+        plt.Line2D([0], [0], color=legend_v_clr, lw=3.0, label="±1 SD"),
+        plt.Line2D([0], [0], marker="D", color="none", markerfacecolor=legend_v_clr, markeredgecolor=pal["ax_bg"], markersize=6.5, label=lat_metric.capitalize()),
         plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=pal["positive"], markersize=6, label="Shortest"),
     ]
     ax.legend(
-        handles=legend_handles, loc="upper right", frameon=True,
-        facecolor=pal["bg"], edgecolor=pal["grid"], labelcolor=pal["text"], fontsize=8.5,
+        handles=legend_handles,
+        loc="center left",
+        bbox_to_anchor=(1.015, 0.5),
+        ncol=1,
+        frameon=True,
+        facecolor=pal["surface"],
+        edgecolor=pal["grid"],
+        labelcolor=pal["text"],
+        fontsize=8.5,
     )
     _finalize_figure(fig, ax, cfg, auto_pills, pal)
 

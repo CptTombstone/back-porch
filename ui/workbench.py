@@ -12,6 +12,8 @@ import services
 from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
 from ui.echart_helpers import (
+    build_group_range_option,
+    build_group_tradeoff_option,
     build_sd_reference_overlays,
     compute_y_bounds,
     echart_category_axis,
@@ -54,6 +56,8 @@ def _ensure_wb_state(ui_state: dict[str, Any], project_id: int) -> dict[str, Any
             "active_facets": {},
             "collapsed_groups": set(),
             "collapsed_cases": set(),
+            "group_chart_mode": "bars",
+            "tradeoff_x_metric": "fps",
             "case_chart_mode": "boxplot",
             "sel": {"level": 1, "group_key": None, "case_id": None, "run_id": None},
         },
@@ -567,182 +571,215 @@ def render_workbench(
 
             facets_panel()
 
-            # Recessed Outliner Tree Well
-            @ui.refreshable
-            def outliner_tree() -> None:
-                groups = get_visible_groups()
-                sel = wb["sel"]
-                with ui.element("div").classes("ll-ol-tree"):
-                    if not groups:
-                        with ui.column().classes("w-full items-center py-8 gap-2"):
-                            ui.label("No matching cases or runs.").classes("text-xs ll-text-muted")
-                            if active_facet_count() > 0 or wb["search"].strip():
-                                def _reset() -> None:
-                                    wb["active_facets"] = {}
-                                    wb["search"] = ""
-                                    facets_toggle_btn.refresh()
-                                    facets_bar.refresh()
-                                    facets_panel.refresh()
-                                    normalize_selection()
-                                    outliner_tree.refresh()
-                                    detail_pane.refresh()
-
-                                ui.button("Clear Filters", on_click=_reset).props("dense no-caps").classes(
-                                    "ll-btn-secondary text-xs px-2.5"
-                                )
-                        return
-
-                    for grp in groups:
-                        g_key = grp["key"]
-                        g_collapsed = g_key in wb["collapsed_groups"]
-                        g_selected = sel["level"] == 1 and sel.get("group_key") == g_key
-
-                        with ui.element("div").classes("ll-ol-group-block"):
-                            g_cls = "ll-ol-group ll-ol-group--selected" if g_selected else "ll-ol-group"
-                            with ui.element("div").classes(g_cls).on("click", lambda _e, gk=g_key: select_level1(gk)):
-                                with ui.row().classes("items-center gap-1 min-w-0 flex-1 flex-nowrap"):
-                                    def _toggle_grp(gk: str = g_key) -> None:
-                                        (wb["collapsed_groups"].discard if gk in wb["collapsed_groups"] else wb["collapsed_groups"].add)(gk)
+            # Recessed Outliner Tree Well (persistent scroll container outside @ui.refreshable)
+            pid_int = int(proj["id"])
+            with ui.element("div").classes("ll-ol-tree").props('id="ll-ol-tree-scroll"'):
+                @ui.refreshable
+                def outliner_tree() -> None:
+                    groups = get_visible_groups()
+                    sel = wb["sel"]
+                    with ui.element("div").classes("flex flex-col gap-1.5 w-full"):
+                        if not groups:
+                            with ui.column().classes("w-full items-center py-8 gap-2"):
+                                ui.label("No matching cases or runs.").classes("text-xs ll-text-muted")
+                                if active_facet_count() > 0 or wb["search"].strip():
+                                    def _reset() -> None:
+                                        wb["active_facets"] = {}
+                                        wb["search"] = ""
+                                        facets_toggle_btn.refresh()
+                                        facets_bar.refresh()
+                                        facets_panel.refresh()
+                                        normalize_selection()
                                         outliner_tree.refresh()
+                                        detail_pane.refresh()
 
-                                    with ui.element("span").classes("ll-chevron-btn").on(
-                                        "click.stop", lambda _e, fn=_toggle_grp: fn()
-                                    ):
-                                        ui.icon("chevron_right" if g_collapsed else "expand_more", size="16px")
-                                    ui.label(grp["label"]).classes("truncate text-[11.5px] font-semibold").tooltip(grp["label"])
-                                ui.label(str(len(grp["cases"]))).classes("ll-badge ll-badge-neutral ll-num shrink-0")
+                                    ui.button("Clear Filters", on_click=_reset).props("dense no-caps").classes(
+                                        "ll-btn-secondary text-xs px-2.5"
+                                    )
+                            return
 
-                            if not g_collapsed:
-                                with ui.element("div").classes("ll-ol-children"):
-                                    for tc in grp["cases"]:
-                                        cid = int(tc["id"])
-                                        c_collapsed = cid in wb["collapsed_cases"]
-                                        c_selected = sel["level"] == 2 and sel.get("case_id") == cid
-                                        is_armed = capture_mgr.armed_case_id == cid
-                                        runs_list = tc.get("run_summaries") or []
-                                        fps = _fps_for_case(tc)
-                                        osltt_lbl = build_osltt_label(tc)
+                        for grp in groups:
+                            g_key = grp["key"]
+                            g_collapsed = g_key in wb["collapsed_groups"]
+                            g_selected = sel["level"] == 1 and sel.get("group_key") == g_key
 
-                                        c_cls = "ll-ol-case"
-                                        if is_armed:
-                                            c_cls += " ll-ol-case--armed"
-                                        if c_selected:
-                                            c_cls += " ll-ol-case--selected"
+                            with ui.element("div").classes("ll-ol-group-block"):
+                                g_cls = "ll-ol-group ll-ol-group--selected" if g_selected else "ll-ol-group"
+                                with ui.element("div").classes(g_cls).on("click", lambda _e, gk=g_key: select_level1(gk)):
+                                    with ui.row().classes("items-center gap-1 min-w-0 flex-1 flex-nowrap"):
+                                        def _toggle_grp(gk: str = g_key) -> None:
+                                            (wb["collapsed_groups"].discard if gk in wb["collapsed_groups"] else wb["collapsed_groups"].add)(gk)
+                                            outliner_tree.refresh()
 
-                                        with ui.element("div").classes("ll-ol-case-block"):
-                                            with ui.element("div").classes(c_cls).on(
-                                                "click", lambda _e, xid=cid: select_level2(xid)
-                                            ):
-                                                # Line 1: Chevron + #ID + flat color-coded tech tags
-                                                with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
-                                                    def _toggle_case(xid: int = cid) -> None:
-                                                        (wb["collapsed_cases"].discard if xid in wb["collapsed_cases"] else wb["collapsed_cases"].add)(xid)
-                                                        outliner_tree.refresh()
+                                        with ui.element("span").classes("ll-chevron-btn").on(
+                                            "click.stop", lambda _e, fn=_toggle_grp: fn()
+                                        ):
+                                            ui.icon("chevron_right" if g_collapsed else "expand_more", size="16px")
+                                        ui.label(grp["label"]).classes("truncate text-[11.5px] font-semibold").tooltip(grp["label"])
+                                    ui.label(str(len(grp["cases"]))).classes("ll-badge ll-badge-neutral ll-num shrink-0")
 
-                                                    with ui.element("span").classes("ll-chevron-btn").on(
-                                                        "click.stop", lambda _e, fn=_toggle_case: fn()
-                                                    ):
-                                                        if runs_list:
-                                                            ui.icon("chevron_right" if c_collapsed else "expand_more", size="16px")
-                                                        else:
-                                                            ui.icon("fiber_manual_record", size="6px").classes("opacity-40")
+                                if not g_collapsed:
+                                    with ui.element("div").classes("ll-ol-children"):
+                                        for tc in grp["cases"]:
+                                            cid = int(tc["id"])
+                                            c_collapsed = cid in wb["collapsed_cases"]
+                                            c_selected = sel["level"] == 2 and sel.get("case_id") == cid
+                                            is_armed = capture_mgr.armed_case_id == cid
+                                            runs_list = tc.get("run_summaries") or []
+                                            fps = _fps_for_case(tc)
+                                            osltt_lbl = build_osltt_label(tc)
 
-                                                    ui.label(f"#{cid}").classes("ll-num text-[11px] ll-text-muted shrink-0")
-                                                    with ui.element("div").classes("flex-1 min-w-0"):
-                                                        render_pipeline_tech_tags(tc)
+                                            c_cls = "ll-ol-case"
+                                            if is_armed:
+                                                c_cls += " ll-ol-case--armed"
+                                            if c_selected:
+                                                c_cls += " ll-ol-case--selected"
 
-                                                # Line 2: runs/target · Geomean · ±SD · FPS + Arm + overflow
-                                                with ui.row().classes(
-                                                    "w-full items-center justify-between gap-1 pl-5 flex-nowrap"
+                                            with ui.element("div").classes("ll-ol-case-block"):
+                                                with ui.element("div").classes(c_cls).on(
+                                                    "click", lambda _e, xid=cid: select_level2(xid)
                                                 ):
-                                                    run_cnt = int(tc["run_count"])
-                                                    target_cnt = int(proj["target_runs_per_case"])
-                                                    with ui.row().classes("items-baseline gap-1 ll-num text-[11px] min-w-0 truncate flex-nowrap"):
-                                                        ui.label(f"{run_cnt}/{target_cnt}").classes(
-                                                            "ll-text-positive font-semibold" if run_cnt >= target_cnt else "ll-text-muted"
-                                                        )
-                                                        if tc["stats"]["geomean"] is not None:
-                                                            ui.label("·").classes("ll-text-subtle")
-                                                            ui.label(f"{fmt(tc['stats']['geomean'])} ms").classes("ll-text font-semibold")
-                                                            ui.label(f"±{fmt(tc['stats']['stddev'], 1)}").classes("ll-text-muted")
-                                                            if fps:
-                                                                ui.label(f"· {fps} FPS").classes("ll-text-subtle")
-                                                        else:
-                                                            ui.label("· PLANNED").classes("ll-text-subtle")
+                                                    # Line 1: Chevron + #ID + flat color-coded tech tags
+                                                    with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
+                                                        def _toggle_case(xid: int = cid) -> None:
+                                                            (wb["collapsed_cases"].discard if xid in wb["collapsed_cases"] else wb["collapsed_cases"].add)(xid)
+                                                            outliner_tree.refresh()
 
-                                                    with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
-                                                        "click.stop", lambda: None
-                                                    ):
-                                                        arm_cls = (
-                                                            "ll-btn-positive text-[10.5px] px-1.5 py-0 min-h-0"
-                                                            if is_armed
-                                                            else "ll-btn-secondary ll-ol-case-arm text-[10.5px] px-1.5 py-0 min-h-0"
-                                                        )
-                                                        ui.button(
-                                                            "Armed" if is_armed else "Arm",
-                                                            icon="bolt" if is_armed else None,
-                                                            color=None,
-                                                            on_click=lambda xid=cid, armed=is_armed: on_smart_arm(None if armed else xid),
-                                                        ).props("dense no-caps").classes(arm_cls)
-
-                                                        with ui.button(icon="more_vert").props(
-                                                            "flat round dense size=xs"
-                                                        ).classes("ll-btn-ghost ll-ol-case-arm").tooltip("Case actions"):
-                                                            with ui.menu():
-                                                                with ui.menu_item(on_click=lambda lbl=osltt_lbl: copy_to_clipboard(lbl)):
-                                                                    with ui.row().classes("items-center gap-2 text-xs"):
-                                                                        ui.icon("content_copy", size="14px").classes("ll-text-muted")
-                                                                        ui.label("Copy OSLTT Label")
-                                                                with ui.menu_item(
-                                                                    on_click=lambda cur=tc: open_case_dialog(
-                                                                        proj["id"], ref_data, on_saved=on_case_saved, editing_case=cur
-                                                                    )
-                                                                ):
-                                                                    with ui.row().classes("items-center gap-2 text-xs"):
-                                                                        ui.icon("edit", size="14px").classes("ll-text-muted")
-                                                                        ui.label("Edit Test Case")
-                                                                ui.separator()
-                                                                with ui.menu_item(
-                                                                    on_click=lambda cur=tc: delete_case(cur)
-                                                                ).classes("ll-text-danger"):
-                                                                    with ui.row().classes("items-center gap-2 text-xs"):
-                                                                        ui.icon("delete_outline", size="14px")
-                                                                        ui.label("Delete Test Case")
-
-                                            # Level 3: Individual Runs
-                                            if not c_collapsed and runs_list:
-                                                with ui.element("div").classes("ll-ol-runs"):
-                                                    for rs in runs_list:
-                                                        rid = int(rs["id"])
-                                                        r_selected = sel["level"] == 3 and sel.get("run_id") == rid
-                                                        out_cnt = int(rs["outlier_count"])
-                                                        r_cls = "ll-ol-run"
-                                                        if out_cnt > 0:
-                                                            r_cls += " ll-ol-run--outlier"
-                                                        if r_selected:
-                                                            r_cls += " ll-ol-run--selected"
-
-                                                        with ui.element("div").classes(r_cls).on(
-                                                            "click", lambda _e, xid=cid, xrid=rid: select_level3(xid, xrid)
+                                                        with ui.element("span").classes("ll-chevron-btn").on(
+                                                            "click.stop", lambda _e, fn=_toggle_case: fn()
                                                         ):
-                                                            with ui.row().classes("items-center gap-1 ll-num min-w-0 truncate flex-nowrap"):
-                                                                ui.label(f"Run {rs['index']} · {rs['time_str']} ·").classes("ll-text-muted")
-                                                                ui.label(f"{fmt(rs['geomean'], 1)} ms").classes("ll-text font-semibold")
+                                                            if runs_list:
+                                                                ui.icon("chevron_right" if c_collapsed else "expand_more", size="16px")
+                                                            else:
+                                                                ui.icon("fiber_manual_record", size="6px").classes("opacity-40")
 
-                                                            with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
-                                                                if out_cnt > 0:
-                                                                    o_cls = "ll-text-danger" if out_cnt >= 5 else "ll-text-warning"
-                                                                    with ui.row().classes(f"items-center gap-0.5 ll-num font-semibold {o_cls}"):
-                                                                        ui.icon("flag", size="12px")
-                                                                        ui.label(str(out_cnt))
-                                                                ui.button(
-                                                                    icon="close",
-                                                                    on_click=lambda xid=cid, xrid=rid: discard_run(xid, xrid, rearm=False),
-                                                                ).props("flat round dense size=xs").classes(
-                                                                    "ll-btn-danger-ghost ll-ol-run-trash"
-                                                                ).on("click.stop", lambda: None).tooltip("Discard run")
+                                                        ui.label(f"#{cid}").classes("ll-num text-[11px] ll-text-muted shrink-0")
+                                                        with ui.element("div").classes("flex-1 min-w-0"):
+                                                            render_pipeline_tech_tags(tc)
 
-            outliner_tree()
+                                                    # Line 2: runs/target · Geomean · ±SD · FPS + Arm + overflow
+                                                    with ui.row().classes(
+                                                        "w-full items-center justify-between gap-1 pl-5 flex-nowrap"
+                                                    ):
+                                                        run_cnt = int(tc["run_count"])
+                                                        target_cnt = int(proj["target_runs_per_case"])
+                                                        with ui.row().classes("items-baseline gap-1 ll-num text-[11px] min-w-0 truncate flex-nowrap"):
+                                                            ui.label(f"{run_cnt}/{target_cnt}").classes(
+                                                                "ll-text-positive font-semibold" if run_cnt >= target_cnt else "ll-text-muted"
+                                                            )
+                                                            if tc["stats"]["geomean"] is not None:
+                                                                ui.label("·").classes("ll-text-subtle")
+                                                                ui.label(f"{fmt(tc['stats']['geomean'])} ms").classes("ll-text font-semibold")
+                                                                ui.label(f"±{fmt(tc['stats']['stddev'], 1)}").classes("ll-text-muted")
+                                                                if fps:
+                                                                    ui.label(f"· {fps} FPS").classes("ll-text-subtle")
+                                                            else:
+                                                                ui.label("· PLANNED").classes("ll-text-subtle")
+
+                                                        with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
+                                                            "click.stop", lambda: None
+                                                        ):
+                                                            arm_cls = (
+                                                                "ll-btn-positive text-[10.5px] px-1.5 py-0 min-h-0"
+                                                                if is_armed
+                                                                else "ll-btn-secondary ll-ol-case-arm text-[10.5px] px-1.5 py-0 min-h-0"
+                                                            )
+                                                            ui.button(
+                                                                "Armed" if is_armed else "Arm",
+                                                                icon="bolt" if is_armed else None,
+                                                                color=None,
+                                                                on_click=lambda xid=cid, armed=is_armed: on_smart_arm(None if armed else xid),
+                                                            ).props("dense no-caps").classes(arm_cls)
+
+                                                            with ui.button(icon="more_vert").props(
+                                                                "flat round dense size=xs"
+                                                            ).classes("ll-btn-ghost ll-ol-case-arm").tooltip("Case actions"):
+                                                                with ui.menu():
+                                                                    with ui.menu_item(on_click=lambda lbl=osltt_lbl: copy_to_clipboard(lbl)):
+                                                                        with ui.row().classes("items-center gap-2 text-xs"):
+                                                                            ui.icon("content_copy", size="14px").classes("ll-text-muted")
+                                                                            ui.label("Copy OSLTT Label")
+                                                                    with ui.menu_item(
+                                                                        on_click=lambda cur=tc: open_case_dialog(
+                                                                            proj["id"], ref_data, on_saved=on_case_saved, editing_case=cur
+                                                                        )
+                                                                    ):
+                                                                        with ui.row().classes("items-center gap-2 text-xs"):
+                                                                            ui.icon("edit", size="14px").classes("ll-text-muted")
+                                                                            ui.label("Edit Test Case")
+                                                                    ui.separator()
+                                                                    with ui.menu_item(
+                                                                        on_click=lambda cur=tc: delete_case(cur)
+                                                                    ).classes("ll-text-danger"):
+                                                                        with ui.row().classes("items-center gap-2 text-xs"):
+                                                                            ui.icon("delete_outline", size="14px")
+                                                                            ui.label("Delete Test Case")
+
+                                                # Level 3: Individual Runs
+                                                if not c_collapsed and runs_list:
+                                                    with ui.element("div").classes("ll-ol-runs"):
+                                                        for rs in runs_list:
+                                                            rid = int(rs["id"])
+                                                            r_selected = sel["level"] == 3 and sel.get("run_id") == rid
+                                                            out_cnt = int(rs["outlier_count"])
+                                                            r_cls = "ll-ol-run"
+                                                            if out_cnt > 0:
+                                                                r_cls += " ll-ol-run--outlier"
+                                                            if r_selected:
+                                                                r_cls += " ll-ol-run--selected"
+
+                                                            with ui.element("div").classes(r_cls).on(
+                                                                "click", lambda _e, xid=cid, xrid=rid: select_level3(xid, xrid)
+                                                            ):
+                                                                with ui.row().classes("items-center gap-1 ll-num min-w-0 truncate flex-nowrap"):
+                                                                    ui.label(f"Run {rs['index']} · {rs['time_str']} ·").classes("ll-text-muted")
+                                                                    ui.label(f"{fmt(rs['geomean'], 1)} ms").classes("ll-text font-semibold")
+
+                                                                with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
+                                                                    if out_cnt > 0:
+                                                                        o_cls = "ll-text-danger" if out_cnt >= 5 else "ll-text-warning"
+                                                                        with ui.row().classes(f"items-center gap-0.5 ll-num font-semibold {o_cls}"):
+                                                                            ui.icon("flag", size="12px")
+                                                                            ui.label(str(out_cnt))
+                                                                    ui.button(
+                                                                        icon="close",
+                                                                        on_click=lambda xid=cid, xrid=rid: discard_run(xid, xrid, rearm=False),
+                                                                    ).props("flat round dense size=xs").classes(
+                                                                        "ll-btn-danger-ghost ll-ol-run-trash"
+                                                                    ).on("click.stop", lambda: None).tooltip("Discard run")
+
+                    # Bind passive scroll tracking and restore saved scrollTop after refresh/re-render
+                    ui.run_javascript(
+                        f"""
+                        (() => {{
+                            const pid = {pid_int};
+                            window.__llOlScrollByProj = window.__llOlScrollByProj || {{}};
+                            const el = document.getElementById('ll-ol-tree-scroll');
+                            if (!el) return;
+                            if (!el.dataset.llScrollBound || el.dataset.llScrollPid !== String(pid)) {{
+                                el.dataset.llScrollBound = '1';
+                                el.dataset.llScrollPid = String(pid);
+                                el.addEventListener('scroll', () => {{
+                                    if (el.dataset.llScrollPid === String(pid) && el.scrollHeight > el.clientHeight + 2) {{
+                                        window.__llOlScrollByProj[pid] = el.scrollTop;
+                                    }}
+                                }}, {{ passive: true }});
+                            }}
+                            const saved = window.__llOlScrollByProj[pid];
+                            if (typeof saved === 'number' && saved > 0) {{
+                                const apply = () => {{
+                                    const cur = document.getElementById('ll-ol-tree-scroll');
+                                    if (cur && cur.scrollHeight > cur.clientHeight) {{
+                                        cur.scrollTop = saved;
+                                    }}
+                                }};
+                                requestAnimationFrame(() => {{ apply(); requestAnimationFrame(apply); }});
+                            }}
+                        }})();
+                        """
+                    )
+
+                outliner_tree()
 
         # ---------------------------------------------------------------------
         # RIGHT PANE: CONTEXT-SENSITIVE ANALYTICS DETAIL (LEVELS 1, 2, 3)
@@ -831,7 +868,73 @@ def render_workbench(
                             sub_bits.append(" · ".join(common_labels))
                         ui.label(" · ".join(sub_bits)).classes("text-[11.5px] ll-text-muted truncate")
 
-                    with ui.row().classes("items-center gap-1.5 shrink-0"):
+                    with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
+                        group_mode = wb.get("group_chart_mode", "bars")
+                        tradeoff_x = wb.get("tradeoff_x_metric", "fps")
+
+                        def set_group_chart_mode(mode: str) -> None:
+                            if wb.get("group_chart_mode") != mode:
+                                wb["group_chart_mode"] = mode
+                                detail_pane.refresh()
+
+                        def set_tradeoff_x_metric(metric: str) -> None:
+                            if wb.get("tradeoff_x_metric") != metric:
+                                wb["tradeoff_x_metric"] = metric
+                                detail_pane.refresh()
+
+                        if measured:
+                            with ui.row().classes("items-center gap-0 flex-nowrap"):
+                                ui.button(
+                                    "Bars",
+                                    icon="bar_chart",
+                                    color=None,
+                                    on_click=lambda: set_group_chart_mode("bars"),
+                                ).props("dense no-caps").classes(
+                                    ("ll-btn-primary" if group_mode == "bars" else "ll-btn-secondary")
+                                    + " text-xs px-2"
+                                ).style("border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important;")
+                                ui.button(
+                                    "Range",
+                                    icon="linear_scale",
+                                    color=None,
+                                    on_click=lambda: set_group_chart_mode("range"),
+                                ).props("dense no-caps").classes(
+                                    ("ll-btn-primary" if group_mode == "range" else "ll-btn-secondary")
+                                    + " text-xs px-2"
+                                ).style("border-radius: 0 !important; border-left: none !important;")
+                                ui.button(
+                                    "2D Trade-off",
+                                    icon="scatter_plot",
+                                    color=None,
+                                    on_click=lambda: set_group_chart_mode("tradeoff"),
+                                ).props("dense no-caps").classes(
+                                    ("ll-btn-primary" if group_mode == "tradeoff" else "ll-btn-secondary")
+                                    + " text-xs px-2"
+                                ).style(
+                                    "border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; border-left: none !important;"
+                                )
+
+                            if group_mode == "tradeoff":
+                                with ui.row().classes("items-center gap-0 flex-nowrap"):
+                                    ui.button(
+                                        "X: Effective FPS",
+                                        color=None,
+                                        on_click=lambda: set_tradeoff_x_metric("fps"),
+                                    ).props("dense no-caps").classes(
+                                        ("ll-btn-primary" if tradeoff_x == "fps" else "ll-btn-secondary")
+                                        + " text-xs px-2"
+                                    ).style("border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important;")
+                                    ui.button(
+                                        "X: GPU Power (W)",
+                                        color=None,
+                                        on_click=lambda: set_tradeoff_x_metric("gpu_power_w"),
+                                    ).props("dense no-caps").classes(
+                                        ("ll-btn-primary" if tradeoff_x == "gpu_power_w" else "ll-btn-secondary")
+                                        + " text-xs px-2"
+                                    ).style(
+                                        "border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; border-left: none !important;"
+                                    )
+
                         ui.button(
                             "Send to Chart Studio",
                             icon="arrow_forward",
@@ -851,9 +954,11 @@ def render_workbench(
                         ).props("dense no-caps").classes("ll-btn-positive text-xs px-3")
                 return
 
-            # Upper ECharts Pane (~47%): Horizontal Bars + Custom ±1 SD Error Bars
+            # Upper ECharts Pane (~47%): Bars | Range | 2D Trade-off
             rev = list(reversed(measured))
             labels = []
+            labels_by_id: dict[int, str] = {}
+            colors_by_id: dict[int, str] = {}
             for c in rev:
                 extra_tag = ""
                 if "tested_app" not in common_set:
@@ -862,105 +967,159 @@ def render_workbench(
                     extra_tag = f" ({c['fg_app_version']})"
                 elif c.get("tested_latency_reduction_tech"):
                     extra_tag = f" ({c['tested_latency_reduction_tech']})"
-                labels.append(f"#{c['id']} {fg_title(c)}{extra_tag}")
+                lbl = f"#{c['id']} {fg_title(c)}{extra_tag}"
+                labels.append(lbl)
+                labels_by_id[int(c["id"])] = lbl
+                colors_by_id[int(c["id"])] = bar_color_for_case(c)
 
-            bar_data = [
-                {
-                    "value": round(float(c["stats"]["geomean"]), 2),
-                    "caseId": int(c["id"]),
-                    "itemStyle": {"color": bar_color_for_case(c)},
-                }
-                for c in rev
-            ]
-            err_data = [
-                [
-                    idx,
-                    round(max(0.0, float(c["stats"]["geomean"]) - float(c["stats"]["stddev"] or 0.0)), 2),
-                    round(float(c["stats"]["geomean"]) + float(c["stats"]["stddev"] or 0.0), 2),
-                    round(float(c["stats"]["geomean"]), 2),
-                    round(float(c["stats"]["stddev"] or 0.0), 1),
-                ]
-                for idx, c in enumerate(rev)
-            ]
-            max_upper = max((row[2] for row in err_data), default=10.0)
-            if max_upper >= 10.0:
-                x_max = float(math.ceil((max_upper * 1.06) / 5.0) * 5.0)
-            else:
-                x_max = round(max(max_upper * 1.15, 1.0), 1)
+            group_mode = wb.get("group_chart_mode", "bars")
+            tradeoff_x = wb.get("tradeoff_x_metric", "fps")
 
-            render_err_js = (
-                "function(params, api) {"
-                "  const yIdx = api.value(0);"
-                "  const low = api.coord([api.value(1), yIdx]);"
-                "  const high = api.coord([api.value(2), yIdx]);"
-                "  const gm = Number(api.value(3)).toFixed(2);"
-                "  const sd = Number(api.value(4));"
-                "  const lbl = sd > 0 ? (gm + ' ms (±' + sd.toFixed(1) + ')') : (gm + ' ms');"
-                "  const children = ["
-                f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1], x2: high[0], y2: high[1] }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
-                f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1] - 4, x2: low[0], y2: low[1] + 4 }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
-                f"    {{ type: 'line', shape: {{ x1: high[0], y1: high[1] - 4, x2: high[0], y2: high[1] + 4 }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
-                "    { type: 'text', style: {"
-                "        text: lbl, x: high[0] + 8, y: high[1],"
-                f"        fill: '{pal['text']}',"
-                "        font: '600 12px JetBrains Mono, Consolas, monospace',"
-                "        textVerticalAlign: 'middle', textAlign: 'left'"
-                "    } }"
-                "  ];"
-                "  return { type: 'group', children: children };"
-                "}"
-            )
+            with ui.element("div").classes("ll-upper-chart relative"):
+                if group_mode == "range":
+                    range_opt = build_group_range_option(
+                        rev,
+                        labels,
+                        pal,
+                        [colors_by_id[int(c["id"])] for c in rev],
+                    )
 
-            with ui.element("div").classes("ll-upper-chart"):
-                def on_bar_click(e: Any) -> None:
-                    if isinstance(e.data, dict) and e.data.get("caseId"):
-                        select_level2(int(e.data["caseId"]))
+                    def on_range_click(e: Any) -> None:
+                        if isinstance(e.data, dict) and e.data.get("caseId"):
+                            select_level2(int(e.data["caseId"]))
+                        elif isinstance(e.data_index, int) and 0 <= e.data_index < len(rev):
+                            select_level2(int(rev[e.data_index]["id"]))
 
-                ui.echart(
-                    {
-                        "backgroundColor": pal["surface"],
-                        "animationDuration": 180,
-                        "grid": {"left": 225, "right": 135, "top": 14, "bottom": 34},
-                        "tooltip": echart_tooltip(
-                            pal,
-                            trigger="axis",
-                            axis_pointer={"type": "shadow"},
-                        ),
-                        "xAxis": echart_value_axis(
-                            pal,
-                            name="End-to-End Latency (ms) — lower is better",
-                            min_val=0,
-                            max_val=x_max,
-                            show_grid=True,
-                            show_axis_line=True,
-                            name_location="middle",
-                            name_gap=22,
-                        ),
-                        "yAxis": echart_category_axis(
-                            pal,
-                            labels,
-                            show_tick=False,
-                        ),
-                        "series": [
-                            {
-                                "name": "Geomean (ms)",
-                                "type": "bar",
-                                "barWidth": 18,
-                                "data": bar_data,
-                                "label": {"show": False},
-                            },
-                            {
-                                "name": "±1 SD",
-                                "type": "custom",
-                                "data": err_data,
-                                "z": 6,
-                                "silent": True,
-                                ":renderItem": render_err_js,
-                            },
-                        ],
-                    },
-                    on_point_click=on_bar_click,
-                ).classes("ll-echart-box")
+                    ui.echart(range_opt, on_point_click=on_range_click).classes("ll-echart-box")
+
+                elif group_mode == "tradeoff":
+                    tradeoff_res = build_group_tradeoff_option(
+                        measured,
+                        labels_by_id,
+                        pal,
+                        colors_by_id,
+                        x_metric=tradeoff_x,
+                    )
+                    if tradeoff_res["option"] is None:
+                        metric_lbl = "Effective FPS" if tradeoff_x == "fps" else "GPU Power (W)"
+                        with ui.column().classes("w-full h-full items-center justify-center gap-1 p-4"):
+                            ui.label(f"No cases in this group have valid {metric_lbl} telemetry.").classes(
+                                "text-xs ll-text-muted"
+                            )
+                            ui.label(
+                                f"{tradeoff_res['omitted_count']} case(s) omitted: missing FPS/Power telemetry"
+                            ).classes("text-[11px] ll-text-subtle")
+                    else:
+                        if tradeoff_res["omitted_count"] > 0:
+                            ui.label(
+                                f"{tradeoff_res['omitted_count']} case(s) omitted: missing FPS/Power telemetry"
+                            ).classes("text-[11px] ll-text-subtle").style(
+                                "position: absolute; top: 5px; right: 26px; z-index: 10; pointer-events: none;"
+                            )
+
+                        def on_tradeoff_click(e: Any) -> None:
+                            if isinstance(e.data, dict) and e.data.get("caseId"):
+                                select_level2(int(e.data["caseId"]))
+
+                        ui.echart(tradeoff_res["option"], on_point_click=on_tradeoff_click).classes("ll-echart-box")
+
+                else:
+                    bar_data = [
+                        {
+                            "value": round(float(c["stats"]["geomean"]), 2),
+                            "caseId": int(c["id"]),
+                            "itemStyle": {"color": colors_by_id[int(c["id"])]},
+                        }
+                        for c in rev
+                    ]
+                    err_data = [
+                        [
+                            idx,
+                            round(max(0.0, float(c["stats"]["geomean"]) - float(c["stats"]["stddev"] or 0.0)), 2),
+                            round(float(c["stats"]["geomean"]) + float(c["stats"]["stddev"] or 0.0), 2),
+                            round(float(c["stats"]["geomean"]), 2),
+                            round(float(c["stats"]["stddev"] or 0.0), 1),
+                        ]
+                        for idx, c in enumerate(rev)
+                    ]
+                    max_upper = max((row[2] for row in err_data), default=10.0)
+                    if max_upper >= 10.0:
+                        x_max = float(math.ceil((max_upper * 1.06) / 5.0) * 5.0)
+                    else:
+                        x_max = round(max(max_upper * 1.15, 1.0), 1)
+
+                    render_err_js = (
+                        "function(params, api) {"
+                        "  const yIdx = api.value(0);"
+                        "  const low = api.coord([api.value(1), yIdx]);"
+                        "  const high = api.coord([api.value(2), yIdx]);"
+                        "  const gm = Number(api.value(3)).toFixed(2);"
+                        "  const sd = Number(api.value(4));"
+                        "  const lbl = sd > 0 ? (gm + ' ms (±' + sd.toFixed(1) + ')') : (gm + ' ms');"
+                        "  const children = ["
+                        f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1], x2: high[0], y2: high[1] }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
+                        f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1] - 4, x2: low[0], y2: low[1] + 4 }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
+                        f"    {{ type: 'line', shape: {{ x1: high[0], y1: high[1] - 4, x2: high[0], y2: high[1] + 4 }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
+                        "    { type: 'text', style: {"
+                        "        text: lbl, x: high[0] + 8, y: high[1],"
+                        f"        fill: '{pal['text']}',"
+                        "        font: '600 12px JetBrains Mono, Consolas, monospace',"
+                        "        textVerticalAlign: 'middle', textAlign: 'left'"
+                        "    } }"
+                        "  ];"
+                        "  return { type: 'group', children: children };"
+                        "}"
+                    )
+
+                    def on_bar_click(e: Any) -> None:
+                        if isinstance(e.data, dict) and e.data.get("caseId"):
+                            select_level2(int(e.data["caseId"]))
+
+                    ui.echart(
+                        {
+                            "backgroundColor": pal["surface"],
+                            "animationDuration": 180,
+                            "grid": {"left": 225, "right": 135, "top": 14, "bottom": 34},
+                            "tooltip": echart_tooltip(
+                                pal,
+                                trigger="axis",
+                                axis_pointer={"type": "shadow"},
+                            ),
+                            "xAxis": echart_value_axis(
+                                pal,
+                                name="End-to-End Latency (ms) — lower is better",
+                                min_val=0,
+                                max_val=x_max,
+                                show_grid=True,
+                                show_axis_line=True,
+                                name_location="middle",
+                                name_gap=22,
+                            ),
+                            "yAxis": echart_category_axis(
+                                pal,
+                                labels,
+                                show_tick=False,
+                            ),
+                            "series": [
+                                {
+                                    "name": "Geomean (ms)",
+                                    "type": "bar",
+                                    "barWidth": 18,
+                                    "data": bar_data,
+                                    "label": {"show": False},
+                                },
+                                {
+                                    "name": "±1 SD",
+                                    "type": "custom",
+                                    "data": err_data,
+                                    "z": 6,
+                                    "silent": True,
+                                    ":renderItem": render_err_js,
+                                },
+                            ],
+                        },
+                        on_point_click=on_bar_click,
+                    ).classes("ll-echart-box")
 
             # Lower 2-Column Split (~53%): Left Comparison Table (65%) + Right Group Diagnostics (35%)
             baseline = next((c for c in measured if not c.get("has_frame_gen")), measured[0])
@@ -1435,7 +1594,8 @@ def render_workbench(
                                 "ll-text-info" if is_info else "ll-text-warning"
                             )
                             ui.label(f"{pattern['badge']}:").classes("font-semibold shrink-0")
-                            ui.label(f"{pattern['summary']} {pattern['advice']}").classes("ll-text")
+                            banner_msg = f"{pattern['summary']} {pattern['advice']}".strip() if pattern.get("advice") else pattern["summary"]
+                            ui.label(banner_msg).classes("ll-text")
 
                     with ui.element("div").classes("ll-col-scroll"):
                         if matching_sources:
