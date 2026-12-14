@@ -9,6 +9,7 @@ from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 import numpy as np
+from scipy.interpolate import PchipInterpolator
 
 from stats import compute_project_omnibus
 from ui.helpers import (
@@ -16,6 +17,7 @@ from ui.helpers import (
     collect_common_props,
     extract_stage_facet_tokens,
     fg_factor_label,
+    fg_stages_for_case,
     fg_title,
     fg_version_parts,
     fmt_p,
@@ -131,6 +133,11 @@ class ChartConfig:
     subtitle_mode: str = "auto"
     waterfall_layout: str = "stepped"  # 'stepped' | 'stacked'
     waterfall_case_id: int | None = None
+    scaling_group_by: str = "auto"  # 'auto' | 'model_version' | 'app_version' | 'quality_preset' | 'capture_api' | 'queue_target'
+    scaling_curve_style: str = "smooth"  # 'smooth' | 'linear'
+    scaling_baseline_mode: str = "reference"  # 'reference' | 'anchor' | 'off'
+    scaling_show_values: bool = True
+    scaling_zero_y: bool = False
     dark_mode: bool = True
     custom_labels: dict[int, str] = field(default_factory=dict)
     custom_colors: dict[int, str] = field(default_factory=dict)
@@ -345,6 +352,8 @@ def build_omnibus_pills(
 
 
 def figure_size(chart_type: str, n_cases: int, waterfall_layout: str = "stepped") -> tuple[float, float]:
+    if chart_type == "scaling":
+        return (11.5, 6.4)
     if chart_type == "waterfall":
         if waterfall_layout == "stepped":
             return (11.5, 6.4)
@@ -1202,6 +1211,428 @@ def _draw_pipeline_waterfall(
         _draw_waterfall_stepped(fig, cases, common_set, auto_pills, cfg)
 
 
+_SCALING_PALETTE_DARK: tuple[str, ...] = (
+    "#F97316",  # Vivid Orange (e.g. LSFG 3.1)
+    "#FACC15",  # Warm Gold (e.g. LSFG 4.0)
+    "#38BDF8",  # Sky Blue
+    "#20C997",  # Teal
+    "#A78BFA",  # Violet
+    "#F43F5E",  # Rose
+    "#34D399",  # Emerald
+    "#FB7185",  # Coral
+)
+
+_SCALING_PALETTE_LIGHT: tuple[str, ...] = (
+    "#EA580C",  # Deep Orange
+    "#CA8A04",  # Rich Gold-Ochre
+    "#0284C7",  # Ocean Blue
+    "#0D9488",  # Deep Teal
+    "#7C3AED",  # Violet
+    "#E11D48",  # Crimson
+    "#16A34A",  # Green
+    "#DB2777",  # Magenta
+)
+
+
+def _extract_fg_multiplier(tc: dict[str, Any]) -> float | None:
+    """Return numeric FG multiplier (1.0 for Baseline, >1 for FIXED/WARP_EXTRA_FRAMES FG)."""
+    fg_stages = fg_stages_for_case(tc)
+    if not fg_stages and not tc.get("fg_technology"):
+        return 1.0
+    if fg_stages:
+        for st in fg_stages:
+            mode = str(st.get("mode") or "").upper()
+            mult = st.get("multiplier")
+            if mode in ("FIXED", "WARP_EXTRA_FRAMES") and mult:
+                try:
+                    m_val = float(mult)
+                    if m_val > 0:
+                        return m_val
+                except (TypeError, ValueError):
+                    pass
+    mode = str(tc.get("fg_mode") or "").upper()
+    mult = tc.get("fg_multiplier")
+    if mode in ("FIXED", "WARP_EXTRA_FRAMES") and mult:
+        try:
+            m_val = float(mult)
+            if m_val > 0:
+                return m_val
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _build_scaling_series_specs(
+    fg_cases: list[dict[str, Any]],
+    common_set: set[str],
+    group_by: str,
+) -> list[tuple[str, str, list[dict[str, Any]]]]:
+    """Group FG cases into ordered (series_key, display_label, cases) tuples for scaling curves."""
+    # Detect whether model_version uniquely identifies app_version per tech (avoids redundant labels like 'LSFG 3.1 · LS 3.2.2')
+    model_to_apps: dict[tuple[str, str], set[str]] = {}
+    for tc in fg_cases:
+        tech = str(tc.get("fg_technology") or "")
+        m_ver = str(tc.get("fg_model_version") or "").strip()
+        a_ver = str(tc.get("fg_app_version") or "").strip()
+        if m_ver:
+            model_to_apps.setdefault((tech, m_ver), set()).add(a_ver)
+
+    def _series_key_label(tc: dict[str, Any]) -> tuple[str, str]:
+        tech = str(tc.get("fg_technology") or "FG")
+        app_lbl, model_lbl = fg_version_parts(tech, tc.get("fg_app_version"), tc.get("fg_model_version"), sep=" ")
+        ex = parse_extra(tc.get("fg_extra_params"))
+
+        if group_by == "model_version":
+            lbl = model_lbl or app_lbl or tech
+            return lbl, lbl
+        if group_by == "app_version":
+            lbl = app_lbl or model_lbl or tech
+            return lbl, lbl
+        if group_by == "quality_preset":
+            preset = str(tc.get("fg_quality_preset") or "Default")
+            lbl = f"{tech} ({preset})"
+            return lbl, lbl
+        if group_by == "capture_api":
+            api = str(ex.get("capture_api") or "Default").upper()
+            lbl = f"{tech} ({api})"
+            return lbl, lbl
+        if group_by == "queue_target":
+            qt = ex.get("queue_target")
+            qt_str = f"QT={qt}" if qt not in (None, "") else "Default"
+            lbl = f"{tech} ({qt_str})"
+            return lbl, lbl
+
+        # Auto grouping: prefer crisp Model Version (e.g. 'LSFG 3.1' vs 'LSFG 4.0'), adding other varying props
+        parts: list[str] = []
+        m_raw = str(tc.get("fg_model_version") or "").strip()
+        if model_lbl and "fg_model_version" not in common_set:
+            parts.append(model_lbl)
+            if app_lbl and len(model_to_apps.get((tech, m_raw), set())) > 1:
+                parts.append(app_lbl)
+        elif app_lbl and "fg_app_version" not in common_set:
+            parts.append(app_lbl)
+        else:
+            parts.append(tech)
+
+        if "fg_quality_preset" not in common_set and tc.get("fg_quality_preset"):
+            parts.append(str(tc["fg_quality_preset"]))
+        if "fg_capture_api" not in common_set and ex.get("capture_api"):
+            parts.append(str(ex["capture_api"]).upper())
+        if "fg_queue_target" not in common_set and ex.get("queue_target") not in (None, ""):
+            parts.append(f"QT={ex['queue_target']}")
+        if "fg_flow_scale" not in common_set and ex.get("flow_scale") not in (None, ""):
+            parts.append(f"FS={ex['flow_scale']}%")
+        if "lat_tech" not in common_set and tc.get("tested_latency_reduction_tech"):
+            parts.append(str(tc["tested_latency_reduction_tech"]))
+        if "cap" not in common_set and tc.get("tested_framerate_cap") and int(tc["tested_framerate_cap"]) > 0:
+            parts.append(format_cap(tc["tested_framerate_cap"], tc.get("tested_framerate_cap_provider"), parens=False))
+        if "tested_app" not in common_set and tc.get("tested_app"):
+            parts.append(str(tc["tested_app"]))
+
+        lbl = " · ".join(parts)
+        return lbl, lbl
+
+    grouped: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+    for tc in fg_cases:
+        key, lbl = _series_key_label(tc)
+        if key not in grouped:
+            grouped[key] = (lbl, [])
+        grouped[key][1].append(tc)
+
+    return [(k, v[0], v[1]) for k, v in sorted(grouped.items(), key=lambda kv: kv[0])]
+
+
+def _assign_scaling_colors(
+    series_list: list[tuple[str, str, list[dict[str, Any]]]],
+    dark_mode: bool,
+) -> list[str]:
+    palette = list(_SCALING_PALETTE_DARK if dark_mode else _SCALING_PALETTE_LIGHT)
+    techs = {str(grp[2][0].get("fg_technology") or "").upper() for grp in series_list if grp[2]}
+    single_vendor = len(techs) <= 1
+
+    colors: list[str] = []
+    used: set[str] = set()
+    pal_idx = 0
+
+    for _, _, grp_cases in series_list:
+        if not single_vendor and grp_cases:
+            vendor_clr = bar_color_for_case(grp_cases[0])
+            if vendor_clr not in used:
+                colors.append(vendor_clr)
+                used.add(vendor_clr)
+                continue
+        while pal_idx < len(palette) and palette[pal_idx] in used:
+            pal_idx += 1
+        clr = palette[pal_idx % len(palette)]
+        pal_idx += 1
+        colors.append(clr)
+        used.add(clr)
+    return colors
+
+
+def _draw_scaling_curves(
+    fig: Figure,
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    auto_pills: list[PillItem],
+    cfg: ChartConfig,
+) -> None:
+    """Plot a selectable Y-axis metric across Frame Gen multipliers as smooth/linear comparison curves."""
+    pal = get_chart_palette(cfg.dark_mode)
+    spec = METRIC_SPECS[cfg.metric]
+
+    valid_pairs: list[tuple[dict[str, Any], float, float]] = []
+    for tc in cases:
+        y_val = extract_metric(tc, cfg.metric, cfg.latency_stage)
+        x_mult = _extract_fg_multiplier(tc)
+        if y_val is not None and x_mult is not None:
+            valid_pairs.append((tc, x_mult, float(y_val)))
+
+    fg_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if tc.get("fg_technology")]
+    base_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if not tc.get("fg_technology")]
+
+    if not fg_pairs:
+        _draw_empty_message(
+            fig,
+            cfg.title,
+            f"No selected Frame Gen cases have both a fixed multiplier and {spec['label']} data.",
+            pal,
+        )
+        return
+
+    fg_cases = [tc for tc, _, _ in fg_pairs]
+    val_by_id = {tc["id"]: (xm, yv) for tc, xm, yv in valid_pairs}
+    series_specs = _build_scaling_series_specs(fg_cases, common_set, cfg.scaling_group_by)
+    series_colors = _assign_scaling_colors(series_specs, cfg.dark_mode)
+
+    def _find_matching_baseline(sample_tc: dict[str, Any]) -> float | None:
+        if not base_pairs:
+            return None
+        matches = [
+            yv
+            for btc, _, yv in base_pairs
+            if btc.get("tested_app") == sample_tc.get("tested_app")
+            and btc.get("tested_framerate_cap") == sample_tc.get("tested_framerate_cap")
+            and btc.get("display_model") == sample_tc.get("display_model")
+        ]
+        if matches:
+            return float(np.mean(matches))
+        if len(base_pairs) == 1:
+            return float(base_pairs[0][2])
+        app_matches = [yv for btc, _, yv in base_pairs if btc.get("tested_app") == sample_tc.get("tested_app")]
+        return float(np.mean(app_matches)) if app_matches else None
+
+    # Build sorted (x, y) arrays per series (averaging duplicate multipliers within the same series)
+    plotted_series: list[dict[str, Any]] = []
+    all_x: set[float] = set()
+    all_y: list[float] = []
+
+    for (_key, lbl, grp_cases), clr in zip(series_specs, series_colors):
+        by_x: dict[float, list[float]] = {}
+        for tc in grp_cases:
+            xm, yv = val_by_id[tc["id"]]
+            by_x.setdefault(xm, []).append(yv)
+        if cfg.scaling_baseline_mode == "anchor" and grp_cases:
+            b_val = _find_matching_baseline(grp_cases[0])
+            if b_val is not None:
+                by_x.setdefault(1.0, []).append(b_val)
+
+        xs = np.array(sorted(by_x.keys()), dtype=float)
+        ys = np.array([float(np.mean(by_x[x])) for x in xs], dtype=float)
+        if xs.size == 0:
+            continue
+        all_x.update(xs.tolist())
+        all_y.extend(ys.tolist())
+        plotted_series.append({"label": lbl, "color": clr, "xs": xs, "ys": ys})
+
+    if not plotted_series:
+        _draw_empty_message(fig, cfg.title, "Not enough multiplier points to render scaling curves.", pal)
+        return
+
+    ax = _setup_canvas(fig, pal)
+
+    # Optional horizontal baseline reference line(s)
+    ref_baselines: list[tuple[str, float]] = []
+    if cfg.scaling_baseline_mode == "reference" and base_pairs:
+        if "tested_app" in common_set or len(base_pairs) == 1:
+            b_mean = float(np.mean([yv for _, _, yv in base_pairs]))
+            ref_baselines.append(("Baseline (1×)", b_mean))
+        else:
+            by_app: dict[str, list[float]] = {}
+            for btc, _, yv in base_pairs:
+                by_app.setdefault(str(btc.get("tested_app") or "Baseline"), []).append(yv)
+            for app_name, vals in sorted(by_app.items()):
+                ref_baselines.append((f"Baseline · {app_name}", float(np.mean(vals))))
+        for _, b_val in ref_baselines:
+            all_y.append(b_val)
+
+    # Compute smooth/linear curves and extend Y bounds to enclose interpolated spline curves
+    curve_arrays: list[tuple[np.ndarray, np.ndarray]] = []
+    for s in plotted_series:
+        xs, ys = s["xs"], s["ys"]
+        if cfg.scaling_curve_style == "smooth" and xs.size >= 3:
+            x_dense = np.linspace(float(xs[0]), float(xs[-1]), 200)
+            y_dense = PchipInterpolator(xs, ys)(x_dense)
+            curve_arrays.append((x_dense, y_dense))
+            all_y.extend([float(np.min(y_dense)), float(np.max(y_dense))])
+        else:
+            curve_arrays.append((xs, ys))
+
+    y_min_raw = min(all_y)
+    y_max_raw = max(all_y)
+    y_span = max(1.0, y_max_raw - y_min_raw)
+    if cfg.scaling_zero_y:
+        y_lo = 0.0
+        y_hi = max(y_max_raw * 1.14, y_max_raw + y_span * 0.14)
+    else:
+        y_lo = max(0.0, y_min_raw - y_span * 0.24)
+        y_hi = y_max_raw + y_span * 0.22
+    if spec.get("pct_scale") and y_hi > 100.0 and y_max_raw <= 100.0:
+        y_hi = min(105.0, max(100.0, y_max_raw + y_span * 0.12))
+    ax.set_ylim(y_lo, y_hi)
+    final_y_span = max(1e-6, y_hi - y_lo)
+
+    sorted_x = sorted(all_x)
+    x_min_val, x_max_val = sorted_x[0], sorted_x[-1]
+    x_span = max(1.0, x_max_val - x_min_val)
+    max_lbl_len = max((len(s["label"]) for s in plotted_series), default=8)
+    right_pad = x_span * min(0.42, max(0.18, 0.017 * max_lbl_len + 0.08))
+    left_pad = x_span * 0.08
+    ax.set_xlim(x_min_val - left_pad, x_max_val + right_pad)
+
+    # Draw baseline reference line(s)
+    for b_lbl, b_val in ref_baselines:
+        ax.axhline(
+            b_val,
+            color=pal["text_muted"],
+            linestyle="--",
+            linewidth=1.2,
+            alpha=0.75,
+            zorder=2,
+        )
+        ax.text(
+            x_min_val - left_pad * 0.55,
+            b_val + final_y_span * 0.015,
+            f"{b_lbl}: {format_metric(b_val, cfg.metric)}",
+            color=pal["text_muted"],
+            fontsize=8.2,
+            fontweight="bold",
+            va="bottom",
+            ha="left",
+            zorder=3,
+        )
+
+    # Draw curves and measured points
+    for s, (xc, yc) in zip(plotted_series, curve_arrays):
+        ax.plot(
+            xc,
+            yc,
+            color=s["color"],
+            linewidth=2.6,
+            solid_capstyle="round",
+            zorder=4,
+        )
+        ax.scatter(
+            s["xs"],
+            s["ys"],
+            color=s["color"],
+            edgecolors=pal["ax_bg"],
+            linewidths=1.4,
+            s=46,
+            zorder=5,
+        )
+
+    # Collision-aware value annotations at each measured multiplier
+    if cfg.scaling_show_values:
+        points_by_x: dict[float, list[tuple[float, str]]] = {}
+        for s in plotted_series:
+            for xv, yv in zip(s["xs"], s["ys"]):
+                points_by_x.setdefault(float(xv), []).append((float(yv), s["color"]))
+        for xv, pts in points_by_x.items():
+            pts_sorted = sorted(pts, key=lambda p: p[0])
+            n_pts = len(pts_sorted)
+            for idx, (yv, clr) in enumerate(pts_sorted):
+                # Highest point annotates above, lowest below, avoiding close-crossing overlap
+                if n_pts == 1:
+                    dy_pt, va = 8, "bottom"
+                elif idx == n_pts - 1:
+                    dy_pt, va = 8, "bottom"
+                elif idx == 0:
+                    dy_pt, va = -10, "top"
+                else:
+                    dy_pt, va = (8, "bottom") if (idx % 2 == 1) else (-10, "top")
+                ax.annotate(
+                    format_metric(yv, cfg.metric),
+                    (xv, yv),
+                    xytext=(0, dy_pt),
+                    textcoords="offset points",
+                    ha="center",
+                    va=va,
+                    color=clr,
+                    fontsize=8.2,
+                    fontweight="bold",
+                    zorder=6,
+                )
+
+    # Direct end-of-line series labels (collision-spread vertically)
+    end_labels = sorted(
+        [
+            {
+                "x": float(s["xs"][-1]),
+                "y": float(s["ys"][-1]),
+                "label": s["label"],
+                "color": s["color"],
+            }
+            for s in plotted_series
+        ],
+        key=lambda item: item["y"],
+    )
+    min_gap = final_y_span * 0.065
+    placed_ys = [item["y"] for item in end_labels]
+    for i in range(1, len(placed_ys)):
+        if placed_ys[i] - placed_ys[i - 1] < min_gap:
+            placed_ys[i] = placed_ys[i - 1] + min_gap
+    # Re-center if pushed above y_hi
+    if placed_ys and placed_ys[-1] > y_hi - final_y_span * 0.04:
+        overflow = placed_ys[-1] - (y_hi - final_y_span * 0.04)
+        placed_ys = [py - overflow for py in placed_ys]
+
+    lbl_dx = x_span * 0.032
+    for item, py in zip(end_labels, placed_ys):
+        ax.text(
+            item["x"] + lbl_dx,
+            py,
+            item["label"],
+            color=item["color"],
+            fontsize=9.5,
+            fontweight="bold",
+            va="center",
+            ha="left",
+            zorder=7,
+        )
+
+    # Axes styling (clean desktop frame matching Chart Studio + sketch clarity)
+    tick_labels = [
+        "1× (Base)" if abs(x - 1.0) < 1e-6 else f"{x:g}×"
+        for x in sorted_x
+    ]
+    ax.set_xticks(sorted_x)
+    ax.set_xticklabels(tick_labels, fontsize=9.5, fontweight="bold")
+    ax.tick_params(axis="x", length=4, color=pal["spine"], labelcolor=pal["text"], pad=6)
+    ax.tick_params(axis="y", colors=pal["text_muted"], labelsize=9)
+    ax.yaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
+    ax.xaxis.grid(True, color=pal["grid"], linestyle=":", linewidth=0.6, alpha=0.55, zorder=0)
+    ax.set_axisbelow(True)
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["left"].set_color(pal["spine"])
+    ax.spines["bottom"].set_color(pal["spine"])
+    ax.set_xlabel("Frame Gen Multiplier", color=pal["text_muted"], fontsize=9.8, labelpad=8)
+    ax.set_ylabel(spec["v_axis"], color=pal["text_muted"], fontsize=9.8, labelpad=8)
+
+    _finalize_figure(fig, ax, cfg, auto_pills, pal)
+
+
 def draw_chart(
     fig: Figure,
     cases: list[dict[str, Any]],
@@ -1213,6 +1644,7 @@ def draw_chart(
         "bars": _draw_horizontal_bars,
         "vbars": _draw_vertical_bars,
         "range": _draw_range_plot,
+        "scaling": _draw_scaling_curves,
         "waterfall": _draw_pipeline_waterfall,
     }
     renderer = renderers.get(cfg.chart_type, _draw_horizontal_bars)

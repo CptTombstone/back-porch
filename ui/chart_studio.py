@@ -168,6 +168,7 @@ def render_chart_studio_workspace(
                             "bars": "Horizontal Bars",
                             "vbars": "Vertical Bars",
                             "range": "Range Plot",
+                            "scaling": "Scaling Curves (vs Multiplier)",
                             "waterfall": "Pipeline Waterfall",
                         },
                         value=cfg.chart_type,
@@ -181,6 +182,41 @@ def render_chart_studio_workspace(
                         label="Sort Order",
                         on_change=lambda e: _update("sort_order", e.value),
                     ).props("dense outlined")
+
+                    scaling_group_sel = ui.select(
+                        {
+                            "auto": "Auto (Tech & Version / Config)",
+                            "model_version": "Tech + Model Version",
+                            "app_version": "Tech + App Version",
+                            "quality_preset": "Tech + Quality Preset",
+                            "capture_api": "Tech + Capture API",
+                            "queue_target": "Tech + Queue Target",
+                        },
+                        value=cfg.scaling_group_by,
+                        label="Series Grouping",
+                        on_change=lambda e: _update("scaling_group_by", e.value),
+                    ).props("dense outlined").classes("col-span-2")
+                    scaling_group_sel.set_visibility(False)
+
+                    scaling_curve_sel = ui.select(
+                        {"smooth": "Smooth Curve", "linear": "Linear"},
+                        value=cfg.scaling_curve_style,
+                        label="Curve Style",
+                        on_change=lambda e: _update("scaling_curve_style", e.value),
+                    ).props("dense outlined")
+                    scaling_curve_sel.set_visibility(False)
+
+                    scaling_base_sel = ui.select(
+                        {
+                            "reference": "Ref Line (1×)",
+                            "anchor": "Anchor at 1×",
+                            "off": "Hide Baseline",
+                        },
+                        value=cfg.scaling_baseline_mode,
+                        label="Baseline (1×)",
+                        on_change=lambda e: _update("scaling_baseline_mode", e.value),
+                    ).props("dense outlined")
+                    scaling_base_sel.set_visibility(False)
 
                     wf_layout_sel = ui.select(
                         {
@@ -243,6 +279,20 @@ def render_chart_studio_workspace(
                 ).props("dense").classes("text-xs ll-text")
                 connect_chk.set_visibility(False)
 
+                scaling_opts_row = ui.row().classes("w-full items-center gap-3 flex-wrap")
+                with scaling_opts_row:
+                    ui.checkbox(
+                        "Show values",
+                        value=cfg.scaling_show_values,
+                        on_change=lambda e: _update("scaling_show_values", bool(e.value)),
+                    ).props("dense").classes("text-xs ll-text")
+                    ui.checkbox(
+                        "Start Y at 0",
+                        value=cfg.scaling_zero_y,
+                        on_change=lambda e: _update("scaling_zero_y", bool(e.value)),
+                    ).props("dense").classes("text-xs ll-text")
+                scaling_opts_row.set_visibility(False)
+
                 ui.input("Chart Title", value=cfg.title, on_change=lambda e: _update("title", e.value)).props(
                     "dense outlined"
                 ).classes("w-full")
@@ -272,7 +322,13 @@ def render_chart_studio_workspace(
                     buf = io.BytesIO()
                     fig.savefig(buf, format="png", dpi=300, facecolor=fig.get_facecolor())
                     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", proj["name"]).strip("_") or "latency_chart"
-                    suffix = f"waterfall_{cfg.waterfall_layout}" if cfg.chart_type == "waterfall" else cfg.chart_type
+                    suffix = (
+                        f"waterfall_{cfg.waterfall_layout}"
+                        if cfg.chart_type == "waterfall"
+                        else f"scaling_{cfg.metric}"
+                        if cfg.chart_type == "scaling"
+                        else cfg.chart_type
+                    )
                     ui.download(buf.getvalue(), filename=f"{safe_name}_{suffix}.png")
 
                 ui.button("Download PNG (300 DPI)", icon="download", on_click=download_png).props("dense no-caps").classes(
@@ -356,6 +412,7 @@ def render_chart_studio_workspace(
                     c_set, _ = get_combined_common_props(active_cases or filtered, ref_data)
                     show_colors = cfg.chart_type in ("bars", "vbars") and cfg.bar_style == "custom"
                     is_stepped_wf = cfg.chart_type == "waterfall" and cfg.waterfall_layout == "stepped"
+                    show_case_labels = not is_stepped_wf and cfg.chart_type != "scaling"
 
                     with ui.row().classes("w-full items-center justify-between pb-1.5 ll-divider-b"):
                         ui.label(f"Matching Cases ({len(active_cases)}/{len(filtered)})").classes("ll-section-label")
@@ -432,7 +489,7 @@ def render_chart_studio_workspace(
                                             on_change=on_color,
                                         ).props("dense outlined").classes("w-36 shrink-0 ll-num text-xs")
 
-                                if included and not is_stepped_wf:
+                                if included and show_case_labels:
                                     def on_label_change(e: Any, case_id: int = cid) -> None:
                                         cfg.custom_labels[case_id] = e.value
                                         preview.refresh()
@@ -480,12 +537,19 @@ def render_chart_studio_workspace(
                 _sync_waterfall_selector(get_ordered_cases())
 
             is_waterfall = cfg.chart_type == "waterfall"
+            is_scaling = cfg.chart_type == "scaling"
             is_bar_mode = cfg.chart_type in ("bars", "vbars")
 
             wf_layout_sel.set_visibility(is_waterfall)
             wf_case_sel.set_visibility(is_waterfall and cfg.waterfall_layout == "stepped")
-            sort_sel.set_visibility(not (is_waterfall and cfg.waterfall_layout == "stepped"))
+            scaling_group_sel.set_visibility(is_scaling)
+            scaling_curve_sel.set_visibility(is_scaling)
+            scaling_base_sel.set_visibility(is_scaling)
+            scaling_opts_row.set_visibility(is_scaling)
+            sort_sel.set_visibility(not is_scaling and not (is_waterfall and cfg.waterfall_layout == "stepped"))
             primary_sel.set_visibility(not is_waterfall)
+            primary_sel.props(f'label="{"Y-Axis Metric" if is_scaling else "Primary Metric (Bars)"}"')
+            primary_sel.update()
             bar_style_sel.set_visibility(is_bar_mode)
             overlay_sel.set_visibility(is_bar_mode)
             stage_sel.set_visibility(not is_waterfall and METRIC_SPECS[cfg.metric]["is_latency"])

@@ -7,5 +7,6 @@ __pycache__/
 *.sqlite
 *.sqlite3
 .env
+dist/
 sample_data/
 lab_settings.json

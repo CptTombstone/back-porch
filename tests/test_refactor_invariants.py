@@ -223,10 +223,11 @@ class RefactorInvariantTests(unittest.TestCase):
         self.assertTrue(any("TestGame" in lbl for lbl in labels))
 
         comb_set, auto_pills = get_combined_common_props(cases, ref_data)
-        for chart_type in ("bars", "vbars", "range", "waterfall"):
+        for chart_type in ("bars", "vbars", "range", "scaling", "waterfall"):
             for dark in (True, False):
                 cfg = ChartConfig(
                     chart_type=chart_type,
+                    metric="gpu_power_w" if chart_type == "scaling" else "geomean",
                     title="Refactor Smoke",
                     dark_mode=dark,
                     waterfall_case_id=1,
@@ -240,6 +241,81 @@ class RefactorInvariantTests(unittest.TestCase):
                 png = buf.getvalue()
                 self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"), f"Invalid PNG for {chart_type} dark={dark}")
                 self.assertGreater(len(png), 4000)
+
+    def test_scaling_curves_grouping_and_modes(self) -> None:
+        ref_data = {"system_profiles": [], "operating_systems": []}
+        cases = []
+        base = {
+            "id": 10,
+            "tested_app": "Cyberpunk 2077",
+            "display_model": "OLED 240Hz",
+            "tested_resolution_w": 2560,
+            "tested_resolution_h": 1440,
+            "tested_refresh_rate_hz": 240,
+            "tested_v_sync_condition": "OFF",
+            "tested_vrr_condition": 1,
+            "tested_framerate_cap": 50,
+            "tested_framerate_cap_provider": "APP",
+            "tested_latency_reduction_tech": None,
+            "input_stimulus": "CLICK",
+            "fg_technology": None,
+            "tech_stack": [],
+            "stats": {"count": 30, "geomean": 18.0, "mean": 18.0, "median": 18.0, "stddev": 1.0},
+            "stage_stats": {},
+            "avg_gpu_load_pct": 50.0,
+            "avg_gpu_power_w": 333.0,
+        }
+        cases.append(base)
+        cid = 11
+        for m_ver, app_ver, loads in (
+            ("3.1", "3.2.2", [(2.0, 57.0), (4.0, 66.5), (6.0, 76.1)]),
+            ("4.0", "3.3.0", [(2.0, 58.4), (4.0, 61.2), (6.0, 65.6)]),
+        ):
+            for mult, load in loads:
+                cases.append(
+                    {
+                        **base,
+                        "id": cid,
+                        "fg_technology": "LSFG",
+                        "fg_mode": "FIXED",
+                        "fg_multiplier": mult,
+                        "fg_app_version": app_ver,
+                        "fg_model_version": m_ver,
+                        "fg_extra_params": '{"capture_api": "WGC", "queue_target": 0}',
+                        "tech_stack": [
+                            {
+                                "technology_name": "LSFG",
+                                "generates_frames": 1,
+                                "mode": "FIXED",
+                                "multiplier": mult,
+                                "app_version": app_ver,
+                                "model_version": m_ver,
+                            }
+                        ],
+                        "avg_gpu_load_pct": load,
+                        "avg_gpu_power_w": 340.0 + mult * 8.0,
+                    }
+                )
+                cid += 1
+
+        comb_set, auto_pills = get_combined_common_props(cases, ref_data)
+        for base_mode in ("reference", "anchor", "off"):
+            for style in ("smooth", "linear"):
+                cfg = ChartConfig(
+                    chart_type="scaling",
+                    metric="gpu_load_pct",
+                    title="LSFG 3.1 vs 4.0 GPU Load Scaling",
+                    scaling_curve_style=style,
+                    scaling_baseline_mode=base_mode,
+                    dark_mode=True,
+                )
+                w, h = figure_size("scaling", len(cases))
+                fig = Figure(figsize=(w, h), dpi=150)
+                FigureCanvasAgg(fig)
+                draw_chart(fig, cases, comb_set, auto_pills, cfg)
+                buf = io.BytesIO()
+                fig.savefig(buf, format="png", dpi=150)
+                self.assertTrue(buf.getvalue().startswith(b"\x89PNG\r\n\x1a\n"))
 
 
 if __name__ == "__main__":
