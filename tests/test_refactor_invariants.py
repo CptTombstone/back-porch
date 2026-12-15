@@ -844,6 +844,15 @@ class RefactorInvariantTests(unittest.TestCase):
             self.assertEqual(len(bars["series"]), 2)
             tl = build_case_timeline_option(runs_with_vals, run_obj["stats"], pal)
             self.assertEqual(len(tl["series"]), 2)
+            tl_marks = tl["series"][0]["markLine"]["data"]
+            tl_mark_fmts = [str((m.get("label") or {}).get("formatter") or "") for m in tl_marks]
+            self.assertTrue(any("IQR High" in f for f in tl_mark_fmts))
+            self.assertTrue(any("IQR Low" in f for f in tl_mark_fmts))
+            iqr_marks = [m for m in tl_marks if "IQR " in str((m.get("label") or {}).get("formatter") or "")]
+            for m in iqr_marks:
+                self.assertEqual(m["lineStyle"]["color"], pal["warning"])
+                self.assertGreaterEqual(m["yAxis"], tl["yAxis"]["min"])
+                self.assertLessEqual(m["yAxis"], tl["yAxis"]["max"])
             box, rids = build_case_boxplot_option(runs_with_vals, pal)
             self.assertEqual(rids, [99])
             self.assertEqual(len(box["series"]), 2)
@@ -858,6 +867,77 @@ class RefactorInvariantTests(unittest.TestCase):
                 outlier_reasons={10: "IQR"},
             )
             self.assertEqual(len(sc["series"]), 2)
+
+        # Latency-reduction stages (Reflex, Anti-Lag 2, XeLL) extract cleanly with vendor-role colors
+        from ui.helpers import lat_stages_for_case, resolve_tech_pill_colors, tech_role_for_stage, tech_stage_short
+
+        tc_reflex = {
+            "id": 78,
+            "tech_stack": [
+                {"technology_name": "Reflex", "vendor": "NVIDIA", "mode": "ON", "reduces_latency": 1, "generates_frames": 0}
+            ],
+        }
+        lats = lat_stages_for_case(tc_reflex)
+        self.assertEqual(len(lats), 1)
+        self.assertEqual(tech_stage_short(lats[0]), "Reflex")
+        self.assertEqual(tech_role_for_stage(lats[0]), "latency")
+        self.assertEqual(tech_role_for_stage({"technology_name": "Reflex 2 Frame Warp (Mod)", "mode": "ON"}), "warp")
+        self.assertNotEqual(
+            resolve_tech_pill_colors("Reflex", "latency")["accent"],
+            resolve_tech_pill_colors("DLSS-FG", "fg")["accent"],
+        )
+
+        # Group shared constants deduplicate app/cap/Hz/VRR under app-cap-tech and isolate System/OS + App Settings
+        from ui.helpers import extract_group_shared_constants
+
+        ref_data = {
+            "system_profiles": [{"id": 1, "gpu": "RTX 5090", "cpu": "Ryzen 7 9800X3D"}],
+            "operating_systems": [{"id": 1, "type": "Windows", "distro": "11 Pro", "version": "26300"}],
+        }
+        grp_cases = [
+            {
+                "tested_app": "Cyberpunk 2077 (RT Overdrive)",
+                "display_model": "LG 45GX950",
+                "tested_resolution_w": 5120,
+                "tested_resolution_h": 2160,
+                "tested_refresh_rate_hz": 165,
+                "tested_v_sync_condition": "TRIPLE_BUFFER",
+                "tested_v_sync_provider": "DRIVER",
+                "tested_vrr_condition": 1,
+                "tested_framerate_cap": 158,
+                "tested_framerate_cap_provider": "DRIVER",
+                "input_stimulus": "MOUSE_MOVE",
+                "input_action": "(L) Small Move",
+                "system_profile_id": 1,
+                "operating_system_id": 1,
+                "app_settings_json": (
+                    '{"path_tracing": true, "motion_blur": false, "fov": 100, '
+                    '"window_mode": "BorderlessWindowed", "nested": [{"a": 1}]}'
+                ),
+            }
+        ]
+        meta_act = extract_group_shared_constants(grp_cases, ref_data, group_by="app-cap-tech")
+        joined_hdr = " · ".join(meta_act["header_bits"])
+        self.assertNotIn("Cyberpunk 2077", joined_hdr)
+        self.assertNotIn("158 FPS", joined_hdr)
+        self.assertNotIn("165Hz", joined_hdr)
+        self.assertNotIn("VRR", joined_hdr)
+        self.assertIn("LG 45GX950 · 5120x2160", joined_hdr)
+        self.assertIn("V-Sync: TRIPLE_BUFFER (DRIVER)", joined_hdr)
+        self.assertIn("Input: (L) Small Move", joined_hdr)
+        self.assertEqual(meta_act["system"], "RTX 5090 / Ryzen 7 9800X3D")
+        self.assertEqual(meta_act["os"], "Windows 11 Pro 26300")
+        self.assertIn("Path Tracing", meta_act["app_settings"])
+        self.assertIn("FOV: 100", meta_act["app_settings"])
+        self.assertIn("Window Mode: Borderless", meta_act["app_settings"])
+        self.assertFalse(any("Motion Blur" in s for s in meta_act["app_settings"]))
+        self.assertFalse(any("Nested" in s for s in meta_act["app_settings"]))
+
+        meta_tech = extract_group_shared_constants(grp_cases, ref_data, group_by="tech-version")
+        joined_tech_hdr = " · ".join(meta_tech["header_bits"])
+        self.assertIn("App: Cyberpunk 2077 (RT Overdrive)", joined_tech_hdr)
+        self.assertIn("165Hz", joined_tech_hdr)
+        self.assertIn("Cap: 158 FPS (DRIVER)", joined_tech_hdr)
 
 
 if __name__ == "__main__":

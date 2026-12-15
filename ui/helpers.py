@@ -1,12 +1,40 @@
 from __future__ import annotations
 
-import json
 import re
 from typing import Any, Callable
 
 from nicegui import ui
 
+from analysis.invariants import (
+    all_stages_for_case,
+    analyze_case_invariants,
+    collect_common_props,
+    fg_factor_label,
+    fg_stages_for_case,
+    fg_stages_or_fallback,
+    fg_version_parts,
+    format_app_setting_entry,
+    format_cap,
+    format_quality_preset,
+    format_setting_key,
+    is_warp_tech,
+    lat_stages_for_case,
+    parse_extra,
+    scalar_extra_params,
+    stage_version_key,
+    stimulus_label,
+    tech_role_for_stage,
+)
 import services
+from ui.colors import (
+    VENDOR_COLORS,
+    bar_color_for_case,
+    contrast_vendor_color,
+    hex_to_rgb01,
+    pill_style_css,
+    resolve_tech_pill_colors,
+    vendor_family_for_tech,
+)
 
 
 _LAYER_ORDER = {
@@ -14,15 +42,6 @@ _LAYER_ORDER = {
     "INJECTOR_MOD": 2,
     "DRIVER": 3,
     "EXTERNAL_APP": 4,
-}
-
-_STIMULUS_LABELS = {
-    "CLICK": "Click",
-    "MOUSE_MOVE": "Mouse Move",
-    "HOLD_CLICK": "Hold Click",
-    "KEY_PRESS": "Key Press",
-    "GAMEPAD": "Gamepad",
-    "AUDIO": "Audio",
 }
 
 _STIMULUS_SLUGS = {
@@ -43,18 +62,6 @@ def fmt_p(p: float | None) -> str:
     if p is None:
         return "—"
     return "< 0.0001" if p < 0.0001 else f"{p:.4f}"
-
-
-def parse_extra(raw: Any) -> dict[str, Any]:
-    if not raw:
-        return {}
-    if isinstance(raw, dict):
-        return raw
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except (TypeError, json.JSONDecodeError):
-        return {}
 
 
 def layer_rank(layer: str | None) -> int:
@@ -78,52 +85,6 @@ def _slug(val: Any) -> str:
     return re.sub(r"[^A-Z0-9.]+", "-", raw.strip().upper()).strip("-")
 
 
-def _is_lsfg(tech: str | None) -> bool:
-    return str(tech or "").strip().upper() == "LSFG"
-
-
-def stimulus_label(stimulus: str | None, action: str | None = None) -> str:
-    if action and str(action).strip():
-        return str(action).strip()
-    return _STIMULUS_LABELS.get(str(stimulus or "CLICK").upper(), str(stimulus or "Click"))
-
-
-def fg_factor_label(
-    mode: str | None,
-    multiplier: Any = None,
-    target_fps: Any = None,
-    *,
-    adaptive_prefix: str = "Adaptive ",
-) -> str:
-    m = str(mode or "").upper()
-    if m == "FIXED" and multiplier:
-        return f"X{float(multiplier):g}"
-    if m == "ADAPTIVE" and target_fps:
-        return f"{adaptive_prefix}{target_fps}"
-    if m == "WARP_ONLY":
-        return "Warp"
-    if m == "WARP_EXTRA_FRAMES":
-        return f"Warp X{float(multiplier):g}" if multiplier else "Warp+FG"
-    if m == "BOOST":
-        return "On+Boost"
-    if m == "ON":
-        return ""
-    return str(mode or "")
-
-
-def fg_version_parts(
-    tech: str | None,
-    app_ver: str | None,
-    model_ver: str | None,
-    *,
-    sep: str = " ",
-) -> tuple[str | None, str | None]:
-    lsfg = _is_lsfg(tech)
-    app_lbl = (f"LS{sep}{str(app_ver).strip()}" if lsfg else str(app_ver).strip()) if app_ver else None
-    model_lbl = (f"LSFG{sep}{str(model_ver).strip()}" if lsfg else str(model_ver).strip()) if model_ver else None
-    return app_lbl, model_lbl
-
-
 def format_fg_version_tag(
     tech: str | None,
     app_ver: str | None,
@@ -131,20 +92,6 @@ def format_fg_version_tag(
 ) -> str | None:
     parts = [p for p in fg_version_parts(tech, app_ver, model_ver, sep="-") if p]
     return "-".join(parts) if parts else None
-
-
-def format_cap(
-    cap: Any,
-    provider: str | None = None,
-    *,
-    prefix: str = "Cap ",
-    suffix: str = "",
-    parens: bool = True,
-) -> str:
-    if not cap or int(cap) <= 0:
-        return "Uncapped"
-    prov_txt = (f" ({provider})" if parens else f" {provider}") if provider else ""
-    return f"{prefix}{int(cap)}{suffix}{prov_txt}"
 
 
 def app_option(app: dict[str, Any]) -> str:
@@ -162,20 +109,6 @@ def tech_stage_short(stage: dict[str, Any]) -> str:
     name = str(stage.get("technology_name") or "")
     factor = fg_factor_label(stage.get("mode"), stage.get("multiplier"), stage.get("target_fps"))
     return f"{name} {factor}".strip()
-
-
-def fg_stages_for_case(tc: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return frame-generating / warp pipeline stages for a test case."""
-    return [s for s in (tc.get("tech_stack") or []) if s.get("generates_frames")]
-
-
-def is_warp_tech(tech: dict[str, Any] | None) -> bool:
-    """Return True if a technology or pipeline stage uses reprojection / Frame Warp."""
-    if not tech:
-        return False
-    mech = str(tech.get("mechanism") or "").upper()
-    name = str(tech.get("technology_name") or tech.get("name") or "").upper()
-    return mech == "REPROJECTION_WARP" or "WARP" in name or "REFLEX 2" in name
 
 
 def has_reprojection_warp(tc: dict[str, Any]) -> bool:
@@ -217,30 +150,15 @@ def tech_config_option(cfg: dict[str, Any]) -> str:
     return " · ".join(p for p in parts if p)
 
 
-
 def build_osltt_label(tc: dict[str, Any]) -> str:
     prefix = f"TC{int(tc['id']):03d}"
     app_part = _slug(tc.get("app_title") or tc.get("tested_app")) or "APP"
     stim_slug = _STIMULUS_SLUGS.get(str(tc.get("input_stimulus") or "CLICK").upper(), "")
     stim_suffix = f"_{stim_slug}" if stim_slug else ""
 
-    fg_stages = fg_stages_for_case(tc)
-
+    fg_stages = fg_stages_or_fallback(tc)
     if not fg_stages:
-        if not tc.get("fg_technology"):
-            return f"{prefix}_{app_part}_BASELINE{stim_suffix}"
-        fg_stages = [
-            {
-                "technology_name": tc.get("fg_technology"),
-                "mode": tc.get("fg_mode"),
-                "multiplier": tc.get("fg_multiplier"),
-                "target_fps": tc.get("fg_target_fps"),
-                "app_version": tc.get("fg_app_version"),
-                "model_version": tc.get("fg_model_version"),
-                "quality_preset": tc.get("fg_quality_preset"),
-                "extra_params": tc.get("fg_extra_params"),
-            }
-        ]
+        return f"{prefix}_{app_part}_BASELINE{stim_suffix}"
 
     stage_tokens: list[str] = []
     for st in fg_stages:
@@ -268,103 +186,6 @@ def build_osltt_label(tc: dict[str, Any]) -> str:
     return f"{prefix}_{app_part}_{'+'.join(stage_tokens)}{stim_suffix}"
 
 
-def collect_common_props(
-    cases: list[dict[str, Any]],
-    specs: list[tuple[str, str | None, Callable[[dict[str, Any]], str | None]]],
-) -> tuple[set[str], list[str]]:
-    if not cases:
-        return set(), []
-    common_set: set[str] = set()
-    labels: list[str] = []
-    for key, label, getter in specs:
-        vals = [getter(tc) for tc in cases]
-        non_null = [v for v in vals if v is not None]
-        if len(non_null) == len(cases) and len(set(non_null)) == 1:
-            val = non_null[0]
-            common_set.add(key)
-            labels.append(f"{label}: {val}" if label else val)
-    return common_set, labels
-
-
-def get_common_project_props(
-    cases: list[dict[str, Any]],
-    ref_data: dict[str, list[dict[str, Any]]],
-) -> tuple[set[str], list[str]]:
-    """Identify properties shared across all measured cases to hoist into chart headers."""
-    sys_by_id = {s["id"]: s for s in ref_data.get("system_profiles", [])}
-    os_by_id = {o["id"]: o for o in ref_data.get("operating_systems", [])}
-
-    def _display_hz(tc: dict[str, Any]) -> str:
-        res = (
-            f"{tc['tested_resolution_w']}x{tc['tested_resolution_h']} "
-            if tc.get("tested_resolution_w") and tc.get("tested_resolution_h")
-            else ""
-        )
-        return f"{tc['display_model']} · {res}{tc['tested_refresh_rate_hz']:g}Hz"
-
-    def _vsync(tc: dict[str, Any]) -> str:
-        cond = tc["tested_v_sync_condition"]
-        prov = tc.get("tested_v_sync_provider")
-        return f"{cond} ({prov})" if (prov and cond != "OFF") else cond
-
-    def _sys(tc: dict[str, Any]) -> str | None:
-        s = sys_by_id.get(tc.get("system_profile_id"))
-        return f"{s['gpu']} / {s['cpu']}" if s else None
-
-    def _os(tc: dict[str, Any]) -> str | None:
-        o = os_by_id.get(tc.get("operating_system_id"))
-        return " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p) if o else None
-
-    specs: list[tuple[str, str | None, Callable[[dict[str, Any]], str | None]]] = [
-        ("tested_app", "App", lambda tc: tc.get("tested_app")),
-        ("display_hz", "Display", _display_hz),
-        ("vsync", "V-Sync", _vsync),
-        ("vrr", "VRR", lambda tc: "ON" if tc.get("tested_vrr_condition") else "OFF"),
-        (
-            "cap",
-            "Cap",
-            lambda tc: format_cap(
-                tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"), prefix="", suffix=" FPS"
-            ),
-        ),
-        ("lat_tech", "Lat-Tech", lambda tc: tc.get("tested_latency_reduction_tech") or "None"),
-        ("input_stimulus", "Input", lambda tc: stimulus_label(tc.get("input_stimulus"), tc.get("input_action"))),
-        ("sys_profile", "System", _sys),
-        ("os", "OS", _os),
-    ]
-    common_set, header_labels = collect_common_props(cases, specs)
-
-    app_settings_list = [parse_extra(tc.get("app_settings_json")) for tc in cases]
-    if app_settings_list and all(app_settings_list):
-        shared_keys = sorted(set.intersection(*(set(d.keys()) for d in app_settings_list)))
-        for k in shared_keys:
-            raw_vals = [d[k] for d in app_settings_list]
-            # Skip nested JSON blobs (lists/dicts like Cyberpunk UserSettings 'data') that would overflow header pills
-            if any(isinstance(v, (dict, list)) for v in raw_vals):
-                continue
-            vals = {str(v).strip() for v in raw_vals}
-            if len(vals) == 1:
-                v_str = next(iter(vals))
-                if not v_str or v_str[0] in ("{", "["):
-                    continue
-                if len(v_str) > 36:
-                    v_str = v_str[:33] + "..."
-                common_set.add(f"app_setting:{k}")
-                header_labels.append(f"{k}: {v_str}")
-
-    return common_set, header_labels
-
-
-def format_quality_preset(raw: str | None) -> str | None:
-    """Format a stage quality_preset for display (e.g. single-letter DLSS preset 'C' -> 'Preset C')."""
-    s = str(raw or "").strip()
-    if not s:
-        return None
-    if len(s) == 1 and s.isalpha():
-        return f"Preset {s.upper()}"
-    return s
-
-
 def extract_stage_facet_tokens(stage: dict[str, Any]) -> dict[str, str]:
     """Extract normalized version/preset/extra facet tokens from a single pipeline stage."""
     tokens: dict[str, str] = {}
@@ -384,70 +205,105 @@ def extract_stage_facet_tokens(stage: dict[str, Any]) -> dict[str, str]:
     return tokens
 
 
-VENDOR_COLORS: dict[str, str] = {
-    "NVIDIA": "#76B900",  # Official NVIDIA Green RGB(118, 185, 0)
-    "AMD": "#ED1C24",     # Official AMD Red
-    "INTEL": "#0071C5",   # Official Intel Blue
-    "LSFG": "#FFFF00",    # Lossless Scaling Yellow
-    "OTHER": "#20C997",
-}
+# --- Thin Compatibility Wrappers Over analysis.invariants ---
 
 
-def vendor_family_for_tech(name: str | None, vendor: str | None = None) -> str:
-    """Resolve canonical vendor family ('NVIDIA', 'AMD', 'INTEL', 'LSFG', 'OTHER') from vendor/tech name."""
-    v_up = str(vendor or "").upper()
-    if "NVIDIA" in v_up:
-        return "NVIDIA"
-    if "AMD" in v_up:
-        return "AMD"
-    if "INTEL" in v_up:
-        return "INTEL"
-    if "LOSSLESS" in v_up:
-        return "LSFG"
-
-    n_up = str(name or "").upper()
-    if any(tok in n_up for tok in ("REFLEX", "DLSS", "SMOOTH", "WARP", "NVIDIA", "LLM", "ULLM")):
-        return "NVIDIA"
-    if "LSFG" in n_up or n_up == "LS" or n_up.startswith("LS:") or n_up.startswith("LS "):
-        return "LSFG"
-    if any(tok in n_up for tok in ("FSR", "AFMF", "ANTI-LAG", "AMD")):
-        return "AMD"
-    if any(tok in n_up for tok in ("XEFG", "XESS", "XELL", "INTEL")):
-        return "INTEL"
-    return "OTHER"
+def get_common_project_props(
+    cases: list[dict[str, Any]],
+    ref_data: dict[str, list[dict[str, Any]]],
+) -> tuple[set[str], list[str]]:
+    inv = analyze_case_invariants(cases, ref_data)
+    return inv["project_common_set"], inv["project_labels"]
 
 
-def contrast_vendor_color(hex_color: str, *, dark_mode: bool = True) -> str:
-    """Keep vivid yellow tones (e.g., LSFG #FFFF00 or shifted variants) legible on light backgrounds."""
-    if dark_mode:
-        return hex_color
-    h = str(hex_color or "").strip().lstrip("#")
-    if len(h) != 6:
-        return hex_color
-    try:
-        r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
-    except ValueError:
-        return hex_color
-    if r > 0.85 and g > 0.80 and b < 0.25:
-        if h.upper() == "FFFF00":
-            return "#B5A400"
-        return f"#{int(r * 181):02X}{int(g * 164):02X}{int(b * 164):02X}"
-    return hex_color
+def extract_group_shared_constants(
+    cases: list[dict[str, Any]],
+    ref_data: dict[str, list[dict[str, Any]]],
+    *,
+    group_by: str = "app-cap-tech",
+) -> dict[str, Any]:
+    return analyze_case_invariants(cases, ref_data, group_by=group_by)["group_header"]
 
 
-def bar_color_for_case(tc: dict[str, Any]) -> str:
-    fg_stages = fg_stages_for_case(tc)
-    fg_tech = tc.get("fg_technology")
-    if not fg_tech and not fg_stages:
-        return "#90A4AE" if tc.get("tested_latency_reduction_tech") else "#78909C"
+def compute_group_tech_invariants(cases: list[dict[str, Any]]) -> dict[str, Any]:
+    return analyze_case_invariants(cases)
 
-    vendor = None
-    if fg_stages:
-        # Prefer the last active FG/warp stage's DB vendor field when available
-        vendor = fg_stages[-1].get("vendor")
-        fg_tech = fg_tech or fg_stages[-1].get("technology_name")
-    family = vendor_family_for_tech(fg_tech, vendor=vendor)
-    return VENDOR_COLORS.get(family, VENDOR_COLORS["OTHER"])
+
+def format_stage_pill(
+    stage: dict[str, Any],
+    invariants: dict[str, Any] | None = None,
+) -> tuple[str, str, list[tuple[str, str]]]:
+    """Format a single pipeline stage for pill rendering.
+
+    Returns ``(pill_label, tooltip_text, varying_extra_tags)``.
+    """
+    base = tech_stage_short(stage)
+    tech = str(stage.get("technology_name") or "").strip()
+    t_key = tech.upper()
+    inv = (invariants or {}).get("tech_invariants", {}).get(t_key, {}) if invariants is not None else {}
+
+    app_ver = str(stage.get("app_version") or "").strip() or None
+    model_ver = str(stage.get("model_version") or "").strip() or None
+    preset = format_quality_preset(stage.get("quality_preset"))
+    ex = scalar_extra_params(stage.get("extra_params"))
+
+    tip_parts: list[str] = [base]
+    app_lbl, model_lbl = fg_version_parts(tech, app_ver, model_ver, sep=" ")
+    if app_lbl:
+        tip_parts.append(app_lbl)
+    if model_lbl:
+        tip_parts.append(model_lbl)
+    if preset:
+        tip_parts.append(preset)
+    if ex.get("capture_api"):
+        tip_parts.append(ex["capture_api"])
+    if ex.get("queue_target") is not None:
+        tip_parts.append(f"QT={ex['queue_target']}")
+    if ex.get("flow_scale") is not None:
+        tip_parts.append(f"FS={ex['flow_scale']}%")
+    for k, v in ex.items():
+        if k not in {"capture_api", "queue_target", "flow_scale"}:
+            v_short = v[:21] + "..." if len(v) > 24 else v
+            tip_parts.append(f"{k}={v_short}")
+    tooltip = " · ".join(tip_parts)
+
+    show_app = bool(app_ver) and inv.get("app_version") is None
+    show_model = bool(model_ver) and inv.get("model_version") is None
+    show_preset = bool(preset) and inv.get("quality_preset") is None
+
+    inline_bits: list[str] = []
+    if show_app and show_model:
+        inline_bits.append(f"{app_ver} / {model_ver}")
+    elif show_app and app_ver:
+        inline_bits.append(app_ver)
+    elif show_model and model_ver:
+        inline_bits.append(model_ver)
+    if show_preset and preset:
+        inline_bits.append(preset)
+
+    pill_label = f"{base} · {' · '.join(inline_bits)}" if inline_bits else base
+
+    inv_ex = inv.get("extra_params") or {}
+    extra_tags: list[tuple[str, str]] = []
+    if ex.get("capture_api") and "capture_api" not in inv_ex:
+        api_val = ex["capture_api"]
+        api_cls = {"DXGI": "ll-tag-dxgi", "WGC": "ll-tag-wgc"}.get(api_val, "ll-tag-neutral")
+        extra_tags.append((api_val, f"ll-tag ll-tag-mono {api_cls}"))
+    if ex.get("queue_target") is not None and "queue_target" not in inv_ex:
+        try:
+            qt = int(float(ex["queue_target"]))
+            qt_cls = "ll-tag-qt0" if qt <= 0 else ("ll-tag-qt1" if qt == 1 else "ll-tag-qt2")
+        except (TypeError, ValueError):
+            qt_cls = "ll-tag-neutral"
+        extra_tags.append((f"QT={ex['queue_target']}", f"ll-tag ll-tag-mono {qt_cls}"))
+    if ex.get("flow_scale") is not None and "flow_scale" not in inv_ex:
+        extra_tags.append((f"FS={ex['flow_scale']}%", "ll-tag ll-tag-mono ll-tag-neutral"))
+    for k, v in ex.items():
+        if k not in {"capture_api", "queue_target", "flow_scale"} and k not in inv_ex:
+            v_short = v[:21] + "..." if len(v) > 24 else v
+            extra_tags.append((f"{k}={v_short}", "ll-tag ll-tag-mono ll-tag-neutral"))
+
+    return pill_label, tooltip, extra_tags
 
 
 # --- Shared UI Widgets & Metadata Renderers ---
@@ -522,106 +378,75 @@ def latency_source_pill(source_info: dict[str, Any] | None) -> None:
         )
 
 
-def _version_tag_cls(seed: str) -> str:
-    h = 0
-    for ch in seed:
-        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
-    return f"ll-tag-v{h % 5}"
+def _stage_pill_colors_for_group(
+    stage: dict[str, Any],
+    role: str,
+    invariants: dict[str, Any] | None,
+    *,
+    dark_mode: bool,
+) -> dict[str, str]:
+    tech_name = stage.get("technology_name")
+    t_key = str(tech_name or "").strip().upper()
+    t_inv = (invariants or {}).get("tech_invariants", {}).get(t_key, {}) if invariants is not None else {}
+    distinct_vers = t_inv.get("distinct_versions") if t_inv.get("has_multiple_versions") else None
+    ver_key = stage_version_key(stage) if distinct_vers else None
+    return resolve_tech_pill_colors(
+        tech_name,
+        role,
+        vendor=stage.get("vendor"),
+        version_key=ver_key,
+        distinct_versions=distinct_vers,
+        dark_mode=dark_mode,
+    )
 
 
-def _tech_tag_cls(stage: dict[str, Any] | None, tc: dict[str, Any]) -> str:
-    if not stage:
-        tech = str(tc.get("fg_technology") or "").upper()
-        if not tech:
-            return "ll-tag-baseline"
-        mode = str(tc.get("fg_mode") or "").upper()
-        mult = tc.get("fg_multiplier")
-    else:
-        if is_warp_tech(stage):
-            return "ll-tag-warp"
-        tech = str(stage.get("technology_name") or "").upper()
-        mode = str(stage.get("mode") or "").upper()
-        mult = stage.get("multiplier")
-
-    if "REFLEX 2" in tech or "WARP" in tech:
-        return "ll-tag-warp"
-    if "LSFG" in tech:
-        try:
-            m_val = float(mult) if mult is not None else 0.0
-        except (TypeError, ValueError):
-            m_val = 0.0
-        if mode == "FIXED" and m_val <= 2.0 and m_val > 0.0:
-            return "ll-tag-lsfg-x2"
-        return "ll-tag-lsfg-high"
-    if "DLSS" in tech or "SMOOTH" in tech:
-        return "ll-tag-dlss"
-    if "FSR" in tech or "AFMF" in tech:
-        return "ll-tag-amd"
-    if "XEFG" in tech:
-        return "ll-tag-intel"
-    return "ll-tag-other"
-
-
-def _render_stage_param_tags(stage: dict[str, Any]) -> None:
-    tech = stage.get("technology_name")
-    if not tech:
-        return
-
-    app_lbl, model_lbl = fg_version_parts(tech, stage.get("app_version"), stage.get("model_version"), sep=" ")
-    if app_lbl:
-        app_seed = f"{tech}:app:{stage.get('app_version')}"
-        ui.label(app_lbl).classes(f"ll-tag ll-tag-mono {_version_tag_cls(app_seed)}")
-    if model_lbl:
-        model_seed = f"{tech}:model:{stage.get('model_version')}"
-        ui.label(model_lbl).classes(f"ll-tag ll-tag-mono {_version_tag_cls(model_seed)}")
-
-    if preset := format_quality_preset(stage.get("quality_preset")):
-        p_cls = "ll-tag-perf" if "perf" in preset.lower() else "ll-tag-neutral"
-        ui.label(preset).classes(f"ll-tag {p_cls}")
-
-    ex = parse_extra(stage.get("extra_params"))
-    if ex.get("capture_api"):
-        api_val = str(ex["capture_api"]).upper()
-        api_cls = {"DXGI": "ll-tag-dxgi", "WGC": "ll-tag-wgc"}.get(api_val, "ll-tag-neutral")
-        ui.label(api_val).classes(f"ll-tag ll-tag-mono {api_cls}")
-
-    if ex.get("queue_target") not in (None, ""):
-        try:
-            qt = int(float(ex["queue_target"]))
-            qt_cls = "ll-tag-qt0" if qt <= 0 else ("ll-tag-qt1" if qt == 1 else "ll-tag-qt2")
-        except (TypeError, ValueError):
-            qt_cls = "ll-tag-neutral"
-        ui.label(f"QT={ex['queue_target']}").classes(f"ll-tag ll-tag-mono {qt_cls}")
-
-    if ex.get("flow_scale") not in (None, ""):
-        ui.label(f"FS={ex['flow_scale']}%").classes("ll-tag ll-tag-mono ll-tag-neutral")
-
-    for k, v in ex.items():
-        if k not in {"capture_api", "queue_target", "flow_scale"} and v not in (None, "") and not isinstance(v, (dict, list)):
-            v_str = str(v).strip()
-            if v_str and v_str[0] not in ("{", "["):
-                if len(v_str) > 24:
-                    v_str = v_str[:21] + "..."
-                ui.label(f"{k}={v_str}").classes("ll-tag ll-tag-mono ll-tag-neutral")
-
-
-def render_pipeline_tech_tags(tc: dict[str, Any]) -> None:
-    """Render compact, flat color-coded tags for the PIPELINE TECH column for rapid matrix scannability."""
-    fg_stages = fg_stages_for_case(tc)
+def render_pipeline_tech_tags(
+    tc: dict[str, Any],
+    *,
+    invariants: dict[str, Any] | None = None,
+    dark_mode: bool = True,
+) -> None:
+    """Render compact, flat vendor-colored tags with group invariant collapsing and version shading."""
+    fg_stages = fg_stages_or_fallback(tc)
+    lat_stages = lat_stages_for_case(tc)
     stim = str(tc.get("input_stimulus") or "CLICK").upper()
-    show_stim = stim != "CLICK"
+    stim_lbl = stimulus_label(stim, tc.get("input_action"))
+    common_stim = (invariants or {}).get("common_stimulus")
+    show_stim = (stim != "CLICK") and (common_stim is None or common_stim != stim_lbl)
 
     with ui.row().classes("gap-1 flex-wrap items-center"):
         if not fg_stages:
-            primary_cls = _tech_tag_cls(None, tc)
-            ui.label(fg_title(tc)).classes(f"ll-tag {primary_cls}")
-        else:
-            for st in fg_stages:
-                ui.label(tech_stage_short(st)).classes(f"ll-tag {_tech_tag_cls(st, tc)}")
-                _render_stage_param_tags(st)
+            b_clrs = resolve_tech_pill_colors(None, "baseline", dark_mode=dark_mode)
+            ui.label("Baseline").classes("ll-tag").style(pill_style_css(b_clrs))
+
+        for st in fg_stages:
+            role = tech_role_for_stage(st)
+            clrs = _stage_pill_colors_for_group(st, role, invariants, dark_mode=dark_mode)
+            pill_txt, tip_txt, extra_tags = format_stage_pill(st, invariants=invariants)
+            lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
+            if tip_txt and tip_txt != pill_txt:
+                lbl.tooltip(tip_txt)
+            for tag_txt, tag_cls in extra_tags:
+                ui.label(tag_txt).classes(tag_cls)
+
+        if lat_stages:
+            for st in lat_stages:
+                clrs = _stage_pill_colors_for_group(st, "latency", invariants, dark_mode=dark_mode)
+                pill_txt, tip_txt, extra_tags = format_stage_pill(st, invariants=invariants)
+                lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
+                if tip_txt and tip_txt != pill_txt:
+                    lbl.tooltip(tip_txt)
+                for tag_txt, tag_cls in extra_tags:
+                    ui.label(tag_txt).classes(tag_cls)
+        elif tc.get("tested_latency_reduction_tech"):
+            for part in str(tc["tested_latency_reduction_tech"]).split(" + "):
+                tok = part.strip()
+                if tok:
+                    clrs = resolve_tech_pill_colors(tok, "latency", dark_mode=dark_mode)
+                    ui.label(tok).classes("ll-tag").style(pill_style_css(clrs))
 
         if show_stim:
-            ui.label(stimulus_label(stim, tc.get("input_action"))).classes("ll-tag ll-tag-stim")
+            ui.label(stim_lbl).classes("ll-tag ll-tag-stim")
 
 
 async def _read_upload_bytes(e: Any) -> tuple[bytes, str]:
@@ -720,3 +545,54 @@ def render_matching_sources_banner(
                     color=None,
                     on_click=handle_link,
                 ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
+
+
+__all__ = [
+    "VENDOR_COLORS",
+    "all_stages_for_case",
+    "analyze_case_invariants",
+    "app_option",
+    "bar_color_for_case",
+    "build_osltt_label",
+    "collect_common_props",
+    "compute_group_tech_invariants",
+    "confirm_dialog",
+    "contrast_vendor_color",
+    "copy_to_clipboard",
+    "create_hidden_uploader",
+    "extract_group_shared_constants",
+    "extract_stage_facet_tokens",
+    "fg_factor_label",
+    "fg_stages_for_case",
+    "fg_stages_or_fallback",
+    "fg_title",
+    "fg_version_parts",
+    "fmt",
+    "fmt_p",
+    "format_app_setting_entry",
+    "format_cap",
+    "format_fg_version_tag",
+    "format_quality_preset",
+    "format_setting_key",
+    "format_stage_pill",
+    "get_common_project_props",
+    "has_reprojection_warp",
+    "hex_to_rgb01",
+    "is_warp_tech",
+    "lat_stages_for_case",
+    "latency_source_pill",
+    "layer_rank",
+    "parse_extra",
+    "pill_style_css",
+    "render_matching_sources_banner",
+    "render_pipeline_tech_tags",
+    "resolve_tech_pill_colors",
+    "segmented_toggle",
+    "short_run_label",
+    "stage_version_key",
+    "stimulus_label",
+    "tech_config_option",
+    "tech_role_for_stage",
+    "tech_stage_short",
+    "vendor_family_for_tech",
+]

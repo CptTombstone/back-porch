@@ -9,4 +9,5 @@ __pycache__/
 .env
 dist/
 sample_data/
+.agents/
 lab_settings.json

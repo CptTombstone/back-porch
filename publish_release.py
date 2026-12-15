@@ -14,23 +14,17 @@ import zipfile
 
 import numpy as np
 
-from db import BASE_DIR, DB_PATH, get_connection, init_db
-from stats import compute_latency_stats
+from db import BASE_DIR, DB_PATH, ensure_project_published_column, get_connection, init_db
+from services import aggregate_case_run_metrics
 
 
 _DEFAULT_SETTINGS_PATH = BASE_DIR / "lab_settings.json"
 
 
-def _ensure_published_column(conn: sqlite3.Connection) -> None:
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
-    if "is_published" not in cols:
-        conn.execute("ALTER TABLE project ADD COLUMN is_published INTEGER NOT NULL DEFAULT 0;")
-
-
 def set_project_published(project_id: int, published: bool = True, db_path: Path = DB_PATH) -> str:
     init_db(db_path)
     with get_connection(db_path) as conn:
-        _ensure_published_column(conn)
+        ensure_project_published_column(conn)
         row = conn.execute("SELECT id, name FROM project WHERE id = ?;", (int(project_id),)).fetchone()
         if not row:
             raise ValueError(f"Project #{project_id} not found.")
@@ -42,7 +36,7 @@ def set_project_published(project_id: int, published: bool = True, db_path: Path
 def list_projects_summary(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
     init_db(db_path)
     with get_connection(db_path) as conn:
-        _ensure_published_column(conn)
+        ensure_project_published_column(conn)
         rows = conn.execute(
             """
             SELECT p.id,
@@ -90,7 +84,7 @@ def _build_snapshot_db(src_db: Path, snap_db: Path, project_ids: list[int] | Non
         snap_db.unlink()
 
     with get_connection(src_db) as src_conn:
-        _ensure_published_column(src_conn)
+        ensure_project_published_column(src_conn)
         src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         if project_ids:
             placeholders = ", ".join("?" for _ in project_ids)
@@ -140,8 +134,7 @@ def _collect_exports(
     snap_db: Path,
 ) -> tuple[bytes, bytes, bytes, list[dict[str, Any]], list[dict[str, Any]]]:
     """Build test_cases.csv, test_runs.csv, and latency_samples.csv from the filtered snapshot DB."""
-    with closing(sqlite3.connect(snap_db)) as conn:
-        conn.row_factory = sqlite3.Row
+    with get_connection(snap_db) as conn:
 
         stack_map: dict[int, str] = {}
         for r in conn.execute(
@@ -225,35 +218,25 @@ def _collect_exports(
     for rr in run_rows_db:
         runs_by_case.setdefault(int(rr["test_case_id"]), []).append(rr)
 
-    def _pick_run_vals(rid: int, stim: str) -> tuple[str, list[float]]:
-        samps = run_samples.get(rid, [])
+    def _run_metrics_dict(rid: int) -> dict[str, list[float]]:
         by_metric: dict[str, list[float]] = {}
-        for x in samps:
-            by_metric.setdefault(x["source_metric"], []).append(float(x["latency_ms"]))
-        order = (
-            ["OSLTT_TOTAL", "PM_PC_LATENCY", "CFX_PC_LATENCY", "PM_CLICK_TO_PHOTON", "PM_ALL_INPUT_TO_PHOTON", "PM_INSTRUMENTED"]
-            if str(stim or "CLICK").upper() in ("CLICK", "HOLD_CLICK")
-            else ["OSLTT_TOTAL", "PM_PC_LATENCY", "CFX_PC_LATENCY", "PM_ALL_INPUT_TO_PHOTON", "PM_CLICK_TO_PHOTON", "PM_INSTRUMENTED"]
-        )
-        for m in order:
-            if by_metric.get(m):
-                return m, by_metric[m]
-        return "", []
+        for x in run_samples.get(rid, []):
+            by_metric.setdefault(str(x["source_metric"]), []).append(float(x["latency_ms"]))
+        return by_metric
 
     cases_csv_rows: list[list[Any]] = []
     case_summaries: list[dict[str, Any]] = []
+    run_agg_by_id: dict[int, dict[str, Any]] = {}
 
     for c in case_rows_db:
         cid = int(c["id"])
         c_runs = runs_by_case.get(cid, [])
-        all_vals: list[float] = []
-        chosen_metric = ""
-        for rr in c_runs:
-            m, vals = _pick_run_vals(int(rr["id"]), c["input_stimulus"])
-            if vals:
-                chosen_metric = chosen_metric or m
-                all_vals.extend(vals)
-        st = compute_latency_stats(all_vals)
+        metrics_by_run = {int(rr["id"]): _run_metrics_dict(int(rr["id"])) for rr in c_runs}
+        case_agg = aggregate_case_run_metrics(metrics_by_run, str(c["input_stimulus"] or "CLICK"))
+        run_agg_by_id.update(case_agg["runs"])
+
+        chosen_metric = case_agg["case_primary_metric"] or ""
+        st = case_agg["aggregate_stats"]
         disp_ms_vals = [float(rr["avg_ms_between_display_change"]) for rr in c_runs if rr["avg_ms_between_display_change"]]
         pwr_vals = [float(rr["avg_gpu_power_w"]) for rr in c_runs if rr["avg_gpu_power_w"]]
         avg_fps = round(1000.0 / float(np.mean(disp_ms_vals)), 1) if disp_ms_vals else None
@@ -306,8 +289,10 @@ def _collect_exports(
     for rr in run_rows_db:
         rid = int(rr["id"])
         cid = int(rr["test_case_id"])
-        m, vals = _pick_run_vals(rid, rr["input_stimulus"])
-        st = compute_latency_stats(vals)
+        r_info = run_agg_by_id.get(rid) or {}
+        m = r_info.get("metric_source") or ""
+        included = bool(r_info.get("included_in_aggregate", False))
+        st = r_info.get("stats") or {"count": 0, "geomean": None, "median": None, "stddev": None, "p95": None}
         cap_names = "; ".join(cp["file_name"] for cp in run_captures.get(rid, []))
         runs_csv_rows.append([
             rid,
@@ -318,6 +303,7 @@ def _collect_exports(
             rr["run_timestamp"],
             rr["note"] or "",
             m,
+            1 if included else 0,
             st["count"],
             round(st["geomean"], 3) if st["geomean"] is not None else "",
             round(st["median"], 3) if st["median"] is not None else "",
@@ -367,8 +353,8 @@ def _collect_exports(
     runs_bytes = _format_csv_bytes(
         [
             "run_id", "case_id", "project_id", "project_name", "run_title", "run_timestamp", "note",
-            "primary_metric", "valid_samples", "geomean_ms", "median_ms", "stddev_ms", "p95_ms",
-            "avg_ms_between_presents", "avg_ms_between_display_change",
+            "metric_source", "included_in_aggregate", "valid_samples", "geomean_ms", "median_ms",
+            "stddev_ms", "p95_ms", "avg_ms_between_presents", "avg_ms_between_display_change",
             "avg_gpu_load_pct", "avg_gpu_power_w", "avg_gpu_temp_c", "present_mode", "capture_files",
         ],
         runs_csv_rows,

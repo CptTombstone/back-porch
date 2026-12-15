@@ -25,6 +25,7 @@ from drivers.osltt_serial import (
 )
 import services
 from stats import compute_latency_stats
+from ui.colors import HEADER_STATUS_DOT_COLORS
 from ui.helpers import build_osltt_label, fg_title, fmt, stimulus_label
 
 
@@ -439,19 +440,19 @@ def create_capture_drawer(
         drawer_open = bool(ui_state.get("capture_drawer_open", False))
 
         if snap.state == "RUNNING":
-            dot_color = "#69F0AE"
+            dot_color = HEADER_STATUS_DOT_COLORS["active"]
             label_txt = f"Capturing {len(snap.shots)}/{snap.target_shots}"
         elif snap.last_error:
-            dot_color = "#FF8A80"
+            dot_color = HEADER_STATUS_DOT_COLORS["error"]
             label_txt = "Capture Error"
         elif snap.state == "ARMED":
-            dot_color = "#FFD54F"
+            dot_color = HEADER_STATUS_DOT_COLORS["armed"]
             label_txt = "Live Capture"
         elif snap.connected or armed_tc or watching:
-            dot_color = "#69F0AE"
+            dot_color = HEADER_STATUS_DOT_COLORS["active"]
             label_txt = "Live Capture"
         else:
-            dot_color = "rgba(255,255,255,0.45)"
+            dot_color = HEADER_STATUS_DOT_COLORS["idle"]
             label_txt = "Live Capture"
 
         btn_cls = "ll-btn-header-active" if drawer_open else "ll-btn-header"

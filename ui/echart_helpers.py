@@ -7,7 +7,9 @@ from typing import Any
 import numpy as np
 
 from analysis.pareto import compute_pareto_frontier
-from ui.helpers import contrast_vendor_color, short_run_label
+from stats import detect_total_latency_outliers
+from ui.colors import contrast_vendor_color
+from ui.helpers import short_run_label
 from ui.theme import get_chart_palette
 
 
@@ -129,11 +131,13 @@ def build_sd_reference_overlays(
     mean: float | None = None,
     stddev: float | None = None,
     upper_fence: float | None = None,
+    lower_fence: float | None = None,
+    include_fences_in_bounds: bool = False,
 ) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]], list[float]]:
-    """Build ECharts markLine and markArea overlays for Median, ±1 SD band, and optional outlier fence.
+    """Build ECharts markLine and markArea overlays for Median, ±1 SD band, and optional IQR fences.
 
     Returns (mark_lines, mark_areas, ref_y_vals) where ref_y_vals contains the reference y-levels
-    that should be enclosed by the y-axis bounds (excluding the optional upper outlier fence).
+    that should be enclosed by the y-axis bounds.
     """
     mark_lines: list[dict[str, Any]] = []
     mark_areas: list[list[dict[str, Any]]] = []
@@ -195,14 +199,34 @@ def build_sd_reference_overlays(
         )
 
     if upper_fence is not None:
-        fence_f = float(upper_fence)
+        fence_hi = float(upper_fence)
+        if include_fences_in_bounds:
+            ref_y_vals.append(fence_hi)
         mark_lines.append(
             {
-                "yAxis": round(fence_f, 2),
-                "lineStyle": {"type": "dotted", "color": pal["warning"], "width": 1.2},
+                "yAxis": round(fence_hi, 2),
+                "lineStyle": {"type": "dashed", "color": pal["warning"], "width": 1.3, "opacity": 0.9},
                 "label": {
                     "position": "insideEndTop",
-                    "formatter": f"Outlier > {fence_f:.1f} ms",
+                    "formatter": f"IQR High ({fence_hi:.2f} ms)",
+                    "color": pal["warning"],
+                    "fontFamily": MONO_FONT,
+                    "fontSize": 11,
+                },
+            }
+        )
+
+    if lower_fence is not None and float(lower_fence) > 0.0:
+        fence_lo = float(lower_fence)
+        if include_fences_in_bounds:
+            ref_y_vals.append(fence_lo)
+        mark_lines.append(
+            {
+                "yAxis": round(fence_lo, 2),
+                "lineStyle": {"type": "dashed", "color": pal["warning"], "width": 1.3, "opacity": 0.9},
+                "label": {
+                    "position": "insideEndBottom",
+                    "formatter": f"IQR Low ({fence_lo:.2f} ms)",
                     "color": pal["warning"],
                     "fontFamily": MONO_FONT,
                     "fontSize": 11,
@@ -854,11 +878,16 @@ def build_case_timeline_option(
             )
             cursor += 1
 
+    pooled_vals = [v for _, _, vals, _ in runs_with_vals for v in vals]
+    iqr_info = detect_total_latency_outliers(pooled_vals)
     horiz_marks, mark_areas_all, ref_y_vals = build_sd_reference_overlays(
         pal,
         median=agg.get("median"),
         mean=agg.get("mean"),
         stddev=agg.get("stddev"),
+        upper_fence=iqr_info["upper_fence"],
+        lower_fence=iqr_info["lower_fence"],
+        include_fences_in_bounds=True,
     )
     y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.16)
 
@@ -1053,6 +1082,8 @@ def build_run_scatter_option(
         mean=stats.get("mean"),
         stddev=stats.get("stddev"),
         upper_fence=diag.get("upper_fence_ms"),
+        lower_fence=diag.get("lower_fence_ms"),
+        include_fences_in_bounds=True,
     )
     y_min, y_max = compute_y_bounds(
         (float(m["latency_ms"]) for m in plot_m),

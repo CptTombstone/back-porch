@@ -6,10 +6,12 @@ from typing import Any, Callable
 from nicegui import ui
 import numpy as np
 
+from analysis.invariants import analyze_case_invariants
 from capture.watcher import CaptureManager
 import services
 from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
+from ui.colors import INK_ON_DARK, INK_ON_WARN, bar_color_for_case, pill_style_css, resolve_tech_pill_colors
 from ui.echart_helpers import (
     build_case_boxplot_option,
     build_case_timeline_option,
@@ -20,7 +22,6 @@ from ui.echart_helpers import (
     echart_palette,
 )
 from ui.helpers import (
-    bar_color_for_case,
     build_osltt_label,
     confirm_dialog,
     copy_to_clipboard,
@@ -31,7 +32,6 @@ from ui.helpers import (
     fmt,
     fmt_p,
     format_cap,
-    get_common_project_props,
     has_reprojection_warp,
     latency_source_pill,
     render_matching_sources_banner,
@@ -498,8 +498,8 @@ def render_workbench(
 
                     ui.select(
                         {
-                            "app-cap-tech": "App ▸ Cap ▸ Tech",
-                            "tech-version": "Tech ▸ Version",
+                            "app-cap-tech": "App · Cap · Tech",
+                            "tech-version": "Tech · Version",
                             "status": "Status",
                         },
                         value=wb["group_by"],
@@ -643,6 +643,13 @@ def render_workbench(
                             g_key = grp["key"]
                             g_collapsed = g_key in wb["collapsed_groups"]
                             g_selected = sel["level"] == 1 and sel.get("group_key") == g_key
+                            grp_inv = analyze_case_invariants(grp["cases"])
+                            grp_tip_parts = [grp["label"]]
+                            if grp_inv["summary_items"]:
+                                grp_tip_parts.append(" · ".join(it["label"] for it in grp_inv["summary_items"]))
+                            if grp_inv["common_stimulus"] and grp_inv["common_stimulus_code"] != "CLICK":
+                                grp_tip_parts.append(f"Input: {grp_inv['common_stimulus']}")
+                            grp_tip = "\n".join(grp_tip_parts)
 
                             with ui.element("div").classes("ll-ol-group-block"):
                                 g_cls = "ll-ol-group ll-ol-group--selected" if g_selected else "ll-ol-group"
@@ -656,7 +663,7 @@ def render_workbench(
                                             "click.stop", lambda _e, fn=_toggle_grp: fn()
                                         ):
                                             ui.icon("chevron_right" if g_collapsed else "expand_more", size="16px")
-                                        ui.label(grp["label"]).classes("truncate text-[11.5px] font-semibold").tooltip(grp["label"])
+                                        ui.label(grp["label"]).classes("truncate text-[11.5px] font-semibold").tooltip(grp_tip)
                                     ui.label(str(len(grp["cases"]))).classes("ll-badge ll-badge-neutral ll-num shrink-0")
 
                                 if not g_collapsed:
@@ -696,7 +703,11 @@ def render_workbench(
 
                                                         ui.label(f"#{cid}").classes("ll-num text-[11px] ll-text-muted shrink-0")
                                                         with ui.element("div").classes("flex-1 min-w-0"):
-                                                            render_pipeline_tech_tags(tc)
+                                                            render_pipeline_tech_tags(
+                                                                tc,
+                                                                invariants=grp_inv,
+                                                                dark_mode=dark_mode,
+                                                            )
 
                                                     # Line 2: runs/target · Geomean · ±SD · FPS + Arm + overflow
                                                     with ui.row().classes(
@@ -872,42 +883,120 @@ def render_workbench(
             planned = [c for c in visible_cases if c["stats"]["geomean"] is None]
             is_filtered = active_facet_count() > 0 or bool(wb["search"].strip())
 
-            # Compute subset KW omnibus for visible group
-            grp_omnibus_items = [c["_omnibus_group"] for c in measured if c.get("_omnibus_group")]
-            grp_om = (
-                compute_project_omnibus(grp_omnibus_items, target_runs_per_case=int(proj["target_runs_per_case"]))
-                if len(grp_omnibus_items) >= 2
-                else omnibus
-            )
-            shot_p = (grp_om.get("shot_level") or {}).get("p_value")
-            common_set, common_labels = get_common_project_props(measured or visible_cases, ref_data)
-            total_samples = sum(int(c["stats"]["count"] or 0) for c in measured)
+            # Detect mixed HW E2E + SW PC before computing group omnibus KW
             mixed_cls = len(
                 {(c.get("latency_source") or {}).get("measurement_class") for c in measured if c.get("latency_source")}
             ) > 1
+            grp_omnibus_items = [c["_omnibus_group"] for c in measured if c.get("_omnibus_group")]
+            if mixed_cls:
+                grp_om = compute_project_omnibus([], target_runs_per_case=int(proj["target_runs_per_case"]))
+                shot_p = None
+            else:
+                grp_om = (
+                    compute_project_omnibus(grp_omnibus_items, target_runs_per_case=int(proj["target_runs_per_case"]))
+                    if len(grp_omnibus_items) >= 2
+                    else (omnibus if not omnibus.get("mixed_measurement_classes") else compute_project_omnibus([]))
+                )
+                shot_p = (grp_om.get("shot_level") or {}).get("p_value")
+
+            grp_cases_for_meta = measured or visible_cases
+            grp_invariants = analyze_case_invariants(
+                grp_cases_for_meta,
+                ref_data,
+                group_by=wb["group_by"],
+            )
+            common_set = grp_invariants["project_common_set"]
+            shared_meta = grp_invariants["group_header"]
+            total_samples = sum(int(c["stats"]["count"] or 0) for c in measured)
 
             # Header
             with ui.element("div").classes("ll-detail-header"):
                 with ui.row().classes("w-full items-start justify-between gap-2 flex-wrap"):
-                    with ui.column().classes("gap-0.5 min-w-0 flex-1"):
-                        with ui.row().classes("items-center gap-2 flex-wrap"):
-                            ui.label(grp["label"] if grp else proj["name"]).classes("text-[13.5px] font-semibold ll-text")
+                    with ui.column().classes("gap-1 min-w-0 flex-1 max-w-full"):
+                        with ui.row().classes("w-full items-center gap-2 flex-wrap min-w-0"):
+                            ui.label(grp["label"] if grp else proj["name"]).classes(
+                                "text-[13.5px] font-semibold ll-text break-words min-w-0"
+                            )
                             if is_filtered:
                                 ui.label(f"Filtered ({len(visible_cases)} / {len(cases)} cases)").classes(
                                     "ll-badge ll-badge-info ll-num"
                                 )
-                            if shot_p is not None:
+                            if mixed_cls:
+                                ui.label("Mixed HW E2E + SW PC").classes("ll-badge ll-badge-warn")
+                                ui.label("KW: N/A (mixed HW/SW)").classes("ll-badge ll-badge-warn ll-num")
+                            elif shot_p is not None:
                                 kw_cls = "ll-badge-ok" if shot_p < 0.05 else "ll-badge-warn"
                                 ui.label(f"Subset KW (samples): p = {fmt_p(shot_p)}").classes(
                                     f"ll-badge {kw_cls} ll-num"
                                 )
-                            if mixed_cls:
-                                ui.label("Mixed HW E2E + SW PC").classes("ll-badge ll-badge-warn")
 
                         sub_bits = [f"{len(measured)} measured", f"{len(planned)} planned", f"{total_samples:,} valid samples"]
-                        if common_labels:
-                            sub_bits.append(" · ".join(common_labels))
-                        ui.label(" · ".join(sub_bits)).classes("text-[11.5px] ll-text-muted truncate")
+                        if shared_meta["header_bits"]:
+                            sub_bits.extend(shared_meta["header_bits"])
+
+                        sys_val = shared_meta["system"]
+                        os_val = shared_meta["os"]
+                        app_settings = shared_meta["app_settings"]
+                        has_sys_or_os = bool(sys_val or os_val)
+
+                        with ui.row().classes("w-full items-center gap-x-2 gap-y-1 flex-wrap min-w-0"):
+                            ui.label(" · ".join(sub_bits)).classes(
+                                "text-[11.5px] ll-text-muted break-words min-w-0"
+                            )
+                            for s_item in grp_invariants["summary_items"]:
+                                s_clrs = resolve_tech_pill_colors(
+                                    s_item["tech_name"],
+                                    s_item["role"],
+                                    vendor=s_item.get("vendor") or None,
+                                    dark_mode=dark_mode,
+                                )
+                                ui.label(s_item["label"]).classes("ll-tag ll-tag-mono shrink-0").style(
+                                    pill_style_css(s_clrs)
+                                )
+                            if has_sys_or_os or app_settings:
+                                if has_sys_or_os and app_settings:
+                                    chip_lbl = f"System & Settings ({len(app_settings)})"
+                                elif app_settings:
+                                    chip_lbl = f"App Settings ({len(app_settings)})"
+                                else:
+                                    chip_lbl = "System & OS"
+
+                                tip_lines: list[str] = []
+                                if sys_val:
+                                    tip_lines.append(f"System: {sys_val}")
+                                if os_val:
+                                    tip_lines.append(f"OS: {os_val}")
+                                if app_settings:
+                                    tip_lines.append("Settings: " + " · ".join(app_settings))
+                                tip_lines.append("Click to pin details")
+
+                                with ui.button(
+                                    chip_lbl,
+                                    icon="tune",
+                                    color=None,
+                                ).props("flat dense no-caps").classes(
+                                    "ll-chip-off text-[11px] px-2 shrink-0"
+                                ).tooltip("\n".join(tip_lines)):
+                                    with ui.menu().classes("ll-dialog p-3").style("max-width: 440px;"):
+                                        with ui.column().classes("w-full gap-2.5"):
+                                            if has_sys_or_os:
+                                                with ui.column().classes("w-full gap-1"):
+                                                    ui.label("System & OS").classes("ll-section-label")
+                                                    if sys_val:
+                                                        with ui.row().classes("w-full items-baseline gap-1.5 text-xs flex-nowrap"):
+                                                            ui.label("System:").classes("ll-text-subtle shrink-0")
+                                                            ui.label(sys_val).classes("ll-text ll-num break-words")
+                                                    if os_val:
+                                                        with ui.row().classes("w-full items-baseline gap-1.5 text-xs flex-nowrap"):
+                                                            ui.label("OS:").classes("ll-text-subtle shrink-0")
+                                                            ui.label(os_val).classes("ll-text ll-num break-words")
+                                            if app_settings:
+                                                sep_cls = "pt-2 ll-divider-t" if has_sys_or_os else ""
+                                                with ui.column().classes(f"w-full gap-1.5 {sep_cls}"):
+                                                    ui.label(f"Application Settings ({len(app_settings)})").classes("ll-section-label")
+                                                    with ui.row().classes("w-full gap-1 flex-wrap"):
+                                                        for tok in app_settings:
+                                                            ui.label(tok).classes("ll-tag ll-tag-neutral")
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
                         group_mode = wb.get("group_chart_mode", "bars")
@@ -1084,7 +1173,11 @@ def render_workbench(
                             ).on("click", lambda _e, xid=cid: select_level2(xid)):
                                 ui.label(f"#{cid}").classes("w-11 shrink-0 ll-num ll-text-muted")
                                 with ui.element("div").classes("flex-1 min-w-0"):
-                                    render_pipeline_tech_tags(c)
+                                    render_pipeline_tech_tags(
+                                        c,
+                                        invariants=grp_invariants,
+                                        dark_mode=dark_mode,
+                                    )
                                 ui.label(str(c["run_count"])).classes("w-11 text-right shrink-0 ll-num")
                                 ui.label(f"{fmt(gm)} ms").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
                                 ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
@@ -1110,14 +1203,22 @@ def render_workbench(
                                 ui.icon("info", size="15px").classes("ll-text-info shrink-0 mt-0.5")
                                 ui.label(grp_om["advisory"]).classes("ll-text")
 
-                        with ui.column().classes("gap-1"):
+                        with ui.column().classes("w-full gap-1.5"):
                             ui.label("Shared Constants").classes("ll-facet-label")
                             ui.label(
-                                " · ".join(common_labels) if common_labels else "Varying hardware/display configurations."
-                            ).classes("text-xs ll-text-muted leading-snug")
+                                " · ".join(shared_meta["core_constants"])
+                                if shared_meta["core_constants"]
+                                else "Varying hardware/display configurations."
+                            ).classes("text-xs ll-text-muted leading-snug break-words")
+                            if shared_meta["app_settings"]:
+                                with ui.column().classes("w-full gap-1 pt-1"):
+                                    ui.label("Application Settings").classes("ll-facet-label")
+                                    with ui.row().classes("w-full gap-1 flex-wrap"):
+                                        for tok in shared_meta["app_settings"]:
+                                            ui.label(tok).classes("ll-tag ll-tag-neutral")
 
-                        run_p = (grp_om.get("run_level") or {}).get("p_value")
-                        if shot_p is not None or run_p is not None:
+                        run_p = None if mixed_cls else (grp_om.get("run_level") or {}).get("p_value")
+                        if not mixed_cls and (shot_p is not None or run_p is not None):
                             with ui.column().classes("gap-0.5 ll-num text-[11px] pt-2 ll-divider-t"):
                                 if shot_p is not None:
                                     ui.label(f"Sample-Level KW p = {fmt_p(shot_p)}").classes(
@@ -1163,7 +1264,7 @@ def render_workbench(
                         with ui.row().classes("items-center gap-2 flex-wrap"):
                             ui.label(f"#{cid}").classes("ll-num text-xs ll-text-muted")
                             ui.label(f"{tc['tested_app']} — {fg_title(tc)}").classes("text-[13.5px] font-semibold ll-text")
-                            render_pipeline_tech_tags(tc)
+                            render_pipeline_tech_tags(tc, dark_mode=dark_mode)
                             _render_pattern_badge(data.get("case_pattern"))
 
                         if agg["count"] > 0:
@@ -1232,6 +1333,8 @@ def render_workbench(
             with ui.element("div").classes("ll-upper-chart"):
                 runs_with_vals: list[tuple[int, dict[str, Any], list[float], set[int]]] = []
                 for idx, r in enumerate(runs):
+                    if not r.get("included_in_aggregate", True):
+                        continue
                     vals = [
                         float(m["latency_ms"])
                         for m in r["measurements"]
@@ -1312,26 +1415,37 @@ def render_workbench(
                                 ui.label("Δ Run 1").classes("w-16 text-right shrink-0")
                                 ui.label("Actions").classes("w-36 text-right shrink-0")
 
-                            first_gm = runs[0]["stats"]["geomean"]
+                            first_agg_run = next((x for x in runs if x.get("included_in_aggregate", True) and x["stats"]["geomean"] is not None), None)
+                            first_gm = first_agg_run["stats"]["geomean"] if first_agg_run else None
+                            first_agg_id = int(first_agg_run["id"]) if first_agg_run else None
                             for idx, r in enumerate(runs):
                                 rid = int(r["id"])
+                                in_agg = bool(r.get("included_in_aggregate", True))
                                 diag_outs = {int(x) for x in ((r.get("diagnostics") or {}).get("outlier_shot_ids") or [])}
                                 out_cnt = len(diag_outs)
                                 gm = r["stats"]["geomean"]
                                 d_txt = "—"
-                                if idx > 0 and gm is not None and first_gm is not None:
+                                if in_agg and rid != first_agg_id and gm is not None and first_gm is not None:
                                     d_txt = f"{(float(gm) - float(first_gm)):+.2f}"
 
                                 # Hidden upload pickers mounted outside menu
                                 run_pickers = _create_run_attach_pickers(cid, rid, r, on_data_changed)
 
+                                row_opacity = "" if in_agg else "opacity: 0.72;"
                                 with ui.row().classes(
                                     "w-full ll-flat-row items-center px-2.5 py-1.5 flex-nowrap gap-2 text-xs cursor-pointer"
-                                ).on("click", lambda _e, xrid=rid: select_level3(cid, xrid)):
+                                ).style(row_opacity).on("click", lambda _e, xrid=rid: select_level3(cid, xrid)):
                                     ui.label(f"Run {idx + 1}").classes("w-14 shrink-0 font-semibold ll-text")
-                                    ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
-                                        "flex-1 min-w-0 truncate ll-num text-[11px] ll-text-muted"
-                                    ).tooltip(r["file_name"] or r["title"])
+                                    with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-nowrap"):
+                                        ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
+                                            "truncate ll-num text-[11px] ll-text-muted min-w-0"
+                                        ).tooltip(r["file_name"] or r["title"])
+                                        if not in_agg:
+                                            ui.label("SW-only (excluded from HW aggregate)").classes(
+                                                "ll-badge ll-badge-neutral shrink-0 text-[10px]"
+                                            ).tooltip(
+                                                "Unpaired PresentMon/CapFrameX run kept separate from OSLTT HW E2E aggregate"
+                                            )
                                     ui.label(f"{r['stats']['count']}/{len(r['measurements'])}").classes(
                                         "w-14 text-right shrink-0 ll-num"
                                     )
@@ -1405,12 +1519,12 @@ def render_workbench(
                                     ui.label(f"{fmt(total_med)} ms Total E2E").classes("ll-num font-semibold ll-text")
                                 with ui.element("div").classes("ll-pipe-bar"):
                                     with ui.element("div").classes("flex items-center justify-center px-1 truncate").style(
-                                        f"width: {sw_pct:.1f}%; background: var(--ll-accent); color: #FFFFFF;"
+                                        f"width: {sw_pct:.1f}%; background: var(--ll-accent); color: {INK_ON_DARK};"
                                     ):
                                         ui.label(f"SW PC: {fmt(pooled_sw, 1)} ms")
                                     if pooled_hw > 0.05:
                                         with ui.element("div").classes("flex items-center justify-center px-1 truncate").style(
-                                            f"width: {100.0 - sw_pct:.1f}%; background: var(--ll-warning); color: #1A1A1C;"
+                                            f"width: {100.0 - sw_pct:.1f}%; background: var(--ll-warning); color: {INK_ON_WARN};"
                                         ):
                                             ui.label(f"HW: {fmt(pooled_hw, 1)} ms")
                                 if pooled_hw < 0.0 and has_reprojection_warp(tc):

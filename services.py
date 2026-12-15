@@ -230,6 +230,54 @@ def _pick_metric_series(
     return None
 
 
+def aggregate_case_run_metrics(
+    metrics_by_run: dict[int, dict[str, list[float]]],
+    input_stimulus: str,
+) -> dict[str, Any]:
+    """Resolve one canonical primary latency metric for a test case without mixing HW and SW runs.
+
+    If ANY run in the case has valid ``OSLTT_TOTAL`` (HW E2E) samples, the case's primary metric
+    is ``OSLTT_TOTAL`` and only runs containing ``OSLTT_TOTAL`` are marked ``included_in_aggregate``.
+    Otherwise, the case falls back to the highest-priority software PC latency metric across runs.
+    """
+    avail_case_metrics = {
+        metric
+        for run_dict in metrics_by_run.values()
+        for metric, vals in run_dict.items()
+        if vals
+    }
+    case_primary_metric = _pick_metric_series(avail_case_metrics, input_stimulus)
+
+    pooled_vals: list[float] = []
+    run_info: dict[int, dict[str, Any]] = {}
+    for rid, run_dict in metrics_by_run.items():
+        avail_run = {m for m, vals in run_dict.items() if vals}
+        run_metric = _pick_metric_series(avail_run, input_stimulus)
+        if case_primary_metric and run_dict.get(case_primary_metric):
+            included = True
+            display_metric = case_primary_metric
+            vals = list(run_dict[case_primary_metric])
+            pooled_vals.extend(vals)
+        else:
+            included = False
+            display_metric = run_metric
+            vals = list(run_dict[run_metric]) if run_metric else []
+
+        run_info[rid] = {
+            "metric_source": display_metric,
+            "included_in_aggregate": included,
+            "values": vals,
+            "stats": compute_latency_stats(vals),
+        }
+
+    return {
+        "case_primary_metric": case_primary_metric,
+        "pooled_values": pooled_vals,
+        "aggregate_stats": compute_latency_stats(pooled_vals),
+        "runs": run_info,
+    }
+
+
 def _load_tech_stacks_for_cases(
     conn: sqlite3.Connection, case_ids: list[int]
 ) -> dict[int, list[dict[str, Any]]]:
@@ -885,8 +933,8 @@ def list_test_cases_with_stats(
             return compute_latency_stats(all_vals), all_vals, run_meds
 
         primary_stats, all_shots, run_medians = _summarize_metric(primary_metric)
-        pc_stats, _, _ = _summarize_metric(pc_metric)
-        e2e_stats, _, _ = _summarize_metric("OSLTT_TOTAL" if "OSLTT_TOTAL" in avail_keys else None)
+        pc_stats, pc_shots, pc_run_medians = _summarize_metric(pc_metric)
+        e2e_stats, e2e_shots, e2e_run_medians = _summarize_metric("OSLTT_TOTAL" if "OSLTT_TOTAL" in avail_keys else None)
 
         run_summaries: list[dict[str, Any]] = []
         run_patterns: list[PatternResult] = []
@@ -896,7 +944,8 @@ def list_test_cases_with_stats(
             vals = primary_by_run.get(rid, [])
             r_st = compute_latency_stats(vals)
             pat = classify_run_pattern(vals)
-            run_patterns.append(pat)
+            if vals:
+                run_patterns.append(pat)
             out_cnt = count_total_latency_outliers(vals)
             ts_raw = str(rm.get("run_timestamp") or "")
             time_str = ts_raw[11:16] if len(ts_raw) >= 16 else ts_raw[:10]
@@ -931,10 +980,35 @@ def list_test_cases_with_stats(
         tc["pc_latency_metric"] = pc_metric
         tc["pipeline_breakdown"] = breakdowns_by_case.get(cid)
 
+        tc["_stage_omnibus_groups"] = {
+            "END_TO_END": (
+                {
+                    "test_case_id": cid,
+                    "run_count": len(e2e_run_medians),
+                    "shots": e2e_shots,
+                    "run_medians": e2e_run_medians,
+                    "measurement_class": "HARDWARE_MEASUREMENT",
+                }
+                if e2e_shots
+                else None
+            ),
+            "PC_LATENCY": (
+                {
+                    "test_case_id": cid,
+                    "run_count": len(pc_run_medians),
+                    "shots": pc_shots,
+                    "run_medians": pc_run_medians,
+                    "measurement_class": "SOFTWARE_ESTIMATE",
+                }
+                if pc_shots
+                else None
+            ),
+        }
+
         if all_shots:
             group = {
                 "test_case_id": cid,
-                "run_count": int(tc["run_count"]),
+                "run_count": len(run_medians),
                 "shots": all_shots,
                 "run_medians": run_medians,
                 "measurement_class": tc["latency_source"]["measurement_class"] if tc["latency_source"] else None,
@@ -945,9 +1019,13 @@ def list_test_cases_with_stats(
             tc["_omnibus_group"] = None
         cases.append(tc)
 
-    omnibus = compute_project_omnibus(omnibus_groups, target_runs_per_case=target_runs)
     classes = {g["measurement_class"] for g in omnibus_groups if g.get("measurement_class")}
-    omnibus["mixed_measurement_classes"] = len(classes) > 1
+    if len(classes) > 1:
+        omnibus = compute_project_omnibus([], target_runs_per_case=target_runs)
+        omnibus["mixed_measurement_classes"] = True
+    else:
+        omnibus = compute_project_omnibus(omnibus_groups, target_runs_per_case=target_runs)
+        omnibus["mixed_measurement_classes"] = False
     return cases, omnibus
 
 
@@ -1306,7 +1384,25 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
         matching_sources = _find_matching_cases_with_runs(conn, tc_dict) if tc_dict else []
 
     stimulus = tc_dict["input_stimulus"] if tc_dict else "CLICK"
+
+    # Determine canonical case-level primary metric first so HW (OSLTT_TOTAL) and SW-only runs never mix
+    metrics_by_run_valid: dict[int, dict[str, list[float]]] = {}
+    for rr in run_rows:
+        rid = int(rr["id"])
+        run_norm = norm_samples_by_run.get(rid, {})
+        per_metric: dict[str, list[float]] = {}
+        for m_key, m_rows in run_norm.items():
+            v_list = [float(m["latency_ms"]) for m in m_rows if not m.get("is_excluded")]
+            if v_list:
+                per_metric[m_key] = v_list
+        metrics_by_run_valid[rid] = per_metric
+
+    case_agg = aggregate_case_run_metrics(metrics_by_run_valid, stimulus)
+    case_primary_metric = case_agg["case_primary_metric"]
+
     runs: list[dict[str, Any]] = []
+    agg_runs: list[dict[str, Any]] = []
+    agg_patterns: list[PatternResult] = []
     all_valid_totals: list[float] = []
     run_medians: list[tuple[int, float]] = []
 
@@ -1323,7 +1419,9 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
         run["is_shared"] = any(int(c.get("ref_count") or 1) > 1 for c in caps)
 
         run_norm = norm_samples_by_run.get(rid, {})
-        primary_metric = _pick_metric_series(set(run_norm.keys()), stimulus)
+        run_agg_entry = case_agg["runs"].get(rid, {})
+        primary_metric = run_agg_entry.get("metric_source") or _pick_metric_series(set(run_norm.keys()), stimulus)
+        included_in_agg = bool(run_agg_entry.get("included_in_aggregate", False))
         pc_metric = _pick_metric_series(set(run_norm.keys()), stimulus, stage_filter="PC_LATENCY")
 
         if primary_metric == "OSLTT_TOTAL":
@@ -1339,13 +1437,14 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
         valid_totals = [
             float(m["latency_ms"]) for m in measurements if not m.get("is_excluded")
         ]
-        all_valid_totals.extend(valid_totals)
+        if included_in_agg:
+            all_valid_totals.extend(valid_totals)
 
         run["measurements"] = measurements
         run["stats"] = compute_latency_stats(valid_totals)
+        run["included_in_aggregate"] = included_in_agg
         run_pat = classify_run_pattern(valid_totals)
         run["pattern"] = run_pat.to_dict()
-        run["_pattern_obj"] = run_pat
         run["latency_source"] = (
             {**_METRIC_META[primary_metric], "source_metric": primary_metric}
             if primary_metric in _METRIC_META
@@ -1373,7 +1472,7 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
         else:
             run["peripheral_display_overhead_ms"] = None
 
-        if run["stats"]["median"] is not None:
+        if included_in_agg and run["stats"]["median"] is not None:
             run_medians.append((rid, float(run["stats"]["median"])))
 
         run["hw_telemetry"] = hw_by_run.get(rid)
@@ -1388,6 +1487,9 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
         )
         run["is_anomaly"] = False
         runs.append(run)
+        if included_in_agg:
+            agg_runs.append(run)
+            agg_patterns.append(run_pat)
 
     if len(run_medians) >= 3:
         med_vals = np.array([m for _, m in run_medians], dtype=float)
@@ -1399,13 +1501,20 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
             for run in runs:
                 run["is_anomaly"] = run["id"] in flagged
 
-    case_pattern = aggregate_case_patterns([r.pop("_pattern_obj") for r in runs]) if runs else None
+    case_pattern = aggregate_case_patterns(agg_patterns) if agg_patterns else None
     case_pattern_dict = case_pattern.to_dict() if case_pattern else None
+    excluded_sw_runs = sum(
+        1
+        for r in runs
+        if not r["included_in_aggregate"] and r["stats"]["count"] > 0
+    )
 
     return {
         "runs": runs,
+        "case_primary_metric": case_primary_metric,
+        "excluded_sw_run_count": excluded_sw_runs,
         "aggregate_stats": compute_latency_stats(all_valid_totals),
-        "run_consistency": compute_run_consistency(runs, case_pattern=case_pattern_dict),
+        "run_consistency": compute_run_consistency(agg_runs, case_pattern=case_pattern_dict),
         "case_pattern": case_pattern_dict,
         "matching_sources": matching_sources,
     }

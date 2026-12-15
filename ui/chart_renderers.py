@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import colorsys
 from dataclasses import dataclass, field
 import textwrap
 from typing import Any
@@ -15,26 +14,39 @@ from matplotlib.patches import FancyBboxPatch, Rectangle
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
+from analysis.invariants import (
+    analyze_case_invariants,
+    fg_stages_or_fallback,
+    short_tech_pill_name,
+)
 from stats import compute_project_omnibus
-from ui.helpers import (
+from ui.colors import (
+    APP_BAND_TINTS,
+    PIPELINE_STAGE_COLORS,
     VENDOR_COLORS,
     bar_color_for_case,
-    collect_common_props,
     contrast_vendor_color,
+    contrasting_ink,
+    resolve_vendor_colors as _resolve_vendor_colors_core,
+    scaling_palette,
+    vendor_family_for_tech,
+    vendor_pill_style,
+)
+from ui.helpers import (
     extract_stage_facet_tokens,
     fg_factor_label,
     fg_stages_for_case,
     fg_title,
     fg_version_parts,
     fmt_p,
+    format_app_setting_entry,
     format_cap,
     format_fg_version_tag,
     format_quality_preset,
-    get_common_project_props,
+    format_setting_key,
     has_reprojection_warp,
     parse_extra,
     stimulus_label,
-    vendor_family_for_tech,
 )
 from ui.theme import get_chart_palette
 
@@ -246,126 +258,21 @@ def case_facets(tc: dict[str, Any]) -> dict[str, str]:
     return facets
 
 
-def _short_tech_pill_name(tech_name: str | None) -> str:
-    """Return a concise technology prefix for version pills (e.g. 'Reflex 2', 'DLSS-FG', 'LSFG')."""
-    raw = str(tech_name or "").strip()
-    up = raw.upper()
-    if "REFLEX 2" in up:
-        return "Reflex 2"
-    if up == "LSFG":
-        return "LSFG"
-    return raw
-
-
-def _case_fg_stages_or_fallback(tc: dict[str, Any]) -> list[dict[str, Any]]:
-    stages = fg_stages_for_case(tc)
-    if stages:
-        return stages
-    if tc.get("fg_technology"):
-        return [
-            {
-                "technology_name": tc.get("fg_technology"),
-                "app_version": tc.get("fg_app_version"),
-                "model_version": tc.get("fg_model_version"),
-                "quality_preset": tc.get("fg_quality_preset"),
-                "extra_params": tc.get("fg_extra_params"),
-            }
-        ]
-    return []
+_short_tech_pill_name = short_tech_pill_name
+_case_fg_stages_or_fallback = fg_stages_or_fallback
 
 
 def get_common_fg_props(cases: list[dict[str, Any]]) -> tuple[set[str], list[str]]:
-    fg_cases = [c for c in cases if _case_fg_stages_or_fallback(c)]
-    if not fg_cases:
-        return set(), []
-
-    common_set: set[str] = set()
-    pills: list[str] = []
-
-    # Hoist app_version and model_version per technology so multi-tech charts & multi-stage rows stay unambiguous
-    stages_by_tech: dict[str, list[dict[str, Any]]] = {}
-    for tc in fg_cases:
-        for st in _case_fg_stages_or_fallback(tc):
-            t_name = str(st.get("technology_name") or "").strip()
-            if t_name:
-                stages_by_tech.setdefault(t_name, []).append(st)
-
-    hoisted_app_vals: set[str] = set()
-    hoisted_model_vals: set[str] = set()
-    hoisted_preset_vals: set[str] = set()
-    all_have_app_hoisted = True
-    all_have_model_hoisted = True
-    all_have_preset_hoisted = True
-
-    for t_name, st_list in stages_by_tech.items():
-        short_name = _short_tech_pill_name(t_name)
-        is_lsfg = t_name.upper() == "LSFG"
-        tech_pill_start = len(pills)
-
-        app_vals = [str(st.get("app_version") or "").strip() for st in st_list]
-        app_hoisted = bool(app_vals) and all(app_vals) and len(set(app_vals)) == 1
-        if app_hoisted:
-            ver = app_vals[0]
-            common_set.add(f"tech_app_ver:{t_name}")
-            hoisted_app_vals.add(ver)
-            pills.append(f"LS: {ver}" if is_lsfg else f"{short_name}: {ver}")
-        else:
-            all_have_app_hoisted = False
-
-        model_vals = [str(st.get("model_version") or "").strip() for st in st_list]
-        model_hoisted = bool(model_vals) and all(model_vals) and len(set(model_vals)) == 1
-        if model_hoisted:
-            ver = model_vals[0]
-            common_set.add(f"tech_model_ver:{t_name}")
-            hoisted_model_vals.add(ver)
-            if is_lsfg:
-                pills.append(f"LSFG: {ver}")
-            elif app_hoisted:
-                pills.append(f"{short_name} Model: {ver}")
-            else:
-                pills.append(f"{short_name}: {ver}")
-        else:
-            all_have_model_hoisted = False
-
-        preset_vals = [format_quality_preset(st.get("quality_preset")) for st in st_list]
-        preset_hoisted = bool(preset_vals) and all(preset_vals) and len(set(preset_vals)) == 1
-        if preset_hoisted:
-            preset_lbl = str(preset_vals[0])
-            common_set.add(f"tech_preset:{t_name}")
-            hoisted_preset_vals.add(preset_lbl)
-            if len(pills) > tech_pill_start:
-                pills[-1] = f"{pills[-1]} ({preset_lbl})"
-            else:
-                pills.append(f"{short_name}: {preset_lbl}")
-        else:
-            all_have_preset_hoisted = False
-
-    if stages_by_tech and all_have_app_hoisted and len(hoisted_app_vals) == 1:
-        common_set.add("fg_app_version")
-    if stages_by_tech and all_have_model_hoisted and len(hoisted_model_vals) == 1:
-        common_set.add("fg_model_version")
-    if stages_by_tech and all_have_preset_hoisted and len(hoisted_preset_vals) == 1:
-        common_set.add("fg_quality_preset")
-
-    def _ex(tc: dict[str, Any], key: str) -> Any:
-        return parse_extra(tc.get("fg_extra_params")).get(key)
-
-    specs = [
-        ("fg_capture_api", "Capture", lambda tc: str(_ex(tc, "capture_api")).upper() if _ex(tc, "capture_api") else None),
-        ("fg_queue_target", None, lambda tc: f"QT={_ex(tc, 'queue_target')}" if _ex(tc, "queue_target") not in (None, "") else None),
-        ("fg_flow_scale", None, lambda tc: f"FS={_ex(tc, 'flow_scale')}%" if _ex(tc, "flow_scale") not in (None, "") else None),
-    ]
-    extra_set, extra_pills = collect_common_props(fg_cases, specs)
-    return common_set | extra_set, pills + extra_pills
+    inv = analyze_case_invariants(cases)
+    return inv["fg_common_set"], inv["fg_pills"]
 
 
 def get_combined_common_props(
     cases: list[dict[str, Any]],
     ref_data: dict[str, list[dict[str, Any]]],
 ) -> tuple[set[str], list[str]]:
-    proj_set, proj_pills = get_common_project_props(cases, ref_data)
-    fg_set, fg_pills = get_common_fg_props(cases)
-    return proj_set | fg_set, proj_pills + fg_pills
+    inv = analyze_case_invariants(cases, ref_data)
+    return inv["common_set"], [*inv["project_labels"], *inv["fg_pills"]]
 
 
 def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
@@ -437,99 +344,8 @@ def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
     return lines
 
 
-_SETTING_ACRONYMS: dict[str, str] = {
-    "ao": "AO",
-    "api": "API",
-    "cpu": "CPU",
-    "dlss": "DLSS",
-    "dof": "DOF",
-    "fov": "FOV",
-    "fps": "FPS",
-    "fsr": "FSR",
-    "fxaa": "FXAA",
-    "gpu": "GPU",
-    "hdr": "HDR",
-    "ingame": "In-Game",
-    "lod": "LOD",
-    "lsfg": "LSFG",
-    "msaa": "MSAA",
-    "os": "OS",
-    "ram": "RAM",
-    "rt": "RT",
-    "rtx": "RTX",
-    "smaa": "SMAA",
-    "ssao": "SSAO",
-    "ssr": "SSR",
-    "taa": "TAA",
-    "vram": "VRAM",
-    "vrr": "VRR",
-    "vsync": "V-Sync",
-}
-
-
-def format_setting_key(key: str) -> str:
-    """Convert snake_case setting keys into clean human-readable labels."""
-    words = [w for w in str(key).strip().replace("-", "_").split("_") if w]
-    out: list[str] = []
-    for w in words:
-        lw = w.lower()
-        out.append(_SETTING_ACRONYMS.get(lw, w.capitalize()))
-    return " ".join(out)
-
-
-_COMPACT_SETTING_VALUES: dict[str, str] = {
-    "borderlesswindowed": "Borderless",
-    "borderless windowed": "Borderless",
-    "borderless_windowed": "Borderless",
-    "windowedfullscreen": "Borderless",
-    "windowed fullscreen": "Borderless",
-    "fullscreenwindowed": "Borderless",
-    "fullscreen windowed": "Borderless",
-    "exclusivefullscreen": "Fullscreen",
-    "exclusive fullscreen": "Fullscreen",
-    "enabled": "On",
-    "disabled": "Off",
-}
-
-
-def _format_app_setting_entry(key: str, raw_val: Any) -> str | None:
-    """Format one shared Application.settings_json scalar entry into a concise subtitle token."""
-    if isinstance(raw_val, (dict, list)) or raw_val is None:
-        return None
-    if isinstance(raw_val, bool):
-        return format_setting_key(key) if raw_val else None
-
-    v_str = str(raw_val).strip()
-    if not v_str or v_str[0] in ("{", "["):
-        return None
-    low = v_str.lower()
-    if low == "true":
-        return format_setting_key(key)
-    if low == "false":
-        return None
-    v_str = _COMPACT_SETTING_VALUES.get(low, v_str)
-    if len(v_str) > 36:
-        v_str = v_str[:33] + "..."
-    return f"{format_setting_key(key)}: {v_str}"
-
-
 def _vendor_pill_style(family: str, *, dark_mode: bool) -> dict[str, str]:
-    dark_styles = {
-        "NVIDIA": {"fc": "#1B2908", "ec": VENDOR_COLORS["NVIDIA"], "color": "#A3E635"},
-        "AMD": {"fc": "#331215", "ec": VENDOR_COLORS["AMD"], "color": "#FCA5A5"},
-        "INTEL": {"fc": "#0B2238", "ec": VENDOR_COLORS["INTEL"], "color": "#7CC4FA"},
-        "LSFG": {"fc": "#2E2E08", "ec": VENDOR_COLORS["LSFG"], "color": "#FFFF66"},
-        "OTHER": {"fc": "#12322A", "ec": VENDOR_COLORS["OTHER"], "color": "#5EEAD4"},
-    }
-    light_styles = {
-        "NVIDIA": {"fc": "#F1F8E6", "ec": VENDOR_COLORS["NVIDIA"], "color": "#3F6212"},
-        "AMD": {"fc": "#FDECEC", "ec": VENDOR_COLORS["AMD"], "color": "#991B1B"},
-        "INTEL": {"fc": "#E6F2FA", "ec": VENDOR_COLORS["INTEL"], "color": "#004B87"},
-        "LSFG": {"fc": "#FEFCE8", "ec": "#C9B800", "color": "#713F12"},
-        "OTHER": {"fc": "#E0F2F1", "ec": "#0D9488", "color": "#115E59"},
-    }
-    table = dark_styles if dark_mode else light_styles
-    return table.get(family, table["OTHER"])
+    return vendor_pill_style(family, dark_mode=dark_mode)
 
 
 def _fmt_p_clause(p: float | None) -> str:
@@ -555,9 +371,10 @@ def build_grouped_subtitle_pills(
     if not cases:
         return set(), []
 
-    proj_set, _ = get_common_project_props(cases, ref_data)
-    fg_set, fg_pills = get_common_fg_props(cases)
-    common_set = proj_set | fg_set
+    inv = analyze_case_invariants(cases, ref_data)
+    proj_set = inv["project_common_set"]
+    fg_pills = inv["fg_pills"]
+    common_set = inv["common_set"]
     enabled = cfg.pill_groups
 
     first = cases[0]
@@ -603,22 +420,11 @@ def build_grouped_subtitle_pills(
         if parts:
             pills.append(" · ".join(parts))
 
-    # 3. app_settings: Flattened shared Application.settings_json entries
+    # 3. app_settings: Flattened shared Application.settings_json entries (from shared invariant engine)
     if "app_settings" in enabled:
-        app_settings_list = [parse_extra(tc.get("app_settings_json")) for tc in cases]
-        if app_settings_list and all(app_settings_list):
-            shared_keys = sorted(set.intersection(*(set(d.keys()) for d in app_settings_list)))
-            setting_tokens: list[str] = []
-            for k in shared_keys:
-                raw_vals = [d[k] for d in app_settings_list]
-                if any(isinstance(v, (dict, list)) for v in raw_vals):
-                    continue
-                if len({str(v).strip() for v in raw_vals}) == 1:
-                    tok = _format_app_setting_entry(k, raw_vals[0])
-                    if tok:
-                        setting_tokens.append(tok)
-            if setting_tokens:
-                pills.append("Settings: " + " · ".join(setting_tokens))
+        setting_tokens = inv["group_header"]["app_settings"]
+        if setting_tokens:
+            pills.append("Settings: " + " · ".join(setting_tokens))
 
     # 4. system_os: System Profile + OS
     if "system_os" in enabled:
@@ -725,6 +531,7 @@ def build_omnibus_pills(
     )
     n_clause = f"n = {total_n:,}" if total_n > 0 else ""
 
+    mixed_hw_sw = False
     if latency_stage == "END_TO_END":
         lbl = f"Stage: Hardware E2E (OSLTT) · {n_clause}" if n_clause else "Stage: Hardware E2E (OSLTT)"
         pills.append((lbl, ok_style))
@@ -738,27 +545,48 @@ def build_omnibus_pills(
             if c.get("latency_source")
         }
         if len(classes) > 1:
+            mixed_hw_sw = True
             pills.append(("Mixed HW E2E + SW PC Latency", warn_style))
-        elif classes == {"SOFTWARE_ESTIMATE"}:
+            kw_na = f"KW: N/A (mixed HW/SW) · {n_clause}" if n_clause else "KW: N/A (mixed HW/SW)"
+            pills.append((kw_na, warn_style))
+            return pills
+        if classes == {"SOFTWARE_ESTIMATE"}:
             pills.append(("Source: Software PC Latency", info_style))
 
-    if len(chosen) < 2 or latency_stage != "AUTO":
+    if len(chosen) < 2 or mixed_hw_sw:
         if latency_stage == "AUTO" and n_clause:
             pills.append((f"Samples: {n_clause}", ok_style))
         return pills
 
-    groups = [c["_omnibus_group"] for c in chosen if c.get("_omnibus_group")]
-    if len(groups) >= 2:
+    if latency_stage in ("END_TO_END", "PC_LATENCY"):
+        groups = [
+            g
+            for c in chosen
+            if (g := (c.get("_stage_omnibus_groups") or {}).get(latency_stage))
+        ]
+        if len(groups) < 2:
+            want_cls = "HARDWARE_MEASUREMENT" if latency_stage == "END_TO_END" else "SOFTWARE_ESTIMATE"
+            groups = [
+                c["_omnibus_group"]
+                for c in chosen
+                if c.get("_omnibus_group") and c["_omnibus_group"].get("measurement_class") == want_cls
+            ]
+        if len(groups) < 2:
+            return pills
         om = compute_project_omnibus(groups, target_runs_per_case=target_runs_per_case)
-    elif fallback_omnibus and len(chosen) == total_measured:
-        om = fallback_omnibus
     else:
-        if n_clause:
-            pills.append((f"Samples: {n_clause}", ok_style))
-        return pills
+        groups = [c["_omnibus_group"] for c in chosen if c.get("_omnibus_group")]
+        if len(groups) >= 2:
+            om = compute_project_omnibus(groups, target_runs_per_case=target_runs_per_case)
+        elif fallback_omnibus and len(chosen) == total_measured and not fallback_omnibus.get("mixed_measurement_classes"):
+            om = fallback_omnibus
+        else:
+            if n_clause:
+                pills.append((f"Samples: {n_clause}", ok_style))
+            return pills
 
     if om.get("cases_with_data", 0) < 2:
-        if n_clause:
+        if latency_stage == "AUTO" and n_clause:
             pills.append((f"Samples: {n_clause}", ok_style))
         return pills
 
@@ -768,7 +596,7 @@ def build_omnibus_pills(
     clauses = [f"Samples {_fmt_p_clause(shot_p)}"]
     if run_p is not None:
         clauses.append(f"Run Medians {_fmt_p_clause(run_p)}")
-    if n_clause:
+    if n_clause and latency_stage == "AUTO":
         clauses.append(n_clause)
 
     if shot_p is None:
@@ -804,153 +632,15 @@ def _resolve_label(tc: dict[str, Any], common_set: set[str], custom_labels: dict
     return "\n".join(case_label_lines(tc, common_set))
 
 
-def _is_dark_hex(hex_color: str) -> bool:
-    h = hex_color.lstrip("#")
-    if len(h) != 6:
-        return False
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    return (0.299 * r + 0.587 * g + 0.114 * b) < 140
-
-
-def _hex_to_rgb01(hex_color: str) -> tuple[float, float, float]:
-    h = hex_color.lstrip("#")
-    if len(h) != 6:
-        return (0.5, 0.5, 0.5)
-    return int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
-
-
-def _rgb01_to_hex(r: float, g: float, b: float) -> str:
-    ri = max(0, min(255, int(round(r * 255.0))))
-    gi = max(0, min(255, int(round(g * 255.0))))
-    bi = max(0, min(255, int(round(b * 255.0))))
-    return f"#{ri:02X}{gi:02X}{bi:02X}"
-
-
-def _case_vendor_variant_key(tc: dict[str, Any]) -> tuple[tuple[str, str, str, str], ...]:
-    """Semantic variant key per FG/warp case: distinguishes stacked techs & different versions/presets."""
-    stages = _case_fg_stages_or_fallback(tc)
-    return tuple(
-        (
-            str(st.get("technology_name") or "").strip().upper(),
-            str(st.get("app_version") or "").strip(),
-            str(st.get("model_version") or "").strip(),
-            str(format_quality_preset(st.get("quality_preset")) or "").strip(),
-        )
-        for st in stages
-    )
-
-
-def _shift_hex_color(
-    base_hex: str,
-    *,
-    variant_idx: int,
-    variant_count: int,
-    mode: str,
-    magnitude: float,
-    direction: int = 1,
-) -> str:
-    if variant_count <= 1 or magnitude <= 0.0:
-        return base_hex
-
-    r, g, b = _hex_to_rgb01(base_hex)
-    h, l, s = colorsys.rgb_to_hls(r, g, b)
-    mag = max(0.0, min(1.0, float(magnitude)))
-    frac = variant_idx / float(variant_count - 1)  # 0.0 .. 1.0
-    dir_sign = -1 if int(direction) < 0 else (1 if int(direction) > 0 else 0)
-
-    if mode == "saturation":
-        span = 0.72 * mag
-        if dir_sign < 0:
-            # Anchor variant 0 at base_S, desaturate subsequent variants downward
-            lo_s = max(0.12, s - span)
-            new_s = s - frac * (s - lo_s)
-        elif dir_sign > 0:
-            # Ramp upward toward max saturation (if base is already near 1.0, start muted and rise to base)
-            hi_s = min(1.0, s + span)
-            lo_s = max(0.12, hi_s - span)
-            new_s = lo_s + frac * (hi_s - lo_s)
-        else:
-            # Centered spread around base_S (shifting window inward if near 0 or 1 so full span stays visible)
-            half = 0.5 * span
-            hi_s = min(1.0, s + half)
-            lo_s = max(0.12, hi_s - span)
-            hi_s = min(1.0, lo_s + span)
-            new_s = lo_s + frac * (hi_s - lo_s)
-        nr, ng, nb = colorsys.hls_to_rgb(h, l, max(0.08, min(1.0, new_s)))
-        return _rgb01_to_hex(nr, ng, nb)
-
-    if mode == "luminosity":
-        span = 0.32 * mag
-        if dir_sign < 0:
-            lo_l = max(0.18, l - span)
-            new_l = l - frac * (l - lo_l)
-        elif dir_sign > 0:
-            hi_l = min(0.80, l + span)
-            new_l = l + frac * (hi_l - l)
-        else:
-            half = 0.5 * span
-            hi_l = min(0.80, l + half)
-            lo_l = max(0.18, hi_l - span)
-            hi_l = min(0.80, lo_l + span)
-            new_l = lo_l + frac * (hi_l - lo_l)
-        nr, ng, nb = colorsys.hls_to_rgb(h, max(0.18, min(0.80, new_l)), s)
-        return _rgb01_to_hex(nr, ng, nb)
-
-    # Hue shift (up to ~65 deg total span at 100% magnitude)
-    max_dh = 0.18 * mag
-    if dir_sign == 0:
-        new_h = (h + (frac - 0.5) * max_dh) % 1.0
-    else:
-        new_h = (h + dir_sign * max_dh * frac) % 1.0
-    nr, ng, nb = colorsys.hls_to_rgb(new_h, l, s)
-    return _rgb01_to_hex(nr, ng, nb)
-
-
 def resolve_vendor_colors(cases: list[dict[str, Any]], cfg: ChartConfig) -> list[str]:
-    """Return per-case vendor colors, optionally applying procedural hue/luminosity shifts for variants."""
-    base_colors = [bar_color_for_case(tc) for tc in cases]
-    if not cfg.vendor_color_shift or cfg.vendor_shift_magnitude <= 0.0:
-        return base_colors
-
-    # Collect unique semantic variants per FG base color (Baselines stay neutral slate gray)
-    variants_by_hex: dict[str, list[tuple[tuple[str, str, str, str], ...]]] = {}
-    case_vkeys: list[tuple[tuple[str, str, str, str], ...] | None] = []
-    for tc, bhex in zip(cases, base_colors):
-        vkey = _case_vendor_variant_key(tc)
-        if not vkey:
-            case_vkeys.append(None)
-            continue
-        case_vkeys.append(vkey)
-        bucket = variants_by_hex.setdefault(bhex.upper(), [])
-        if vkey not in bucket:
-            bucket.append(vkey)
-
-    # Sort variants deterministically: single-stage before stacked multi-stage, then lexicographically
-    rank_by_hex: dict[str, dict[tuple[tuple[str, str, str, str], ...], int]] = {}
-    for hx, vlist in variants_by_hex.items():
-        ordered = sorted(vlist, key=lambda vk: (len(vk), vk))
-        rank_by_hex[hx] = {vk: i for i, vk in enumerate(ordered)}
-
-    out: list[str] = []
-    for bhex, vkey in zip(base_colors, case_vkeys):
-        if vkey is None:
-            out.append(bhex)
-            continue
-        ranks = rank_by_hex.get(bhex.upper(), {})
-        if len(ranks) <= 1:
-            out.append(bhex)
-            continue
-        out.append(
-            _shift_hex_color(
-                bhex,
-                variant_idx=ranks[vkey],
-                variant_count=len(ranks),
-                mode=cfg.vendor_shift_mode,
-                magnitude=cfg.vendor_shift_magnitude,
-                direction=cfg.vendor_shift_direction,
-            )
-        )
-    return out
+    """Return per-case vendor colors, optionally applying procedural HSL shifts via ui.colors."""
+    return _resolve_vendor_colors_core(
+        cases,
+        enabled=cfg.vendor_color_shift,
+        mode=cfg.vendor_shift_mode,
+        magnitude=cfg.vendor_shift_magnitude,
+        direction=cfg.vendor_shift_direction,
+    )
 
 
 def _bar_colors(
@@ -1365,7 +1055,7 @@ def _draw_app_background_bands(
 
     xlim_lo, xlim_hi = ax.get_xlim()
     y_span = max(1e-6, y_hi - y_lo)
-    band_tint = "#242429" if pal["is_dark"] else "#EFEFF4"
+    band_tint = APP_BAND_TINTS[bool(pal["is_dark"])]
     band_alpha = 0.52 if pal["is_dark"] else 0.72
 
     for z_idx, (app_name, x0, x1) in enumerate(zones):
@@ -1460,7 +1150,7 @@ def _draw_horizontal_bars(
     for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
         inside_x = val - sd - max_x * 0.015
         if inside_x >= max_x * 0.12:
-            text_x, ha, text_color = inside_x, "right", ("#FFFFFF" if _is_dark_hex(fc) else "#111827")
+            text_x, ha, text_color = inside_x, "right", contrasting_ink(fc)
         else:
             text_x, ha, text_color = val + sd + max_x * 0.015, "left", pal["text"]
         ax.text(
@@ -1537,7 +1227,7 @@ def _draw_vertical_bars(
     for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
         cx = bar.get_x() + bar.get_width() / 2.0
         if val >= y_lo + y_span * 0.14:
-            text_y, text_color = y_lo + y_span * 0.035, ("#FFFFFF" if _is_dark_hex(fc) else "#111827")
+            text_y, text_color = y_lo + y_span * 0.035, contrasting_ink(fc)
         else:
             text_y, text_color = max(y_lo + y_span * 0.025, val + sd + y_span * 0.025), pal["text"]
         ax.text(
@@ -1620,7 +1310,7 @@ def _draw_range_plot(
     for x, mn, mx, avg, psd, msd, vc, ve in zip(
         x_pos, mins, maxs, avgs, plus_sd, minus_sd, vendor_colors, vendor_edges
     ):
-        avg_txt_clr = "#FFFFFF" if _is_dark_hex(vc) else "#111827"
+        avg_txt_clr = contrasting_ink(vc)
         ax.annotate(
             f"{mx:.2f}", (x, mx), xytext=(0, 8), textcoords="offset points",
             ha="center", va="bottom", color=pal["text"], fontsize=8.5, fontweight="bold",
@@ -1686,18 +1376,7 @@ def _draw_range_plot(
 
 
 
-_PIPELINE_COLORS: dict[str, str] = {
-    "hid": "#94a3b8",
-    "os_sampling": "#0ea5e9",
-    "game_cpu": "#38bdf8",
-    "render": "#a3e635",
-    "flip_wait": "#facc15",
-    "display": "#fb923c",
-    "warp_savings": "#22d3ee",
-    "osltt_unsplit": "#64748b",
-    "e2e_total": "#34d399",
-    "pc_total": "#38bdf8",
-}
+_PIPELINE_COLORS: dict[str, str] = PIPELINE_STAGE_COLORS
 
 def _footer_style_for(kind: str | None, pal: dict[str, str]) -> dict[str, str] | None:
     if kind == "warp":
@@ -1912,7 +1591,7 @@ def _draw_waterfall_stepped(
 
         val_txt = f"{width:.2f} ms"
         if width >= max_x * 0.10:
-            txt_color = "#FFFFFF" if _is_dark_hex(color) else "#111827"
+            txt_color = contrasting_ink(color)
             ax.text(
                 left + width / 2.0, idx, val_txt, ha="center", va="center",
                 color=txt_color, fontsize=9.5, fontweight="bold", zorder=5,
@@ -2051,7 +1730,7 @@ def _draw_waterfall_stacked(
             )
             seg_end = left + width
             seg_mid = left + width / 2.0
-            txt_color = "#FFFFFF" if _is_dark_hex(color) else "#111827"
+            txt_color = contrasting_ink(color)
             if width >= max_x * 0.08:
                 if pb is not None and seg_end > pb[0]:
                     # Segment is partially/fully overlapped by the Frame Warp pullback overlay:
@@ -2135,29 +1814,6 @@ def _draw_pipeline_waterfall(
         _draw_waterfall_stacked(fig, cases, common_set, auto_pills, cfg)
     else:
         _draw_waterfall_stepped(fig, cases, common_set, auto_pills, cfg)
-
-
-_SCALING_PALETTE_DARK: tuple[str, ...] = (
-    "#F97316",  # Vivid Orange (e.g. LSFG 3.1)
-    "#FACC15",  # Warm Gold (e.g. LSFG 4.0)
-    "#38BDF8",  # Sky Blue
-    "#20C997",  # Teal
-    "#A78BFA",  # Violet
-    "#F43F5E",  # Rose
-    "#34D399",  # Emerald
-    "#FB7185",  # Coral
-)
-
-_SCALING_PALETTE_LIGHT: tuple[str, ...] = (
-    "#EA580C",  # Deep Orange
-    "#CA8A04",  # Rich Gold-Ochre
-    "#0284C7",  # Ocean Blue
-    "#0D9488",  # Deep Teal
-    "#7C3AED",  # Violet
-    "#E11D48",  # Crimson
-    "#16A34A",  # Green
-    "#DB2777",  # Magenta
-)
 
 
 def _extract_fg_multiplier(tc: dict[str, Any]) -> float | None:
@@ -2272,7 +1928,7 @@ def _assign_scaling_colors(
     series_list: list[tuple[str, str, list[dict[str, Any]]]],
     dark_mode: bool,
 ) -> list[str]:
-    palette = list(_SCALING_PALETTE_DARK if dark_mode else _SCALING_PALETTE_LIGHT)
+    palette = list(scaling_palette(dark_mode=dark_mode))
     techs = {str(grp[2][0].get("fg_technology") or "").upper() for grp in series_list if grp[2]}
     single_vendor = len(techs) <= 1
 
