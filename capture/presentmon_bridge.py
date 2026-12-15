@@ -1,0 +1,636 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+
+from db import BASE_DIR
+
+try:
+    import winsound as _winsound  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - non-Windows platforms
+    _winsound = None
+
+_CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+_EARLY_STOP_REASONS = frozenset({"idle_timeout", "fullscreen_lost"})
+_LOSSLESS_EXE = "LosslessScaling.exe"
+
+
+def default_bridge_exe_path(repo_root: Path = BASE_DIR) -> str:
+    """Auto-detect sibling ../presentmon-bridge/build/Release/presentmon-bridge.exe if present."""
+    candidate = (repo_root.resolve().parent / "presentmon-bridge" / "build" / "Release" / "presentmon-bridge.exe")
+    return str(candidate) if candidate.is_file() else ""
+
+
+def resolve_bridge_exe_path(configured_path: str | None = None, repo_root: Path = BASE_DIR) -> Path | None:
+    """Resolve explicit configured path or auto-detected sibling executable."""
+    raw = (configured_path or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    detected = default_bridge_exe_path(repo_root)
+    return Path(detected) if detected else None
+
+
+def check_bridge_availability(
+    configured_path: str | None = None,
+    repo_root: Path = BASE_DIR,
+) -> dict[str, Any]:
+    """Verify presentmon-bridge.exe and PresentMonAPI2Loader.dll exist side by side."""
+    exe = resolve_bridge_exe_path(configured_path, repo_root=repo_root)
+    if exe is None:
+        return {
+            "available": False,
+            "exe_path": "",
+            "dll_present": False,
+            "reason": "presentmon-bridge.exe not configured and not found in ../presentmon-bridge/build/Release/",
+        }
+    if not exe.is_file():
+        return {
+            "available": False,
+            "exe_path": str(exe),
+            "dll_present": False,
+            "reason": f"Executable not found: {exe}",
+        }
+    dll = exe.parent / "PresentMonAPI2Loader.dll"
+    if not dll.is_file():
+        return {
+            "available": False,
+            "exe_path": str(exe),
+            "dll_present": False,
+            "reason": f"Missing PresentMonAPI2Loader.dll beside {exe.name}",
+        }
+    return {
+        "available": True,
+        "exe_path": str(exe),
+        "dll_present": True,
+        "reason": "Ready",
+    }
+
+
+def inspect_bridge(
+    configured_path: str | None = None,
+    *,
+    repo_root: Path = BASE_DIR,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Run `presentmon-bridge.exe --inspect` and return detected GPU + PresentMon Service info."""
+    avail = check_bridge_availability(configured_path, repo_root=repo_root)
+    if not avail["available"]:
+        raise RuntimeError(avail["reason"])
+    proc = subprocess.run(
+        [avail["exe_path"], "--inspect"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        creationflags=_CREATE_NO_WINDOW,
+    )
+    for ln in (proc.stdout or "").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("event") == "inspect":
+            return obj
+        if obj.get("event") == "error":
+            raise RuntimeError(obj.get("message") or obj.get("code") or "Bridge inspect error")
+    raise RuntimeError(f"presentmon-bridge --inspect exited with code {proc.returncode}: {(proc.stderr or '').strip()}")
+
+
+def is_lossless_scaling_process(process_name: str | None) -> bool:
+    return "losslessscaling" in str(process_name or "").strip().lower()
+
+
+def is_lossless_scaling_case(tc: dict[str, Any] | None) -> bool:
+    if not tc:
+        return False
+    for st in tc.get("tech_stack") or []:
+        t_name = str(st.get("technology_name") or "").strip().lower()
+        vendor = str(st.get("vendor") or "").strip().lower()
+        if t_name == "lsfg" or "lossless" in t_name or "lossless" in vendor:
+            return True
+    fg = str(tc.get("fg_technology") or "").strip().lower()
+    if fg == "lsfg" or "lossless" in fg:
+        return True
+    app_exe = str(tc.get("app_executable") or "").strip().lower()
+    return "losslessscaling" in app_exe
+
+
+def infer_target_process_from_case(tc: dict[str, Any] | None) -> str:
+    """Default to LosslessScaling.exe for LSFG test cases, else the case's application executable."""
+    if not tc:
+        return ""
+    if is_lossless_scaling_case(tc):
+        return _LOSSLESS_EXE
+    return str(tc.get("app_executable") or "").strip()
+
+
+def play_audio_cue(
+    kind: str,
+    *,
+    beep_fn: Callable[[int, int], Any] | None = None,
+    async_play: bool = True,
+) -> None:
+    """
+    Play subtle single-monitor audio feedback via winsound.Beep:
+      - 'locked':            mid-low ascending chime (fullscreen swapchain ready / standby)
+      - 'recording_started': high ascending chime (OSLTT button triggered recording)
+      - 'stopped':           lower descending chime (capture finished cleanly)
+      - 'warn':              low long warning tone (error, 0 frames, or early unscale)
+    """
+    fn = beep_fn if beep_fn is not None else (_winsound.Beep if _winsound is not None else None)
+    if fn is None:
+        return
+
+    sequences: dict[str, tuple[tuple[int, int], ...]] = {
+        "locked": ((880, 90), (0, 55), (1047, 100)),
+        "recording_started": ((1320, 85), (0, 50), (1760, 110)),
+        "stopped": ((660, 90), (0, 55), (523, 130)),
+        "warn": ((440, 160), (0, 70), (330, 220)),
+    }
+    sequence = sequences.get(kind, sequences["warn"])
+
+    def _play() -> None:
+        for freq, dur_ms in sequence:
+            try:
+                if freq <= 0:
+                    time.sleep(dur_ms / 1000.0)
+                else:
+                    fn(freq, dur_ms)
+            except Exception:
+                return
+
+    if async_play:
+        threading.Thread(target=_play, name=f"audio-cue-{kind}", daemon=True).start()
+    else:
+        _play()
+
+
+@dataclass
+class BridgeSnapshot:
+    state: str = "IDLE"  # IDLE | STARTING | WAITING_PROCESS | WAITING_FRAMES | LOCKED | RECORDING | STOPPING | ERROR
+    case_id: int | None = None
+    process_name: str = ""
+    pid: int | None = None
+    swapchain: str | None = None
+    lock_fps: float | None = None
+    fullscreen_window: dict[str, int] | None = None
+    frames: int = 0
+    gpu_power_w: float | None = None
+    gpu_load_pct: float | None = None
+    gpu_temp_c: float | None = None
+    vram_used_mb: float | None = None
+    cpu_load_pct: float | None = None
+    api_version: str | None = None
+    gpu_name: str | None = None
+    stop_reason: str | None = None
+    last_error: str | None = None
+    output_csv: str | None = None
+    telemetry_json: str | None = None
+    telemetry_summary: dict[str, Any] | None = None
+    require_fullscreen: bool = False
+    wait_for_start: bool = False
+    auto_stop_idle_ms: int = 0
+
+
+class PresentMonBridgeController:
+    """Manages per-run presentmon-bridge.exe lifecycle, JSON-lines stdout stream, and graceful stdin stop."""
+
+    def __init__(
+        self,
+        *,
+        event_bus: Any = None,
+        on_session_complete: Callable[[dict[str, Any]], None] | None = None,
+        popen_factory: Callable[..., Any] | None = None,
+        beep_fn: Callable[[int, int], Any] | None = None,
+        staging_dir: Path | None = None,
+        async_audio: bool = True,
+    ) -> None:
+        self._events = event_bus
+        self._on_session_complete = on_session_complete
+        self._popen_factory = popen_factory or subprocess.Popen
+        self._beep_fn = beep_fn
+        self._async_audio = async_audio
+        self._staging_dir = staging_dir or (Path(tempfile.gettempdir()) / "latency_lab_bridge")
+
+        self._lock = threading.Lock()
+        self._snap = BridgeSnapshot()
+        self._proc: Any = None
+        self._reader_thread: threading.Thread | None = None
+        self._discard_on_exit = False
+        self._audio_enabled = True
+        self._had_error = False
+        self._warned_this_run = False
+
+    def snapshot(self) -> BridgeSnapshot:
+        with self._lock:
+            return replace(
+                self._snap,
+                fullscreen_window=dict(self._snap.fullscreen_window) if self._snap.fullscreen_window else None,
+                telemetry_summary=dict(self._snap.telemetry_summary) if self._snap.telemetry_summary else None,
+            )
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._snap.state not in ("IDLE", "ERROR")
+
+    def _emit(self, kind: str, **extra: Any) -> None:
+        if self._events is not None:
+            self._events.put({"source": "PM_BRIDGE", "kind": kind, **extra})
+
+    def _play_cue(self, kind: str) -> None:
+        if not self._audio_enabled:
+            return
+        play_audio_cue(kind, beep_fn=self._beep_fn, async_play=self._async_audio)
+
+    def build_command(
+        self,
+        exe_path: Path,
+        *,
+        process_name: str,
+        output_csv: Path,
+        telemetry_json: Path,
+        require_fullscreen: bool,
+        wait_for_start: bool,
+        auto_stop_idle_ms: int,
+        poll_ms: int,
+        lock_min_fps: float,
+        lock_window_ms: int,
+        wait_timeout_sec: int,
+    ) -> list[str]:
+        cmd = [
+            str(exe_path),
+            "--process",
+            process_name,
+            "--output",
+            str(output_csv),
+            "--telemetry-output",
+            str(telemetry_json),
+            "--poll-ms",
+            str(max(50, min(5000, int(poll_ms)))),
+            "--lock-min-fps",
+            f"{max(0.0, float(lock_min_fps)):g}",
+            "--lock-window-ms",
+            str(max(50, int(lock_window_ms))),
+        ]
+        if wait_timeout_sec > 0:
+            cmd.extend(["--wait-timeout-sec", str(int(wait_timeout_sec))])
+        if require_fullscreen:
+            cmd.append("--require-fullscreen")
+        if wait_for_start:
+            cmd.append("--wait-for-start")
+        if auto_stop_idle_ms > 0:
+            cmd.extend(["--auto-stop-idle-ms", str(int(auto_stop_idle_ms))])
+        return cmd
+
+    def start(
+        self,
+        case_id: int,
+        *,
+        exe_path: str | Path,
+        process_name: str,
+        require_fullscreen: bool | None = None,
+        wait_for_start: bool = False,
+        auto_stop_idle_ms: int | None = None,
+        poll_ms: int = 250,
+        lock_min_fps: float = 20.0,
+        lock_window_ms: int = 1000,
+        wait_timeout_sec: int = 0,
+        audio_enabled: bool = True,
+    ) -> BridgeSnapshot:
+        proc_clean = (process_name or "").strip()
+        if not proc_clean:
+            raise ValueError("Target process name is required (e.g. LosslessScaling.exe).")
+
+        exe = Path(exe_path)
+        if self._popen_factory is subprocess.Popen:
+            avail = check_bridge_availability(str(exe))
+            if not avail["available"]:
+                raise RuntimeError(avail["reason"])
+
+        if self.is_active():
+            self.stop(ingest=False, timeout_s=2.0)
+
+        is_ls = is_lossless_scaling_process(proc_clean)
+        req_fs = is_ls if require_fullscreen is None else bool(require_fullscreen)
+        idle_ms = (2000 if is_ls else 0) if auto_stop_idle_ms is None else max(0, int(auto_stop_idle_ms))
+
+        self._staging_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_csv = self._staging_dir / f"pmbridge_tc{int(case_id)}_{stamp}.csv"
+        out_json = self._staging_dir / f"pmbridge_tc{int(case_id)}_{stamp}.json"
+
+        cmd = self.build_command(
+            exe,
+            process_name=proc_clean,
+            output_csv=out_csv,
+            telemetry_json=out_json,
+            require_fullscreen=req_fs,
+            wait_for_start=bool(wait_for_start),
+            auto_stop_idle_ms=idle_ms,
+            poll_ms=poll_ms,
+            lock_min_fps=lock_min_fps,
+            lock_window_ms=lock_window_ms,
+            wait_timeout_sec=wait_timeout_sec,
+        )
+
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "bufsize": 1,
+        }
+        if _CREATE_NO_WINDOW:
+            popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
+
+        proc = self._popen_factory(cmd, **popen_kwargs)
+
+        with self._lock:
+            self._proc = proc
+            self._discard_on_exit = False
+            self._audio_enabled = bool(audio_enabled)
+            self._had_error = False
+            self._warned_this_run = False
+            self._snap = BridgeSnapshot(
+                state="STARTING",
+                case_id=int(case_id),
+                process_name=proc_clean,
+                output_csv=str(out_csv),
+                telemetry_json=str(out_json),
+                require_fullscreen=req_fs,
+                wait_for_start=bool(wait_for_start),
+                auto_stop_idle_ms=idle_ms,
+            )
+
+        t = threading.Thread(
+            target=self._reader_loop,
+            args=(proc, int(case_id), out_csv, out_json),
+            name=f"pm-bridge-reader-{case_id}",
+            daemon=True,
+        )
+        with self._lock:
+            self._reader_thread = t
+        t.start()
+        self._emit("started", case_id=int(case_id), process=proc_clean)
+        return self.snapshot()
+
+    def begin_recording(self) -> bool:
+        """Send 'start\\n' to an active --wait-for-start bridge so it starts recording CSV/telemetry."""
+        with self._lock:
+            proc = self._proc
+        if proc is None:
+            return False
+        try:
+            if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
+                proc.stdin.write("start\n")
+                proc.stdin.flush()
+                return True
+        except Exception:
+            return False
+        return False
+
+    def stop(self, *, ingest: bool = True, timeout_s: float = 5.0) -> BridgeSnapshot:
+        with self._lock:
+            proc = self._proc
+            reader = self._reader_thread
+            if proc is None:
+                return replace(self._snap)
+            self._discard_on_exit = not ingest
+            if self._snap.state not in ("IDLE", "ERROR"):
+                self._snap.state = "STOPPING"
+
+        # Send clean stdin "stop\n" so pmFlushFrames() drains every buffered frame
+        try:
+            if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
+                proc.stdin.write("stop\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+        except Exception:
+            pass
+
+        try:
+            proc.wait(timeout=timeout_s)
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+
+        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+            reader.join(timeout=2.0)
+
+        return self.snapshot()
+
+    def shutdown(self) -> None:
+        """Guarantee no orphaned presentmon-bridge.exe remains on app exit or cancel."""
+        try:
+            self.stop(ingest=False, timeout_s=2.0)
+        except Exception:
+            with self._lock:
+                proc = self._proc
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _handle_event_obj(self, obj: dict[str, Any]) -> None:
+        ev = str(obj.get("event") or "").strip().lower()
+        if not ev:
+            return
+
+        play_kind: str | None = None
+        emit_kind: str | None = None
+        emit_extra: dict[str, Any] = {}
+
+        with self._lock:
+            if ev == "session_open":
+                self._snap.api_version = obj.get("api_version")
+                self._snap.gpu_name = obj.get("gpu")
+                emit_kind = "session_open"
+            elif ev == "waiting_for_process":
+                self._snap.state = "WAITING_PROCESS"
+                self._snap.pid = None
+                emit_kind = "waiting_for_process"
+                emit_extra["process"] = obj.get("process") or self._snap.process_name
+            elif ev == "waiting_for_frames":
+                self._snap.state = "WAITING_FRAMES"
+                if obj.get("pid") is not None:
+                    self._snap.pid = int(obj["pid"])
+                emit_kind = "waiting_for_frames"
+                emit_extra["pid"] = self._snap.pid
+            elif ev == "locked":
+                self._snap.state = "LOCKED" if self._snap.wait_for_start else "RECORDING"
+                if obj.get("pid") is not None:
+                    self._snap.pid = int(obj["pid"])
+                self._snap.swapchain = obj.get("swapchain")
+                self._snap.lock_fps = float(obj["lock_fps"]) if obj.get("lock_fps") is not None else None
+                fs_win = obj.get("fullscreen_window")
+                self._snap.fullscreen_window = dict(fs_win) if isinstance(fs_win, dict) else None
+                self._snap.frames = int(obj.get("frames") or 0)
+                play_kind = "locked" if self._snap.wait_for_start else "recording_started"
+                emit_kind = "locked"
+                emit_extra.update(
+                    {
+                        "pid": self._snap.pid,
+                        "swapchain": self._snap.swapchain,
+                        "lock_fps": self._snap.lock_fps,
+                        "fullscreen_window": self._snap.fullscreen_window,
+                        "wait_for_start": self._snap.wait_for_start,
+                    }
+                )
+            elif ev == "recording_started":
+                self._snap.state = "RECORDING"
+                play_kind = "recording_started"
+                emit_kind = "recording_started"
+            elif ev == "recording":
+                self._snap.state = "RECORDING"
+                self._snap.frames = int(obj.get("frames") or self._snap.frames)
+                for key in ("gpu_power_w", "gpu_load_pct", "gpu_temp_c", "vram_used_mb", "cpu_load_pct"):
+                    if obj.get(key) is not None:
+                        setattr(self._snap, key, float(obj[key]))
+                emit_kind = "recording"
+                emit_extra["frames"] = self._snap.frames
+            elif ev == "stopped":
+                self._snap.frames = int(obj.get("frames") or self._snap.frames)
+                self._snap.stop_reason = str(obj.get("stop_reason") or "stdin")
+                if isinstance(obj.get("telemetry_summary"), dict):
+                    self._snap.telemetry_summary = dict(obj["telemetry_summary"])
+                if obj.get("output"):
+                    self._snap.output_csv = str(obj["output"])
+                emit_kind = "stopped_event"
+                emit_extra["stop_reason"] = self._snap.stop_reason
+                emit_extra["frames"] = self._snap.frames
+            elif ev == "error":
+                msg = str(obj.get("message") or obj.get("code") or "Unknown bridge error")
+                self._snap.last_error = msg
+                self._snap.state = "ERROR"
+                self._had_error = True
+                self._warned_this_run = True
+                play_kind = "warn"
+                emit_kind = "error"
+                emit_extra["code"] = obj.get("code")
+                emit_extra["message"] = msg
+
+        if play_kind:
+            self._play_cue(play_kind)
+        if emit_kind:
+            self._emit(emit_kind, **emit_extra)
+
+    def _reader_loop(self, proc: Any, case_id: int, out_csv: Path, out_json: Path) -> None:
+        try:
+            stdout = proc.stdout
+            if stdout is not None:
+                for raw_line in stdout:
+                    line = str(raw_line).strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict):
+                        self._handle_event_obj(obj)
+        except Exception as exc:
+            with self._lock:
+                self._snap.last_error = f"Bridge stdout reader error: {exc}"
+                self._snap.state = "ERROR"
+                self._had_error = True
+                self._warned_this_run = True
+            self._play_cue("warn")
+            self._emit("error", message=f"Bridge stdout reader error: {exc}")
+        finally:
+            try:
+                rc = proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                rc = -1
+
+            stderr_txt = ""
+            try:
+                if proc.stderr is not None:
+                    stderr_txt = (proc.stderr.read() or "").strip()
+            except Exception:
+                pass
+
+            with self._lock:
+                discard = self._discard_on_exit
+                had_error = self._had_error
+                already_warned = self._warned_this_run
+                if rc not in (0, None) and not had_error and not discard:
+                    self._snap.last_error = stderr_txt or f"presentmon-bridge exited with code {rc}"
+                    self._snap.state = "ERROR"
+                    had_error = True
+                elif not had_error:
+                    self._snap.state = "IDLE"
+
+                final_snap = replace(
+                    self._snap,
+                    fullscreen_window=dict(self._snap.fullscreen_window) if self._snap.fullscreen_window else None,
+                    telemetry_summary=dict(self._snap.telemetry_summary) if self._snap.telemetry_summary else None,
+                )
+                if self._proc is proc:
+                    self._proc = None
+
+            stop_reason = final_snap.stop_reason or ("aborted" if discard else "unknown")
+            early_stop = stop_reason in _EARLY_STOP_REASONS
+            zero_frames = (final_snap.frames <= 0) and (not discard)
+            if (not discard) and (had_error or early_stop or zero_frames):
+                if not already_warned:
+                    self._play_cue("warn")
+            elif (not discard) and (final_snap.frames > 0):
+                self._play_cue("stopped")
+
+            result = {
+                "case_id": case_id,
+                "process_name": final_snap.process_name,
+                "pid": final_snap.pid,
+                "swapchain": final_snap.swapchain,
+                "frames": final_snap.frames,
+                "stop_reason": stop_reason,
+                "early_stop": early_stop,
+                "returncode": rc,
+                "discarded": discard,
+                "had_error": had_error,
+                "last_error": final_snap.last_error,
+                "output_csv": Path(final_snap.output_csv) if final_snap.output_csv else out_csv,
+                "telemetry_json": Path(final_snap.telemetry_json) if final_snap.telemetry_json else out_json,
+                "telemetry_summary": final_snap.telemetry_summary,
+            }
+
+            try:
+                if self._on_session_complete is not None:
+                    self._on_session_complete(result)
+            finally:
+                self._emit(
+                    "finished",
+                    case_id=case_id,
+                    frames=final_snap.frames,
+                    stop_reason=stop_reason,
+                    early_stop=early_stop,
+                    discarded=discard,
+                )
+                for p in (result["output_csv"], result["telemetry_json"]):
+                    try:
+                        if isinstance(p, Path) and p.exists():
+                            p.unlink()
+                    except OSError:
+                        pass

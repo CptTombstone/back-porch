@@ -384,6 +384,24 @@ def main_page() -> None:
                         w_dot = "var(--ll-text-subtle)"
                         w_txt = "Watchers: Off"
 
+                    b_snap = capture_mgr.bridge.snapshot()
+                    if s.capture_source == "PRESENTMON_BRIDGE" or b_snap.state not in ("IDLE", "ERROR"):
+                        if b_snap.state == "RECORDING":
+                            w_dot = "var(--ll-positive)"
+                            w_txt = f"PM Bridge: Recording ({b_snap.frames}f)"
+                        elif b_snap.state == "LOCKED":
+                            w_dot = "var(--ll-positive)"
+                            w_txt = "PM Bridge: Locked (Standby)"
+                        elif b_snap.state in ("STARTING", "WAITING_PROCESS", "WAITING_FRAMES", "STOPPING"):
+                            w_dot = "var(--ll-warning)"
+                            w_txt = f"PM Bridge: {b_snap.state.replace('_', ' ').title()}"
+                        elif b_snap.state == "ERROR":
+                            w_dot = "var(--ll-danger)"
+                            w_txt = "PM Bridge: Error"
+                        else:
+                            w_dot = "var(--ll-text-subtle)"
+                            w_txt = "PM Bridge: Ready"
+
                     with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
                         "ll-status-btn"
                     ).tooltip("Configure / Toggle Watch Folders"):
@@ -470,6 +488,20 @@ def main_page() -> None:
                     need_deck_refresh = True
                 elif kind in ("error", "warning"):
                     ui.notify(ev.get("message") or "OSLTT notice", type="negative" if kind == "error" else "warning")
+                    need_deck_refresh = True
+            elif src == "PM_BRIDGE":
+                if kind == "recording":
+                    need_progress_refresh = True
+                elif kind in ("started", "session_open", "waiting_for_process", "waiting_for_frames", "locked", "recording_started", "stopped_event", "finished"):
+                    need_deck_refresh = True
+                    if kind == "locked":
+                        fps_txt = f" @ {ev['lock_fps']:.0f} FPS" if ev.get("lock_fps") else ""
+                        if ev.get("wait_for_start"):
+                            ui.notify(f"PresentMon Bridge locked{fps_txt} — press OSLTT button to start recording!", type="positive")
+                        else:
+                            ui.notify(f"PresentMon Bridge locked & recording{fps_txt}", type="positive")
+                elif kind == "error":
+                    ui.notify(ev.get("message") or "PresentMon Bridge error", type="negative")
                     need_deck_refresh = True
 
         if ingested_case_id is not None:
@@ -673,5 +705,6 @@ def main_page() -> None:
 
 init_db()
 register_static_fonts(app)
+app.on_shutdown(lambda: get_capture_manager().shutdown())
 _dev_reload = os.environ.get("LATENCY_LAB_RELOAD", "").strip().lower() in ("1", "true", "yes")
 ui.run(title="Latency Lab", port=8080, reload=_dev_reload)

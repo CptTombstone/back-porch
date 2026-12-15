@@ -1,17 +1,27 @@
 from __future__ import annotations
 
 from collections import deque
+import atexit
 import ctypes
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 import time
 from typing import Any, Callable
 
 from capture.hotkey import HotkeySender, parse_hotkey, send_hotkey
+from capture.presentmon_bridge import (
+    BridgeSnapshot,
+    PresentMonBridgeController,
+    check_bridge_availability,
+    default_bridge_exe_path,
+    infer_target_process_from_case,
+    is_lossless_scaling_process,
+)
 from db import BASE_DIR
 from drivers.osltt_serial import OslttController
 import services
@@ -32,6 +42,11 @@ SETTINGS_PATH = BASE_DIR / "lab_settings.json"
 HOTKEY_MODE_OPTIONS: dict[str, str] = {
     "START_ONLY": "Start Only (Timed Capture in PM / CFX)",
     "TOGGLE": "Toggle (Start on Shot #1, Stop on Finish)",
+}
+
+CAPTURE_SOURCE_OPTIONS: dict[str, str] = {
+    "WATCH_FOLDERS": "Watch Folders (PM GUI / CFX)",
+    "PRESENTMON_BRIDGE": "PresentMon Bridge (Managed SDK)",
 }
 
 
@@ -72,19 +87,27 @@ class CaptureSettings:
     hotkey_enabled: bool = True
     hotkey_combo: str = "Shift+PageDown"
     hotkey_mode: str = "START_ONLY"  # 'START_ONLY' | 'TOGGLE'
+    capture_source: str = "WATCH_FOLDERS"  # 'WATCH_FOLDERS' | 'PRESENTMON_BRIDGE'
+    presentmon_bridge_path: str = ""  # blank -> auto-detect ../presentmon-bridge/build/Release/presentmon-bridge.exe
+    bridge_audio_cues: bool = True
+    bridge_poll_ms: int = 250
+    bridge_auto_stop_idle_ms: int = 2000
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> CaptureSettings:
         if not path.exists():
-            return cls()
+            return cls(presentmon_bridge_path=default_bridge_exe_path())
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
-                return cls()
+                return cls(presentmon_bridge_path=default_bridge_exe_path())
             valid_fields = set(cls.__dataclass_fields__)
-            return cls(**{k: v for k, v in raw.items() if k in valid_fields})
+            loaded = cls(**{k: v for k, v in raw.items() if k in valid_fields})
+            if not (loaded.presentmon_bridge_path or "").strip():
+                loaded.presentmon_bridge_path = default_bridge_exe_path()
+            return loaded
         except Exception:
-            return cls()
+            return cls(presentmon_bridge_path=default_bridge_exe_path())
 
     def save(self, path: Path = SETTINGS_PATH) -> None:
         path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
@@ -225,6 +248,8 @@ class CaptureManager:
 
         self._latest_run_by_case: dict[int, dict[str, Any]] = {}
         self._activity_log: deque[dict[str, str]] = deque(maxlen=25)
+        self._bridge_target_process: str = ""
+        self._bridge_require_fullscreen: bool | None = None
 
         self.osltt = OslttController(
             event_queue=self.events,
@@ -233,6 +258,22 @@ class CaptureManager:
             on_run_finished=self._handle_osltt_burst_finished,
             serial_factory=serial_factory,
         )
+        self.bridge = PresentMonBridgeController(
+            event_bus=self.events,
+            on_session_complete=self._handle_bridge_session_complete,
+        )
+        atexit.register(self.shutdown)
+
+    def shutdown(self) -> None:
+        """Stop background watcher and tear down any active PresentMon Bridge subprocess cleanly."""
+        try:
+            self.stop_watching()
+        except Exception:
+            pass
+        try:
+            self.bridge.shutdown()
+        except Exception:
+            pass
 
     # --- Event Bus Accessors (Multi-Tab Safe) ---
 
@@ -322,16 +363,175 @@ class CaptureManager:
         threading.Thread(target=_worker, name="hotkey-test", daemon=True).start()
 
     def _handle_osltt_burst_started(self, case_id: int, trigger_reason: str) -> None:
+        if self.settings.capture_source == "PRESENTMON_BRIDGE":
+            if self.bridge.is_active():
+                if self.bridge.begin_recording():
+                    self._emit_ui(
+                        "bridge_started",
+                        f"PresentMon Bridge recording triggered on Shot #1 (Case #{case_id}, {trigger_reason})",
+                        level="info",
+                    )
+                return
+            # Fallback: if bridge wasn't pre-armed in standby, start it now in immediate-record mode.
+            proc_name, req_fs = self.bridge_target_config()
+            if not proc_name:
+                tc = services.get_test_case_brief(case_id)
+                if tc:
+                    proc_name = infer_target_process_from_case(tc)
+            if proc_name:
+                try:
+                    self.start_bridge(
+                        case_id,
+                        proc_name,
+                        require_fullscreen=req_fs,
+                        wait_for_start=False,
+                    )
+                except Exception as exc:
+                    self._emit_ui("error", f"Failed starting PresentMon Bridge on Shot #1: {exc}", level="negative")
+            return
         if not self.settings.hotkey_enabled:
             return
         if combo := (self.settings.hotkey_combo or "").strip():
             self._fire_hotkey(combo, f"OSLTT Case #{case_id} burst start via {trigger_reason}")
 
     def _handle_osltt_burst_finished(self, case_id: int, reason: str) -> None:
+        if reason == "aborted" and self.bridge.is_active():
+            threading.Thread(
+                target=lambda: self.bridge.stop(ingest=False),
+                name="pm-bridge-abort",
+                daemon=True,
+            ).start()
+            return
+        if self.settings.capture_source == "PRESENTMON_BRIDGE":
+            # Normal OSLTT completion stops & pairs the bridge deterministically in _handle_osltt_direct_run.
+            return
         if not self.settings.hotkey_enabled or self.settings.hotkey_mode != "TOGGLE":
             return
         if combo := (self.settings.hotkey_combo or "").strip():
             self._fire_hotkey(combo, f"OSLTT Case #{case_id} toggle stop ({reason})")
+
+    # --- Managed PresentMon Bridge Backend ---
+
+    def bridge_availability(self) -> dict[str, Any]:
+        return check_bridge_availability(self.settings.presentmon_bridge_path)
+
+    def configure_bridge_target(self, process_name: str, *, require_fullscreen: bool | None = None) -> None:
+        with self._lock:
+            self._bridge_target_process = (process_name or "").strip()
+            self._bridge_require_fullscreen = require_fullscreen
+
+    def bridge_target_config(self) -> tuple[str, bool | None]:
+        with self._lock:
+            return self._bridge_target_process, self._bridge_require_fullscreen
+
+    def start_bridge(
+        self,
+        case_id: int | None,
+        process_name: str,
+        *,
+        require_fullscreen: bool | None = None,
+        auto_stop_idle_ms: int | None = None,
+        wait_for_start: bool = False,
+    ) -> BridgeSnapshot:
+        target_case = int(case_id) if case_id is not None else self.armed_case_id
+        if target_case is None:
+            raise ValueError("Arm a Test Case before starting PresentMon Bridge.")
+        avail = self.bridge_availability()
+        if not avail["available"]:
+            raise RuntimeError(avail["reason"])
+        is_ls = is_lossless_scaling_process(process_name)
+        eff_fs = is_ls if require_fullscreen is None else bool(require_fullscreen)
+        eff_idle = (
+            (max(0, int(self.settings.bridge_auto_stop_idle_ms)) if is_ls else 0)
+            if auto_stop_idle_ms is None
+            else max(0, int(auto_stop_idle_ms))
+        )
+        snap = self.bridge.start(
+            target_case,
+            exe_path=avail["exe_path"],
+            process_name=process_name,
+            require_fullscreen=eff_fs,
+            auto_stop_idle_ms=eff_idle,
+            poll_ms=int(self.settings.bridge_poll_ms or 250),
+            audio_enabled=bool(self.settings.bridge_audio_cues),
+            wait_for_start=bool(wait_for_start),
+        )
+        flags: list[str] = []
+        if eff_fs:
+            flags.append("fullscreen-gated")
+        if wait_for_start:
+            flags.append("waiting for OSLTT start")
+        flag_suffix = f", {', '.join(flags)}" if flags else ""
+        self._log(
+            "INFO",
+            f"PresentMon Bridge armed for '{process_name}' (Case #{target_case}{flag_suffix})",
+        )
+        return snap
+
+    def stop_bridge(self, *, ingest: bool = True) -> BridgeSnapshot:
+        return self.bridge.stop(ingest=ingest)
+
+    def _handle_bridge_session_complete(self, result: dict[str, Any]) -> None:
+        case_id = int(result["case_id"])
+        proc_name = str(result.get("process_name") or "target")
+        frames = int(result.get("frames") or 0)
+        stop_reason = str(result.get("stop_reason") or "stdin")
+        early_stop = bool(result.get("early_stop"))
+        discarded = bool(result.get("discarded"))
+        had_error = bool(result.get("had_error"))
+
+        if discarded:
+            self._emit_ui("bridge_aborted", f"PresentMon Bridge stopped ({proc_name}, discarded)", level="info")
+            return
+
+        csv_path = result.get("output_csv")
+        if frames <= 0 or not isinstance(csv_path, Path) or not csv_path.is_file():
+            if had_error:
+                self._emit_ui(
+                    "bridge_error",
+                    f"PresentMon Bridge error: {result.get('last_error') or 'unknown error'}",
+                    level="negative",
+                )
+            else:
+                self._emit_ui(
+                    "bridge_empty",
+                    f"PresentMon Bridge captured 0 frames for '{proc_name}' ({stop_reason}) — nothing ingested.",
+                    level="warning",
+                )
+            return
+
+        try:
+            raw_csv = csv_path.read_bytes()
+            safe_proc = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(proc_name).stem).strip("_") or "bridge"
+            fname = f"pmbridge_{safe_proc}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            with self._ingest_lock:
+                pair_run_id = self._resolve_pair_run_id(case_id, "PRESENTMON")
+                run_id = services.import_presentmon_bytes(
+                    case_id,
+                    raw_csv,
+                    filename=fname,
+                    run_id=pair_run_id,
+                    ingest_method="FOLDER_WATCH",
+                )
+                self._record_run_activity(case_id, run_id, "PRESENTMON")
+            tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
+            if early_stop:
+                self._emit_ui(
+                    "ingested",
+                    f"PresentMon Bridge stopped early ({stop_reason}) after {frames} frames → Case #{case_id} ({tag}). "
+                    f"Check if scaling dropped mid-run.",
+                    refresh=True,
+                    level="warning",
+                )
+            else:
+                self._emit_ui(
+                    "ingested",
+                    f"PresentMon Bridge saved {frames} frames ({proc_name}) → Case #{case_id} ({tag})",
+                    refresh=True,
+                    level="positive",
+                )
+        except Exception as exc:
+            self._emit_ui("error", f"PresentMon Bridge CSV ingest failed: {exc}", level="negative")
 
     # --- Pairing Logic (Serialized under _ingest_lock across Tier 1 & Tier 2) ---
 
@@ -391,6 +591,15 @@ class CaptureManager:
             refresh=True,
             level="positive",
         )
+
+        # Synchronized stop: once OSLTT run is saved & recorded, cleanly stop active PresentMon Bridge so it flushes & pairs!
+        bridge_snap = self.bridge.snapshot()
+        if self.bridge.is_active() and bridge_snap.case_id == case_id:
+            threading.Thread(
+                target=lambda: self.bridge.stop(ingest=True),
+                name=f"pm-bridge-sync-stop-{case_id}",
+                daemon=True,
+            ).start()
 
     # --- Tier 1 Folder Watcher ---
 
