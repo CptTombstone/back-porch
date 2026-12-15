@@ -705,10 +705,79 @@ def _load_pipeline_breakdowns(
                 "until_displayed_ms": until_disp,
             }
 
+    # 2B. Per-run CapFrameX latency rows (fallback when a run has no PresentMon breakdown)
+    cfx_rows_by_case_run: dict[int, dict[int, list[sqlite3.Row]]] = defaultdict(lambda: defaultdict(list))
+    for r in conn.execute(
+        """
+        SELECT tr.test_case_id,
+               tr.id AS test_run_id,
+               s.pc_latency_ms,
+               s.until_displayed_ms,
+               s.until_render_complete_ms
+        FROM sat_cfx_latency s
+        JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
+        JOIN test_run tr ON tr.id = lrc.test_run_id
+        JOIN test_case tc ON tc.id = tr.test_case_id
+        WHERE tc.project_id = ? AND s.is_excluded = 0;
+        """,
+        (project_id,),
+    ):
+        cfx_rows_by_case_run[int(r["test_case_id"])][int(r["test_run_id"])].append(r)
+
+    for cid, runs_dict in cfx_rows_by_case_run.items():
+        for rid, rows in runs_dict.items():
+            if rid in pm_by_case[cid]:
+                continue  # Prefer PresentMon when both exist on the same run
+            valid_pc = [r for r in rows if r["pc_latency_ms"] is not None]
+            if not valid_pc:
+                continue
+            valid_ud = [r for r in valid_pc if r["until_displayed_ms"] is not None]
+            if valid_ud:
+                use_rows = valid_ud
+                pm_pc = float(np.mean([float(r["pc_latency_ms"]) for r in use_rows]))
+                until_disp = float(np.mean([float(r["until_displayed_ms"]) for r in use_rows]))
+                valid_urc = [
+                    r for r in use_rows
+                    if r["until_render_complete_ms"] is not None
+                    and 0.0 < float(r["until_render_complete_ms"]) <= float(r["until_displayed_ms"])
+                ]
+                if len(valid_urc) >= max(1, int(len(use_rows) * 0.5)):
+                    use_rows = valid_urc
+                    pm_pc = float(np.mean([float(r["pc_latency_ms"]) for r in use_rows]))
+                    until_disp = float(np.mean([float(r["until_displayed_ms"]) for r in use_rows]))
+                    render_ms: float | None = float(np.mean([float(r["until_render_complete_ms"]) for r in use_rows]))
+                    flip_wait_ms: float | None = until_disp - render_ms
+                else:
+                    render_ms = None
+                    flip_wait_ms = until_disp
+                os_game = pm_pc - until_disp
+            else:
+                use_rows = valid_pc
+                pm_pc = float(np.mean([float(r["pc_latency_ms"]) for r in use_rows]))
+                until_disp = None
+                render_ms = None
+                flip_wait_ms = None
+                os_game = pm_pc
+
+            pm_by_case[cid][rid] = {
+                "n_samples": len(use_rows),
+                "source_metric": "CFX_PC_LATENCY",
+                "source_system": "CAPFRAMEX",
+                "pm_pc_ms": pm_pc,
+                "os_sampling_ms": None,
+                "game_cpu_ms": None,
+                "os_game_cpu_ms": os_game,
+                "render_ms": render_ms,
+                "flip_wait_ms": flip_wait_ms,
+                "until_displayed_ms": until_disp,
+            }
+
     def _aggregate_pm_runs(p_sel: list[dict[str, Any]]) -> dict[str, Any]:
         pm_pc_ms = float(np.mean([x["pm_pc_ms"] for x in p_sel]))
-        render_ms = float(np.mean([x["render_ms"] for x in p_sel]))
-        flip_wait_ms = float(np.mean([x["flip_wait_ms"] for x in p_sel]))
+        render_vals = [x["render_ms"] for x in p_sel if x.get("render_ms") is not None]
+        flip_vals = [x["flip_wait_ms"] for x in p_sel if x.get("flip_wait_ms") is not None]
+        render_ms = float(np.mean(render_vals)) if len(render_vals) == len(p_sel) else None
+        flip_wait_ms = float(np.mean(flip_vals)) if len(flip_vals) == len(p_sel) else None
         has_split = all(x["os_sampling_ms"] is not None and x["game_cpu_ms"] is not None for x in p_sel)
         if has_split:
             os_samp: float | None = float(np.mean([x["os_sampling_ms"] for x in p_sel]))
@@ -719,9 +788,11 @@ def _load_pipeline_breakdowns(
             game_cpu = None
             os_game = float(np.mean([x["os_game_cpu_ms"] for x in p_sel]))
         src_metric = p_sel[0]["source_metric"]
+        src_sys = p_sel[0].get("source_system") or _METRIC_META.get(src_metric, {}).get("source_system", "PRESENTMON")
         return {
             "pm_samples": sum(x["n_samples"] for x in p_sel),
             "pm_source_metric": src_metric,
+            "pm_source_system": src_sys,
             "pm_source_label": _METRIC_META.get(src_metric, {}).get("label", "PresentMon"),
             "os_sampling_ms": os_samp,
             "game_cpu_ms": game_cpu,
@@ -1814,9 +1885,30 @@ def import_capframex_bytes(
 
         capture_id, created = _get_or_create_capture(conn, "CAPFRAMEX", capture_hash, filename, ingest_method)
         if created:
-            _upsert_row(conn, "sat_cfx_hw_telemetry", {"capture_id": capture_id, **parsed["hw_telemetry"]})
+            hw_row = {k: v for k, v in parsed["hw_telemetry"].items() if k != "avg_vram_used_gb"}
+            _upsert_row(conn, "sat_cfx_hw_telemetry", {"capture_id": capture_id, **hw_row})
             _upsert_row(conn, "sat_cfx_frametime", {"capture_id": capture_id, **parsed["frametime"]})
-            if parsed["pc_latency_samples"]:
+            lat_rows = parsed.get("latency_samples")
+            if lat_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO sat_cfx_latency (
+                        capture_id, frame_idx, pc_latency_ms, until_displayed_ms,
+                        until_render_complete_ms, is_excluded
+                    ) VALUES (?, ?, ?, ?, ?, 0);
+                    """,
+                    [
+                        (
+                            capture_id,
+                            s["frame_idx"],
+                            s["pc_latency_ms"],
+                            s.get("until_displayed_ms"),
+                            s.get("until_render_complete_ms"),
+                        )
+                        for s in lat_rows
+                    ],
+                )
+            elif parsed["pc_latency_samples"]:
                 conn.executemany(
                     "INSERT INTO sat_cfx_latency (capture_id, frame_idx, pc_latency_ms, is_excluded) VALUES (?, ?, ?, 0);",
                     [(capture_id, idx, val) for idx, val in parsed["pc_latency_samples"]],

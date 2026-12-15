@@ -12,8 +12,9 @@ from analysis.invariants import analyze_case_invariants, stage_version_key
 from db import get_connection, init_db
 from publish_release import publish_release
 import services
+from ui.capture_deck import resolve_capture_header_status
 from ui.chart_renderers import build_omnibus_pills
-from ui.colors import resolve_tech_pill_colors
+from ui.colors import HEADER_STATUS_DOT_COLORS, resolve_tech_pill_colors
 
 
 class TestHwSwLatencySeparation(unittest.TestCase):
@@ -436,6 +437,66 @@ class TestDeterministicVersionColorShifting(unittest.TestCase):
             solo1 = resolve_tech_pill_colors("DLSS-FG", "fg", vendor="NVIDIA", dark_mode=dark, version_key="310.9.16.0")
             solo2 = resolve_tech_pill_colors("DLSS-FG", "fg", vendor="NVIDIA", dark_mode=dark, version_key="310.9.16.0")
             self.assertEqual(solo1, solo2)
+
+
+class TestCaptureHeaderStatusDot(unittest.TestCase):
+    def test_header_button_status_dot_across_all_states(self) -> None:
+        class _Snap:
+            def __init__(
+                self,
+                *,
+                state: str = "IDLE",
+                connected: bool = False,
+                last_error: str | None = None,
+                shots: tuple[float, ...] = (),
+                target_shots: int = 30,
+            ) -> None:
+                self.state = state
+                self.connected = connected
+                self.last_error = last_error
+                self.shots = shots
+                self.target_shots = target_shots
+
+        # Idle
+        dot, lbl = resolve_capture_header_status(_Snap(), armed_tc=None, watching=False)
+        self.assertEqual(dot, HEADER_STATUS_DOT_COLORS["idle"])
+        self.assertEqual(lbl, "Live Capture")
+
+        # Watching folder (active)
+        dot, lbl = resolve_capture_header_status(_Snap(), armed_tc=None, watching=True)
+        self.assertEqual(dot, HEADER_STATUS_DOT_COLORS["ok"])
+        self.assertEqual(lbl, "Live Capture")
+
+        # Connected serial or armed case (active)
+        dot, lbl = resolve_capture_header_status(_Snap(connected=True), armed_tc=None, watching=False)
+        self.assertEqual(dot, HEADER_STATUS_DOT_COLORS["ok"])
+        dot, lbl = resolve_capture_header_status(_Snap(), armed_tc={"id": 42}, watching=False)
+        self.assertEqual(dot, HEADER_STATUS_DOT_COLORS["ok"])
+
+        # Armed serial trigger
+        dot, lbl = resolve_capture_header_status(_Snap(state="ARMED", connected=True), armed_tc={"id": 42}, watching=True)
+        self.assertEqual(dot, HEADER_STATUS_DOT_COLORS["armed"])
+        self.assertEqual(lbl, "Live Capture")
+
+        # Actively capturing shots
+        dot, lbl = resolve_capture_header_status(
+            _Snap(state="RUNNING", connected=True, shots=(1.0, 2.0, 3.0), target_shots=30),
+            armed_tc={"id": 42},
+            watching=True,
+        )
+        self.assertEqual(dot, HEADER_STATUS_DOT_COLORS["ok"])
+        self.assertEqual(lbl, "Capturing 3/30")
+
+        # Error state
+        dot, lbl = resolve_capture_header_status(_Snap(last_error="COM3 disconnected"), armed_tc=None, watching=True)
+        self.assertEqual(dot, HEADER_STATUS_DOT_COLORS["error"])
+        self.assertEqual(lbl, "Capture Error")
+
+        # Defensive fallback when color map is missing a key (never raises KeyError)
+        with patch.dict(HEADER_STATUS_DOT_COLORS, {}, clear=True):
+            dot, lbl = resolve_capture_header_status(_Snap(state="RUNNING", shots=(1.0,), target_shots=10))
+            self.assertTrue(bool(dot))
+            self.assertEqual(lbl, "Capturing 1/10")
 
 
 if __name__ == "__main__":

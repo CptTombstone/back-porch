@@ -6,10 +6,19 @@ import hashlib
 import io
 from typing import Any
 
-from parsers._common import decode_text_bytes, mean_and_p99, parse_finite_float, parse_int, safe_mean
+from parsers._common import (
+    aggregate_animation_error_ms,
+    decode_text_bytes,
+    is_generated_frame_type,
+    mean_and_p99,
+    normalize_present_mode,
+    parse_finite_float,
+    parse_int,
+    safe_mean,
+)
 
 
-# (bucket_name, normalized_csv_col, mode) where mode in {'pos', 'nonneg', 'abs'}
+# (bucket_name, normalized_csv_col, mode) where mode in {'pos', 'nonneg', 'raw'}
 _FLOAT_BUCKET_SPECS: tuple[tuple[str, str, str], ...] = (
     ("presents", "msbetweenpresents", "pos"),
     ("disp_change", "msbetweendisplaychange", "pos"),
@@ -17,7 +26,7 @@ _FLOAT_BUCKET_SPECS: tuple[tuple[str, str, str], ...] = (
     ("gpu_wait", "msgpuwait", "nonneg"),
     ("cpu_busy", "mscpubusy", "pos"),
     ("cpu_wait", "mscpuwait", "nonneg"),
-    ("abs_anim_err", "msanimationerror", "abs"),
+    ("anim_err", "msanimationerror", "raw"),
     ("flip_delay", "msflipdelay", "nonneg"),
     # Hardware telemetry (strictly positive to filter PresentMon's initial 0.0 sensor warmup rows)
     ("gpu_power", "gpupower", "pos"),
@@ -87,16 +96,17 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
             app_counts[app_val] += 1
         if rt_val := (_get(row, "presentruntime") or "").strip():
             runtime_counts[rt_val] += 1
-        if pm_val := (_get(row, "presentmode") or "").strip():
+        if pm_val := normalize_present_mode(_get(row, "presentmode")):
             mode_counts[pm_val] += 1
         if (si := parse_int(_get(row, "syncinterval"))) is not None:
             sync_counts[si] += 1
         if (at := parse_int(_get(row, "allowstearing"))) is not None:
             tear_counts[at] += 1
 
-        if ft_val := (_get(row, "frametype") or "").strip():
+        ft_cls = is_generated_frame_type(_get(row, "frametype"))
+        if ft_cls is not None:
             frame_type_seen += 1
-            if ft_val.lower() not in ("application", "notset", "na"):
+            if ft_cls:
                 gen_frames += 1
 
         ts = parse_finite_float(_get(row, "timeinseconds"))
@@ -111,7 +121,7 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
                 non_negative=(mode == "nonneg"),
             )
             if val is not None:
-                buckets[bucket].append(abs(val) if mode == "abs" else val)
+                buckets[bucket].append(val)
 
         ud = parse_finite_float(_get(row, "msuntildisplayed"), positive_only=True)
         if ud is not None:
@@ -190,7 +200,7 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
         "avg_ms_gpu_wait": safe_mean(buckets["gpu_wait"]),
         "avg_ms_cpu_busy": safe_mean(buckets["cpu_busy"]),
         "avg_ms_cpu_wait": safe_mean(buckets["cpu_wait"]),
-        "avg_abs_animation_error_ms": safe_mean(buckets["abs_anim_err"]),
+        "avg_abs_animation_error_ms": aggregate_animation_error_ms(buckets["anim_err"]),
         "avg_flip_delay_ms": safe_mean(buckets["flip_delay"]),
         "pso_compile_count": pso_count_total,
         "total_pso_compile_ms": pso_ms_total,

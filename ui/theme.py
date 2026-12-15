@@ -1,8 +1,30 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from nicegui import ui
+from nicegui import app as nicegui_app, ui
+
+# Centralized Typography Tokens (Self-hosted Roboto Condensed + tabular monospace)
+FONT_FAMILY_NAME = "Roboto Condensed"
+FONT_SANS = "'Roboto Condensed', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+FONT_MONO = "'JetBrains Mono', 'Cascadia Code', 'Consolas', 'Courier New', monospace"
+BUNDLED_FONTS_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+
+_STATIC_FONT_FACES: tuple[tuple[str, int, str], ...] = (
+    ("RobotoCondensed-Regular.ttf", 400, "normal"),
+    ("RobotoCondensed-Medium.ttf", 500, "normal"),
+    ("RobotoCondensed-SemiBold.ttf", 600, "normal"),
+    ("RobotoCondensed-Bold.ttf", 700, "normal"),
+    ("RobotoCondensed-Italic.ttf", 400, "italic"),
+)
+_PRELOAD_FONTS: tuple[str, ...] = (
+    "RobotoCondensed-Regular.ttf",
+    "RobotoCondensed-SemiBold.ttf",
+)
+_MOUNTED_FONT_APPS: set[int] = set()
+_FONT_HEAD_MARKER = "<!-- ll-bundled-fonts -->"
+_FONT_HEAD_INJECTED = False
 
 # CapFrameX-inspired desktop telemetry palette (Dark & Light)
 BRAND_BLUE = "#1976D2"
@@ -85,17 +107,18 @@ def get_chart_palette(dark: bool = True) -> dict[str, Any]:
     return dict(_DARK_CHART_PALETTE if dark else _LIGHT_CHART_PALETTE)
 
 
-_THEME_CSS = """
+_THEME_CSS = f"""
 <style>
-:root {
-    --ll-font-sans: 'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
-    --ll-font-mono: 'JetBrains Mono', 'Cascadia Code', 'Consolas', 'Courier New', monospace;
+:root {{
+    --ll-font-sans: {FONT_SANS};
+    --ll-font-mono: {FONT_MONO};
     --ll-header-bg: #1976D2;
     --ll-header-border: #1565C0;
     --ll-header-text: #FFFFFF;
     --ll-header-hover: rgba(255, 255, 255, 0.14);
     --ll-header-active: rgba(255, 255, 255, 0.22);
-}
+}}
+""" + """
 
 body.body--dark {
     --ll-bg: #1E1E1E;
@@ -193,6 +216,11 @@ html, body {
     color: var(--ll-text) !important;
     font-size: 14px;
     line-height: 1.45;
+}
+
+/* Protect Monospace / Code elements from sans-serif inheritance; Material Icons / .q-icon keep Quasar's exact icon fonts */
+.font-mono, code, pre {
+    font-family: var(--ll-font-mono);
 }
 
 /* Remove NiceGUI/Quasar default page padding & heavy shadows */
@@ -1109,8 +1137,78 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
 """
 
 
+def _build_font_head_html() -> str:
+    """Build preload hints, @font-face declarations, and ECharts font-ready repaint hook."""
+    preload_links = [
+        f'<link rel="preload" as="font" type="font/ttf" href="/fonts/{fname}" crossorigin>'
+        for fname in _PRELOAD_FONTS
+    ]
+    face_rules = [
+        (
+            f"@font-face {{\n"
+            f"    font-family: '{FONT_FAMILY_NAME}';\n"
+            f"    src: url('/fonts/{fname}') format('truetype');\n"
+            f"    font-weight: {weight};\n"
+            f"    font-style: {style};\n"
+            f"    font-display: swap;\n"
+            f"}}"
+        )
+        for fname, weight, style in _STATIC_FONT_FACES
+    ]
+    repaint_script = (
+        "<script>\n"
+        "(function () {\n"
+        "  if (window.__llFontsReadyHooked || !document.fonts || !document.fonts.ready) return;\n"
+        "  window.__llFontsReadyHooked = true;\n"
+        "  document.fonts.ready.then(function () {\n"
+        "    document.querySelectorAll('[_echarts_instance_]').forEach(function (el) {\n"
+        "      try {\n"
+        "        var proxy = el.__vueParentComponent && el.__vueParentComponent.proxy;\n"
+        "        if (proxy && proxy.chart) {\n"
+        "          if (proxy.update_chart) proxy.update_chart();\n"
+        "          proxy.chart.resize();\n"
+        "        }\n"
+        "      } catch (_) {}\n"
+        "    });\n"
+        "  });\n"
+        "})();\n"
+        "</script>"
+    )
+    return (
+        f"{_FONT_HEAD_MARKER}\n"
+        + "\n".join(preload_links)
+        + "\n<style>\n"
+        + "\n".join(face_rules)
+        + "\n</style>\n"
+        + repaint_script
+    )
+
+
+def register_static_fonts(target_app: Any = None) -> bool:
+    """Mount assets/fonts at /fonts and inject @font-face + preload rules once (idempotent)."""
+    global _FONT_HEAD_INJECTED
+    app_obj = nicegui_app if target_app is None else target_app
+    mounted = False
+
+    if BUNDLED_FONTS_DIR.is_dir() and app_obj is not None:
+        app_key = id(app_obj)
+        if app_key not in _MOUNTED_FONT_APPS:
+            existing_paths = {getattr(r, "path", None) for r in getattr(app_obj, "routes", [])}
+            if "/fonts" not in existing_paths:
+                app_obj.add_static_files("/fonts", BUNDLED_FONTS_DIR)
+            _MOUNTED_FONT_APPS.add(app_key)
+            mounted = True
+
+    if not _FONT_HEAD_INJECTED:
+        ui.add_head_html(_build_font_head_html(), shared=True)
+        _FONT_HEAD_INJECTED = True
+
+    return mounted
+
+
 def install_theme(*, dark: bool = True) -> Any:
-    """Apply Quasar brand colors, inject theme CSS tokens, and return the DarkMode controller."""
+    """Apply Quasar brand colors, register bundled fonts, inject theme CSS, and return DarkMode."""
+    register_static_fonts(nicegui_app)
     ui.colors(
         primary=BRAND_BLUE,
         secondary="#455A64",

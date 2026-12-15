@@ -55,9 +55,9 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
             "active_facets": {},
             "collapsed_groups": set(),
             "collapsed_cases": set(),
-            "group_chart_mode": "bars",
+            "group_chart_mode": "range",
             "tradeoff_x_metric": "fps",
-            "case_chart_mode": "boxplot",
+            "case_chart_mode": "timeline",
             "sel": {"level": 1, "group_key": None, "case_id": None, "run_id": None},
         },
     )
@@ -265,13 +265,23 @@ def _telemetry_cells_from_run(r: dict[str, Any]) -> list[tuple[str, str, str]]:
     if ft:
         cells.append(("Presents Avg/P99", f"{fmt(ft.get('avg_ms_between_presents'))} / {fmt(ft.get('p99_ms_between_presents'))} ms", ""))
         cells.append(("Disp Chg Avg/P99", f"{fmt(ft.get('avg_ms_between_display_change'))} / {fmt(ft.get('p99_ms_between_display_change'))} ms", ""))
-    if pm_ft:
-        if pm_ft.get("avg_ms_until_displayed") is not None:
-            cells.append(("Until Displayed", f"{fmt(pm_ft['avg_ms_until_displayed'])} ms", ""))
-        if pm_ft.get("avg_abs_animation_error_ms") is not None:
-            cells.append(("Anim Error", f"{fmt(pm_ft['avg_abs_animation_error_ms'], 3)} ms", ""))
-        if pm_ft.get("present_mode"):
-            cells.append(("Present Mode", str(pm_ft["present_mode"]), "ll-text-accent"))
+
+    def _ft_val(key: str) -> Any:
+        if ft and ft.get(key) is not None:
+            return ft.get(key)
+        if pm_ft and pm_ft.get(key) is not None:
+            return pm_ft.get(key)
+        return None
+
+    until_disp = _ft_val("avg_ms_until_displayed")
+    anim_err = _ft_val("avg_abs_animation_error_ms")
+    pres_mode = _ft_val("present_mode")
+    if until_disp is not None:
+        cells.append(("Until Displayed", f"{fmt(until_disp)} ms", ""))
+    if anim_err is not None:
+        cells.append(("Anim Error", f"{fmt(anim_err, 3)} ms", ""))
+    if pres_mode:
+        cells.append(("Present Mode", str(pres_mode), "ll-text-accent"))
     return cells
 
 
@@ -708,6 +718,10 @@ def render_workbench(
                                                                 invariants=grp_inv,
                                                                 dark_mode=dark_mode,
                                                             )
+                                                        if str(tc.get("status") or "").upper() == "COMPLETED":
+                                                            ui.icon("check_circle", size="14px").classes(
+                                                                "ll-text-positive shrink-0"
+                                                            ).tooltip("Completed")
 
                                                     # Line 2: runs/target · Geomean · ±SD · FPS + Arm + overflow
                                                     with ui.row().classes(
@@ -999,7 +1013,7 @@ def render_workbench(
                                                             ui.label(tok).classes("ll-tag ll-tag-neutral")
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
-                        group_mode = wb.get("group_chart_mode", "bars")
+                        group_mode = wb.get("group_chart_mode", "range")
                         tradeoff_x = wb.get("tradeoff_x_metric", "fps")
 
                         def set_group_chart_mode(mode: str) -> None:
@@ -1069,7 +1083,7 @@ def render_workbench(
                 labels_by_id[int(c["id"])] = lbl
                 colors_by_id[int(c["id"])] = bar_color_for_case(c)
 
-            group_mode = wb.get("group_chart_mode", "bars")
+            group_mode = wb.get("group_chart_mode", "range")
             tradeoff_x = wb.get("tradeoff_x_metric", "fps")
 
             with ui.element("div").classes("ll-upper-chart relative"):
@@ -1278,7 +1292,7 @@ def render_workbench(
                             )
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
-                        chart_mode = wb.get("case_chart_mode", "boxplot")
+                        chart_mode = wb.get("case_chart_mode", "timeline")
 
                         def set_case_chart_mode(mode: str) -> None:
                             if wb.get("case_chart_mode") != mode:
@@ -1347,7 +1361,7 @@ def render_workbench(
                 if not runs_with_vals:
                     with ui.column().classes("w-full h-full items-center justify-center gap-2"):
                         ui.label(f"No runs recorded for Case #{cid} yet.").classes("text-xs ll-text-muted")
-                elif wb.get("case_chart_mode", "boxplot") == "timeline":
+                elif wb.get("case_chart_mode", "timeline") == "timeline":
                     tl_opt = build_case_timeline_option(runs_with_vals, agg, pal)
 
                     def on_timeline_click(e: Any) -> None:

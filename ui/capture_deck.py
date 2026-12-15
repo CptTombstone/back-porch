@@ -33,6 +33,28 @@ def _round_shots_10(n: int) -> int:
     return max(10, min(990, int(math.ceil(max(10, n) / 10.0) * 10)))
 
 
+def resolve_capture_header_status(
+    snap: Any,
+    *,
+    armed_tc: Any = None,
+    watching: bool = False,
+) -> tuple[str, str]:
+    """Resolve (dot_color, label_text) for the global Live Capture header button."""
+    fallback = HEADER_STATUS_DOT_COLORS.get("idle", "rgba(255,255,255,0.45)")
+    state = getattr(snap, "state", None)
+    if state == "RUNNING":
+        shots = getattr(snap, "shots", ()) or ()
+        target = getattr(snap, "target_shots", 0)
+        return HEADER_STATUS_DOT_COLORS.get("ok", fallback), f"Capturing {len(shots)}/{target}"
+    if getattr(snap, "last_error", None):
+        return HEADER_STATUS_DOT_COLORS.get("error", fallback), "Capture Error"
+    if state == "ARMED":
+        return HEADER_STATUS_DOT_COLORS.get("armed", fallback), "Live Capture"
+    if getattr(snap, "connected", False) or armed_tc or watching:
+        return HEADER_STATUS_DOT_COLORS.get("ok", fallback), "Live Capture"
+    return fallback, "Live Capture"
+
+
 @dataclass
 class CaptureDrawerHandles:
     render_header_button: Callable[[], None]
@@ -439,21 +461,7 @@ def create_capture_drawer(
         watching = manager.is_watching()
         drawer_open = bool(ui_state.get("capture_drawer_open", False))
 
-        if snap.state == "RUNNING":
-            dot_color = HEADER_STATUS_DOT_COLORS["active"]
-            label_txt = f"Capturing {len(snap.shots)}/{snap.target_shots}"
-        elif snap.last_error:
-            dot_color = HEADER_STATUS_DOT_COLORS["error"]
-            label_txt = "Capture Error"
-        elif snap.state == "ARMED":
-            dot_color = HEADER_STATUS_DOT_COLORS["armed"]
-            label_txt = "Live Capture"
-        elif snap.connected or armed_tc or watching:
-            dot_color = HEADER_STATUS_DOT_COLORS["active"]
-            label_txt = "Live Capture"
-        else:
-            dot_color = HEADER_STATUS_DOT_COLORS["idle"]
-            label_txt = "Live Capture"
+        dot_color, label_txt = resolve_capture_header_status(snap, armed_tc=armed_tc, watching=watching)
 
         btn_cls = "ll-btn-header-active" if drawer_open else "ll-btn-header"
         with ui.button(on_click=on_toggle_drawer).props("flat dense no-caps color=white").classes(

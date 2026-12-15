@@ -279,6 +279,7 @@ CREATE TABLE IF NOT EXISTS sat_cfx_hw_telemetry (
     avg_gpu_power_limit_pct   REAL,
     avg_gpu_power_w           REAL,
     avg_gpu_temp_c            REAL,
+    avg_vram_used_mb          REAL,
     avg_cpu_core_clock_mhz    INTEGER,
     avg_cpu_core_max_load_pct REAL,
     avg_cpu_total_load_pct    REAL,
@@ -288,7 +289,14 @@ CREATE TABLE IF NOT EXISTS sat_cfx_hw_telemetry (
 
 CREATE TABLE IF NOT EXISTS sat_cfx_frametime (
     capture_id                    INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    present_mode                  TEXT,
+    generated_frame_pct           REAL,
     avg_gpu_active_ms             REAL,
+    avg_ms_cpu_busy               REAL,
+    avg_ms_until_displayed        REAL,
+    avg_ms_in_present_api         REAL,
+    avg_ms_until_render_complete  REAL,
+    avg_abs_animation_error_ms    REAL,
     avg_ms_between_presents       REAL,
     p99_ms_between_presents       REAL,
     avg_ms_between_display_change REAL,
@@ -297,11 +305,13 @@ CREATE TABLE IF NOT EXISTS sat_cfx_frametime (
 );
 
 CREATE TABLE IF NOT EXISTS sat_cfx_latency (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    capture_id    INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE CASCADE,
-    frame_idx     INTEGER NOT NULL,
-    pc_latency_ms REAL NOT NULL,
-    is_excluded   INTEGER NOT NULL DEFAULT 0 CHECK (is_excluded IN (0, 1)),
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    capture_id               INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE CASCADE,
+    frame_idx                INTEGER NOT NULL,
+    pc_latency_ms            REAL NOT NULL,
+    until_displayed_ms       REAL,
+    until_render_complete_ms REAL,
+    is_excluded              INTEGER NOT NULL DEFAULT 0 CHECK (is_excluded IN (0, 1)),
     UNIQUE (capture_id, frame_idx)
 );
 
@@ -324,7 +334,7 @@ SELECT
     s.avg_gpu_temp_c,
     s.avg_gpu_core_clock_mhz AS avg_gpu_clock_mhz,
     s.avg_gpu_power_limit_pct,
-    NULL AS avg_vram_used_mb,
+    s.avg_vram_used_mb,
     s.avg_cpu_total_load_pct,
     s.avg_cpu_core_max_load_pct,
     s.avg_cpu_core_clock_mhz AS avg_cpu_clock_mhz,
@@ -377,7 +387,10 @@ SELECT
         MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_gpu_clock_mhz END)
     ) AS avg_gpu_clock_mhz,
     MAX(avg_gpu_power_limit_pct) AS avg_gpu_power_limit_pct,
-    MAX(avg_vram_used_mb) AS avg_vram_used_mb,
+    COALESCE(
+        MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_vram_used_mb END),
+        MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_vram_used_mb END)
+    ) AS avg_vram_used_mb,
     COALESCE(
         MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN avg_cpu_total_load_pct END),
         MAX(CASE WHEN source_system = 'PRESENTMON' THEN avg_cpu_total_load_pct END)
@@ -414,9 +427,13 @@ SELECT
         WHEN s.avg_gpu_active_ms > 0 AND s.avg_ms_between_presents > 0
         THEN (s.avg_gpu_active_ms / s.avg_ms_between_presents) * 100.0
     END AS avg_gpu_busy_pct,
-    NULL AS present_mode,
-    NULL AS generated_frame_pct,
-    NULL AS avg_abs_animation_error_ms,
+    s.avg_ms_cpu_busy,
+    s.avg_ms_until_displayed,
+    s.avg_ms_in_present_api,
+    s.avg_ms_until_render_complete,
+    s.present_mode,
+    s.generated_frame_pct,
+    s.avg_abs_animation_error_ms,
     NULL AS pso_compile_count,
     s.avg_pc_latency_ms AS legacy_avg_pc_latency_ms
 FROM lnk_run_capture lrc
@@ -439,6 +456,10 @@ SELECT
         WHEN s.avg_ms_gpu_busy > 0 AND s.avg_ms_between_presents > 0
         THEN (s.avg_ms_gpu_busy / s.avg_ms_between_presents) * 100.0
     END AS avg_gpu_busy_pct,
+    s.avg_ms_cpu_busy,
+    s.avg_ms_until_displayed,
+    NULL AS avg_ms_in_present_api,
+    NULL AS avg_ms_until_render_complete,
     s.present_mode,
     s.generated_frame_pct,
     s.avg_abs_animation_error_ms,
@@ -651,6 +672,26 @@ SELECT
     s.is_excluded
 FROM lnk_run_capture lrc
 JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
+WHERE s.until_displayed_ms IS NOT NULL
+
+UNION ALL
+
+-- CapFrameX Until Displayed (Present -> Display Flip)
+SELECT
+    lrc.test_run_id,
+    s.capture_id,
+    s.id AS sample_row_id,
+    'RENDER_TO_DISPLAY' AS latency_stage,
+    'SOFTWARE_ESTIMATE' AS measurement_class,
+    'CAPFRAMEX' AS source_system,
+    'CFX_UNTIL_DISPLAYED' AS source_metric,
+    2 AS stage_priority,
+    s.frame_idx AS sample_index,
+    NULL AS timestamp_s,
+    s.until_displayed_ms AS latency_ms,
+    s.is_excluded
+FROM lnk_run_capture lrc
+JOIN sat_cfx_latency s ON s.capture_id = lrc.capture_id
 WHERE s.until_displayed_ms IS NOT NULL;
 
 

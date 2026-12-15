@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 import textwrap
 from typing import Any
 
+from matplotlib import font_manager as fm
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -48,7 +50,33 @@ from ui.helpers import (
     parse_extra,
     stimulus_label,
 )
-from ui.theme import get_chart_palette
+from ui.theme import BUNDLED_FONTS_DIR, FONT_FAMILY_NAME, get_chart_palette
+
+
+def _register_bundled_fonts(fonts_dir: Path | None = None) -> list[Path]:
+    """Idempotently register bundled TTF fonts in Matplotlib and configure the sans-serif stack."""
+    target_dir = (fonts_dir if fonts_dir is not None else BUNDLED_FONTS_DIR).resolve()
+    registered: list[Path] = []
+    if target_dir.is_dir():
+        existing_fnames = {
+            str(Path(entry.fname).resolve())
+            for entry in fm.fontManager.ttflist
+            if getattr(entry, "fname", None)
+        }
+        for ttf_path in sorted(target_dir.glob("*.ttf")):
+            resolved = ttf_path.resolve()
+            if str(resolved) not in existing_fnames:
+                fm.fontManager.addfont(str(resolved))
+                existing_fnames.add(str(resolved))
+            registered.append(resolved)
+
+    fallback_stack = [FONT_FAMILY_NAME, "DejaVu Sans", "sans-serif"]
+    plt.rcParams["font.family"] = fallback_stack
+    plt.rcParams["font.sans-serif"] = fallback_stack
+    return registered
+
+
+_register_bundled_fonts()
 
 
 METRIC_SPECS: dict[str, dict[str, Any]] = {
@@ -815,7 +843,7 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
             va="top",
             color=style["color"],
             fontsize=fontsize,
-            family="sans-serif",
+            family=plt.rcParams["font.sans-serif"],
             linespacing=1.28,
             zorder=5,
             bbox=dict(
@@ -1415,16 +1443,33 @@ def pick_waterfall_case(
     return None
 
 
+def _sw_source_names(bd: dict[str, Any]) -> tuple[str, str]:
+    """Return (display_name, short_tag) for the software telemetry source backing a pipeline breakdown."""
+    sys_name = str(bd.get("pm_source_system") or "").upper()
+    metric = str(bd.get("pm_source_metric") or "").upper()
+    if sys_name == "CAPFRAMEX" or metric.startswith("CFX_"):
+        return "CapFrameX", "CFX"
+    return "PresentMon", "PM"
+
+
 def _pm_stage_items(bd: dict[str, Any]) -> list[tuple[str, str, float, str]]:
-    """Return PresentMon stage tuples: (seg_key, stepped_label, width_ms, color)."""
+    """Return software-telemetry stage tuples: (seg_key, stepped_label, width_ms, color)."""
+    src_name, _ = _sw_source_names(bd)
     items: list[tuple[str, str, float, str]] = []
     if bd.get("os_sampling_ms") is not None and bd.get("game_cpu_ms") is not None:
-        items.append(("os_sampling", "OS / Input\n(PresentMon)", max(0.0, float(bd["os_sampling_ms"])), _PIPELINE_COLORS["os_sampling"]))
-        items.append(("game_cpu", "Game CPU\n(PresentMon)", max(0.0, float(bd["game_cpu_ms"])), _PIPELINE_COLORS["game_cpu"]))
+        items.append(("os_sampling", f"OS / Input\n({src_name})", max(0.0, float(bd["os_sampling_ms"])), _PIPELINE_COLORS["os_sampling"]))
+        items.append(("game_cpu", f"Game CPU\n({src_name})", max(0.0, float(bd["game_cpu_ms"])), _PIPELINE_COLORS["game_cpu"]))
+    elif bd.get("render_ms") is None and bd.get("flip_wait_ms") is None:
+        items.append(("game_cpu", f"PC Latency\n({src_name})", max(0.0, float(bd["pm_pc_ms"] or 0.0)), _PIPELINE_COLORS["game_cpu"]))
+        return items
     else:
-        items.append(("game_cpu", "OS + Game CPU\n(PresentMon)", max(0.0, float(bd["os_game_cpu_ms"] or 0.0)), _PIPELINE_COLORS["game_cpu"]))
-    items.append(("render", "Render Queue + GPU\n(PresentMon)", max(0.0, float(bd["render_ms"] or 0.0)), _PIPELINE_COLORS["render"]))
-    items.append(("flip_wait", "Composite / Flip Wait\n(PresentMon)", max(0.0, float(bd["flip_wait_ms"] or 0.0)), _PIPELINE_COLORS["flip_wait"]))
+        items.append(("game_cpu", f"OS + Game CPU\n({src_name})", max(0.0, float(bd["os_game_cpu_ms"] or 0.0)), _PIPELINE_COLORS["game_cpu"]))
+
+    if bd.get("render_ms") is not None:
+        items.append(("render", f"Render Queue + GPU\n({src_name})", max(0.0, float(bd["render_ms"])), _PIPELINE_COLORS["render"]))
+        items.append(("flip_wait", f"Composite / Flip Wait\n({src_name})", max(0.0, float(bd["flip_wait_ms"] or 0.0)), _PIPELINE_COLORS["flip_wait"]))
+    elif bd.get("flip_wait_ms") is not None:
+        items.append(("flip_wait", f"Present -> Display\n({src_name})", max(0.0, float(bd["flip_wait_ms"])), _PIPELINE_COLORS["flip_wait"]))
     return items
 
 
@@ -1443,6 +1488,7 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
     footer_style: dict[str, str] | None = None
 
     if mode == "PAIRED":
+        src_name, src_short = _sw_source_names(bd)
         hid = max(0.0, float(bd["hid_ms"] or 0.0))
         e2e = max(0.0, float(bd["e2e_ms"] or 0.0))
         pm_pc = max(0.0, float(bd["pm_pc_ms"] or 0.0))
@@ -1452,9 +1498,9 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
         forward.extend(_pm_stage_items(bd))
         pm_ref_x = hid + pm_pc
         pm_ref_label = (
-            f"Unwarped Render Pipeline (PM): {pm_ref_x:.2f} ms"
+            f"Unwarped Render Pipeline ({src_short}): {pm_ref_x:.2f} ms"
             if has_warp
-            else f"PresentMon PC Latency: {pm_pc:.2f} ms"
+            else f"{src_name} PC Latency: {pm_pc:.2f} ms"
         )
 
         if disp_raw >= 0.0:
@@ -1464,7 +1510,7 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
             saved = abs(disp_raw)
             pullback = (e2e, saved)
             footer_note = (
-                f"Frame Warp reduced measured E2E by {saved:.2f} ms below unwarped PresentMon PC Latency "
+                f"Frame Warp reduced measured E2E by {saved:.2f} ms below unwarped {src_name} PC Latency "
                 f"(true reprojection gain also offsets display scanout + pixel response)"
             )
             footer_style = "warp"
@@ -1473,13 +1519,13 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
             saved = abs(disp_raw)
             if saved <= 2.0:
                 footer_note = (
-                    f"HID + PresentMon PC Latency exceeds OSLTT E2E by {saved:.2f} ms "
+                    f"HID + {src_name} PC Latency exceeds OSLTT E2E by {saved:.2f} ms "
                     f"(within statistical aggregation / PCL estimate variance)"
                 )
                 footer_style = "info"
             else:
                 footer_note = (
-                    f"Note: HID + PresentMon PC Latency exceeds OSLTT E2E by {saved:.2f} ms "
+                    f"Note: HID + {src_name} PC Latency exceeds OSLTT E2E by {saved:.2f} ms "
                     f"(check for untagged reprojection/warp or capture sync drift)"
                 )
                 footer_style = "warn"
@@ -1494,14 +1540,15 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
         )
 
     elif mode == "PM_ONLY":
+        src_name, _ = _sw_source_names(bd)
         pm_pc = max(0.0, float(bd["pm_pc_ms"] or 0.0))
         forward.extend(_pm_stage_items(bd))
-        total_label = "PC Latency Total\n(PresentMon)"
+        total_label = f"PC Latency Total\n({src_name})"
         total_val = pm_pc
         total_color = _PIPELINE_COLORS["pc_total"]
         stacked_tot_txt = f"{pm_pc:.2f} ms (SW)"
         x_label = (
-            f"Cumulative Mean Latency (ms) · PresentMon-only ({bd['total_pm_runs']} run(s), "
+            f"Cumulative Mean Latency (ms) · {src_name}-only ({bd['total_pm_runs']} run(s), "
             f"{bd['pm_source_label']} n={bd['pm_samples']}) · Attach OSLTT for HID & Display"
         )
 
@@ -1782,11 +1829,19 @@ def _draw_waterfall_stacked(
     ax.set_xlim(0, max_x)
     _style_axes(ax, pal, horizontal=True, xlabel="Pipeline Stage Breakdown (Mean ms · lower is better)")
 
+    sw_tags = {
+        _sw_source_names(tc["pipeline_breakdown"])[1]
+        for tc in plot_cases
+        if tc.get("pipeline_breakdown") and tc["pipeline_breakdown"].get("mode") in ("PAIRED", "PM_ONLY")
+    }
+    sw_tag = "CFX" if sw_tags == {"CFX"} else ("PM/CFX" if len(sw_tags) > 1 else "PM")
     legend_handles = []
     for key, leg_lbl, color in _STACKED_LEGEND_SPECS:
         if key not in used_keys:
             continue
-        display_lbl = "Game CPU (PM)" if (key == "game_cpu" and any_split_os) else leg_lbl
+        display_lbl = f"Game CPU ({sw_tag})" if (key == "game_cpu" and any_split_os) else leg_lbl.replace("(PM)", f"({sw_tag})").replace("Unwarped PM", f"Unwarped {sw_tag}")
+        if key == "flip_wait" and "render" not in used_keys:
+            display_lbl = f"Present -> Display ({sw_tag})"
         if key == "warp_savings":
             legend_handles.append(plt.Rectangle((0, 0), 1, 1, facecolor=pal["info_bg"], edgecolor=pal["info_ec"], hatch="///", label=display_lbl))
         else:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from nicegui import run, ui
+from nicegui import app, run, ui
 
 from capture.watcher import get_capture_manager
 from db import init_db
@@ -13,7 +13,7 @@ from ui.capture_deck import create_capture_drawer
 from ui.chart_studio import render_chart_studio_workspace
 from ui.helpers import confirm_dialog, fg_title
 from ui.refs_dialog import render_refs_workspace
-from ui.theme import install_theme
+from ui.theme import install_theme, register_static_fonts
 from ui.workbench import ensure_wb_state, render_workbench
 
 
@@ -672,5 +672,6 @@ def main_page() -> None:
 
 
 init_db()
+register_static_fonts(app)
 _dev_reload = os.environ.get("LATENCY_LAB_RELOAD", "").strip().lower() in ("1", "true", "yes")
 ui.run(title="Latency Lab", port=8080, reload=_dev_reload)

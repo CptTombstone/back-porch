@@ -34,6 +34,51 @@ def ensure_project_published_column(conn: sqlite3.Connection) -> None:
     if "is_published" not in cols:
         conn.execute("ALTER TABLE project ADD COLUMN is_published INTEGER NOT NULL DEFAULT 0;")
 
+
+_CFX_V192_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("sat_cfx_hw_telemetry", "avg_vram_used_mb", "REAL"),
+    ("sat_cfx_frametime", "present_mode", "TEXT"),
+    ("sat_cfx_frametime", "generated_frame_pct", "REAL"),
+    ("sat_cfx_frametime", "avg_ms_cpu_busy", "REAL"),
+    ("sat_cfx_frametime", "avg_ms_until_displayed", "REAL"),
+    ("sat_cfx_frametime", "avg_ms_in_present_api", "REAL"),
+    ("sat_cfx_frametime", "avg_ms_until_render_complete", "REAL"),
+    ("sat_cfx_frametime", "avg_abs_animation_error_ms", "REAL"),
+    ("sat_cfx_latency", "until_displayed_ms", "REAL"),
+    ("sat_cfx_latency", "until_render_complete_ms", "REAL"),
+)
+
+
+def ensure_capframex_v192_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently add CapFrameX 1.9.2 telemetry columns and refresh curated views if outdated."""
+    changed = False
+    cols_cache: dict[str, set[str]] = {}
+    for table, col_name, col_type in _CFX_V192_COLUMN_MIGRATIONS:
+        if table not in cols_cache:
+            cols_cache[table] = {r["name"] for r in conn.execute(f"PRAGMA table_info({table});")}
+        if col_name not in cols_cache[table]:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type};")
+            cols_cache[table].add(col_name)
+            changed = True
+
+    ft_view_cols = {r["name"] for r in conn.execute("PRAGMA table_info(vw_run_frame_time);")}
+    if changed or "avg_ms_until_displayed" not in ft_view_cols or "avg_ms_cpu_busy" not in ft_view_cols:
+        for view_name in (
+            "vw_run_hw_telemetry_coalesced",
+            "vw_run_hw_telemetry",
+            "vw_run_frame_time",
+            "vw_run_latency_samples",
+        ):
+            conn.execute(f"DROP VIEW IF EXISTS {view_name};")
+        schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+        marker = "-- 5. CURATED CONCEPT VIEWS"
+        end_marker = "-- 6. SEED DATA"
+        start_idx = schema_sql.find(marker)
+        end_idx = schema_sql.find(end_marker)
+        if start_idx != -1 and end_idx != -1:
+            conn.executescript(schema_sql[start_idx:end_idx])
+
+
 def init_db(db_path: Path = DB_PATH) -> None:
     """Initialize a fresh v2 database (with WAL enabled) or verify an existing DB is already on v2."""
     with get_connection(db_path) as conn:
@@ -55,6 +100,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
             schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
             conn.executescript(schema_sql)
         ensure_project_published_column(conn)
+        ensure_capframex_v192_schema(conn)
 
 
 if __name__ == "__main__":

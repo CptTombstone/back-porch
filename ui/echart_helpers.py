@@ -10,10 +10,11 @@ from analysis.pareto import compute_pareto_frontier
 from stats import detect_total_latency_outliers
 from ui.colors import contrast_vendor_color
 from ui.helpers import short_run_label
-from ui.theme import get_chart_palette
+from ui.theme import FONT_SANS, get_chart_palette
 
 
 MONO_FONT = "JetBrains Mono, Consolas, monospace"
+SANS_FONT = FONT_SANS
 
 
 def echart_palette(dark: bool = True) -> dict[str, Any]:
@@ -33,7 +34,7 @@ def echart_tooltip(
         "backgroundColor": pal["bg"],
         "borderColor": pal["grid"],
         "borderWidth": 1,
-        "textStyle": {"color": pal["text"], "fontSize": 12},
+        "textStyle": {"color": pal["text"], "fontFamily": SANS_FONT, "fontSize": 12},
     }
     if axis_pointer:
         tip["axisPointer"] = axis_pointer
@@ -72,7 +73,11 @@ def echart_value_axis(
         axis["max"] = max_val
     if name:
         axis["name"] = name
-        axis["nameTextStyle"] = {"color": pal["text_muted"], "fontSize": name_font_size}
+        axis["nameTextStyle"] = {
+            "color": pal["text_muted"],
+            "fontFamily": SANS_FONT,
+            "fontSize": name_font_size,
+        }
     if name_location:
         axis["nameLocation"] = name_location
     if name_gap is not None:
@@ -93,10 +98,9 @@ def echart_category_axis(
 ) -> dict[str, Any]:
     label_cfg: dict[str, Any] = {
         "color": pal["text_muted"] if text_muted else pal["text"],
+        "fontFamily": MONO_FONT if mono else SANS_FONT,
         "fontSize": 12,
     }
-    if mono:
-        label_cfg["fontFamily"] = MONO_FONT
     axis: dict[str, Any] = {
         "type": "category",
         "data": data,
@@ -297,6 +301,7 @@ def build_group_bars_option(
 
     return {
         "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
         "grid": {"left": 225, "right": 135, "top": 14, "bottom": 34},
         "tooltip": echart_tooltip(
@@ -458,6 +463,7 @@ def build_group_range_option(
 
     return {
         "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
         "grid": {"left": 225, "right": 98, "top": 24, "bottom": 34},
         "tooltip": echart_tooltip(
@@ -475,7 +481,7 @@ def build_group_range_option(
                 "style": {
                     "text": "│—│ Min–Max   ▬ P5–P95   ┃ Median   ◆ Geomean",
                     "fill": pal["text_muted"],
-                    "font": "500 11px Segoe UI, Inter, sans-serif",
+                    "font": f"500 11px {SANS_FONT}",
                 },
             }
         ],
@@ -691,7 +697,7 @@ def build_group_tradeoff_option(
             "text": ideal_text,
             "fill": pal["positive"],
             "opacity": 0.85,
-            "font": "600 11.5px Segoe UI, Inter, sans-serif",
+            "font": f"600 11.5px {SANS_FONT}",
         },
     }
     if maximize_x:
@@ -763,6 +769,7 @@ def build_group_tradeoff_option(
     x_name = "Effective FPS — higher is better" if maximize_x else "GPU Power (W) — lower is better"
     option: dict[str, Any] = {
         "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
         "grid": {"left": 68, "right": 28, "top": 28, "bottom": 38},
         "tooltip": echart_tooltip(pal, trigger="item", formatter_js=tooltip_js),
@@ -832,7 +839,7 @@ def build_case_timeline_option(
                         "position": "insideEndTop",
                         "formatter": run_lbl,
                         "color": pal["text_muted"],
-                        "fontFamily": "Segoe UI, Inter, sans-serif",
+                        "fontFamily": SANS_FONT,
                         "fontSize": 11.5,
                     },
                 }
@@ -846,7 +853,7 @@ def build_case_timeline_option(
                         "position": "insideEndTop",
                         "formatter": run_lbl,
                         "color": pal["text_muted"],
-                        "fontFamily": "Segoe UI, Inter, sans-serif",
+                        "fontFamily": SANS_FONT,
                         "fontSize": 11.5,
                     },
                 }
@@ -917,6 +924,7 @@ def build_case_timeline_option(
 
     return {
         "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 160,
         "grid": {"left": 58, "right": 24, "top": 24, "bottom": 30},
         "tooltip": echart_tooltip(pal, formatter_js=tl_tooltip_js),
@@ -991,6 +999,7 @@ def build_case_boxplot_option(
 
     option: dict[str, Any] = {
         "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
         "grid": {"left": 56, "right": 20, "top": 18, "bottom": 28},
         "tooltip": echart_tooltip(pal),
@@ -1119,6 +1128,7 @@ def build_run_scatter_option(
 
     return {
         "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 140,
         "grid": {"left": 58, "right": 26, "top": 24, "bottom": 28},
         "tooltip": echart_tooltip(pal, formatter_js=dot_tooltip_js),
