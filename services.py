@@ -16,11 +16,13 @@ from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv
 from parsers.presentmon import parse_presentmon_csv
 from stats import (
+    HARD_MIN_LATENCY_MS,
     analyze_run_shots,
+    classify_run_pooled_anomalies,
     compute_latency_stats,
     compute_project_omnibus,
     compute_run_consistency,
-    count_total_latency_outliers,
+    detect_total_latency_outliers,
 )
 
 
@@ -490,12 +492,12 @@ def list_projects() -> list[dict[str, Any]]:
             """
         ).fetchall()
 
-        # Single-pass outlier count per project using primary latency series per run
-        run_samples: dict[tuple[int, int, str], list[float]] = defaultdict(list)
-        run_stimulus: dict[tuple[int, int], str] = {}
+        # Single-pass pooled outlier count per project using primary latency series per test case
+        case_samples: dict[tuple[int, int, str], list[float]] = defaultdict(list)
+        case_stimulus: dict[tuple[int, int], str] = {}
         for m in conn.execute(
             """
-            SELECT tc.project_id, tc.input_stimulus, s.test_run_id, s.source_metric, s.latency_ms
+            SELECT tc.project_id, tc.id AS test_case_id, tc.input_stimulus, s.source_metric, s.latency_ms
             FROM vw_run_latency_samples s
             JOIN test_run tr ON tr.id = s.test_run_id
             JOIN test_case tc ON tc.id = tr.test_case_id
@@ -503,20 +505,23 @@ def list_projects() -> list[dict[str, Any]]:
               AND s.latency_stage IN ('END_TO_END', 'PC_LATENCY', 'GAME_RENDER_LATENCY');
             """
         ):
-            pid_i, rid_i = int(m["project_id"]), int(m["test_run_id"])
-            run_stimulus[(pid_i, rid_i)] = str(m["input_stimulus"] or "CLICK")
-            run_samples[(pid_i, rid_i, str(m["source_metric"]))].append(float(m["latency_ms"]))
+            pid_i, cid_i = int(m["project_id"]), int(m["test_case_id"])
+            case_stimulus[(pid_i, cid_i)] = str(m["input_stimulus"] or "CLICK")
+            case_samples[(pid_i, cid_i, str(m["source_metric"]))].append(float(m["latency_ms"]))
 
-    # Pick the same primary metric per (project_id, run_id) as the Workbench
-    metrics_by_run: dict[tuple[int, int], dict[str, list[float]]] = defaultdict(dict)
-    for (pid, rid, metric), vals in run_samples.items():
-        metrics_by_run[(pid, rid)][metric] = vals
+    # Pick the same primary metric per (project_id, test_case_id) as the Workbench and evaluate pooled fences
+    metrics_by_case: dict[tuple[int, int], dict[str, list[float]]] = defaultdict(dict)
+    for (pid, cid, metric), vals in case_samples.items():
+        metrics_by_case[(pid, cid)][metric] = vals
 
     outliers_by_proj: dict[int, int] = defaultdict(int)
-    for (pid, rid), m_dict in metrics_by_run.items():
-        prim = _pick_metric_series(set(m_dict.keys()), run_stimulus.get((pid, rid), "CLICK"))
+    for (pid, cid), m_dict in metrics_by_case.items():
+        prim = _pick_metric_series(set(m_dict.keys()), case_stimulus.get((pid, cid), "CLICK"))
         if prim and prim in m_dict:
-            outliers_by_proj[pid] += count_total_latency_outliers(m_dict[prim])
+            min_ms = HARD_MIN_LATENCY_MS if prim == "OSLTT_TOTAL" else None
+            outliers_by_proj[pid] += int(
+                detect_total_latency_outliers(m_dict[prim], min_valid_ms=min_ms)["count"]
+            )
 
     result: list[dict[str, Any]] = []
     for r in rows:
@@ -1010,6 +1015,8 @@ def list_test_cases_with_stats(
         run_summaries: list[dict[str, Any]] = []
         run_patterns: list[PatternResult] = []
         primary_by_run = case_metrics.get(primary_metric, {}) if primary_metric else {}
+        prim_min_ms = HARD_MIN_LATENCY_MS if primary_metric == "OSLTT_TOTAL" else None
+        pooled_case_fences = detect_total_latency_outliers(all_shots, min_valid_ms=prim_min_ms) if all_shots else None
         for idx, rm in enumerate(runs_meta_by_case.get(cid, []), start=1):
             rid = int(rm["id"])
             vals = primary_by_run.get(rid, [])
@@ -1017,7 +1024,12 @@ def list_test_cases_with_stats(
             pat = classify_run_pattern(vals)
             if vals:
                 run_patterns.append(pat)
-            out_cnt = count_total_latency_outliers(vals)
+            out_info = detect_total_latency_outliers(
+                vals, reference_fences=pooled_case_fences, min_valid_ms=prim_min_ms
+            )
+            hard_cnt = int(out_info["hard_count"])
+            soft_cnt = int(out_info["soft_count"])
+            out_cnt = int(out_info["count"])
             ts_raw = str(rm.get("run_timestamp") or "")
             time_str = ts_raw[11:16] if len(ts_raw) >= 16 else ts_raw[:10]
             run_summaries.append(
@@ -1030,11 +1042,15 @@ def list_test_cases_with_stats(
                     "geomean": r_st["geomean"],
                     "stddev": r_st["stddev"],
                     "count": r_st["count"],
+                    "hard_outlier_count": hard_cnt,
+                    "soft_tail_count": soft_cnt,
                     "outlier_count": out_cnt,
                     "pattern": pat.to_dict(),
                 }
             )
         tc["run_summaries"] = run_summaries
+        tc["total_hard_outliers"] = sum(rs["hard_outlier_count"] for rs in run_summaries)
+        tc["total_soft_tails"] = sum(rs["soft_tail_count"] for rs in run_summaries)
         tc["total_outliers"] = sum(rs["outlier_count"] for rs in run_summaries)
         tc["pattern"] = aggregate_case_patterns(run_patterns).to_dict() if run_patterns else None
 
@@ -1331,7 +1347,7 @@ def link_runs_from_case(source_case_id: int, target_case_id: int) -> dict[str, i
 # --- Runs, Captures & Ingestion ---
 
 
-def list_test_runs(test_case_id: int) -> dict[str, Any]:
+def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str, Any]:
     with get_connection() as conn:
         tc_row = conn.execute(
             """
@@ -1549,18 +1565,42 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
         run["hw_telemetry"] = hw_by_run.get(rid)
         run["frame_time"] = ft_by_run.get(rid)
         run["pm_frametime"] = pm_ft_by_run.get(rid)
-        run["diagnostics"] = analyze_run_shots(
-            measurements,
-            frame_time=run["frame_time"],
-            test_case=tc_dict,
-            hw_telemetry=run["hw_telemetry"],
-            is_hardware=is_hw,
-        )
+        run["_is_hw_primary"] = is_hw
         run["is_anomaly"] = False
         runs.append(run)
         if included_in_agg:
             agg_runs.append(run)
             agg_patterns.append(run_pat)
+
+    case_is_hw = case_primary_metric == "OSLTT_TOTAL"
+    pooled_out_info = (
+        detect_total_latency_outliers(
+            all_valid_totals,
+            min_valid_ms=HARD_MIN_LATENCY_MS if case_is_hw else None,
+        )
+        if all_valid_totals
+        else None
+    )
+    agg_run_count = sum(1 for r in agg_runs if r["stats"]["count"] > 0)
+
+    for run in runs:
+        run_is_hw = bool(run.pop("_is_hw_primary", False))
+        in_agg = bool(run.get("included_in_aggregate", True))
+        use_pooled = pooled_out_info if (in_agg and pooled_out_info is not None) else None
+        run["diagnostics"] = analyze_run_shots(
+            run["measurements"],
+            frame_time=run["frame_time"],
+            test_case=tc_dict,
+            hw_telemetry=run["hw_telemetry"],
+            is_hardware=run_is_hw,
+            pooled_fences=use_pooled if agg_run_count >= 2 else None,
+            pooled_run_count=agg_run_count if in_agg else 1,
+        )
+        run["pooled_anomalies"] = classify_run_pooled_anomalies(
+            run["measurements"],
+            use_pooled,
+            is_hardware=run_is_hw,
+        )
 
     if len(run_medians) >= 3:
         med_vals = np.array([m for _, m in run_medians], dtype=float)
@@ -1580,12 +1620,36 @@ def list_test_runs(test_case_id: int) -> dict[str, Any]:
         if not r["included_in_aggregate"] and r["stats"]["count"] > 0
     )
 
+    pooled_fences_summary = (
+        {
+            "median": pooled_out_info["median"],
+            "q1": pooled_out_info["q1"],
+            "q3": pooled_out_info["q3"],
+            "iqr": pooled_out_info["iqr"],
+            "upper_fence": pooled_out_info["upper_fence"],
+            "lower_fence": pooled_out_info["lower_fence"],
+            "hard_upper_fence": pooled_out_info["hard_upper_fence"],
+            "hard_lower_fence": pooled_out_info["hard_lower_fence"],
+            "min_valid_ms": pooled_out_info["min_valid_ms"],
+            "hard_count": pooled_out_info["hard_count"],
+            "soft_count": pooled_out_info["soft_count"],
+            "count": pooled_out_info["count"],
+        }
+        if pooled_out_info is not None
+        else None
+    )
+
     return {
         "runs": runs,
         "case_primary_metric": case_primary_metric,
         "excluded_sw_run_count": excluded_sw_runs,
         "aggregate_stats": compute_latency_stats(all_valid_totals),
-        "run_consistency": compute_run_consistency(agg_runs, case_pattern=case_pattern_dict),
+        "pooled_fences": pooled_fences_summary,
+        "run_consistency": compute_run_consistency(
+            agg_runs,
+            case_pattern=case_pattern_dict,
+            target_moe_ms=target_moe_ms,
+        ),
         "case_pattern": case_pattern_dict,
         "matching_sources": matching_sources,
     }

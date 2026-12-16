@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import math
 from typing import Any
 
 import numpy as np
-from scipy.stats import gmean, kruskal, mannwhitneyu
+from scipy.stats import gmean, kruskal, mannwhitneyu, spearmanr, t as student_t
 
 
 def _safe_kruskal(arrays: list[np.ndarray]) -> tuple[float | None, float | None]:
@@ -170,61 +171,227 @@ def mad_sigma(arr: np.ndarray) -> float:
     return 1.4826 * raw if raw > 0 else float(np.std(arr, ddof=1))
 
 
-def detect_total_latency_outliers(values: Sequence[float] | np.ndarray) -> dict[str, Any]:
-    """Evaluate IQR + 3σ MAD outlier fences on total latency values."""
+HARD_MIN_LATENCY_MS: float = 3.0
+
+
+def detect_total_latency_outliers(
+    values: Sequence[float] | np.ndarray,
+    *,
+    reference_fences: dict[str, Any] | None = None,
+    min_valid_ms: float | None = HARD_MIN_LATENCY_MS,
+) -> dict[str, Any]:
+    """
+    Evaluate two-tier Tukey outlier fences on total latency values:
+      - hard_outlier: value < min_valid_ms (default 3.0 ms sensor false trigger) OR outside 3.0× IQR fences.
+      - soft_tail:    outside 1.5× IQR fences but inside 3.0× IQR fences (and >= min_valid_ms).
+
+    When `reference_fences` (from a pooled case) is supplied, `values` are classified against
+    those pooled fences instead of recomputing quartiles on the subset.
+    """
     arr = np.asarray(values, dtype=float)
     n = int(arr.size)
-    if n < 4:
-        empty = np.zeros(n, dtype=bool)
+    empty = np.zeros(n, dtype=bool)
+    low_trigger = (arr < float(min_valid_ms)) if (n > 0 and min_valid_ms is not None) else empty.copy()
+
+    if reference_fences is not None:
+        med = reference_fences.get("median")
+        q1 = reference_fences.get("q1")
+        q3 = reference_fences.get("q3")
+        iqr = reference_fences.get("iqr")
+        upper_fence = reference_fences.get("upper_fence")
+        lower_fence = reference_fences.get("lower_fence")
+        hard_upper_fence = reference_fences.get("hard_upper_fence")
+        hard_lower_fence = reference_fences.get("hard_lower_fence")
+        sigma = reference_fences.get("mad_sigma")
+        has_fences = upper_fence is not None and lower_fence is not None
+    elif n < 4:
         med = float(np.median(arr)) if n > 0 else None
-        return {
-            "median": med,
-            "q1": None,
-            "q3": None,
-            "iqr": None,
-            "upper_fence": None,
-            "lower_fence": None,
-            "mad_sigma": None,
-            "mad_thresh": None,
-            "high_iqr_mask": empty,
-            "low_iqr_mask": empty,
-            "robust_mask": empty,
-            "outlier_mask": empty,
-            "count": 0,
-        }
+        q1 = q3 = iqr = upper_fence = lower_fence = hard_upper_fence = hard_lower_fence = sigma = None
+        has_fences = False
+    else:
+        q1_f, med_f, q3_f = np.percentile(arr, [25, 50, 75])
+        q1 = float(q1_f)
+        med = float(med_f)
+        q3 = float(q3_f)
+        iqr = float(q3 - q1)
+        eff_iqr = max(iqr, 1.5)
+        upper_fence = float(q3 + 1.5 * eff_iqr)
+        lower_fence = float(q1 - 1.5 * eff_iqr)
+        hard_upper_fence = float(q3 + 3.0 * eff_iqr)
+        hard_lower_fence = float(q1 - 3.0 * eff_iqr)
+        sigma = mad_sigma(arr)
+        has_fences = True
 
-    q1, med, q3 = np.percentile(arr, [25, 50, 75])
-    iqr = float(q3 - q1)
-    eff_iqr = max(iqr, 1.5)
-    upper_fence = float(q3 + 1.5 * eff_iqr)
-    lower_fence = float(q1 - 1.5 * eff_iqr)
-    sigma = mad_sigma(arr)
-    mad_thresh = max(3.0 * sigma, 3.0) if sigma > 0 else float("inf")
+    if has_fences and n > 0:
+        assert upper_fence is not None and lower_fence is not None
+        eff_hard_hi = float(hard_upper_fence) if hard_upper_fence is not None else float(upper_fence)
+        eff_hard_lo = float(hard_lower_fence) if hard_lower_fence is not None else float(lower_fence)
+        high_hard = arr > eff_hard_hi
+        low_hard = arr < eff_hard_lo
+        hard_mask = low_trigger | high_hard | low_hard
+        high_iqr = arr > float(upper_fence)
+        low_iqr = arr < float(lower_fence)
+        soft_mask = (~hard_mask) & (high_iqr | low_iqr)
+    else:
+        high_hard = empty.copy()
+        low_hard = empty.copy()
+        high_iqr = empty.copy()
+        low_iqr = empty.copy()
+        hard_mask = low_trigger
+        soft_mask = empty.copy()
 
-    high_iqr = arr > upper_fence
-    low_iqr = arr < lower_fence
-    robust = (np.abs(arr - float(med)) > mad_thresh) if sigma > 0 else np.zeros(n, dtype=bool)
-    combined = high_iqr | low_iqr | robust
+    combined = hard_mask | soft_mask
+    hard_count = int(np.sum(hard_mask))
+    soft_count = int(np.sum(soft_mask))
     return {
-        "median": float(med),
-        "q1": float(q1),
-        "q3": float(q3),
-        "iqr": iqr,
-        "upper_fence": upper_fence,
-        "lower_fence": lower_fence,
-        "mad_sigma": sigma,
-        "mad_thresh": mad_thresh,
+        "median": float(med) if med is not None else None,
+        "q1": float(q1) if q1 is not None else None,
+        "q3": float(q3) if q3 is not None else None,
+        "iqr": float(iqr) if iqr is not None else None,
+        "upper_fence": float(upper_fence) if upper_fence is not None else None,
+        "lower_fence": float(lower_fence) if lower_fence is not None else None,
+        "hard_upper_fence": float(hard_upper_fence) if hard_upper_fence is not None else None,
+        "hard_lower_fence": float(hard_lower_fence) if hard_lower_fence is not None else None,
+        "min_valid_ms": float(min_valid_ms) if min_valid_ms is not None else None,
+        "mad_sigma": float(sigma) if sigma is not None else None,
+        "low_trigger_mask": low_trigger,
+        "high_hard_mask": high_hard,
+        "low_hard_mask": low_hard,
+        "hard_mask": hard_mask,
         "high_iqr_mask": high_iqr,
         "low_iqr_mask": low_iqr,
-        "robust_mask": robust,
+        "soft_mask": soft_mask,
         "outlier_mask": combined,
-        "count": int(np.sum(combined)),
+        "hard_count": hard_count,
+        "soft_count": soft_count,
+        "count": hard_count + soft_count,
     }
 
 
-def count_total_latency_outliers(values: Sequence[float] | np.ndarray) -> int:
-    """Count total-latency outliers using the shared IQR + 3σ MAD criteria."""
-    return int(detect_total_latency_outliers(values)["count"])
+def count_total_latency_outliers(
+    values: Sequence[float] | np.ndarray,
+    *,
+    reference_fences: dict[str, Any] | None = None,
+    min_valid_ms: float | None = HARD_MIN_LATENCY_MS,
+    tier: str = "all",
+) -> int:
+    """Count total-latency outliers using the shared two-tier Tukey fences ('all' | 'hard' | 'soft')."""
+    info = detect_total_latency_outliers(values, reference_fences=reference_fences, min_valid_ms=min_valid_ms)
+    if tier == "hard":
+        return int(info["hard_count"])
+    if tier == "soft":
+        return int(info["soft_count"])
+    return int(info["count"])
+
+
+def _hardware_sample_anomalies(
+    active: list[dict[str, Any]],
+    totals: np.ndarray,
+    is_hardware: bool,
+) -> tuple[list[bool], list[bool], float, np.ndarray | None, np.ndarray | None]:
+    """Compute per-sample (click_stall, bad_component) flags plus click median and component arrays."""
+    n = len(active)
+    click_flags = [False] * n
+    bad_flags = [bool(totals[i] <= 0.0) for i in range(n)]
+    if not is_hardware or n == 0:
+        return click_flags, bad_flags, 0.0, None, None
+
+    clicks = np.asarray([float(m.get("click_time_ms") or 0.0) for m in active], dtype=float)
+    procs = np.asarray([float(m.get("processing_latency_ms") or 0.0) for m in active], dtype=float)
+    disps = np.asarray([float(m.get("display_latency_ms") or 0.0) for m in active], dtype=float)
+    click_med = float(np.median(clicks))
+    click_sigma = mad_sigma(clicks)
+    for i in range(n):
+        clk, prc, dsp, val = float(clicks[i]), float(procs[i]), float(disps[i]), float(totals[i])
+        click_flags[i] = clk < 0 or abs(clk - click_med) > max(2.0, 5.0 * click_sigma)
+        bad_flags[i] = bad_flags[i] or (
+            dsp <= 0
+            or prc < 0
+            or (clk > 0 and prc > 0 and dsp > 0 and val < max(clk, prc, dsp) * 0.9)
+        )
+    return click_flags, bad_flags, click_med, clicks, disps
+
+
+def classify_run_pooled_anomalies(
+    measurements: list[dict[str, Any]],
+    pooled_fences: dict[str, Any] | None,
+    *,
+    is_hardware: bool = True,
+) -> dict[str, Any]:
+    """Classify a run's active samples against pooled case Tukey fences for Level 2 consistency."""
+    active = [m for m in sorted(measurements, key=_sample_idx) if not m.get("is_excluded")]
+    if not active:
+        return {
+            "hard_outlier_shot_ids": [],
+            "soft_tail_shot_ids": [],
+            "outlier_shot_ids": [],
+            "outlier_tiers": {},
+            "outlier_reasons": {},
+            "hard_count": 0,
+            "soft_count": 0,
+            "count": 0,
+        }
+
+    totals = np.asarray([_sample_latency(m) for m in active], dtype=float)
+    min_ms = HARD_MIN_LATENCY_MS if is_hardware else None
+    out_info = detect_total_latency_outliers(totals, reference_fences=pooled_fences, min_valid_ms=min_ms)
+    click_flags, bad_flags, click_med, clicks, disps = _hardware_sample_anomalies(active, totals, is_hardware)
+
+    upper_f = out_info["upper_fence"]
+    lower_f = out_info["lower_fence"]
+    hard_upper_f = out_info["hard_upper_fence"]
+    hard_lower_f = out_info["hard_lower_fence"]
+
+    hard_ids: list[int] = []
+    soft_ids: list[int] = []
+    tiers: dict[int, str] = {}
+    reasons_map: dict[int, str] = {}
+
+    for idx, m in enumerate(active):
+        val = float(totals[idx])
+        row_id = m.get("sample_row_id") if m.get("sample_row_id") is not None else m.get("id")
+        if row_id is None:
+            continue
+        rid_int = int(row_id)
+        hard_reasons: list[str] = []
+        if bool(out_info["low_trigger_mask"][idx]):
+            hard_reasons.append(f"Total {val:.2f} ms < {HARD_MIN_LATENCY_MS:.1f} ms (sensor false trigger)")
+        if bool(out_info["high_hard_mask"][idx]) and hard_upper_f is not None:
+            hard_reasons.append(f"Total {val:.2f} ms > pooled 3× IQR upper fence ({hard_upper_f:.2f} ms)")
+        elif bool(out_info["low_hard_mask"][idx]) and hard_lower_f is not None:
+            hard_reasons.append(f"Total {val:.2f} ms < pooled 3× IQR lower fence ({hard_lower_f:.2f} ms)")
+        if click_flags[idx] and clicks is not None:
+            hard_reasons.append(f"HID click stall ({float(clicks[idx]):.2f} ms vs median {click_med:.2f} ms)")
+        if bad_flags[idx]:
+            dsp = float(disps[idx]) if disps is not None else 0.0
+            hard_reasons.append(f"Invalid latency component (total={val:.2f} ms, display={dsp:.2f} ms)")
+
+        if hard_reasons:
+            hard_ids.append(rid_int)
+            tiers[rid_int] = "hard_outlier"
+            reasons_map[rid_int] = "; ".join(hard_reasons)
+            continue
+
+        if bool(out_info["soft_mask"][idx]):
+            if bool(out_info["high_iqr_mask"][idx]) and upper_f is not None:
+                reasons_map[rid_int] = f"Soft tail: {val:.2f} ms > pooled 1.5× IQR ({upper_f:.2f} ms)"
+            elif bool(out_info["low_iqr_mask"][idx]) and lower_f is not None:
+                reasons_map[rid_int] = f"Soft tail: {val:.2f} ms < pooled 1.5× IQR ({lower_f:.2f} ms)"
+            else:
+                reasons_map[rid_int] = f"Soft tail: outside pooled 1.5× IQR"
+            soft_ids.append(rid_int)
+            tiers[rid_int] = "soft_tail"
+
+    return {
+        "hard_outlier_shot_ids": hard_ids,
+        "soft_tail_shot_ids": soft_ids,
+        "outlier_shot_ids": hard_ids + soft_ids,
+        "outlier_tiers": tiers,
+        "outlier_reasons": reasons_map,
+        "hard_count": len(hard_ids),
+        "soft_count": len(soft_ids),
+        "count": len(hard_ids) + len(soft_ids),
+    }
 
 
 def _sample_latency(m: dict[str, Any]) -> float:
@@ -248,13 +415,19 @@ def analyze_run_shots(
     hw_telemetry: dict[str, Any] | None = None,
     *,
     is_hardware: bool = True,
+    pooled_fences: dict[str, Any] | None = None,
+    pooled_run_count: int = 1,
 ) -> dict[str, Any]:
     """Run capture-level diagnostics over latency samples (OSLTT or PresentMon) and frame-time telemetry."""
     all_shots = sorted(measurements, key=_sample_idx)
     active = [m for m in all_shots if not m.get("is_excluded")]
 
     flags: list[str] = []
-    outlier_shot_ids: list[int] = []
+    hard_outlier_shot_ids: list[int] = []
+    soft_tail_shot_ids: list[int] = []
+    within_pooled_iqr_shot_ids: list[int] = []
+    outlier_tiers: dict[int, str] = {}
+    outlier_reasons: dict[int, str] = {}
 
     if is_hardware:
         shot_numbers = [_sample_idx(m) for m in all_shots]
@@ -272,88 +445,136 @@ def analyze_run_shots(
         if pso_cnt and int(pso_cnt) > 0:
             flags.append(f"{int(pso_cnt)} shader PSO compile(s) during capture")
 
+    pooled_lo = (
+        float(pooled_fences["lower_fence"])
+        if pooled_run_count >= 2 and pooled_fences and pooled_fences.get("lower_fence") is not None
+        else None
+    )
+    pooled_hi = (
+        float(pooled_fences["upper_fence"])
+        if pooled_run_count >= 2 and pooled_fences and pooled_fences.get("upper_fence") is not None
+        else None
+    )
+
     if len(active) < 4:
+        totals_small = np.asarray([_sample_latency(m) for m in active], dtype=float)
+        min_ms = HARD_MIN_LATENCY_MS if is_hardware else None
+        out_small = detect_total_latency_outliers(totals_small, min_valid_ms=min_ms)
+        click_flags, bad_flags, click_med, clicks, disps = _hardware_sample_anomalies(active, totals_small, is_hardware)
+        for idx, m in enumerate(active):
+            val = float(totals_small[idx])
+            row_id = m.get("sample_row_id") if m.get("sample_row_id") is not None else m.get("id")
+            if row_id is None:
+                continue
+            rid_int = int(row_id)
+            h_reasons: list[str] = []
+            if bool(out_small["low_trigger_mask"][idx]):
+                h_reasons.append(f"Total {val:.2f} ms < {HARD_MIN_LATENCY_MS:.1f} ms (sensor false trigger)")
+            if click_flags[idx] and clicks is not None:
+                h_reasons.append(f"HID click stall ({float(clicks[idx]):.2f} ms vs median {click_med:.2f} ms)")
+            if bad_flags[idx]:
+                dsp = float(disps[idx]) if disps is not None else 0.0
+                h_reasons.append(f"Invalid latency component (total={val:.2f} ms, display={dsp:.2f} ms)")
+            if h_reasons:
+                hard_outlier_shot_ids.append(rid_int)
+                outlier_tiers[rid_int] = "hard_outlier"
+                outlier_reasons[rid_int] = "; ".join(h_reasons)
+        if hard_outlier_shot_ids:
+            noun = "hard anomaly" if len(hard_outlier_shot_ids) == 1 else "hard anomalies"
+            flags.append(f"{len(hard_outlier_shot_ids)} {noun}")
         return {
             "flags": flags,
-            "outlier_shot_ids": outlier_shot_ids,
-            "outlier_reasons": {},
+            "hard_outlier_shot_ids": hard_outlier_shot_ids,
+            "soft_tail_shot_ids": soft_tail_shot_ids,
+            "within_pooled_iqr_shot_ids": within_pooled_iqr_shot_ids,
+            "outlier_shot_ids": list(hard_outlier_shot_ids),
+            "outlier_tiers": outlier_tiers,
+            "outlier_reasons": outlier_reasons,
             "upper_fence_ms": None,
             "lower_fence_ms": None,
-            "median_ms": float(np.median([_sample_latency(m) for m in active])) if active else None,
+            "hard_upper_fence_ms": None,
+            "hard_lower_fence_ms": None,
+            "pooled_upper_fence_ms": pooled_hi,
+            "pooled_lower_fence_ms": pooled_lo,
+            "median_ms": float(np.median(totals_small)) if active else None,
             "mad_sigma_ms": None,
             "skew_gap_pct": None,
         }
 
     totals = np.asarray([_sample_latency(m) for m in active], dtype=float)
-    out_info = detect_total_latency_outliers(totals)
+    min_ms = HARD_MIN_LATENCY_MS if is_hardware else None
+    out_info = detect_total_latency_outliers(totals, min_valid_ms=min_ms)
     median = float(out_info["median"])
     iqr = float(out_info["iqr"])
     upper_fence = float(out_info["upper_fence"])
     lower_fence = float(out_info["lower_fence"])
+    hard_upper_fence = float(out_info["hard_upper_fence"])
+    hard_lower_fence = float(out_info["hard_lower_fence"])
     sigma = float(out_info["mad_sigma"])
-    mad_thresh = float(out_info["mad_thresh"])
-    high_iqr_mask = out_info["high_iqr_mask"]
-    low_iqr_mask = out_info["low_iqr_mask"]
-    robust_mask = out_info["robust_mask"]
 
     pos_totals = totals[totals > 0]
     geom = float(gmean(pos_totals)) if pos_totals.size > 0 else float(np.mean(totals))
     skew_gap_pct = float((geom - median) / median * 100.0) if median > 0 else 0.0
 
-    clicks = np.asarray([float(m.get("click_time_ms") or 0.0) for m in active], dtype=float) if is_hardware else None
-    procs = np.asarray([float(m.get("processing_latency_ms") or 0.0) for m in active], dtype=float) if is_hardware else None
-    disps = np.asarray([float(m.get("display_latency_ms") or 0.0) for m in active], dtype=float) if is_hardware else None
-    click_med = float(np.median(clicks)) if clicks is not None else 0.0
-    click_sigma = mad_sigma(clicks) if clicks is not None else 0.0
+    click_flags, bad_flags, click_med, clicks, disps = _hardware_sample_anomalies(active, totals, is_hardware)
 
-    outlier_reasons: dict[int, str] = {}
-    all_high_fence = True
     for idx, m in enumerate(active):
         val = float(totals[idx])
-        is_high_iqr = bool(high_iqr_mask[idx])
-        is_low_iqr = bool(low_iqr_mask[idx])
-        is_robust_outlier = bool(robust_mask[idx])
-        is_click_outlier = False
-        bad_component = val <= 0
-        clk = prc = dsp = 0.0
+        row_id = m.get("sample_row_id") if m.get("sample_row_id") is not None else m.get("id")
+        if row_id is None:
+            continue
+        rid_int = int(row_id)
 
-        if is_hardware and clicks is not None and procs is not None and disps is not None:
-            clk, prc, dsp = float(clicks[idx]), float(procs[idx]), float(disps[idx])
-            # Only flag genuine HID stalls (>= 2.0 ms deviation), never sub-millisecond USB microframe jitter
-            is_click_outlier = clk < 0 or abs(clk - click_med) > max(2.0, 5.0 * click_sigma)
-            bad_component = bad_component or (
-                dsp <= 0
-                or prc < 0
-                or (clk > 0 and prc > 0 and dsp > 0 and val < max(clk, prc, dsp) * 0.9)
-            )
+        hard_reasons: list[str] = []
+        if bool(out_info["low_trigger_mask"][idx]):
+            hard_reasons.append(f"Total {val:.2f} ms < {HARD_MIN_LATENCY_MS:.1f} ms (sensor false trigger)")
+        if bool(out_info["high_hard_mask"][idx]):
+            hard_reasons.append(f"Total {val:.2f} ms > 3× IQR upper fence ({hard_upper_fence:.2f} ms)")
+        elif bool(out_info["low_hard_mask"][idx]):
+            hard_reasons.append(f"Total {val:.2f} ms < 3× IQR lower fence ({hard_lower_fence:.2f} ms)")
+        if click_flags[idx] and clicks is not None:
+            hard_reasons.append(f"HID click stall ({float(clicks[idx]):.2f} ms vs median {click_med:.2f} ms)")
+        if bad_flags[idx]:
+            dsp = float(disps[idx]) if disps is not None else 0.0
+            hard_reasons.append(f"Invalid latency component (total={val:.2f} ms, display={dsp:.2f} ms)")
 
-        reasons: list[str] = []
-        if is_high_iqr:
-            reasons.append(f"Total {val:.2f} ms > IQR upper fence ({upper_fence:.2f} ms)")
-        elif is_low_iqr:
-            reasons.append(f"Total {val:.2f} ms < IQR lower fence ({lower_fence:.2f} ms)")
-        if is_robust_outlier:
-            reasons.append(
-                f"Total {val:.2f} ms deviates > 3σ MAD from median {median:.2f} ms (|Δ|={abs(val - median):.2f} > {mad_thresh:.2f} ms)"
-            )
-        if is_click_outlier:
-            reasons.append(f"HID click stall ({clk:.2f} ms vs median {click_med:.2f} ms)")
-        if bad_component:
-            reasons.append(f"Invalid latency component (total={val:.2f} ms, display={dsp:.2f} ms)")
+        if hard_reasons:
+            hard_outlier_shot_ids.append(rid_int)
+            outlier_tiers[rid_int] = "hard_outlier"
+            outlier_reasons[rid_int] = "; ".join(hard_reasons)
+            continue
 
-        if reasons:
-            if not is_high_iqr:
-                all_high_fence = False
-            row_id = m.get("sample_row_id") if m.get("sample_row_id") is not None else m.get("id")
-            if row_id is not None:
-                rid_int = int(row_id)
-                outlier_shot_ids.append(rid_int)
-                outlier_reasons[rid_int] = "; ".join(reasons)
+        if bool(out_info["soft_mask"][idx]):
+            if bool(out_info["high_iqr_mask"][idx]):
+                soft_reason = f"Total {val:.2f} ms > 1.5× IQR upper fence ({upper_fence:.2f} ms)"
+            else:
+                soft_reason = f"Total {val:.2f} ms < 1.5× IQR lower fence ({lower_fence:.2f} ms)"
 
-    if outlier_shot_ids:
-        noun = "outlier/anomalous sample" if len(outlier_shot_ids) == 1 else "outlier/anomalous samples"
-        suffix = f" (>{upper_fence:.1f} ms)" if all_high_fence else ""
-        flags.append(f"{len(outlier_shot_ids)} {noun}{suffix}")
+            # In multi-run cases, downgrade single-run soft tails that sit inside the pooled case's 1.5× IQR
+            if pooled_lo is not None and pooled_hi is not None and pooled_lo <= val <= pooled_hi:
+                within_pooled_iqr_shot_ids.append(rid_int)
+                outlier_tiers[rid_int] = "within_pooled_iqr"
+                outlier_reasons[rid_int] = (
+                    f"Within pooled case IQR ({max(0.0, pooled_lo):.2f}–{pooled_hi:.2f} ms); "
+                    f"run-only 1.5× tail ({soft_reason})"
+                )
+            else:
+                soft_tail_shot_ids.append(rid_int)
+                outlier_tiers[rid_int] = "soft_tail"
+                if pooled_lo is not None and pooled_hi is not None:
+                    outlier_reasons[rid_int] = (
+                        f"{soft_reason} (pooled case 1.5× IQR: {max(0.0, pooled_lo):.2f}–{pooled_hi:.2f} ms)"
+                    )
+                else:
+                    outlier_reasons[rid_int] = soft_reason
+
+    outlier_shot_ids = hard_outlier_shot_ids + soft_tail_shot_ids
+    if hard_outlier_shot_ids:
+        noun = "hard anomaly" if len(hard_outlier_shot_ids) == 1 else "hard anomalies"
+        flags.append(f"{len(hard_outlier_shot_ids)} {noun}")
+    if soft_tail_shot_ids:
+        noun = "soft tail" if len(soft_tail_shot_ids) == 1 else "soft tails"
+        flags.append(f"{len(soft_tail_shot_ids)} {noun} (1.5× IQR)")
 
     if is_hardware and disps is not None and (np.any(disps <= 0) or np.any(totals <= 0)):
         flags.append("Zero/negative display or total latency detected")
@@ -440,10 +661,18 @@ def analyze_run_shots(
 
     return {
         "flags": flags,
+        "hard_outlier_shot_ids": hard_outlier_shot_ids,
+        "soft_tail_shot_ids": soft_tail_shot_ids,
+        "within_pooled_iqr_shot_ids": within_pooled_iqr_shot_ids,
         "outlier_shot_ids": outlier_shot_ids,
+        "outlier_tiers": outlier_tiers,
         "outlier_reasons": outlier_reasons,
         "upper_fence_ms": upper_fence,
         "lower_fence_ms": lower_fence,
+        "hard_upper_fence_ms": hard_upper_fence,
+        "hard_lower_fence_ms": hard_lower_fence,
+        "pooled_upper_fence_ms": pooled_hi,
+        "pooled_lower_fence_ms": pooled_lo,
         "median_ms": float(median),
         "mad_sigma_ms": float(sigma),
         "skew_gap_pct": skew_gap_pct,
@@ -487,9 +716,336 @@ def compute_project_omnibus(
     }
 
 
+DEFAULT_TARGET_MOE_MS: float = 2.0
+_MAX_ADDITIONAL_RUNS_CAP: int = 25
+
+
+def _projected_cluster_moe_ms(
+    r_runs: int,
+    n_per_run: float,
+    sigma2_between: float,
+    sigma2_within: float,
+) -> float:
+    """Project cluster-aware 95% MoE (ms) for `r_runs` independent runs of `n_per_run` samples."""
+    if r_runs < 2 or n_per_run <= 0.0:
+        return float("inf")
+    var_mean = (sigma2_between / float(r_runs)) + (sigma2_within / (float(r_runs) * float(n_per_run)))
+    se = math.sqrt(max(0.0, var_mean))
+    return float(student_t.ppf(0.975, df=r_runs - 1) * se)
+
+
+def analyze_sampling_sufficiency(
+    runs_samples: Sequence[Sequence[float] | np.ndarray],
+    target_moe_ms: float = DEFAULT_TARGET_MOE_MS,
+    *,
+    case_pattern: Any = None,
+) -> dict[str, Any]:
+    """
+    Two-level random-effects ANOVA sampling sufficiency & precision advisor.
+
+    Decomposes latency variance into within-run (`sigma2_within`) and between-run
+    (`sigma2_between`) components, computes cluster-aware 95% Margin of Error (`moe_95_ms`),
+    tests for chronological monotonic drift via Spearman rank correlation, and forecasts
+    how many additional independent runs are needed to reach `target_moe_ms`.
+    """
+    target = max(0.1, float(target_moe_ms))
+    arrays: list[np.ndarray] = []
+    for raw in runs_samples:
+        arr = np.asarray(raw, dtype=float)
+        arr = arr[np.isfinite(arr)]
+        if arr.size >= 1:
+            arrays.append(arr)
+
+    r_cnt = len(arrays)
+    total_n = int(sum(a.size for a in arrays))
+
+    if r_cnt == 0:
+        return {
+            "status": "insufficient_runs",
+            "verdict_label": "Need Baseline Runs",
+            "severity": "info",
+            "run_count": 0,
+            "total_samples": 0,
+            "target_moe_ms": target,
+            "n0": None,
+            "ms_within": None,
+            "ms_between": None,
+            "sigma2_within": None,
+            "sigma2_between": None,
+            "icc": None,
+            "n_eff": None,
+            "between_error_share": None,
+            "se_cluster_ms": None,
+            "moe_95_ms": None,
+            "geomean_ms": None,
+            "geomean_ci_low_ms": None,
+            "geomean_ci_high_ms": None,
+            "geomean_moe_pct": None,
+            "drift_rho": None,
+            "drift_p_value": None,
+            "drift_direction": None,
+            "median_span_ms": 0.0,
+            "is_monotonic_drift": False,
+            "additional_runs_needed": 3,
+            "capped": False,
+            "projections": [],
+            "guidance": "Record at least 3 independent runs to assess between-run variance and convergence.",
+        }
+
+    run_medians = [float(np.median(a)) for a in arrays]
+    median_span_ms = float(max(run_medians) - min(run_medians)) if len(run_medians) >= 2 else 0.0
+
+    if r_cnt == 1:
+        a0 = arrays[0]
+        n0 = float(a0.size)
+        s2_w = float(np.var(a0, ddof=1)) if a0.size > 1 else 0.0
+        se_pooled = math.sqrt(s2_w / n0) if a0.size > 1 else 0.0
+        moe_95 = float(student_t.ppf(0.975, df=a0.size - 1) * se_pooled) if a0.size > 1 else None
+
+        pos = a0[a0 > 0]
+        gm_val = float(gmean(pos)) if pos.size > 0 else None
+        gm_lo = gm_hi = gm_pct = None
+        if pos.size > 1 and gm_val is not None:
+            log_s2 = float(np.var(np.log(pos), ddof=1))
+            half_log = float(student_t.ppf(0.975, df=pos.size - 1) * math.sqrt(log_s2 / pos.size))
+            gm_lo = float(gm_val * math.exp(-half_log))
+            gm_hi = float(gm_val * math.exp(half_log))
+            gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
+
+        return {
+            "status": "insufficient_runs",
+            "verdict_label": "Need Baseline Runs",
+            "severity": "info",
+            "run_count": 1,
+            "total_samples": total_n,
+            "target_moe_ms": target,
+            "n0": n0,
+            "ms_within": s2_w,
+            "ms_between": None,
+            "sigma2_within": s2_w,
+            "sigma2_between": 0.0,
+            "icc": 0.0,
+            "n_eff": n0,
+            "between_error_share": 0.0,
+            "se_cluster_ms": se_pooled,
+            "moe_95_ms": moe_95,
+            "geomean_ms": gm_val,
+            "geomean_ci_low_ms": gm_lo,
+            "geomean_ci_high_ms": gm_hi,
+            "geomean_moe_pct": gm_pct,
+            "drift_rho": None,
+            "drift_p_value": None,
+            "drift_direction": None,
+            "median_span_ms": 0.0,
+            "is_monotonic_drift": False,
+            "additional_runs_needed": 2,
+            "capped": False,
+            "projections": [],
+            "guidance": "Only 1 run recorded — collect 2 more independent runs (target ≥ 3) to measure between-run variance.",
+        }
+
+    # --- R >= 2: One-Way Random-Effects ANOVA (unbalanced-safe Satterthwaite / Searle) ---
+    ns = np.array([float(a.size) for a in arrays], dtype=float)
+    means = np.array([float(np.mean(a)) for a in arrays], dtype=float)
+    grand_mean = float(np.sum(ns * means) / float(total_n))
+
+    n0 = float((float(total_n) - float(np.sum(ns * ns)) / float(total_n)) / float(r_cnt - 1))
+    ss_between = float(np.sum(ns * (means - grand_mean) ** 2))
+    ss_within = float(sum(float(np.sum((a - float(means[i])) ** 2)) for i, a in enumerate(arrays)))
+
+    ms_between = ss_between / float(r_cnt - 1)
+    ms_within = (ss_within / float(total_n - r_cnt)) if total_n > r_cnt else 0.0
+
+    sigma2_within = max(0.0, ms_within)
+    sigma2_between = max(0.0, (ms_between - ms_within) / n0) if n0 > 0.0 else 0.0
+
+    denom_icc = sigma2_between + sigma2_within
+    icc = (sigma2_between / denom_icc) if denom_icc > 0.0 else 0.0
+    design_effect = 1.0 + max(0.0, n0 - 1.0) * icc
+    n_eff = float(total_n) / design_effect if design_effect > 0.0 else float(total_n)
+
+    var_between_term = sigma2_between / float(r_cnt)
+    var_within_term = (sigma2_within / (float(r_cnt) * n0)) if n0 > 0.0 else 0.0
+    var_mean = var_between_term + var_within_term
+    between_error_share = (var_between_term / var_mean) if var_mean > 0.0 else 0.0
+
+    se_cluster = math.sqrt(max(0.0, var_mean))
+    t_crit = float(student_t.ppf(0.975, df=r_cnt - 1))
+    moe_95_ms = float(t_crit * se_cluster)
+
+    # Log-space geomean cluster-aware 95% CI (for strictly positive samples)
+    gm_val = gm_lo = gm_hi = gm_pct = None
+    pos_arrays = [a[a > 0] for a in arrays]
+    if all(pa.size >= 1 for pa in pos_arrays):
+        all_pos = np.concatenate(pos_arrays)
+        pos_n = int(all_pos.size)
+        gm_val = float(gmean(all_pos))
+        log_arrays = [np.log(pa) for pa in pos_arrays]
+        pos_ns = np.array([float(la.size) for la in log_arrays], dtype=float)
+        log_means = np.array([float(np.mean(la)) for la in log_arrays], dtype=float)
+        log_grand = float(np.sum(pos_ns * log_means) / float(pos_n))
+        log_n0 = float((float(pos_n) - float(np.sum(pos_ns * pos_ns)) / float(pos_n)) / float(r_cnt - 1))
+        log_ms_b = float(np.sum(pos_ns * (log_means - log_grand) ** 2)) / float(r_cnt - 1)
+        log_ss_w = float(sum(float(np.sum((la - float(log_means[i])) ** 2)) for i, la in enumerate(log_arrays)))
+        log_ms_w = (log_ss_w / float(pos_n - r_cnt)) if pos_n > r_cnt else 0.0
+        log_s2_w = max(0.0, log_ms_w)
+        log_s2_b = max(0.0, (log_ms_b - log_ms_w) / log_n0) if log_n0 > 0.0 else 0.0
+        log_se = math.sqrt(max(0.0, log_s2_b / float(r_cnt) + (log_s2_w / (float(r_cnt) * log_n0) if log_n0 > 0.0 else 0.0)))
+        half_log = float(t_crit * log_se)
+        gm_lo = float(gm_val * math.exp(-half_log))
+        gm_hi = float(gm_val * math.exp(half_log))
+        gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
+
+    # --- Monotonic Chronological Drift Test (R >= 4) ---
+    drift_rho: float | None = None
+    drift_p: float | None = None
+    drift_dir: str | None = None
+    is_monotonic_drift = False
+    if r_cnt >= 4 and median_span_ms > 0.0:
+        run_idx = np.arange(1, r_cnt + 1, dtype=float)
+        sp = spearmanr(run_idx, np.asarray(run_medians, dtype=float))
+        rho_raw = float(sp.statistic) if hasattr(sp, "statistic") else float(sp[0])
+        p_raw = float(sp.pvalue) if hasattr(sp, "pvalue") else float(sp[1])
+        if np.isfinite(rho_raw) and np.isfinite(p_raw):
+            drift_rho = rho_raw
+            drift_p = p_raw
+            is_monotonic_drift = bool(abs(drift_rho) >= 0.85 and drift_p <= 0.05 and median_span_ms >= 1.5)
+            if is_monotonic_drift:
+                drift_dir = "upward" if drift_rho > 0 else "downward"
+
+    # --- Projections (+2 and +4 independent runs) ---
+    proj_p2 = _projected_cluster_moe_ms(r_cnt + 2, n0, sigma2_between, sigma2_within)
+    proj_p4 = _projected_cluster_moe_ms(r_cnt + 4, n0, sigma2_between, sigma2_within)
+    projections = [
+        {"add_runs": 2, "total_runs": r_cnt + 2, "projected_moe_ms": round(proj_p2, 2)},
+        {"add_runs": 4, "total_runs": r_cnt + 4, "projected_moe_ms": round(proj_p4, 2)},
+    ]
+
+    # --- Verdict & Additional Runs Forecast ---
+    additional_runs_needed: int | None = 0
+    capped = False
+    if r_cnt < 3:
+        status = "insufficient_runs"
+        verdict_label = "Need Baseline Runs"
+        severity = "info"
+        additional_runs_needed = 3 - r_cnt
+    elif is_monotonic_drift:
+        status = "systemic_drift"
+        verdict_label = "Systemic Drift"
+        severity = "danger"
+        additional_runs_needed = None
+    elif moe_95_ms <= target:
+        status = "converged"
+        verdict_label = "Converged"
+        severity = "ok"
+        additional_runs_needed = 0
+    else:
+        status = "add_runs" if between_error_share >= 0.5 else "add_samples"
+        verdict_label = "Add Independent Runs" if status == "add_runs" else "Add Samples / Runs"
+        severity = "warn"
+        found = None
+        for add in range(1, _MAX_ADDITIONAL_RUNS_CAP + 1):
+            if _projected_cluster_moe_ms(r_cnt + add, n0, sigma2_between, sigma2_within) <= target:
+                found = add
+                break
+        if found is not None:
+            additional_runs_needed = found
+            capped = False
+        else:
+            additional_runs_needed = _MAX_ADDITIONAL_RUNS_CAP
+            capped = True
+
+    # --- Concrete Actionable Guidance ---
+    pat_code, pat_short, pat_details = _extract_pattern_info(case_pattern)
+    pat_note = ""
+    if pat_code == "sawtooth_drift":
+        wrap_ms = pat_details.get("wrap_amplitude_ms")
+        wrap_txt = f"~{float(wrap_ms):.1f} ms wrap" if wrap_ms is not None else (pat_short or "periodic wrap")
+        pat_note = f" Note: intra-run periodic phase drift detected ({wrap_txt})."
+    elif pat_code == "bimodal":
+        pat_note = " Note: intra-run bimodal clustering detected."
+    elif pat_code in ("spikes", "regime_shift"):
+        pat_note = " Note: intra-run anomalies detected — inspect individual runs."
+
+    if status == "insufficient_runs":
+        need_base = 3 - r_cnt
+        guidance = (
+            f"Only {r_cnt} runs recorded (95% CI ±{moe_95_ms:.2f} ms with df={r_cnt - 1}) — "
+            f"add {need_base} more independent run{'s' if need_base != 1 else ''} to establish baseline convergence."
+        )
+    elif status == "systemic_drift":
+        dir_txt = f" {drift_dir}" if drift_dir else ""
+        guidance = (
+            f"Monotonic{dir_txt} drift detected across {r_cnt} runs "
+            f"(Spearman ρ = {drift_rho:+.2f}, p = {drift_p:.3f}, span {median_span_ms:.1f} ms) — "
+            f"check thermals, clocks, or background load before adding runs."
+        )
+    elif status == "converged":
+        guidance = (
+            f"95% CI (±{moe_95_ms:.2f} ms) is within your ±{target:.1f} ms target across {r_cnt} runs "
+            f"(N_eff = {n_eff:.0f} / {total_n} samples).{pat_note}"
+        )
+    elif status == "add_runs":
+        share_pct = round(between_error_share * 100.0)
+        need_txt = (
+            f">{_MAX_ADDITIONAL_RUNS_CAP} more runs"
+            if capped
+            else f"~{additional_runs_needed} more run{'s' if additional_runs_needed != 1 else ''}"
+        )
+        guidance = (
+            f"{share_pct:.0f}% of uncertainty is between runs — more shots per run won't help. "
+            f"+2 runs → ~±{proj_p2:.1f} ms, +4 runs → ~±{proj_p4:.1f} ms; {need_txt} for ±{target:.1f} ms.{pat_note}"
+        )
+    else:  # add_samples
+        within_pct = round((1.0 - between_error_share) * 100.0)
+        need_txt = (
+            f">{_MAX_ADDITIONAL_RUNS_CAP} more runs"
+            if capped
+            else f"~{additional_runs_needed} more run{'s' if additional_runs_needed != 1 else ''}"
+        )
+        guidance = (
+            f"Within-run variance accounts for {within_pct:.0f}% of uncertainty (ICC = {icc:.2f}). "
+            f"Increase shots per run or add {need_txt} (+2 runs → ~±{proj_p2:.1f} ms) for ±{target:.1f} ms.{pat_note}"
+        )
+
+    return {
+        "status": status,
+        "verdict_label": verdict_label,
+        "severity": severity,
+        "run_count": r_cnt,
+        "total_samples": total_n,
+        "target_moe_ms": target,
+        "n0": n0,
+        "ms_within": ms_within,
+        "ms_between": ms_between,
+        "sigma2_within": sigma2_within,
+        "sigma2_between": sigma2_between,
+        "icc": icc,
+        "n_eff": n_eff,
+        "between_error_share": between_error_share,
+        "se_cluster_ms": se_cluster,
+        "moe_95_ms": moe_95_ms,
+        "geomean_ms": gm_val,
+        "geomean_ci_low_ms": gm_lo,
+        "geomean_ci_high_ms": gm_hi,
+        "geomean_moe_pct": gm_pct,
+        "drift_rho": drift_rho,
+        "drift_p_value": drift_p,
+        "drift_direction": drift_dir,
+        "median_span_ms": median_span_ms,
+        "is_monotonic_drift": is_monotonic_drift,
+        "additional_runs_needed": additional_runs_needed,
+        "capped": capped,
+        "projections": projections,
+        "guidance": guidance,
+    }
+
+
 def compute_run_consistency(
     runs: list[dict[str, Any]],
     case_pattern: Any = None,
+    *,
+    target_moe_ms: float = DEFAULT_TARGET_MOE_MS,
 ) -> dict[str, Any]:
     valid_runs: list[tuple[dict[str, Any], np.ndarray]] = []
     for r in runs:
@@ -501,6 +1057,12 @@ def compute_run_consistency(
         if len(vals) >= 2:
             valid_runs.append((r, np.asarray(vals, dtype=float)))
 
+    sufficiency = analyze_sampling_sufficiency(
+        [arr for _, arr in valid_runs],
+        target_moe_ms=target_moe_ms,
+        case_pattern=case_pattern,
+    )
+
     if len(valid_runs) < 2:
         return {
             "run_count": len(valid_runs),
@@ -509,6 +1071,7 @@ def compute_run_consistency(
             "median_span_ms": 0.0,
             "pairwise": [],
             "pattern": None,
+            "sufficiency": sufficiency,
         }
 
     _, omnibus_p = _safe_kruskal([arr for _, arr in valid_runs])
@@ -562,4 +1125,5 @@ def compute_run_consistency(
         "median_span_ms": median_span_ms,
         "pairwise": raw_pairs,
         "pattern": banner,
+        "sufficiency": sufficiency,
     }

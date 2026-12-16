@@ -618,6 +618,11 @@ html, body {
     border-color: var(--ll-warning-border);
     color: var(--ll-warning);
 }
+.ll-badge-danger {
+    background-color: var(--ll-danger-bg);
+    border-color: var(--ll-danger-border);
+    color: var(--ll-danger);
+}
 .ll-badge-info {
     background-color: var(--ll-info-bg);
     border-color: var(--ll-info-border);
@@ -982,6 +987,9 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
 .ll-ol-run--outlier {
     border-left-color: var(--ll-warning) !important;
 }
+.ll-ol-run--hard-outlier {
+    border-left-color: var(--ll-danger) !important;
+}
 .ll-ol-run--selected {
     background-color: var(--ll-selected) !important;
     border-color: var(--ll-accent) !important;
@@ -1101,6 +1109,9 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
 }
 .ll-flat-row--outlier {
     background-color: var(--ll-warning-bg);
+}
+.ll-flat-row--hard-outlier {
+    background-color: var(--ll-danger-bg);
 }
 .ll-flat-row--excluded {
     opacity: 0.45;

@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from analysis.pareto import compute_pareto_frontier
-from stats import detect_total_latency_outliers
+from stats import HARD_MIN_LATENCY_MS, classify_run_pooled_anomalies, detect_total_latency_outliers
 from ui.colors import contrast_vendor_color
 from ui.helpers import short_run_label
 from ui.theme import FONT_SANS, get_chart_palette
@@ -809,8 +809,10 @@ def build_case_timeline_option(
     runs_with_vals: list[tuple[int, dict[str, Any], list[float], set[int]]],
     agg: dict[str, Any],
     pal: dict[str, Any],
+    *,
+    pooled_fences: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build an ECharts multi-run Shots Over Time option with dotted run boundaries for Level 2."""
+    """Build an ECharts multi-run Shots Over Time option with pooled two-tier Tukey fences for Level 2."""
     total_active = sum(len(vals) for _, _, vals, _ in runs_with_vals)
     step = max(1, total_active // 1800)
 
@@ -822,13 +824,28 @@ def build_case_timeline_option(
     first_is_hw = (runs_with_vals[0][1].get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
     base_clr = pal["positive"] if first_is_hw else pal["accent"]
 
-    for run_pos, (orig_idx, r, _vals, diag_outs) in enumerate(runs_with_vals):
+    pooled_vals = [v for _, _, vals, _ in runs_with_vals for v in vals]
+    iqr_info = (
+        pooled_fences
+        if pooled_fences is not None
+        else detect_total_latency_outliers(
+            pooled_vals,
+            min_valid_ms=HARD_MIN_LATENCY_MS if first_is_hw else None,
+        )
+    )
+
+    for run_pos, (orig_idx, r, _vals, _legacy_outs) in enumerate(runs_with_vals):
         rid = int(r["id"])
         run_lbl = f"Run {orig_idx + 1}"
-        out_cnt = len(diag_outs)
-        reasons_map = {
-            int(k): str(v) for k, v in ((r.get("diagnostics") or {}).get("outlier_reasons") or {}).items()
-        }
+        run_is_hw = (r.get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
+        pa = r.get("pooled_anomalies") or classify_run_pooled_anomalies(
+            r["measurements"],
+            iqr_info,
+            is_hardware=run_is_hw,
+        )
+        hard_ids = {int(x) for x in (pa.get("hard_outlier_shot_ids") or [])}
+        soft_ids = {int(x) for x in (pa.get("soft_tail_shot_ids") or [])}
+        reasons_map = {int(k): str(v) for k, v in (pa.get("outlier_reasons") or {}).items()}
         if run_pos > 0:
             line_pts.append(None)
             boundary_marks.append(
@@ -863,8 +880,11 @@ def build_case_timeline_option(
         for m in active_ms:
             val = round(float(m["latency_ms"]), 3)
             s_rid = int(m.get("sample_row_id", m["id"]))
-            is_out = s_rid in diag_outs
-            pt_clr = (pal["danger"] if out_cnt >= 5 else pal["warning"]) if is_out else base_clr
+            is_hard = s_rid in hard_ids
+            is_soft = (not is_hard) and (s_rid in soft_ids)
+            tier = "hard_outlier" if is_hard else ("soft_tail" if is_soft else "ok")
+            pt_clr = pal["danger"] if is_hard else (pal["warning"] if is_soft else base_clr)
+            sym_size = 9 if is_hard else (7.5 if is_soft else (5 if total_active <= 300 else 3.5))
             line_pts.append([cursor, val])
             all_y_vals.append(val)
             scatter_pts_all.append(
@@ -873,27 +893,26 @@ def build_case_timeline_option(
                     "runId": rid,
                     "runLabel": run_lbl,
                     "sampleIndex": int(m["sample_index"]),
-                    "isOutlier": is_out,
+                    "tier": tier,
+                    "isOutlier": is_hard or is_soft,
                     "reason": reasons_map.get(s_rid, ""),
-                    "symbolSize": 8 if is_out else (5 if total_active <= 300 else 3.5),
+                    "symbolSize": sym_size,
                     "itemStyle": {
                         "color": pt_clr,
-                        "borderColor": pal["danger"] if is_out else pt_clr,
+                        "borderColor": pt_clr,
                         "borderWidth": 1,
                     },
                 }
             )
             cursor += 1
 
-    pooled_vals = [v for _, _, vals, _ in runs_with_vals for v in vals]
-    iqr_info = detect_total_latency_outliers(pooled_vals)
     horiz_marks, mark_areas_all, ref_y_vals = build_sd_reference_overlays(
         pal,
         median=agg.get("median"),
         mean=agg.get("mean"),
         stddev=agg.get("stddev"),
-        upper_fence=iqr_info["upper_fence"],
-        lower_fence=iqr_info["lower_fence"],
+        upper_fence=iqr_info.get("upper_fence"),
+        lower_fence=iqr_info.get("lower_fence"),
         include_fences_in_bounds=True,
     )
     y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.16)
@@ -902,7 +921,9 @@ def build_case_timeline_option(
         "function(p) {"
         "  const d = p.data || {};"
         "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
-        "  const reason = d.reason ? ('<br/><span style=\"color:" + pal["warning"] + "\">' + d.reason + '</span>') : '';"
+        "  const clr = d.tier === 'hard_outlier' ? '" + pal["danger"] + "' : '" + pal["warning"] + "';"
+        "  const tag = d.tier === 'hard_outlier' ? 'HARD ANOMALY · ' : (d.tier === 'soft_tail' ? 'SOFT TAIL · ' : '');"
+        "  const reason = d.reason ? ('<br/><span style=\"color:' + clr + '\">' + tag + d.reason + '</span>') : '';"
         "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px\">'"
         "    + '<b>' + (d.runLabel || '') + ' · #' + (d.sampleIndex || '') + '</b>: ' + Number(val).toFixed(3) + ' ms'"
         "    + reason"
@@ -961,14 +982,30 @@ def build_case_timeline_option(
 def build_case_boxplot_option(
     runs_with_vals: list[tuple[int, dict[str, Any], list[float], set[int]]],
     pal: dict[str, Any],
+    *,
+    pooled_fences: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[int]]:
-    """Build an ECharts run-to-run Boxplot + jittered scatter option for Level 2."""
+    """Build an ECharts run-to-run Boxplot + jittered scatter option using pooled two-tier fences for Level 2."""
     categories: list[str] = []
     box_data: list[list[float]] = []
     scatter_data: list[dict[str, Any]] = []
     run_ids_by_idx: list[int] = []
 
-    for pos, (orig_idx, r, vals, iqr_outs) in enumerate(runs_with_vals):
+    first_is_hw = (
+        bool(runs_with_vals)
+        and (runs_with_vals[0][1].get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
+    )
+    pooled_vals = [v for _, _, vals, _ in runs_with_vals for v in vals]
+    iqr_info = (
+        pooled_fences
+        if pooled_fences is not None
+        else detect_total_latency_outliers(
+            pooled_vals,
+            min_valid_ms=HARD_MIN_LATENCY_MS if first_is_hw else None,
+        )
+    )
+
+    for pos, (orig_idx, r, vals, _legacy_outs) in enumerate(runs_with_vals):
         rid = int(r["id"])
         run_ids_by_idx.append(rid)
         categories.append(short_run_label(r, orig_idx))
@@ -978,21 +1015,29 @@ def build_case_boxplot_option(
 
         is_hw = (r.get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
         base_color = pal["positive"] if is_hw else pal["accent"]
-        out_cnt = len(iqr_outs)
+        pa = r.get("pooled_anomalies") or classify_run_pooled_anomalies(
+            r["measurements"],
+            iqr_info,
+            is_hardware=is_hw,
+        )
+        hard_ids = {int(x) for x in (pa.get("hard_outlier_shot_ids") or [])}
+        soft_ids = {int(x) for x in (pa.get("soft_tail_shot_ids") or [])}
         only_outliers = len(vals) > 200
         for s_i, m in enumerate(r["measurements"]):
             if m.get("is_excluded"):
                 continue
             s_rid = int(m.get("sample_row_id", m["id"]))
-            is_out = s_rid in iqr_outs
-            if only_outliers and not is_out:
+            is_hard = s_rid in hard_ids
+            is_soft = (not is_hard) and (s_rid in soft_ids)
+            if only_outliers and not (is_hard or is_soft):
                 continue
             jitter = (((pos + 1) * 37 + (s_i + 1) * 53) % 100) / 100.0 - 0.5
-            pt_color = (pal["danger"] if out_cnt >= 5 else pal["warning"]) if is_out else base_color
+            pt_color = pal["danger"] if is_hard else (pal["warning"] if is_soft else base_color)
             scatter_data.append(
                 {
                     "value": [round(pos + jitter * 0.22 - 0.25, 3), round(float(m["latency_ms"]), 3)],
                     "runId": rid,
+                    "tier": "hard_outlier" if is_hard else ("soft_tail" if is_soft else "ok"),
                     "itemStyle": {"color": pt_color},
                 }
             )
@@ -1044,11 +1089,34 @@ def build_run_scatter_option(
     pal: dict[str, Any],
     *,
     is_hw_lat: bool,
-    all_out_ids: set[int],
-    out_cnt: int,
-    outlier_reasons: dict[int, str],
+    all_out_ids: set[int] | None = None,
+    hard_out_ids: set[int] | None = None,
+    soft_tail_ids: set[int] | None = None,
+    within_pooled_ids: set[int] | None = None,
+    out_cnt: int | None = None,
+    outlier_reasons: dict[int, str] | None = None,
 ) -> dict[str, Any]:
-    """Build an ECharts shot-by-shot scatter + line + ±1 SD / outlier markLines option for Level 3."""
+    """Build an ECharts shot-by-shot scatter + line + ±1 SD / two-tier outlier markLines option for Level 3."""
+    _ = out_cnt  # Retained for signature compatibility
+    reasons_map = outlier_reasons if outlier_reasons is not None else {
+        int(k): str(v) for k, v in (diag.get("outlier_reasons") or {}).items()
+    }
+    if hard_out_ids is None and soft_tail_ids is None:
+        if "hard_outlier_shot_ids" in diag or "soft_tail_shot_ids" in diag:
+            hard_set = {int(x) for x in (diag.get("hard_outlier_shot_ids") or [])}
+            soft_set = {int(x) for x in (diag.get("soft_tail_shot_ids") or [])}
+        else:
+            hard_set = set()
+            soft_set = {int(x) for x in (all_out_ids or diag.get("outlier_shot_ids") or [])}
+    else:
+        hard_set = {int(x) for x in (hard_out_ids or ())}
+        soft_set = {int(x) for x in (soft_tail_ids or ())}
+    within_set = (
+        {int(x) for x in within_pooled_ids}
+        if within_pooled_ids is not None
+        else {int(x) for x in (diag.get("within_pooled_iqr_shot_ids") or [])}
+    )
+
     step = max(1, len(measurements) // 1500)
     plot_m = measurements[::step]
     x_labels = [f"#{m['sample_index']}" if is_hw_lat else f"F{m['sample_index']}" for m in plot_m]
@@ -1059,27 +1127,57 @@ def build_run_scatter_option(
     for pos, m in enumerate(plot_m):
         s_rid = int(m.get("sample_row_id", m["id"]))
         is_excl = bool(m.get("is_excluded"))
-        is_out = (not is_excl) and (s_rid in all_out_ids)
+        is_hard = (not is_excl) and (s_rid in hard_set)
+        is_soft = (not is_excl) and (not is_hard) and (s_rid in soft_set)
+        is_within = (not is_excl) and (not is_hard) and (not is_soft) and (s_rid in within_set)
         val = round(float(m["latency_ms"]), 3)
-        pt_clr = (
-            pal["text_muted"]
-            if is_excl
-            else ((pal["danger"] if out_cnt >= 5 else pal["warning"]) if is_out else base_clr)
-        )
+
+        if is_excl:
+            tier = "excluded"
+            pt_clr = pal["text_muted"]
+            border_clr = pt_clr
+            sym_size = 6 if len(plot_m) <= 250 else 4
+            border_w = 1.5
+        elif is_hard:
+            tier = "hard_outlier"
+            pt_clr = pal["danger"]
+            border_clr = pal["danger"]
+            sym_size = 9.5
+            border_w = 1.5
+        elif is_soft:
+            tier = "soft_tail"
+            pt_clr = pal["warning"]
+            border_clr = pal["warning"]
+            sym_size = 8.0
+            border_w = 1.2
+        elif is_within:
+            tier = "within_pooled_iqr"
+            pt_clr = base_clr
+            border_clr = pal["info"]
+            sym_size = 6.5 if len(plot_m) <= 250 else 4.5
+            border_w = 1.5
+        else:
+            tier = "ok"
+            pt_clr = base_clr
+            border_clr = base_clr
+            sym_size = 6 if len(plot_m) <= 250 else 4
+            border_w = 1.0
+
         scatter_pts.append(
             {
                 "value": [pos, val],
                 "sampleRowId": s_rid,
                 "sampleIndex": int(m["sample_index"]),
                 "isExcluded": is_excl,
-                "isOutlier": is_out,
-                "reason": outlier_reasons.get(s_rid, ""),
+                "tier": tier,
+                "isOutlier": is_hard or is_soft,
+                "reason": reasons_map.get(s_rid, ""),
                 "symbol": "emptyCircle" if is_excl else "circle",
-                "symbolSize": 9 if is_out else (6 if len(plot_m) <= 250 else 4),
+                "symbolSize": sym_size,
                 "itemStyle": {
                     "color": pt_clr,
-                    "borderColor": pal["danger"] if is_out else pt_clr,
-                    "borderWidth": 1.5 if is_excl else 1,
+                    "borderColor": border_clr,
+                    "borderWidth": border_w,
                     "opacity": 0.45 if is_excl else 1.0,
                 },
             }
@@ -1105,8 +1203,14 @@ def build_run_scatter_option(
         "function(p) {"
         "  const d = p.data || {};"
         "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
-        "  const status = d.isExcluded ? 'EXCLUDED' : (d.isOutlier ? 'OUTLIER' : 'OK');"
-        "  const reason = d.reason ? ('<br/><span style=\"color:" + pal["warning"] + "\">' + d.reason + '</span>') : '';"
+        "  const t = d.tier || 'ok';"
+        "  const status = t === 'excluded' ? 'EXCLUDED'"
+        "    : (t === 'hard_outlier' ? 'HARD ANOMALY'"
+        "    : (t === 'soft_tail' ? 'SOFT TAIL (1.5× IQR)'"
+        "    : (t === 'within_pooled_iqr' ? 'OK (Within pooled case IQR)' : 'OK')));"
+        "  const rClr = t === 'hard_outlier' ? '" + pal["danger"] + "'"
+        "    : (t === 'soft_tail' ? '" + pal["warning"] + "' : '" + pal["info"] + "');"
+        "  const reason = d.reason ? ('<br/><span style=\"color:' + rClr + '\">' + d.reason + '</span>') : '';"
         "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px\">'"
         "    + '<b>' + p.name + '</b>: ' + Number(val).toFixed(3) + ' ms'"
         "    + '<br/>Status: <b>' + status + '</b>' + reason"

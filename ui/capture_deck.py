@@ -220,6 +220,20 @@ def open_watcher_settings_dialog(
                         on_click=lambda: _refresh_bridge_probe(run_inspect=True),
                     ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5 shrink-0")
 
+            with ui.column().classes("w-full pt-3 ll-divider-t gap-2"):
+                ui.label("Sampling Sufficiency & Precision Target").classes("ll-section-label")
+                with ui.row().classes("w-full items-center gap-3 flex-wrap"):
+                    target_prec_in = ui.number(
+                        "Target 95% CI Precision (± ms)",
+                        value=float(getattr(s, "target_precision_ms", 2.0) or 2.0),
+                        min=0.1,
+                        max=25.0,
+                        step=0.25,
+                    ).props("dense outlined").classes("w-56 ll-num")
+                    ui.label(
+                        "Used by Level 2 Run-to-Run Consistency to judge convergence and forecast how many independent runs are needed."
+                    ).classes("text-[11px] ll-text-subtle flex-1 min-w-[200px]")
+
         def save() -> None:
             combo = (hk_combo_in.value or "").strip() or "Shift+PageDown"
             if hk_enabled_chk.value:
@@ -245,9 +259,10 @@ def open_watcher_settings_dialog(
                     bridge_audio_cues=bool(bridge_audio_chk.value),
                     bridge_poll_ms=max(50, min(5000, int(bridge_poll_in.value or 250))),
                     bridge_auto_stop_idle_ms=max(0, int(bridge_idle_in.value or 0)),
+                    target_precision_ms=max(0.1, min(25.0, float(target_prec_in.value or 2.0))),
                 )
             )
-            ui.notify("Capture, bridge & hotkey settings saved", type="positive")
+            ui.notify("Capture, bridge & precision settings saved", type="positive")
             dlg.close()
             on_saved()
 
@@ -682,9 +697,11 @@ def create_capture_drawer(
             with ui.row().classes("items-center gap-0.5"):
                 ui.button(
                     icon="settings",
-                    on_click=lambda: open_watcher_settings_dialog(manager, _refresh_all_capture),
+                    on_click=lambda: open_watcher_settings_dialog(
+                        manager, lambda: (_refresh_all_capture(), on_workspace_refresh())
+                    ),
                 ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip(
-                    "Configure Watch Folders, Hotkey & Pairing"
+                    "Configure Watch Folders, Hotkey, Bridge & Sampling Precision"
                 )
                 ui.button(
                     icon="close",
@@ -754,7 +771,9 @@ def create_capture_drawer(
                     ui.label("Telemetry Capture Source").classes("ll-section-label")
                     ui.button(
                         "Configure",
-                        on_click=lambda: open_watcher_settings_dialog(manager, _refresh_all_capture),
+                        on_click=lambda: open_watcher_settings_dialog(
+                            manager, lambda: (_refresh_all_capture(), on_workspace_refresh())
+                        ),
                     ).props("flat dense no-caps").classes("ll-btn-ghost text-[11px] px-1.5")
 
                 with ui.row().classes("w-full gap-1 flex-nowrap"):

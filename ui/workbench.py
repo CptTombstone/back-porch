@@ -787,9 +787,13 @@ def render_workbench(
                                                         for rs in runs_list:
                                                             rid = int(rs["id"])
                                                             r_selected = sel["level"] == 3 and sel.get("run_id") == rid
+                                                            hard_cnt = int(rs.get("hard_outlier_count") or 0)
+                                                            soft_cnt = int(rs.get("soft_tail_count") or 0)
                                                             out_cnt = int(rs["outlier_count"])
                                                             r_cls = "ll-ol-run"
-                                                            if out_cnt > 0:
+                                                            if hard_cnt > 0:
+                                                                r_cls += " ll-ol-run--hard-outlier"
+                                                            elif out_cnt > 0:
                                                                 r_cls += " ll-ol-run--outlier"
                                                             if r_selected:
                                                                 r_cls += " ll-ol-run--selected"
@@ -803,10 +807,15 @@ def render_workbench(
 
                                                                 with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
                                                                     if out_cnt > 0:
-                                                                        o_cls = "ll-text-danger" if out_cnt >= 5 else "ll-text-warning"
-                                                                        with ui.row().classes(f"items-center gap-0.5 ll-num font-semibold {o_cls}"):
+                                                                        o_cls = "ll-text-danger" if hard_cnt > 0 else "ll-text-warning"
+                                                                        o_lbl = f"{hard_cnt}/{soft_cnt}" if (hard_cnt > 0 and soft_cnt > 0) else str(out_cnt)
+                                                                        o_tip = (
+                                                                            f"Pooled case fences: {hard_cnt} hard anomal"
+                                                                            f"{'y' if hard_cnt == 1 else 'ies'}, {soft_cnt} soft tail(s)"
+                                                                        )
+                                                                        with ui.row().classes(f"items-center gap-0.5 ll-num font-semibold {o_cls}").tooltip(o_tip):
                                                                             ui.icon("flag", size="12px")
-                                                                            ui.label(str(out_cnt))
+                                                                            ui.label(o_lbl)
                                                                     ui.button(
                                                                         icon="close",
                                                                         on_click=lambda xid=cid, xrid=rid: discard_run(xid, xrid, rearm=False),
@@ -1262,7 +1271,8 @@ def render_workbench(
         # =====================================================================
         def _render_level2_case(tc: dict[str, Any]) -> None:
             cid = int(tc["id"])
-            data = services.list_test_runs(cid)
+            target_prec_ms = float(getattr(capture_mgr.settings, "target_precision_ms", 2.0) or 2.0)
+            data = services.list_test_runs(cid, target_moe_ms=target_prec_ms)
             runs = data["runs"]
             agg = data["aggregate_stats"]
             consistency = data["run_consistency"]
@@ -1344,6 +1354,7 @@ def render_workbench(
                         ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2")
 
             # Upper ECharts Pane (~47%): Run-to-Run Boxplot OR Multi-Run Shots Over Time
+            pooled_fences = data.get("pooled_fences")
             with ui.element("div").classes("ll-upper-chart"):
                 runs_with_vals: list[tuple[int, dict[str, Any], list[float], set[int]]] = []
                 for idx, r in enumerate(runs):
@@ -1355,14 +1366,15 @@ def render_workbench(
                         if not m.get("is_excluded")
                     ]
                     if vals:
-                        diag_outs = {int(x) for x in ((r.get("diagnostics") or {}).get("outlier_shot_ids") or [])}
-                        runs_with_vals.append((idx, r, vals, diag_outs))
+                        pa = r.get("pooled_anomalies") or {}
+                        pooled_outs = {int(x) for x in (pa.get("outlier_shot_ids") or [])}
+                        runs_with_vals.append((idx, r, vals, pooled_outs))
 
                 if not runs_with_vals:
                     with ui.column().classes("w-full h-full items-center justify-center gap-2"):
                         ui.label(f"No runs recorded for Case #{cid} yet.").classes("text-xs ll-text-muted")
                 elif wb.get("case_chart_mode", "timeline") == "timeline":
-                    tl_opt = build_case_timeline_option(runs_with_vals, agg, pal)
+                    tl_opt = build_case_timeline_option(runs_with_vals, agg, pal, pooled_fences=pooled_fences)
 
                     def on_timeline_click(e: Any) -> None:
                         if isinstance(e.data, dict) and e.data.get("runId"):
@@ -1370,7 +1382,9 @@ def render_workbench(
 
                     ui.echart(tl_opt, on_point_click=on_timeline_click).classes("ll-echart-box")
                 else:
-                    box_opt, run_ids_by_idx = build_case_boxplot_option(runs_with_vals, pal)
+                    box_opt, run_ids_by_idx = build_case_boxplot_option(
+                        runs_with_vals, pal, pooled_fences=pooled_fences
+                    )
 
                     def on_box_click(e: Any) -> None:
                         if isinstance(e.data, dict) and e.data.get("runId"):
@@ -1401,17 +1415,62 @@ def render_workbench(
                             _render_pattern_badge(data.get("case_pattern"))
                         ui.label("Click a run to inspect samples").classes("text-[11px] ll-text-subtle")
 
-                    if pattern := consistency.get("pattern"):
-                        is_info = pattern.get("severity") == "info"
-                        with ui.row().classes(
-                            f"w-full items-center gap-2 {'ll-callout ll-callout-info' if is_info else 'll-callout ll-callout-warn'} ll-border-b text-xs shrink-0"
+                    suff = consistency.get("sufficiency")
+                    if suff and int(suff.get("run_count") or 0) > 0:
+                        sev = str(suff.get("severity") or "info")
+                        callout_map = {
+                            "ok": ("ll-callout-ok", "ll-badge-ok", "verified", "ll-text-positive"),
+                            "warn": ("ll-callout-warn", "ll-badge-warn", "add_chart", "ll-text-warning"),
+                            "danger": ("ll-callout-err", "ll-badge-danger", "trending_up", "ll-text-danger"),
+                            "info": ("ll-callout-info", "ll-badge-info", "hourglass_empty", "ll-text-info"),
+                        }
+                        c_cls, b_cls, icon_name, accent_cls = callout_map.get(sev, callout_map["info"])
+                        moe_val = suff.get("moe_95_ms")
+                        tgt_val = float(suff.get("target_moe_ms") or target_prec_ms)
+                        icc_val = suff.get("icc")
+                        share_val = suff.get("between_error_share")
+                        n_eff_val = suff.get("n_eff")
+                        tot_n_val = int(suff.get("total_samples") or 0)
+                        gm_lo = suff.get("geomean_ci_low_ms")
+                        gm_hi = suff.get("geomean_ci_high_ms")
+                        gm_pct = suff.get("geomean_moe_pct")
+
+                        with ui.column().classes(
+                            f"w-full ll-callout {c_cls} ll-border-b gap-1 text-xs shrink-0"
                         ):
-                            ui.icon("info" if is_info else "flag", size="14px").classes(
-                                "ll-text-info" if is_info else "ll-text-warning"
-                            )
-                            ui.label(f"{pattern['badge']}:").classes("font-semibold shrink-0")
-                            banner_msg = f"{pattern['summary']} {pattern['advice']}".strip() if pattern.get("advice") else pattern["summary"]
-                            ui.label(banner_msg).classes("ll-text")
+                            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                                with ui.row().classes(f"ll-badge {b_cls} items-center gap-1 shrink-0"):
+                                    ui.icon(icon_name, size="12px")
+                                    ui.label(str(suff.get("verdict_label") or "Precision"))
+
+                                with ui.row().classes("items-center gap-2.5 flex-wrap ll-num text-[11.5px]"):
+                                    if moe_val is not None:
+                                        ci_tip = f"Cluster-aware 95% MoE across {suff['run_count']} runs (target ±{tgt_val:.1f} ms)"
+                                        if gm_lo is not None and gm_hi is not None and gm_pct is not None:
+                                            ci_tip += f" · Geomean 95% CI: {gm_lo:.2f}–{gm_hi:.2f} ms (±{gm_pct:.1f}%)"
+                                        ui.label(f"95% CI: ±{float(moe_val):.2f} ms").classes(
+                                            f"font-semibold {accent_cls}"
+                                        ).tooltip(ci_tip)
+                                        ui.label(f"(target ±{tgt_val:.1f})").classes("ll-text-subtle")
+                                    if icc_val is not None and int(suff.get("run_count") or 0) >= 2:
+                                        ui.label(f"ICC {float(icc_val):.2f}").classes("ll-text-muted").tooltip(
+                                            "Intraclass Correlation: fraction of total variance that is between runs"
+                                        )
+                                    if share_val is not None and int(suff.get("run_count") or 0) >= 2:
+                                        ui.label(f"Between-Run {float(share_val) * 100.0:.0f}%").classes(
+                                            "ll-text-muted"
+                                        ).tooltip(
+                                            "Share of case-mean uncertainty coming from between-run variance vs. within-run shots"
+                                        )
+                                    if n_eff_val is not None:
+                                        ui.label(f"N_eff {float(n_eff_val):.0f}/{tot_n_val}").classes(
+                                            "ll-text-muted"
+                                        ).tooltip(
+                                            "Effective independent sample size after adjusting for within-run clustering"
+                                        )
+
+                            if suff.get("guidance"):
+                                ui.label(str(suff["guidance"])).classes("text-[11.5px] ll-text")
 
                     with ui.element("div").classes("ll-col-scroll"):
                         if matching_sources:
@@ -1425,7 +1484,9 @@ def render_workbench(
                                 ui.label("Valid").classes("w-14 text-right shrink-0")
                                 ui.label("Geomean").classes("w-20 text-right shrink-0")
                                 ui.label("SD").classes("w-14 text-right shrink-0")
-                                ui.label("Outliers").classes("w-14 text-right shrink-0")
+                                ui.label("Outliers").classes("w-16 text-right shrink-0").tooltip(
+                                    "Pooled case fences: Hard anomalies (<3 ms or >3× IQR) / Soft tails (1.5×–3× IQR)"
+                                )
                                 ui.label("Δ Run 1").classes("w-16 text-right shrink-0")
                                 ui.label("Actions").classes("w-36 text-right shrink-0")
 
@@ -1435,8 +1496,9 @@ def render_workbench(
                             for idx, r in enumerate(runs):
                                 rid = int(r["id"])
                                 in_agg = bool(r.get("included_in_aggregate", True))
-                                diag_outs = {int(x) for x in ((r.get("diagnostics") or {}).get("outlier_shot_ids") or [])}
-                                out_cnt = len(diag_outs)
+                                pa = r.get("pooled_anomalies") or {}
+                                hard_cnt = int(pa.get("hard_count") or 0)
+                                soft_cnt = int(pa.get("soft_count") or 0)
                                 gm = r["stats"]["geomean"]
                                 d_txt = "—"
                                 if in_agg and rid != first_agg_id and gm is not None and first_gm is not None:
@@ -1465,11 +1527,28 @@ def render_workbench(
                                     )
                                     ui.label(f"{fmt(gm)} ms").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
                                     ui.label(f"±{fmt(r['stats']['stddev'])}").classes("w-14 text-right shrink-0 ll-num ll-text-muted")
-                                    o_cls = "ll-text-danger" if out_cnt >= 5 else ("ll-text-warning" if out_cnt > 0 else "ll-text-subtle")
-                                    with ui.row().classes(f"w-14 justify-end items-center gap-0.5 shrink-0 ll-num {o_cls}"):
-                                        if out_cnt > 0:
-                                            ui.icon("flag", size="12px")
-                                        ui.label(str(out_cnt))
+                                    anom_tip = (
+                                        f"Pooled case fences: {hard_cnt} hard anomal"
+                                        f"{'y' if hard_cnt == 1 else 'ies'} (<3.0 ms or >3× IQR), "
+                                        f"{soft_cnt} soft tail{'s' if soft_cnt != 1 else ''} (1.5×–3× IQR)"
+                                    )
+                                    with ui.row().classes(
+                                        "w-16 justify-end items-center gap-0.5 shrink-0 ll-num"
+                                    ).tooltip(anom_tip):
+                                        if hard_cnt == 0 and soft_cnt == 0:
+                                            ui.label("0").classes("ll-text-subtle")
+                                        else:
+                                            if hard_cnt > 0:
+                                                ui.icon("flag", size="12px").classes("ll-text-danger")
+                                            else:
+                                                ui.icon("flag", size="12px").classes("ll-text-warning")
+                                            ui.label(str(hard_cnt)).classes(
+                                                "ll-text-danger font-semibold" if hard_cnt > 0 else "ll-text-subtle"
+                                            )
+                                            ui.label("/").classes("ll-text-subtle")
+                                            ui.label(str(soft_cnt)).classes(
+                                                "ll-text-warning font-semibold" if soft_cnt > 0 else "ll-text-subtle"
+                                            )
                                     ui.label(d_txt).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
 
                                     with ui.row().classes("w-36 justify-end items-center gap-1 shrink-0 flex-nowrap").on(
@@ -1573,19 +1652,33 @@ def render_workbench(
             lat_src = r.get("latency_source")
             is_hw_lat = (lat_src or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
             src_sys = "OSLTT" if is_hw_lat else ((lat_src or {}).get("source_system") or "PRESENTMON")
-            diag = r.get("diagnostics") or {"flags": [], "outlier_shot_ids": [], "outlier_reasons": {}}
-            med_val = diag.get("median_ms")
+            diag = r.get("diagnostics") or {
+                "flags": [],
+                "hard_outlier_shot_ids": [],
+                "soft_tail_shot_ids": [],
+                "within_pooled_iqr_shot_ids": [],
+                "outlier_shot_ids": [],
+                "outlier_reasons": {},
+            }
             iqr_fence = diag.get("upper_fence_ms")
             outlier_reasons: dict[int, str] = {
                 int(k): str(v) for k, v in (diag.get("outlier_reasons") or {}).items()
             }
-            all_out_ids = {int(x) for x in (diag.get("outlier_shot_ids") or [])}
-            active_out_ids = [
+            hard_out_ids = {int(x) for x in (diag.get("hard_outlier_shot_ids") or [])}
+            soft_tail_ids = {int(x) for x in (diag.get("soft_tail_shot_ids") or [])}
+            within_pooled_ids = {int(x) for x in (diag.get("within_pooled_iqr_shot_ids") or [])}
+            active_hard_ids = [
                 int(m.get("sample_row_id", m["id"]))
                 for m in measurements
-                if not m.get("is_excluded") and int(m.get("sample_row_id", m["id"])) in all_out_ids
+                if not m.get("is_excluded") and int(m.get("sample_row_id", m["id"])) in hard_out_ids
             ]
-            out_cnt = len(active_out_ids)
+            active_soft_ids = [
+                int(m.get("sample_row_id", m["id"]))
+                for m in measurements
+                if not m.get("is_excluded") and int(m.get("sample_row_id", m["id"])) in soft_tail_ids
+            ]
+            hard_cnt = len(active_hard_ids)
+            soft_cnt = len(active_soft_ids)
             captures = r.get("captures") or []
             prov_txt = " + ".join(cap["source_system"] for cap in captures) + (" · Shared" if r.get("is_shared") else "")
 
@@ -1597,11 +1690,11 @@ def render_workbench(
                 )
                 on_data_changed()
 
-            def exclude_all_outliers() -> None:
-                if not active_out_ids:
+            def exclude_hard_anomalies() -> None:
+                if not active_hard_ids:
                     return
-                n = services.set_samples_excluded_batch(src_sys, active_out_ids, True)
-                ui.notify(f"Excluded {n} outlier sample(s) — stats recalculated", type="positive")
+                n = services.set_samples_excluded_batch(src_sys, active_hard_ids, True)
+                ui.notify(f"Excluded {n} hard anomaly sample(s) — stats recalculated", type="positive")
                 on_data_changed()
 
             # Hidden uploaders for quick attach from Level 3
@@ -1620,16 +1713,22 @@ def render_workbench(
                             if prov_txt:
                                 ui.label(prov_txt).classes("text-[11px] ll-text-muted")
                             for flag in diag.get("flags", []):
-                                with ui.row().classes("ll-badge ll-badge-warn items-center gap-1"):
+                                is_hard_flag = "hard anomal" in flag.lower()
+                                b_cls = "ll-badge ll-badge-danger" if is_hard_flag else "ll-badge ll-badge-warn"
+                                with ui.row().classes(f"{b_cls} items-center gap-1"):
                                     ui.icon("flag", size="12px")
                                     ui.label(flag)
 
                         with ui.row().classes("items-center gap-1.5 text-[11.5px] ll-num ll-text-muted flex-wrap"):
                             ui.label(f"Case #{cid} ({fg_title(tc)}) · Geomean")
                             ui.label(f"{fmt(r['stats']['geomean'])} ms").classes("ll-text font-semibold")
-                            ui.label(f"· Median {fmt(r['stats']['median'])} ms · SD ±{fmt(r['stats']['stddev'])} · Outliers:")
-                            ui.label(str(out_cnt)).classes(
-                                "font-semibold " + ("ll-text-danger" if out_cnt >= 5 else ("ll-text-warning" if out_cnt > 0 else "ll-text-positive"))
+                            ui.label(f"· Median {fmt(r['stats']['median'])} ms · SD ±{fmt(r['stats']['stddev'])} · Hard:")
+                            ui.label(str(hard_cnt)).classes(
+                                "font-semibold " + ("ll-text-danger" if hard_cnt > 0 else "ll-text-positive")
+                            )
+                            ui.label("· Soft tails:")
+                            ui.label(str(soft_cnt)).classes(
+                                "font-semibold " + ("ll-text-warning" if soft_cnt > 0 else "ll-text-subtle")
                             )
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
@@ -1640,11 +1739,14 @@ def render_workbench(
                         ).props("dense no-caps").classes("ll-btn-danger-soft text-xs px-2.5")
 
                         excl_btn = ui.button(
-                            f"Exclude All Outliers ({out_cnt})",
+                            f"Exclude Hard Anomalies ({hard_cnt})",
                             color=None,
-                            on_click=exclude_all_outliers,
-                        ).props("dense no-caps").classes("ll-btn-warn text-xs px-2.5")
-                        if out_cnt == 0:
+                            on_click=exclude_hard_anomalies,
+                        ).props("dense no-caps").classes("ll-btn-warn text-xs px-2.5").tooltip(
+                            "Bulk-excludes only hard anomalies (<3.0 ms false triggers or >3× IQR); "
+                            "soft 1.5× IQR tails are never bulk-excluded."
+                        )
+                        if hard_cnt == 0:
                             excl_btn.disable()
 
                         with ui.button(icon="more_vert", color=None).props("flat round dense size=sm").classes(
@@ -1672,8 +1774,9 @@ def render_workbench(
                         diag,
                         pal,
                         is_hw_lat=is_hw_lat,
-                        all_out_ids=all_out_ids,
-                        out_cnt=out_cnt,
+                        hard_out_ids=hard_out_ids,
+                        soft_tail_ids=soft_tail_ids,
+                        within_pooled_ids=within_pooled_ids,
                         outlier_reasons=outlier_reasons,
                     )
 
@@ -1737,7 +1840,7 @@ def render_workbench(
                                 )
                                 ui.label(
                                     f"Inline per-sample checkboxes are enabled for captures with ≤ {_MAX_INLINE_SAMPLES} samples. "
-                                    "You can still click individual outlier dots on the chart above or use 'Exclude All Outliers'."
+                                    "You can still click individual dots on the chart above or use 'Exclude Hard Anomalies'."
                                 ).classes("text-[11px] ll-text-subtle")
                         else:
                             with ui.row().classes(
@@ -1757,11 +1860,17 @@ def render_workbench(
                             for m in measurements:
                                 s_rid = int(m.get("sample_row_id", m["id"]))
                                 is_excl = bool(m.get("is_excluded"))
-                                is_out = (not is_excl) and (s_rid in all_out_ids)
+                                is_hard = (not is_excl) and (s_rid in hard_out_ids)
+                                is_soft = (not is_excl) and (not is_hard) and (s_rid in soft_tail_ids)
+                                is_within_pooled = (
+                                    (not is_excl) and (not is_hard) and (not is_soft) and (s_rid in within_pooled_ids)
+                                )
                                 row_cls = "w-full ll-flat-row items-center px-2.5 py-1 flex-nowrap gap-2 text-xs ll-num"
                                 if is_excl:
                                     row_cls += " ll-flat-row--excluded"
-                                elif is_out:
+                                elif is_hard:
+                                    row_cls += " ll-flat-row--hard-outlier"
+                                elif is_soft:
                                     row_cls += " ll-flat-row--outlier"
 
                                 with ui.row().classes(row_cls):
@@ -1776,17 +1885,27 @@ def render_workbench(
                                         ts_txt = f"{fmt(m.get('timestamp_s'), 2)}s" if m.get("timestamp_s") is not None else "—"
                                         ui.label(ts_txt).classes("w-20 text-right shrink-0 ll-text-muted")
 
-                                    tot_cls = "ll-text-danger" if is_out else ("ll-text-positive" if is_hw_lat else "ll-text-info")
+                                    tot_cls = (
+                                        "ll-text-danger"
+                                        if is_hard
+                                        else ("ll-text-warning" if is_soft else ("ll-text-positive" if is_hw_lat else "ll-text-info"))
+                                    )
                                     ui.label(fmt(m["latency_ms"], 3)).classes(f"w-20 text-right shrink-0 font-semibold {tot_cls}")
 
                                     with ui.element("div").classes("flex-1 min-w-0"):
                                         if is_excl:
                                             ui.label("EXCLUDED").classes("ll-badge ll-badge-neutral")
-                                        elif is_out:
+                                        elif is_hard:
+                                            reason_txt = outlier_reasons.get(s_rid) or "Hard anomaly (<3.0 ms or >3× IQR)"
+                                            ui.label("HARD ANOMALY").classes("ll-badge ll-badge-danger").tooltip(reason_txt)
+                                        elif is_soft:
                                             reason_txt = outlier_reasons.get(s_rid) or (
-                                                f"Exceeds IQR upper fence ({fmt(iqr_fence)} ms)" if iqr_fence else "Statistical outlier"
+                                                f"Soft tail outside 1.5× IQR ({fmt(iqr_fence)} ms)" if iqr_fence else "Soft tail (1.5× IQR)"
                                             )
-                                            ui.label("OUTLIER").classes("ll-badge ll-badge-warn").tooltip(reason_txt)
+                                            ui.label("SOFT TAIL").classes("ll-badge ll-badge-warn").tooltip(reason_txt)
+                                        elif is_within_pooled:
+                                            reason_txt = outlier_reasons.get(s_rid) or "Within pooled case IQR"
+                                            ui.label("WITHIN POOLED IQR").classes("ll-badge ll-badge-neutral").tooltip(reason_txt)
                                         else:
                                             ui.label("OK").classes("text-xs ll-text-subtle")
 

@@ -92,6 +92,7 @@ class CaptureSettings:
     bridge_audio_cues: bool = True
     bridge_poll_ms: int = 250
     bridge_auto_stop_idle_ms: int = 2000
+    target_precision_ms: float = 2.0
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> CaptureSettings:
