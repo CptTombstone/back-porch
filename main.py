@@ -41,6 +41,7 @@ def main_page() -> None:
         "db_status": services.get_db_status_summary(),
         "last_template": None,
         "studio_focus_case_ids": None,
+        "studio_sessions": {},
         "last_event_seq": capture_mgr.latest_event_seq(),
     }
     if state["projects"]:
@@ -81,6 +82,9 @@ def main_page() -> None:
     def refresh_all() -> None:
         state["projects"] = services.list_projects()
         state["db_status"] = services.get_db_status_summary()
+        valid_pids = {int(p["id"]) for p in state["projects"]}
+        for stale_pid in [pid for pid in state["studio_sessions"] if pid not in valid_pids]:
+            del state["studio_sessions"][stale_pid]
         if state["project_id"] and not any(p["id"] == state["project_id"] for p in state["projects"]):
             state["project_id"] = state["projects"][0]["id"] if state["projects"] else None
         elif state["project_id"] is None and state["projects"]:
@@ -704,8 +708,9 @@ def main_page() -> None:
             return
 
         proj_id = int(proj["id"])
-        focus_ids = state.get("studio_focus_case_ids")
+        focus_ids = state.pop("studio_focus_case_ids", None)
         init_chart_type = state.pop("studio_initial_chart_type", None)
+        studio_session = state["studio_sessions"].setdefault(proj_id, {})
 
         def _mount_workspace(
             ref_data: dict[str, list[dict[str, Any]]],
@@ -727,6 +732,7 @@ def main_page() -> None:
                 height_css="calc(100vh - 70px)",
                 initial_excluded_ids=initial_excluded,
                 initial_chart_type=init_chart_type,
+                session_store=studio_session,
             )
 
         # Hot-cache fast path (~0.3 ms): mount immediately with zero flicker

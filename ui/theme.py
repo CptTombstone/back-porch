@@ -1293,6 +1293,22 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
     box-shadow: none !important;
 }
 
+.ll-chart-preview {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.ll-chart-preview > svg {
+    width: 100% !important;
+    height: auto !important;
+    max-width: 100%;
+    max-height: calc(100vh - 6.5rem);
+    display: block;
+    margin: 0 auto;
+}
+
 @media (max-width: 1020px) {
     .ll-lower-split {
         flex-direction: column;

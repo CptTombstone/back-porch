@@ -10,7 +10,11 @@ from unittest.mock import patch
 import db
 import services
 from ui.chart_renderers import ChartConfig
-from ui.chart_studio import _render_chart_svg_sync
+from ui.chart_studio import (
+    _preview_cache_key,
+    _render_chart_svg_sync,
+    restore_or_init_studio_session,
+)
 
 
 def _seed_cache_db(db_path: Path) -> dict[str, int]:
@@ -266,6 +270,78 @@ class TestSummaryCacheAndFastQueries(unittest.TestCase):
                     conn.execute("SELECT name FROM project WHERE id = ?;", (ids["proj_a"],)).fetchone()["name"],
                     "ExtRenamed",
                 )
+
+    def test_chart_studio_session_persistence_and_svg_cache_key(self) -> None:
+        proj = {"id": 6, "name": "LS 3.3.0 Release"}
+        measured = [
+            {
+                "id": 10,
+                "tested_app": "Aperture Grille BtW",
+                "fg_technology": None,
+                "stats": {"count": 30, "geomean": 11.36},
+                "avg_disp_ms": 16.66,
+                "avg_gpu_power_w": 95.0,
+            },
+            {
+                "id": 11,
+                "tested_app": "Aperture Grille BtW",
+                "fg_technology": "LSFG",
+                "fg_app_version": "3.3.0",
+                "fg_model_version": "4.0",
+                "fg_mode": "FIXED",
+                "fg_multiplier": 4.0,
+                "stats": {"count": 30, "geomean": 21.40},
+                "avg_disp_ms": 4.16,
+                "avg_gpu_power_w": 128.0,
+            },
+        ]
+        avail_facets = {"app": ["Aperture Grille BtW"], "fg_tech": ["LSFG"]}
+        session_store: dict = {}
+
+        # 1. Initial visit
+        cfg1, ui1 = restore_or_init_studio_session(
+            session_store, proj, measured, {}, avail_facets, dark_mode=True, ui_density="comfortable"
+        )
+        cfg1.chart_type = "scaling"
+        cfg1.y_min = 1.0
+        cfg1.y_max = 65.0
+        cfg1.title = "Custom Scaling Title"
+        cfg1.dark_mode = False
+        cfg1.pill_groups.discard("app_settings")
+        ui1["filters"]["app"].add("Aperture Grille BtW")
+        ui1["excluded_ids"].add(10)
+        key_before = _preview_cache_key(cfg1, measured)
+
+        # 2. Switch away to Workbench and come back -> exact state & SVG key preserved
+        cfg2, ui2 = restore_or_init_studio_session(
+            session_store, proj, measured, {}, avail_facets, dark_mode=True, ui_density="comfortable"
+        )
+        self.assertIs(cfg2, cfg1)
+        self.assertEqual(cfg2.chart_type, "scaling")
+        self.assertEqual((cfg2.y_min, cfg2.y_max), (1.0, 65.0))
+        self.assertEqual(cfg2.title, "Custom Scaling Title")
+        self.assertFalse(cfg2.dark_mode)  # Preserves user's chosen Chart Theme
+        self.assertNotIn("app_settings", cfg2.pill_groups)
+        self.assertEqual(ui2["filters"]["app"], {"Aperture Grille BtW"})
+        self.assertEqual(ui2["excluded_ids"], {10})
+        self.assertEqual(_preview_cache_key(cfg2, measured), key_before)
+
+        # 3. If a sample changes while in Workbench, SVG key invalidates while settings remain intact
+        updated_measured = [dict(measured[0]), {**measured[1], "stats": {"count": 31, "geomean": 20.95}}]
+        self.assertNotEqual(_preview_cache_key(cfg2, updated_measured), key_before)
+
+        # 4. Explicit "Send to Chart Studio" handoff overrides focus & clears conflicting filters, keeping template
+        cfg3, ui3 = restore_or_init_studio_session(
+            session_store,
+            proj,
+            updated_measured,
+            {},
+            avail_facets,
+            initial_excluded_ids={11},
+        )
+        self.assertEqual(cfg3.chart_type, "scaling")
+        self.assertEqual(ui3["excluded_ids"], {11})
+        self.assertEqual(ui3["filters"]["app"], set())
 
 
 if __name__ == "__main__":

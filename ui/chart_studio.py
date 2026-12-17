@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import replace as dc_replace
+from dataclasses import fields as dc_fields, replace as dc_replace
 import io
 import math
 import re
@@ -131,6 +131,102 @@ def _export_chart_bytes_sync(
     return data
 
 
+def _preview_cache_key(cfg_snap: ChartConfig, chosen: list[dict[str, Any]]) -> tuple[Any, ...]:
+    """Build a deterministic key for (ChartConfig + ordered chosen case summaries) for instant SVG reuse."""
+    cfg_parts: list[Any] = []
+    for f in dc_fields(ChartConfig):
+        v = getattr(cfg_snap, f.name)
+        if isinstance(v, set):
+            cfg_parts.append(tuple(sorted(v)))
+        elif isinstance(v, dict):
+            cfg_parts.append(tuple(sorted(v.items())))
+        else:
+            cfg_parts.append(v)
+    case_parts = tuple(
+        (
+            int(c["id"]),
+            int((c.get("stats") or {}).get("count") or 0),
+            round(float((c.get("stats") or {}).get("geomean") or 0.0), 4),
+            round(float(c.get("avg_disp_ms") or 0.0), 4),
+            round(float(c.get("avg_gpu_power_w") or 0.0), 3),
+            str(c.get("tested_app") or ""),
+        )
+        for c in chosen
+    )
+    return (tuple(cfg_parts), case_parts)
+
+
+def restore_or_init_studio_session(
+    session_store: dict[str, Any] | None,
+    proj: dict[str, Any],
+    measured: list[dict[str, Any]],
+    ref_data: dict[str, list[dict[str, Any]]],
+    available_facets: dict[str, list[str]],
+    *,
+    dark_mode: bool = True,
+    ui_density: str = "comfortable",
+    initial_excluded_ids: set[int] | None = None,
+    initial_chart_type: str | None = None,
+) -> tuple[ChartConfig, dict[str, Any]]:
+    """Restore a saved Chart Studio session for this project or initialize a fresh one."""
+    valid_chart_types = ("bars", "vbars", "range", "scaling", "waterfall", "pareto")
+    measured_ids = {int(c["id"]) for c in measured}
+    default_wf_case = pick_waterfall_case(measured)
+
+    if session_store is not None and "cfg" in session_store and "ui_state" in session_store:
+        cfg: ChartConfig = session_store["cfg"]
+        ui_state: dict[str, Any] = session_store["ui_state"]
+        ui_state["suppress_update"] = False
+
+        # Reconcile against any DB changes made while away (deleted/added cases, updated facets)
+        ui_state["excluded_ids"].intersection_update(measured_ids)
+        for k, _ in _FACET_SPECS:
+            valid_vals = set(available_facets.get(k, ()))
+            ui_state["filters"].setdefault(k, set()).intersection_update(valid_vals)
+        for c in measured:
+            cid = int(c["id"])
+            if cid not in cfg.custom_colors:
+                cfg.custom_colors[cid] = bar_color_for_case(c)
+        if cfg.waterfall_case_id not in measured_ids:
+            cfg.waterfall_case_id = default_wf_case["id"] if default_wf_case else None
+        cfg.ui_density = ui_density
+
+        # Explicit one-shot handoff from Workbench ("Send to Chart Studio") updates focus/template
+        if initial_excluded_ids is not None:
+            ui_state["excluded_ids"] = set(initial_excluded_ids) & measured_ids
+            for s in ui_state["filters"].values():
+                s.clear()
+            ui_state["include_baseline"] = True
+        if initial_chart_type in valid_chart_types and cfg.chart_type != initial_chart_type:
+            cfg.chart_type = initial_chart_type
+            cfg.y_min = None
+            cfg.y_max = None
+        return cfg, ui_state
+
+    _, header_labels = get_combined_common_props(measured, ref_data)
+    init_type = initial_chart_type if initial_chart_type in valid_chart_types else "bars"
+    cfg = ChartConfig(
+        chart_type=init_type,
+        title=f"{proj['name']} — {'Pareto Frontier' if init_type == 'pareto' else 'Latency Comparison'}",
+        subtitle=" · ".join(header_labels),
+        waterfall_case_id=default_wf_case["id"] if default_wf_case else None,
+        dark_mode=dark_mode,
+        ui_density=ui_density,
+        custom_colors={int(c["id"]): bar_color_for_case(c) for c in measured},
+    )
+    ui_state = {
+        "sort_order": "asc",
+        "filters": {key: set() for key, _ in _FACET_SPECS},
+        "include_baseline": True,
+        "excluded_ids": set(initial_excluded_ids or ()) & measured_ids,
+        "suppress_update": False,
+    }
+    if session_store is not None:
+        session_store["cfg"] = cfg
+        session_store["ui_state"] = ui_state
+    return cfg, ui_state
+
+
 def render_chart_studio_workspace(
     proj: dict[str, Any],
     cases: list[dict[str, Any]],
@@ -142,6 +238,7 @@ def render_chart_studio_workspace(
     height_css: str = "calc(100vh - 70px)",
     initial_excluded_ids: set[int] | None = None,
     initial_chart_type: str | None = None,
+    session_store: dict[str, Any] | None = None,
 ) -> bool:
     """Render the full 3-column Matplotlib Chart Studio workspace inline (Tab 3 or modal)."""
     measured = [c for c in cases if c["stats"].get("geomean") is not None]
@@ -161,7 +258,6 @@ def render_chart_studio_workspace(
         if (vals := sorted({facets_by_id[c["id"]][key] for c in measured if key in facets_by_id[c["id"]]}))
     }
 
-    _, header_labels = get_combined_common_props(measured, ref_data)
     primary_opts = {k: v["label"] for k, v in METRIC_SPECS.items()}
     overlay_opts = {"none": "None"} | {k: METRIC_SPECS[k]["label"] for k in TELEMETRY_KEYS}
     stage_opts = {
@@ -170,25 +266,17 @@ def render_chart_studio_workspace(
         "PC_LATENCY": "Software PC Latency (PM / CFX)",
     }
 
-    default_wf_case = pick_waterfall_case(measured)
-    valid_chart_types = ("bars", "vbars", "range", "scaling", "waterfall", "pareto")
-    init_type = initial_chart_type if initial_chart_type in valid_chart_types else "bars"
-    cfg = ChartConfig(
-        chart_type=init_type,
-        title=f"{proj['name']} — {'Pareto Frontier' if init_type == 'pareto' else 'Latency Comparison'}",
-        subtitle=" · ".join(header_labels),
-        waterfall_case_id=default_wf_case["id"] if default_wf_case else None,
+    cfg, state = restore_or_init_studio_session(
+        session_store,
+        proj,
+        measured,
+        ref_data,
+        available_facets,
         dark_mode=dark_mode,
         ui_density=ui_density,
-        custom_colors={c["id"]: bar_color_for_case(c) for c in measured},
+        initial_excluded_ids=initial_excluded_ids,
+        initial_chart_type=initial_chart_type,
     )
-    state: dict[str, Any] = {
-        "sort_order": "asc",
-        "filters": {key: set() for key, _ in _FACET_SPECS},
-        "include_baseline": True,
-        "excluded_ids": set(initial_excluded_ids or ()),
-        "suppress_update": False,
-    }
 
     def get_filtered_cases() -> list[dict[str, Any]]:
         app_filter = state["filters"]["app"]
@@ -267,6 +355,20 @@ def render_chart_studio_workspace(
 
         cfg_snap = _snapshot_cfg(cfg)
         props_cases = _props_cases_for_mode(chosen)
+        svg_key = _preview_cache_key(cfg_snap, chosen)
+        if (
+            session_store is not None
+            and session_store.get("last_svg_key") == svg_key
+            and isinstance(session_store.get("last_svg"), str)
+        ):
+            preview_state["has_rendered"] = True
+            if spinner is not None and not spinner.is_deleted:
+                spinner.set_visibility(False)
+            host.set_visibility(True)
+            host._props["innerHTML"] = session_store["last_svg"]
+            host.update()
+            return
+
         svg_str, render_ms = await run.io_bound(
             _render_chart_svg_sync,
             cfg_snap,
@@ -281,6 +383,9 @@ def render_chart_studio_workspace(
         if seq != preview_state["seq"] or host.is_deleted:
             return
         preview_state["has_rendered"] = True
+        if session_store is not None:
+            session_store["last_svg_key"] = svg_key
+            session_store["last_svg"] = svg_str
         if spinner is not None and not spinner.is_deleted:
             spinner.set_visibility(False)
         host.set_visibility(True)
@@ -926,11 +1031,24 @@ def render_chart_studio_workspace(
                 "ll-text-muted py-16 text-sm"
             )
             preview_state["empty_lbl"].set_visibility(False)
-            preview_state["host"] = ui.element("div").classes(
-                "nicegui-matplotlib flex items-center justify-center"
-            )
-            preview_state["host"].set_visibility(False)
-            schedule_preview(debounce=False)
+            preview_state["host"] = ui.element("div").classes("ll-chart-preview")
+
+            # Instant 0-ms restore when returning to Chart Studio with unchanged data & config
+            init_chosen = get_ordered_cases()
+            init_key = _preview_cache_key(_snapshot_cfg(cfg), init_chosen) if init_chosen else None
+            if (
+                init_chosen
+                and session_store is not None
+                and session_store.get("last_svg_key") == init_key
+                and isinstance(session_store.get("last_svg"), str)
+            ):
+                preview_state["has_rendered"] = True
+                preview_state["spinner"].set_visibility(False)
+                preview_state["host"]._props["innerHTML"] = session_store["last_svg"]
+                preview_state["host"].set_visibility(True)
+            else:
+                preview_state["host"].set_visibility(False)
+                schedule_preview(debounce=False)
 
         # 3. Right Sidebar: Matching Cases
         with ui.element("div").classes(
