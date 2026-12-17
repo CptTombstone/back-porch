@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from capture.auto_converge import AutoConvergeConfig, AutoConvergeController, AutoConvergeSnapshot
 from capture.hotkey import HotkeySender, parse_hotkey, send_hotkey
 from capture.presentmon_bridge import (
     BridgeSnapshot,
@@ -94,10 +95,23 @@ class CaptureSettings:
     bridge_auto_stop_idle_ms: int = 2000
     target_precision_ms: float = 2.0
     ui_density: str = "comfortable"  # 'comfortable' | 'compact'
+    auto_converge_max_runs: int = 10
+    auto_converge_ls_hotkey: str = "Ctrl+Alt+S"
+    auto_converge_cooldown_s: float = 2.0
 
     def __post_init__(self) -> None:
         raw_density = str(self.ui_density or "").strip().lower()
         self.ui_density = raw_density if raw_density in ("comfortable", "compact") else "comfortable"
+        try:
+            self.auto_converge_max_runs = max(3, min(50, int(self.auto_converge_max_runs)))
+        except (TypeError, ValueError):
+            self.auto_converge_max_runs = 10
+        hk = str(self.auto_converge_ls_hotkey or "").strip()
+        self.auto_converge_ls_hotkey = hk or "Ctrl+Alt+S"
+        try:
+            self.auto_converge_cooldown_s = max(0.0, min(30.0, float(self.auto_converge_cooldown_s)))
+        except (TypeError, ValueError):
+            self.auto_converge_cooldown_s = 2.0
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> CaptureSettings:
@@ -268,10 +282,81 @@ class CaptureManager:
             event_bus=self.events,
             on_session_complete=self._handle_bridge_session_complete,
         )
+        self.auto_converge = AutoConvergeController(
+            evaluate_precision=self._evaluate_case_precision,
+            arm_osltt=self.osltt.arm_run,
+            stop_osltt=self.osltt.stop_run,
+            get_osltt_snapshot=self.osltt.snapshot,
+            start_bridge=self.start_bridge,
+            stop_bridge=self.stop_bridge,
+            get_bridge_snapshot=self.bridge.snapshot,
+            is_bridge_active=self.bridge.is_active,
+            send_hotkey=self._hotkey_sender,
+            event_bus=self.events,
+            on_log=self._log,
+        )
         atexit.register(self.shutdown)
 
+    def _evaluate_case_precision(self, case_id: int, target_moe_ms: float) -> dict[str, Any]:
+        run_data = services.list_test_runs(int(case_id), target_moe_ms=float(target_moe_ms))
+        rc = run_data.get("run_consistency") or {}
+        return dict(rc.get("sufficiency") or {})
+
+    def start_auto_converge(
+        self,
+        *,
+        osltt_config: Any,
+        case_id: int | None = None,
+        label_prefix: str = "",
+        max_runs: int | None = None,
+        reset_ls_between_runs: bool = False,
+        ls_hotkey: str | None = None,
+        cooldown_s: float | None = None,
+        bridge_process: str | None = None,
+        bridge_require_fullscreen: bool | None = None,
+        lock_timeout_s: float = 15.0,
+    ) -> AutoConvergeSnapshot:
+        target_case = int(case_id) if case_id is not None else self.armed_case_id
+        if target_case is None:
+            raise ValueError("Arm a Test Case before starting Auto-Converge.")
+        use_bridge = self.settings.capture_source == "PRESENTMON_BRIDGE"
+        proc_cfg, fs_cfg = self.bridge_target_config()
+        eff_proc = (bridge_process if bridge_process is not None else proc_cfg).strip()
+        if use_bridge and not eff_proc:
+            tc = services.get_test_case_brief(target_case)
+            eff_proc = infer_target_process_from_case(tc)
+        eff_fs = (
+            bool(bridge_require_fullscreen)
+            if bridge_require_fullscreen is not None
+            else (bool(fs_cfg) if fs_cfg is not None else is_lossless_scaling_process(eff_proc))
+        )
+        cfg = AutoConvergeConfig(
+            case_id=target_case,
+            osltt_config=osltt_config,
+            label_prefix=label_prefix,
+            save_csv_dir=(self.settings.direct_csv_backup_dir or "").strip() or None,
+            max_runs=max(1, int(max_runs if max_runs is not None else self.settings.auto_converge_max_runs)),
+            target_precision_ms=float(self.settings.target_precision_ms or 2.0),
+            use_bridge=use_bridge,
+            bridge_process=eff_proc,
+            bridge_require_fullscreen=eff_fs,
+            reset_ls_between_runs=bool(reset_ls_between_runs),
+            ls_hotkey=(ls_hotkey if ls_hotkey is not None else self.settings.auto_converge_ls_hotkey).strip() or "Ctrl+Alt+S",
+            cooldown_s=max(0.0, float(cooldown_s if cooldown_s is not None else self.settings.auto_converge_cooldown_s)),
+            lock_timeout_s=max(1.0, float(lock_timeout_s)),
+            audio_cues=bool(self.settings.bridge_audio_cues),
+        )
+        return self.auto_converge.start(cfg)
+
+    def stop_auto_converge(self, *, wait: bool = False) -> AutoConvergeSnapshot:
+        return self.auto_converge.stop(wait=wait)
+
     def shutdown(self) -> None:
-        """Stop background watcher and tear down any active PresentMon Bridge subprocess cleanly."""
+        """Stop auto-converge loop, background watcher, and any active PresentMon Bridge subprocess cleanly."""
+        try:
+            self.auto_converge.stop(wait=True, timeout_s=2.0)
+        except Exception:
+            pass
         try:
             self.stop_watching()
         except Exception:
@@ -312,6 +397,8 @@ class CaptureManager:
             return self._armed_case_id
 
     def arm_case(self, test_case_id: int | None) -> None:
+        if test_case_id is None and self.auto_converge.is_running():
+            self.auto_converge.stop()
         with self._lock:
             self._armed_case_id = int(test_case_id) if test_case_id is not None else None
         if test_case_id is not None and self.settings.auto_watch_on_arm and self.has_watch_folders() and not self.is_watching():

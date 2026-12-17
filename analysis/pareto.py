@@ -2,36 +2,273 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 
 class ParetoResult(NamedTuple):
-    """Result of 2D Pareto frontier analysis (minimize Y latency; maximize or minimize X)."""
+    """Result of 2D Pareto frontier analysis."""
 
     frontier_ids: list[int]
     dominated_by: dict[int, int]
 
 
-def compute_pareto_frontier(
-    points: Sequence[tuple[int, float, float]],
-    maximize_x: bool = True,
-) -> ParetoResult:
-    """Compute the 2D Pareto frontier for ``(case_id, x_val, y_val)`` points.
+PARETO_AXIS_METRICS: dict[str, dict[str, Any]] = {
+    "effective_fps": {
+        "key": "effective_fps",
+        "label": "Effective FPS",
+        "short_label": "FPS",
+        "unit": "FPS",
+        "direction": "higher",
+        "fmt": "{:.0f}",
+        "is_latency": False,
+    },
+    "latency_geomean_ms": {
+        "key": "latency_geomean_ms",
+        "label": "E2E Latency (Geomean)",
+        "short_label": "Latency",
+        "unit": "ms",
+        "direction": "lower",
+        "fmt": "{:.2f}",
+        "is_latency": True,
+    },
+    "latency_median_ms": {
+        "key": "latency_median_ms",
+        "label": "E2E Latency (Median)",
+        "short_label": "Med Latency",
+        "unit": "ms",
+        "direction": "lower",
+        "fmt": "{:.2f}",
+        "is_latency": True,
+    },
+    "latency_p95_ms": {
+        "key": "latency_p95_ms",
+        "label": "E2E Latency (P95)",
+        "short_label": "P95 Latency",
+        "unit": "ms",
+        "direction": "lower",
+        "fmt": "{:.2f}",
+        "is_latency": True,
+    },
+    "gpu_power_w": {
+        "key": "gpu_power_w",
+        "label": "GPU Power (W)",
+        "short_label": "Power",
+        "unit": "W",
+        "direction": "lower",
+        "fmt": "{:.0f}",
+        "is_latency": False,
+    },
+    "fps_per_watt": {
+        "key": "fps_per_watt",
+        "label": "Efficiency (FPS / Watt)",
+        "short_label": "FPS/W",
+        "unit": "FPS/W",
+        "direction": "higher",
+        "fmt": "{:.2f}",
+        "is_latency": False,
+    },
+    "weighted_score": {
+        "key": "weighted_score",
+        "label": "Weighted Score (0–100)",
+        "short_label": "Score",
+        "unit": "pts",
+        "direction": "higher",
+        "fmt": "{:.1f}",
+        "is_latency": False,
+    },
+}
 
-    ``y_val`` is E2E Latency Geomean (lower is always better).
-    - When ``maximize_x=True`` (e.g., Effective FPS): a point ``p`` is Pareto-optimal
-      if no other point ``q`` has ``qx >= px`` and ``qy <= py`` with at least one strict
-      inequality.
-    - When ``maximize_x=False`` (e.g., GPU Power W): a point ``p`` is Pareto-optimal
-      if no other point ``q`` has ``qx <= px`` and ``qy <= py`` with at least one strict
-      inequality.
+
+def format_pareto_metric(val: float | None, metric_key: str, *, with_unit: bool = True) -> str:
+    if val is None or not math.isfinite(float(val)):
+        return "n/a"
+    spec = PARETO_AXIS_METRICS.get(metric_key)
+    if not spec:
+        return f"{float(val):.2f}"
+    num_txt = spec["fmt"].format(float(val))
+    if not with_unit:
+        return num_txt
+    unit = spec["unit"]
+    if unit == "W":
+        return f"{num_txt}W"
+    return f"{num_txt} {unit}"
+
+
+def _active_stats_for_stage(tc: dict[str, Any], latency_stage: str = "AUTO") -> dict[str, Any] | None:
+    if latency_stage == "AUTO":
+        st = tc.get("stats")
+        return st if isinstance(st, dict) and st.get("count") else None
+    stage_stats = (tc.get("stage_stats") or {}).get(latency_stage)
+    return stage_stats if isinstance(stage_stats, dict) and stage_stats.get("count") else None
+
+
+def extract_effective_fps(tc: dict[str, Any]) -> float | None:
+    """Extract effective displayed FPS (falling back to presented FPS) for a test case."""
+    for field in ("avg_disp_ms", "avg_present_ms"):
+        ms = tc.get(field)
+        if ms is not None:
+            try:
+                fms = float(ms)
+                if math.isfinite(fms) and fms > 0.0:
+                    return 1000.0 / fms
+            except (TypeError, ValueError):
+                continue
+    direct = tc.get("effective_fps")
+    if direct is not None:
+        try:
+            fd = float(direct)
+            if math.isfinite(fd) and fd > 0.0:
+                return fd
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def extract_case_pareto_metrics(
+    tc: dict[str, Any],
+    *,
+    latency_stage: str = "AUTO",
+) -> dict[str, float | None]:
+    """Extract base Pareto metrics (latency stats, effective FPS, GPU power, FPS/W) for a single case."""
+    st = _active_stats_for_stage(tc, latency_stage) or {}
+
+    def _pos_float(raw: Any) -> float | None:
+        if raw is None:
+            return None
+        try:
+            v = float(raw)
+            return v if math.isfinite(v) and v > 0.0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _nonneg_float(raw: Any) -> float | None:
+        if raw is None:
+            return None
+        try:
+            v = float(raw)
+            return v if math.isfinite(v) and v >= 0.0 else None
+        except (TypeError, ValueError):
+            return None
+
+    lat_gm = _pos_float(st.get("geomean"))
+    lat_med = _pos_float(st.get("median")) or lat_gm
+    lat_p95 = _pos_float(st.get("p95"))
+    lat_sd = _nonneg_float(st.get("stddev"))
+    fps = extract_effective_fps(tc)
+    pwr = _pos_float(tc.get("avg_gpu_power_w"))
+    if pwr is None:
+        pwr = _pos_float(tc.get("gpu_power_w"))
+    fps_per_w = (fps / pwr) if (fps is not None and pwr is not None and pwr > 0.0) else None
+
+    return {
+        "latency_geomean_ms": lat_gm,
+        "latency_median_ms": lat_med,
+        "latency_p95_ms": lat_p95,
+        "latency_stddev_ms": lat_sd,
+        "effective_fps": fps,
+        "gpu_power_w": pwr,
+        "fps_per_watt": fps_per_w,
+    }
+
+
+def compute_weighted_scores(
+    cases: Sequence[dict[str, Any]],
+    *,
+    w_latency: float = 50.0,
+    w_fps: float = 35.0,
+    w_power: float = 15.0,
+    latency_key: str = "latency_geomean_ms",
+    latency_stage: str = "AUTO",
+) -> dict[int, float | None]:
+    """
+    Compute 0–100 composite utility scores across ``cases`` using min-max normalized
+    ``latency`` (inverted), ``effective_fps``, and ``gpu_power_w`` (inverted).
+
+    - Weights are normalized to sum to 1.0 (falling back to 50/35/15 if all <= 0).
+    - Zero-spread metrics (all finite values equal) contribute a neutral 1.0 so no case is penalized.
+    - Missing metrics on a case re-normalize across that case's available weighted dimensions
+      (returns ``None`` only if none of the weighted dimensions are available on that case).
+    """
+    wl = max(0.0, float(w_latency))
+    wf = max(0.0, float(w_fps))
+    wp = max(0.0, float(w_power))
+    w_sum = wl + wf + wp
+    if w_sum <= 0.0:
+        wl, wf, wp = 0.50, 0.35, 0.15
+    else:
+        wl, wf, wp = wl / w_sum, wf / w_sum, wp / w_sum
+
+    lat_metric_key = latency_key if latency_key in ("latency_geomean_ms", "latency_median_ms", "latency_p95_ms") else "latency_geomean_ms"
+    metrics_by_id: dict[int, dict[str, float | None]] = {
+        int(tc["id"]): extract_case_pareto_metrics(tc, latency_stage=latency_stage)
+        for tc in cases
+    }
+
+    def _bounds(key: str) -> tuple[float, float] | None:
+        vals = [m[key] for m in metrics_by_id.values() if m[key] is not None]
+        if not vals:
+            return None
+        return min(vals), max(vals)
+
+    lat_bounds = _bounds(lat_metric_key)
+    fps_bounds = _bounds("effective_fps")
+    pwr_bounds = _bounds("gpu_power_w")
+
+    def _norm(val: float | None, bounds: tuple[float, float] | None, *, invert: bool) -> float | None:
+        if val is None or bounds is None:
+            return None
+        lo, hi = bounds
+        span = hi - lo
+        if span <= 1e-12:
+            return 1.0
+        frac = (val - lo) / span
+        return (1.0 - frac) if invert else frac
+
+    scores: dict[int, float | None] = {}
+    for cid, m in metrics_by_id.items():
+        parts: list[tuple[float, float]] = []
+        n_lat = _norm(m[lat_metric_key], lat_bounds, invert=True)
+        n_fps = _norm(m["effective_fps"], fps_bounds, invert=False)
+        n_pwr = _norm(m["gpu_power_w"], pwr_bounds, invert=True)
+
+        if wl > 0.0 and n_lat is not None:
+            parts.append((wl, n_lat))
+        if wf > 0.0 and n_fps is not None:
+            parts.append((wf, n_fps))
+        if wp > 0.0 and n_pwr is not None:
+            parts.append((wp, n_pwr))
+
+        if not parts:
+            scores[cid] = None
+            continue
+        active_w = sum(w for w, _ in parts)
+        raw_score = sum(w * v for w, v in parts) / active_w
+        scores[cid] = max(0.0, min(100.0, raw_score * 100.0))
+
+    return scores
+
+
+def compute_pareto_frontier_2d(
+    points: Sequence[tuple[int, float, float]],
+    x_dir: str = "higher",
+    y_dir: str = "lower",
+) -> ParetoResult:
+    """
+    Compute the general 2D Pareto frontier for ``(case_id, x_val, y_val)`` points
+    supporting all four optimization direction combinations:
+      - ``x_dir``: ``"higher"`` or ``"lower"``
+      - ``y_dir``: ``"higher"`` or ``"lower"``
 
     Returns ``ParetoResult(frontier_ids, dominated_by)`` where:
-    - ``frontier_ids`` are the Pareto-optimal ``case_id``s sorted ascending by ``x_val``
-      (tie-broken by ``y_val``, then ``case_id``).
-    - ``dominated_by`` maps each dominated ``case_id`` to the ``case_id`` of the closest
-      dominating frontier point (in normalized Euclidean ``(x, y)`` space).
+      - ``frontier_ids`` are non-dominated case IDs sorted ascending along X (tie-broken by Y, then ID).
+      - ``dominated_by`` maps each dominated case ID to the closest dominating frontier point in
+        normalized ``(x, y)`` space.
     """
+    if x_dir not in ("lower", "higher"):
+        raise ValueError(f"Invalid x_dir: {x_dir!r} (expected 'lower' or 'higher')")
+    if y_dir not in ("lower", "higher"):
+        raise ValueError(f"Invalid y_dir: {y_dir!r} (expected 'lower' or 'higher')")
+
     valid: list[tuple[int, float, float]] = [
         (int(cid), float(x), float(y))
         for cid, x, y in points
@@ -40,14 +277,19 @@ def compute_pareto_frontier(
     if not valid:
         return ParetoResult(frontier_ids=[], dominated_by={})
 
+    max_x = x_dir == "higher"
+    max_y = y_dir == "higher"
+
     def _dominates(q: tuple[int, float, float], p: tuple[int, float, float]) -> bool:
         _, qx, qy = q
         _, px, py = p
-        if qy > py:
+        x_ge = (qx >= px) if max_x else (qx <= px)
+        y_ge = (qy >= py) if max_y else (qy <= py)
+        if not (x_ge and y_ge):
             return False
-        if maximize_x:
-            return qx >= px and (qx > px or qy < py)
-        return qx <= px and (qx < px or qy < py)
+        x_gt = (qx > px) if max_x else (qx < px)
+        y_gt = (qy > py) if max_y else (qy < py)
+        return x_gt or y_gt
 
     frontier_pts: list[tuple[int, float, float]] = []
     dominated_pts: list[tuple[int, float, float]] = []
@@ -58,8 +300,8 @@ def compute_pareto_frontier(
         else:
             frontier_pts.append(p)
 
-    # Sort frontier ascending by x_val (then y_val, then case_id for determinism)
-    frontier_pts.sort(key=lambda pt: (pt[1], pt[2], pt[0]))
+    # Sort frontier ascending along X (tie-break: better Y first, then case_id)
+    frontier_pts.sort(key=lambda pt: (pt[1], -pt[2] if max_y else pt[2], pt[0]))
     frontier_ids = [pt[0] for pt in frontier_pts]
 
     if not dominated_pts:
@@ -69,13 +311,12 @@ def compute_pareto_frontier(
     ys = [pt[2] for pt in valid]
     x_span = max(xs) - min(xs)
     y_span = max(ys) - min(ys)
-    x_scale = x_span if x_span > 0 else 1.0
-    y_scale = y_span if y_span > 0 else 1.0
+    x_scale = x_span if x_span > 0.0 else 1.0
+    y_scale = y_span if y_span > 0.0 else 1.0
 
     dominated_by: dict[int, int] = {}
     for p in dominated_pts:
         pid, px, py = p
-        # Prefer Pareto-optimal dominators (guaranteed non-empty on finite sets by transitivity)
         dominators = [q for q in frontier_pts if _dominates(q, p)]
         if not dominators:
             dominators = [q for q in valid if q[0] != pid and _dominates(q, p)]
@@ -90,3 +331,55 @@ def compute_pareto_frontier(
         dominated_by[pid] = closest[0]
 
     return ParetoResult(frontier_ids=frontier_ids, dominated_by=dominated_by)
+
+
+def compute_pareto_frontier(
+    points: Sequence[tuple[int, float, float]],
+    maximize_x: bool = True,
+) -> ParetoResult:
+    """Backwards-compatible 2D Pareto frontier wrapper (minimize Y latency; maximize or minimize X)."""
+    return compute_pareto_frontier_2d(
+        points,
+        x_dir="higher" if maximize_x else "lower",
+        y_dir="lower",
+    )
+
+
+def compute_pareto_frontier_3d(
+    cases: Sequence[dict[str, Any]],
+    *,
+    latency_key: str = "latency_geomean_ms",
+    latency_stage: str = "AUTO",
+) -> set[int]:
+    """
+    Compute 3D Pareto-optimal case IDs simultaneously optimizing:
+      - ``effective_fps`` (higher is better)
+      - ``latency`` (lower is better)
+      - ``gpu_power_w`` (lower is better)
+
+    Only cases with finite values for all three dimensions participate.
+    Returns the set of non-dominated 3D-optimal ``case_id``s.
+    """
+    lat_k = latency_key if latency_key in ("latency_geomean_ms", "latency_median_ms", "latency_p95_ms") else "latency_geomean_ms"
+    valid: list[tuple[int, float, float, float]] = []
+    for tc in cases:
+        m = extract_case_pareto_metrics(tc, latency_stage=latency_stage)
+        fps, lat, pwr = m["effective_fps"], m[lat_k], m["gpu_power_w"]
+        if fps is not None and lat is not None and pwr is not None:
+            valid.append((int(tc["id"]), float(fps), float(lat), float(pwr)))
+
+    if not valid:
+        return set()
+
+    def _dom3(q: tuple[int, float, float, float], p: tuple[int, float, float, float]) -> bool:
+        _, qf, ql, qp = q
+        _, pf, pl, pp = p
+        if not (qf >= pf and ql <= pl and qp <= pp):
+            return False
+        return (qf > pf) or (ql < pl) or (qp < pp)
+
+    return {
+        p[0]
+        for p in valid
+        if not any(_dom3(q, p) for q in valid if q[0] != p[0])
+    }

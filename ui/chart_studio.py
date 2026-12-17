@@ -8,6 +8,7 @@ from typing import Any
 from matplotlib.figure import Figure
 from nicegui import ui
 
+from analysis.pareto import PARETO_AXIS_METRICS
 from ui.chart_renderers import (
     ChartConfig,
     METRIC_SPECS,
@@ -53,8 +54,10 @@ def render_chart_studio_workspace(
     omnibus: dict[str, Any] | None = None,
     *,
     dark_mode: bool = True,
+    ui_density: str = "comfortable",
     height_css: str = "calc(100vh - 70px)",
     initial_excluded_ids: set[int] | None = None,
+    initial_chart_type: str | None = None,
 ) -> bool:
     """Render the full 3-column Matplotlib Chart Studio workspace inline (Tab 3 or modal)."""
     measured = [c for c in cases if c["stats"].get("geomean") is not None]
@@ -84,11 +87,15 @@ def render_chart_studio_workspace(
     }
 
     default_wf_case = pick_waterfall_case(measured)
+    valid_chart_types = ("bars", "vbars", "range", "scaling", "waterfall", "pareto")
+    init_type = initial_chart_type if initial_chart_type in valid_chart_types else "bars"
     cfg = ChartConfig(
-        title=f"{proj['name']} — Latency Comparison",
+        chart_type=init_type,
+        title=f"{proj['name']} — {'Pareto Frontier' if init_type == 'pareto' else 'Latency Comparison'}",
         subtitle=" · ".join(header_labels),
         waterfall_case_id=default_wf_case["id"] if default_wf_case else None,
         dark_mode=dark_mode,
+        ui_density=ui_density,
         custom_colors={c["id"]: bar_color_for_case(c) for c in measured},
     )
     state: dict[str, Any] = {
@@ -185,6 +192,7 @@ def render_chart_studio_workspace(
                             "range": "Range Plot",
                             "scaling": "Scaling Curves (vs Multiplier)",
                             "waterfall": "Pipeline Waterfall",
+                            "pareto": "Pareto Frontier (2D Trade-off)",
                         },
                         value=cfg.chart_type,
                         label="Chart Template",
@@ -370,6 +378,133 @@ def render_chart_studio_workspace(
 
                 color_shift_section()
 
+                @ui.refreshable
+                def pareto_controls_section() -> None:
+                    if cfg.chart_type != "pareto":
+                        return
+                    axis_opts = {k: v["label"] for k, v in PARETO_AXIS_METRICS.items()}
+                    third_opts = {
+                        "none": "None (Family Colors)",
+                        "gpu_power_w": "Color by GPU Power (W)",
+                        "weighted_score": "Color by Weighted Score",
+                        "pareto_3d": "Highlight 3D Pareto Optimal (FPS + Lat + W)",
+                    }
+                    err_opts = {
+                        "off": "Off",
+                        "frontier": "Frontier Only",
+                        "all": "All Cases",
+                    }
+                    uses_weighted = (
+                        "weighted_score" in (cfg.pareto_x_metric, cfg.pareto_y_metric)
+                        or cfg.pareto_third_dim == "weighted_score"
+                    )
+
+                    with ui.column().classes("w-full gap-2 p-2.5 rounded ll-surface-inset ll-border"):
+                        ui.label("Pareto Frontier Axes & Encoding").classes("ll-section-label")
+                        ui.select(
+                            axis_opts,
+                            value=cfg.pareto_x_metric,
+                            label="X-Axis Metric",
+                            on_change=lambda e: _update("pareto_x_metric", e.value),
+                        ).props("dense outlined").classes("w-full")
+
+                        ui.select(
+                            axis_opts,
+                            value=cfg.pareto_y_metric,
+                            label="Y-Axis Metric",
+                            on_change=lambda e: _update("pareto_y_metric", e.value),
+                        ).props("dense outlined").classes("w-full")
+
+                        ui.select(
+                            third_opts,
+                            value=cfg.pareto_third_dim,
+                            label="3rd-Dimension Encoding",
+                            on_change=lambda e: _update("pareto_third_dim", e.value),
+                        ).props("dense outlined").classes("w-full")
+
+                        if uses_weighted:
+                            def _norm_pct_text(wl: int, wf: int, wp: int) -> str:
+                                tot = max(1, wl + wf + wp)
+                                return (
+                                    f"Normalized Weights: "
+                                    f"Lat {round(100 * wl / tot)}% · "
+                                    f"FPS {round(100 * wf / tot)}% · "
+                                    f"Power {round(100 * wp / tot)}%"
+                                )
+
+                            with ui.column().classes("w-full gap-1.5 pt-1.5 ll-divider-t"):
+                                norm_lbl = ui.label(
+                                    _norm_pct_text(cfg.pareto_w_latency, cfg.pareto_w_fps, cfg.pareto_w_power)
+                                ).classes("text-[0.6875rem] ll-text-subtle ll-num")
+
+                                def _make_weight_slider(label_prefix: str, attr_name: str, init_val: int) -> None:
+                                    with ui.column().classes("w-full gap-0.5"):
+                                        lbl = ui.label(f"{label_prefix}: {init_val}%").classes(
+                                            "text-[0.6875rem] ll-text-subtle ll-num"
+                                        )
+                                        sl = ui.slider(
+                                            min=0,
+                                            max=100,
+                                            step=5,
+                                            value=init_val,
+                                        ).props("dense color=primary").classes("w-full px-1")
+
+                                        def _on_move(e: Any) -> None:
+                                            if e.value is None:
+                                                return
+                                            v = int(round(float(e.value)))
+                                            lbl.text = f"{label_prefix}: {v}%"
+                                            wl = v if attr_name == "pareto_w_latency" else cfg.pareto_w_latency
+                                            wf = v if attr_name == "pareto_w_fps" else cfg.pareto_w_fps
+                                            wp = v if attr_name == "pareto_w_power" else cfg.pareto_w_power
+                                            norm_lbl.text = _norm_pct_text(wl, wf, wp)
+
+                                        def _on_release(e: Any) -> None:
+                                            val = e.args if isinstance(e.args, (int, float)) else sl.value
+                                            if val is None:
+                                                return
+                                            v = int(round(float(val)))
+                                            setattr(cfg, attr_name, v)
+                                            lbl.text = f"{label_prefix}: {v}%"
+                                            norm_lbl.text = _norm_pct_text(
+                                                cfg.pareto_w_latency, cfg.pareto_w_fps, cfg.pareto_w_power
+                                            )
+                                            y_axis_range_section.refresh()
+                                            preview.refresh()
+
+                                        sl.on_value_change(_on_move)
+                                        sl.on("change", _on_release)
+
+                                _make_weight_slider("Latency Weight", "pareto_w_latency", int(cfg.pareto_w_latency))
+                                _make_weight_slider("Effective FPS Weight", "pareto_w_fps", int(cfg.pareto_w_fps))
+                                _make_weight_slider("GPU Power Weight", "pareto_w_power", int(cfg.pareto_w_power))
+
+                        ui.select(
+                            err_opts,
+                            value=cfg.pareto_error_bars,
+                            label="Latency ±SD Error Bars",
+                            on_change=lambda e: _update("pareto_error_bars", e.value),
+                        ).props("dense outlined").classes("w-full")
+
+                        with ui.column().classes("w-full gap-1 pt-1"):
+                            ui.checkbox(
+                                "Show Family Trajectories",
+                                value=cfg.pareto_show_trajectories,
+                                on_change=lambda e: _update("pareto_show_trajectories", bool(e.value)),
+                            ).props("dense").classes("text-xs ll-text")
+                            ui.checkbox(
+                                "Show Baseline Crosshairs",
+                                value=cfg.pareto_show_baseline,
+                                on_change=lambda e: _update("pareto_show_baseline", bool(e.value)),
+                            ).props("dense").classes("text-xs ll-text")
+                            ui.checkbox(
+                                "Show Callout Labels",
+                                value=cfg.pareto_show_labels,
+                                on_change=lambda e: _update("pareto_show_labels", bool(e.value)),
+                            ).props("dense").classes("text-xs ll-text")
+
+                pareto_controls_section()
+
                 connect_chk = ui.checkbox(
                     "Connect overlay points with line",
                     value=cfg.connect_overlay,
@@ -389,7 +524,7 @@ def render_chart_studio_workspace(
                 @ui.refreshable
                 def y_axis_range_section() -> None:
                     chosen = get_ordered_cases()
-                    if not chosen or cfg.chart_type not in ("vbars", "range", "scaling"):
+                    if not chosen or cfg.chart_type not in ("vbars", "range", "scaling", "pareto"):
                         return
                     c_set, _ = get_combined_common_props(chosen, ref_data)
                     auto_lims = compute_auto_y_limits(chosen, c_set, cfg)
@@ -398,11 +533,17 @@ def render_chart_studio_workspace(
                     auto_lo, auto_hi = auto_lims
                     cur_lo = float(cfg.y_min) if cfg.y_min is not None else auto_lo
                     cur_hi = float(cfg.y_max) if cfg.y_max is not None else auto_hi
-                    spec = METRIC_SPECS[cfg.metric]
-                    unit = spec["suffix"].strip()
+                    if cfg.chart_type == "pareto":
+                        p_spec = PARETO_AXIS_METRICS.get(cfg.pareto_y_metric, PARETO_AXIS_METRICS["latency_geomean_ms"])
+                        unit = str(p_spec.get("unit") or "").strip()
+                        is_pct = cfg.pareto_y_metric == "weighted_score"
+                    else:
+                        spec = METRIC_SPECS[cfg.metric]
+                        unit = spec["suffix"].strip()
+                        is_pct = bool(spec.get("pct_scale"))
                     is_custom = cfg.y_min is not None or cfg.y_max is not None
                     track_min, track_max, step = _nice_range_bounds(
-                        auto_lo, auto_hi, cur_lo, cur_hi, bool(spec.get("pct_scale"))
+                        auto_lo, auto_hi, cur_lo, cur_hi, is_pct
                     )
                     syncing = {"flag": False}
 
@@ -533,7 +674,7 @@ def render_chart_studio_workspace(
                 ).props("dense outlined rows=2").classes("w-full")
                 subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
 
-                def download_png() -> None:
+                def _export_chart(fmt: str) -> None:
                     chosen = get_ordered_cases()
                     if not chosen:
                         ui.notify("Select at least one test case.", type="warning")
@@ -544,20 +685,28 @@ def render_chart_studio_workspace(
                     )
                     render_into(fig, chosen)
                     buf = io.BytesIO()
-                    fig.savefig(buf, format="png", dpi=300, facecolor=fig.get_facecolor())
+                    save_kwargs: dict[str, Any] = {"format": fmt, "facecolor": fig.get_facecolor()}
+                    if fmt == "png":
+                        save_kwargs["dpi"] = 300
+                    fig.savefig(buf, **save_kwargs)
                     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", proj["name"]).strip("_") or "latency_chart"
-                    suffix = (
-                        f"waterfall_{cfg.waterfall_layout}"
-                        if cfg.chart_type == "waterfall"
-                        else f"scaling_{cfg.metric}"
-                        if cfg.chart_type == "scaling"
-                        else cfg.chart_type
-                    )
-                    ui.download(buf.getvalue(), filename=f"{safe_name}_{suffix}.png")
+                    if cfg.chart_type == "waterfall":
+                        suffix = f"waterfall_{cfg.waterfall_layout}"
+                    elif cfg.chart_type == "scaling":
+                        suffix = f"scaling_{cfg.metric}"
+                    elif cfg.chart_type == "pareto":
+                        suffix = f"pareto_{cfg.pareto_x_metric}_vs_{cfg.pareto_y_metric}"
+                    else:
+                        suffix = cfg.chart_type
+                    ui.download(buf.getvalue(), filename=f"{safe_name}_{suffix}.{fmt}")
 
-                ui.button("Download PNG (300 DPI)", icon="download", on_click=download_png).props("dense no-caps").classes(
-                    "w-full ll-btn-primary text-xs"
-                )
+                with ui.row().classes("w-full gap-1.5 flex-nowrap"):
+                    ui.button(
+                        "PNG (300 DPI)", icon="download", on_click=lambda: _export_chart("png")
+                    ).props("dense no-caps").classes("flex-1 ll-btn-primary text-xs")
+                    ui.button(
+                        "SVG", icon="code", on_click=lambda: _export_chart("svg")
+                    ).props("dense no-caps").classes("shrink-0 ll-btn-outline text-xs px-2.5")
 
                 @ui.refreshable
                 def filters_section() -> None:
@@ -758,6 +907,39 @@ def render_chart_studio_workspace(
             cases_editor.refresh()
             preview.refresh()
 
+        def _apply_control_visibility() -> None:
+            is_waterfall = cfg.chart_type == "waterfall"
+            is_scaling = cfg.chart_type == "scaling"
+            is_pareto = cfg.chart_type == "pareto"
+            is_bar_mode = cfg.chart_type in ("bars", "vbars")
+            pareto_uses_latency = (
+                PARETO_AXIS_METRICS.get(cfg.pareto_x_metric, {}).get("is_latency", False)
+                or PARETO_AXIS_METRICS.get(cfg.pareto_y_metric, {}).get("is_latency", False)
+                or "weighted_score" in (cfg.pareto_x_metric, cfg.pareto_y_metric)
+                or cfg.pareto_third_dim in ("weighted_score", "pareto_3d")
+            )
+
+            wf_layout_sel.set_visibility(is_waterfall)
+            wf_case_sel.set_visibility(is_waterfall and cfg.waterfall_layout == "stepped")
+            scaling_group_sel.set_visibility(is_scaling)
+            scaling_curve_sel.set_visibility(is_scaling)
+            scaling_base_sel.set_visibility(is_scaling)
+            scaling_opts_row.set_visibility(is_scaling)
+            sort_sel.set_visibility(
+                not is_scaling and not is_pareto and not (is_waterfall and cfg.waterfall_layout == "stepped")
+            )
+            primary_sel.set_visibility(not is_waterfall and not is_pareto)
+            primary_sel.props(f'label="{"Y-Axis Metric" if is_scaling else "Primary Metric (Bars)"}"')
+            primary_sel.update()
+            bar_style_sel.set_visibility(is_bar_mode)
+            overlay_sel.set_visibility(is_bar_mode)
+            stage_sel.set_visibility(
+                (is_pareto and pareto_uses_latency)
+                or (not is_waterfall and not is_pareto and METRIC_SPECS[cfg.metric]["is_latency"])
+            )
+            connect_chk.set_visibility(cfg.chart_type == "vbars" and cfg.overlay_metric != "none")
+            subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
+
         def _update(key: str, value: Any) -> None:
             if state["suppress_update"]:
                 return
@@ -766,7 +948,7 @@ def render_chart_studio_workspace(
             else:
                 setattr(cfg, key, value)
 
-            if key in {"chart_type", "metric", "latency_stage"}:
+            if key in {"chart_type", "metric", "latency_stage", "pareto_x_metric", "pareto_y_metric"}:
                 cfg.y_min = None
                 cfg.y_max = None
 
@@ -789,34 +971,30 @@ def render_chart_studio_workspace(
             if key == "chart_type" and value == "waterfall":
                 _sync_waterfall_selector(get_ordered_cases())
 
-            is_waterfall = cfg.chart_type == "waterfall"
-            is_scaling = cfg.chart_type == "scaling"
-            is_bar_mode = cfg.chart_type in ("bars", "vbars")
+            _apply_control_visibility()
 
-            wf_layout_sel.set_visibility(is_waterfall)
-            wf_case_sel.set_visibility(is_waterfall and cfg.waterfall_layout == "stepped")
-            scaling_group_sel.set_visibility(is_scaling)
-            scaling_curve_sel.set_visibility(is_scaling)
-            scaling_base_sel.set_visibility(is_scaling)
-            scaling_opts_row.set_visibility(is_scaling)
-            sort_sel.set_visibility(not is_scaling and not (is_waterfall and cfg.waterfall_layout == "stepped"))
-            primary_sel.set_visibility(not is_waterfall)
-            primary_sel.props(f'label="{"Y-Axis Metric" if is_scaling else "Primary Metric (Bars)"}"')
-            primary_sel.update()
-            bar_style_sel.set_visibility(is_bar_mode)
-            overlay_sel.set_visibility(is_bar_mode)
-            stage_sel.set_visibility(not is_waterfall and METRIC_SPECS[cfg.metric]["is_latency"])
-            connect_chk.set_visibility(cfg.chart_type == "vbars" and cfg.overlay_metric != "none")
-            subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
             if key == "subtitle_mode":
                 pill_groups_section.refresh()
-
+            if key in {"chart_type", "pareto_x_metric", "pareto_y_metric", "pareto_third_dim"}:
+                pareto_controls_section.refresh()
             if key in {"chart_type", "bar_style", "vendor_color_shift", "vendor_shift_mode", "vendor_shift_direction"}:
                 color_shift_section.refresh()
-            if key in {"chart_type", "metric", "latency_stage", "scaling_baseline_mode", "scaling_group_by", "overlay_metric"}:
+            if key in {
+                "chart_type",
+                "metric",
+                "latency_stage",
+                "scaling_baseline_mode",
+                "scaling_group_by",
+                "overlay_metric",
+                "pareto_x_metric",
+                "pareto_y_metric",
+                "pareto_error_bars",
+            }:
                 y_axis_range_section.refresh()
             if key in {"chart_type", "waterfall_layout", "waterfall_case_id", "bar_style", "sort_order", "metric", "latency_stage"}:
                 cases_editor.refresh()
             preview.refresh()
+
+        _apply_control_visibility()
 
     return True

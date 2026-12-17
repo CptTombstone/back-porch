@@ -12,6 +12,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.collections import LineCollection, PatchCollection
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch, Rectangle
 import numpy as np
 from scipy.interpolate import PchipInterpolator
@@ -20,6 +21,14 @@ from analysis.invariants import (
     analyze_case_invariants,
     fg_stages_or_fallback,
     short_tech_pill_name,
+)
+from analysis.pareto import (
+    PARETO_AXIS_METRICS,
+    compute_pareto_frontier_2d,
+    compute_pareto_frontier_3d,
+    compute_weighted_scores,
+    extract_case_pareto_metrics,
+    format_pareto_metric,
 )
 from stats import compute_project_omnibus
 from ui.colors import (
@@ -200,6 +209,17 @@ class ChartConfig:
     scaling_curve_style: str = "smooth"  # 'smooth' | 'linear'
     scaling_baseline_mode: str = "reference"  # 'reference' | 'anchor' | 'off'
     scaling_show_values: bool = True
+    pareto_x_metric: str = "effective_fps"
+    pareto_y_metric: str = "latency_geomean_ms"
+    pareto_third_dim: str = "none"  # 'none' | 'gpu_power_w' | 'weighted_score' | 'pareto_3d'
+    pareto_w_latency: int = 50
+    pareto_w_fps: int = 35
+    pareto_w_power: int = 15
+    pareto_error_bars: str = "off"  # 'off' | 'frontier' | 'all'
+    pareto_show_trajectories: bool = True
+    pareto_show_baseline: bool = True
+    pareto_show_labels: bool = True
+    ui_density: str = "comfortable"
     y_min: float | None = None
     y_max: float | None = None
     dark_mode: bool = True
@@ -519,7 +539,16 @@ def build_grouped_subtitle_pills(
             pills.append((pill_text, style))
 
     # 6. stats: Combined Kruskal-Wallis stats pill (teal-accented when significant) + stage/source badge
-    if "stats" in enabled and cfg.chart_type != "waterfall" and METRIC_SPECS[cfg.metric]["is_latency"]:
+    _pareto_has_latency = cfg.chart_type == "pareto" and (
+        PARETO_AXIS_METRICS.get(cfg.pareto_x_metric, {}).get("is_latency", False)
+        or PARETO_AXIS_METRICS.get(cfg.pareto_y_metric, {}).get("is_latency", False)
+        or cfg.pareto_x_metric == "weighted_score"
+        or cfg.pareto_y_metric == "weighted_score"
+        or cfg.pareto_third_dim in ("weighted_score", "pareto_3d")
+    )
+    if "stats" in enabled and cfg.chart_type != "waterfall" and (
+        METRIC_SPECS[cfg.metric]["is_latency"] or _pareto_has_latency
+    ):
         om_cases = omnibus_cases if omnibus_cases is not None else cases
         tot_m = total_measured if total_measured is not None else len(om_cases)
         pills.extend(
@@ -639,6 +668,8 @@ def build_omnibus_pills(
 
 
 def figure_size(chart_type: str, n_cases: int, waterfall_layout: str = "stepped") -> tuple[float, float]:
+    if chart_type == "pareto":
+        return (12.2, 7.2)
     if chart_type == "scaling":
         return (11.5, 6.4)
     if chart_type == "waterfall":
@@ -2021,8 +2052,47 @@ def compute_auto_y_limits(
     cfg: ChartConfig,
 ) -> tuple[float, float] | None:
     """Compute the default Matplotlib (y_min, y_max) bounds for Y-axis value charts."""
-    if not cases or cfg.chart_type not in ("vbars", "range", "scaling"):
+    if not cases or cfg.chart_type not in ("vbars", "range", "scaling", "pareto"):
         return None
+
+    if cfg.chart_type == "pareto":
+        y_key = cfg.pareto_y_metric if cfg.pareto_y_metric in PARETO_AXIS_METRICS else "latency_geomean_ms"
+        x_key = cfg.pareto_x_metric if cfg.pareto_x_metric in PARETO_AXIS_METRICS else "effective_fps"
+        need_ws = "weighted_score" in (x_key, y_key)
+        ws_map = (
+            compute_weighted_scores(
+                cases,
+                latency_stage=cfg.latency_stage,
+                w_latency=float(cfg.pareto_w_latency),
+                w_fps=float(cfg.pareto_w_fps),
+                w_power=float(cfg.pareto_w_power),
+            )
+            if need_ws
+            else {}
+        )
+        ys: list[float] = []
+        y_sds: list[float] = []
+        for tc in cases:
+            m = extract_case_pareto_metrics(tc, latency_stage=cfg.latency_stage)
+            xv = ws_map.get(tc["id"]) if x_key == "weighted_score" else m.get(x_key)
+            yv = ws_map.get(tc["id"]) if y_key == "weighted_score" else m.get(y_key)
+            if xv is None or yv is None:
+                continue
+            ys.append(float(yv))
+            if cfg.pareto_error_bars != "off" and PARETO_AXIS_METRICS[y_key].get("is_latency"):
+                y_sds.append(float(m.get("latency_stddev_ms") or 0.0))
+            else:
+                y_sds.append(0.0)
+        if not ys:
+            return None
+        if y_key == "weighted_score":
+            return 0.0, 106.0
+        y_min_raw = min(y - sd for y, sd in zip(ys, y_sds))
+        y_max_raw = max(y + sd for y, sd in zip(ys, y_sds))
+        span = max(1.0, y_max_raw - y_min_raw)
+        lo = max(0.0, y_min_raw - span * 0.18)
+        hi = y_max_raw + span * 0.22
+        return round(lo, 1), round(hi, 1)
 
     spec = METRIC_SPECS[cfg.metric]
     if cfg.chart_type == "vbars":
@@ -2329,6 +2399,728 @@ def _draw_scaling_curves(
     _finalize_figure(fig, ax, cfg, auto_pills, pal)
 
 
+_PARETO_MARKERS: tuple[str, ...] = ("o", "D", "^", "s", "P", "v", "X", "h")
+
+
+def _pareto_short_title(
+    tc: dict[str, Any],
+    common_set: set[str],
+    custom_labels: dict[int, str],
+) -> str:
+    """Concise single-line label for a Pareto callout (e.g., 'LSFG X8 (3.3.0)' or 'Baseline')."""
+    override = custom_labels.get(tc["id"])
+    if override is not None and override.strip():
+        return " ".join(override.strip().splitlines())
+    lines = case_label_lines(tc, common_set)
+    if not lines:
+        return f"#{tc['id']}"
+    if len(lines) == 1:
+        return lines[0]
+    return f"{lines[0]} ({lines[1]})"
+
+
+def _pareto_callout_subtitle(
+    metrics: dict[str, float | None],
+    x_key: str,
+    y_key: str,
+    third_dim: str,
+    weighted_score: float | None,
+) -> str:
+    """Compact second line for a Pareto callout (e.g., '480 FPS · 18.9 ms · 138W')."""
+    ordered_keys: list[str] = []
+    for k in (x_key, y_key):
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+    # Include GPU Power W (or FPS/Latency) as compact 3rd context token if not already on an axis
+    if third_dim == "weighted_score" and "weighted_score" not in ordered_keys:
+        ordered_keys.append("weighted_score")
+    elif "gpu_power_w" not in ordered_keys and metrics.get("gpu_power_w") is not None:
+        ordered_keys.append("gpu_power_w")
+    elif "effective_fps" not in ordered_keys and metrics.get("effective_fps") is not None:
+        ordered_keys.append("effective_fps")
+
+    tokens: list[str] = []
+    for k in ordered_keys:
+        val = weighted_score if k == "weighted_score" else metrics.get(k)
+        if val is None:
+            continue
+        if k == "gpu_power_w":
+            tokens.append(f"{val:.0f}W")
+        elif k == "weighted_score":
+            tokens.append(f"Score {val:.0f}")
+        else:
+            tokens.append(format_pareto_metric(val, k))
+    return " · ".join(tokens)
+
+
+def _place_pareto_callouts(
+    items: list[dict[str, Any]],
+    x_lo: float,
+    x_hi: float,
+    y_lo: float,
+    y_hi: float,
+    frontier_coords: list[tuple[float, float]],
+    *,
+    font_scale: float = 1.0,
+) -> list[tuple[float, float]]:
+    """Compute collision-avoided normalized axes (nx, ny) anchor centers for two-line callout boxes."""
+    x_span = max(1e-6, x_hi - x_lo)
+    y_span = max(1e-6, y_hi - y_lo)
+
+    norm_pts = [((it["x"] - x_lo) / x_span, (it["y"] - y_lo) / y_span) for it in items]
+    norm_frontier = [((fx - x_lo) / x_span, (fy - y_lo) / y_span) for fx, fy in frontier_coords]
+
+    # Estimate box width & height in normalized axes coordinates
+    boxes_wh: list[tuple[float, float]] = []
+    for it in items:
+        max_chars = max(len(it["title"]), len(it["sub"]))
+        w = min(0.30, max(0.11, max_chars * 0.0086 * font_scale + 0.025))
+        h = (0.068 if it["sub"] else 0.042) * font_scale
+        boxes_wh.append((w, h))
+
+    # Candidate offsets (dx, dy) in normalized axes space
+    candidates: list[tuple[float, float]] = [
+        (0.045, 0.068),
+        (-0.045, 0.068),
+        (0.055, -0.072),
+        (-0.055, -0.072),
+        (0.085, 0.022),
+        (-0.085, 0.022),
+        (0.0, 0.095),
+        (0.0, -0.095),
+        (0.115, 0.082),
+        (-0.115, 0.082),
+        (0.115, -0.088),
+        (-0.115, -0.088),
+        (0.0, 0.135),
+        (0.0, -0.135),
+    ]
+
+    # Place frontier items first, then remaining items sorted by X
+    order = sorted(
+        range(len(items)),
+        key=lambda i: (0 if items[i]["is_frontier_2d"] else 1, norm_pts[i][0], norm_pts[i][1]),
+    )
+    placed: dict[int, tuple[float, float]] = {}
+
+    def _box_overlap(c1: tuple[float, float], wh1: tuple[float, float], c2: tuple[float, float], wh2: tuple[float, float]) -> float:
+        ox = max(0.0, (wh1[0] + wh2[0]) * 0.5 + 0.012 - abs(c1[0] - c2[0]))
+        oy = max(0.0, (wh1[1] + wh2[1]) * 0.5 + 0.010 - abs(c1[1] - c2[1]))
+        return ox * oy
+
+    for idx in order:
+        px, py = norm_pts[idx]
+        w, h = boxes_wh[idx]
+        best_pos = (min(0.98 - w * 0.5, max(0.02 + w * 0.5, px + 0.045)), min(0.96 - h * 0.5, max(0.04 + h * 0.5, py + 0.068)))
+        best_cost = float("inf")
+
+        for dx, dy in candidates:
+            cx = px + dx + (w * 0.35 if dx > 0 else (-w * 0.35 if dx < 0 else 0.0))
+            cy = py + dy
+            # Out-of-bounds penalty
+            oob = 0.0
+            if cx - w * 0.5 < 0.015:
+                oob += (0.015 - (cx - w * 0.5)) * 12.0
+            if cx + w * 0.5 > 0.985:
+                oob += ((cx + w * 0.5) - 0.985) * 12.0
+            if cy - h * 0.5 < 0.03:
+                oob += (0.03 - (cy - h * 0.5)) * 12.0
+            if cy + h * 0.5 > 0.96:
+                oob += ((cy + h * 0.5) - 0.96) * 12.0
+
+            cx_c = min(0.985 - w * 0.5, max(0.015 + w * 0.5, cx))
+            cy_c = min(0.96 - h * 0.5, max(0.03 + h * 0.5, cy))
+
+            # Overlap with already placed boxes
+            ov_cost = 0.0
+            for j, pos_j in placed.items():
+                ov = _box_overlap((cx_c, cy_c), (w, h), pos_j, boxes_wh[j])
+                if ov > 0.0:
+                    ov_cost += 60.0 + ov * 900.0
+
+            # Overlap with any data point marker
+            pt_cost = 0.0
+            for j, (qx, qy) in enumerate(norm_pts):
+                if abs(cx_c - qx) < w * 0.5 + 0.024 and abs(cy_c - qy) < h * 0.5 + 0.024:
+                    pt_cost += 18.0 if j != idx else 10.0
+
+            # Penalty for sitting directly on top of frontier polyline midpoints
+            fr_cost = 0.0
+            for k in range(len(norm_frontier) - 1):
+                mx = 0.5 * (norm_frontier[k][0] + norm_frontier[k + 1][0])
+                my = 0.5 * (norm_frontier[k][1] + norm_frontier[k + 1][1])
+                if abs(cx_c - mx) < w * 0.45 and abs(cy_c - my) < h * 0.45:
+                    fr_cost += 4.5
+
+            dist_cost = float(np.hypot(cx_c - px, cy_c - py)) * 3.0
+            total = oob + ov_cost + pt_cost + fr_cost + dist_cost
+            if total < best_cost:
+                best_cost = total
+                best_pos = (cx_c, cy_c)
+
+        placed[idx] = best_pos
+
+    # Brief pairwise box-repulsion pass to clear residual slight overlaps
+    coords = [list(placed[i]) for i in range(len(items))]
+    for _ in range(14):
+        moved = False
+        for i in range(len(items)):
+            wi, hi = boxes_wh[i]
+            for j in range(i + 1, len(items)):
+                wj, hj = boxes_wh[j]
+                dx = coords[i][0] - coords[j][0]
+                dy = coords[i][1] - coords[j][1]
+                req_x = (wi + wj) * 0.5 + 0.012
+                req_y = (hi + hj) * 0.5 + 0.010
+                if abs(dx) < req_x and abs(dy) < req_y:
+                    ov_x = req_x - abs(dx)
+                    ov_y = req_y - abs(dy)
+                    if ov_y <= ov_x:
+                        push = ov_y * 0.55
+                        sign = 1.0 if dy >= 0 else -1.0
+                        coords[i][1] += sign * push
+                        coords[j][1] -= sign * push
+                    else:
+                        push = ov_x * 0.55
+                        sign = 1.0 if dx >= 0 else -1.0
+                        coords[i][0] += sign * push
+                        coords[j][0] -= sign * push
+                    moved = True
+        for i in range(len(items)):
+            wi, hi = boxes_wh[i]
+            coords[i][0] = min(0.985 - wi * 0.5, max(0.015 + wi * 0.5, coords[i][0]))
+            coords[i][1] = min(0.96 - hi * 0.5, max(0.03 + hi * 0.5, coords[i][1]))
+        if not moved:
+            break
+
+    return [(c[0], c[1]) for c in coords]
+
+
+def _draw_pareto_frontier(
+    fig: Figure,
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    auto_pills: list[PillItem],
+    cfg: ChartConfig,
+) -> None:
+    """Publication-grade 2D Pareto Frontier trade-off plot with optional 3rd-dim encoding & callouts."""
+    pal = get_chart_palette(cfg.dark_mode)
+    x_key = cfg.pareto_x_metric if cfg.pareto_x_metric in PARETO_AXIS_METRICS else "effective_fps"
+    y_key = cfg.pareto_y_metric if cfg.pareto_y_metric in PARETO_AXIS_METRICS else "latency_geomean_ms"
+    x_spec = PARETO_AXIS_METRICS[x_key]
+    y_spec = PARETO_AXIS_METRICS[y_key]
+    font_scale = 0.90 if cfg.ui_density == "compact" else 1.0
+
+    need_ws = "weighted_score" in (x_key, y_key) or cfg.pareto_third_dim == "weighted_score"
+    ws_map = (
+        compute_weighted_scores(
+            cases,
+            latency_stage=cfg.latency_stage,
+            w_latency=float(cfg.pareto_w_latency),
+            w_fps=float(cfg.pareto_w_fps),
+            w_power=float(cfg.pareto_w_power),
+        )
+        if need_ws
+        else {}
+    )
+
+    # Extract plottable cases
+    plotted_raw: list[dict[str, Any]] = []
+    for tc in cases:
+        m = extract_case_pareto_metrics(tc, latency_stage=cfg.latency_stage)
+        xv = ws_map.get(tc["id"]) if x_key == "weighted_score" else m.get(x_key)
+        yv = ws_map.get(tc["id"]) if y_key == "weighted_score" else m.get(y_key)
+        if xv is None or yv is None:
+            continue
+        plotted_raw.append(
+            {
+                "tc": tc,
+                "metrics": m,
+                "x": float(xv),
+                "y": float(yv),
+                "weighted_score": ws_map.get(tc["id"]),
+                "is_baseline": not bool(tc.get("fg_technology")),
+                "fg_mult": _extract_fg_multiplier(tc),
+            }
+        )
+
+    omitted = len(cases) - len(plotted_raw)
+    if not plotted_raw:
+        _draw_empty_message(
+            fig,
+            cfg.title,
+            f"No selected cases have both {x_spec['short_label']} and {y_spec['short_label']} data.",
+            pal,
+        )
+        return
+
+    # Group non-baseline cases into crisp tech/version families (reusing scaling family logic)
+    fg_cases = [p["tc"] for p in plotted_raw if not p["is_baseline"]]
+    series_specs = _build_scaling_series_specs(fg_cases, common_set, "auto") if fg_cases else []
+    series_colors = _assign_scaling_colors(series_specs, cfg.dark_mode) if series_specs else []
+
+    family_by_cid: dict[int, tuple[str, str, str]] = {}
+    family_order: list[tuple[str, str, str]] = []  # (label, marker, color)
+    has_baseline = any(p["is_baseline"] for p in plotted_raw)
+    marker_idx = 0
+    if has_baseline:
+        base_clr = pal["baseline_bar"]
+        base_marker = "s"
+        family_order.append(("Baseline", base_marker, base_clr))
+        for p in plotted_raw:
+            if p["is_baseline"]:
+                family_by_cid[p["tc"]["id"]] = ("Baseline", base_marker, base_clr)
+        marker_idx = 1
+
+    for (_k, fam_lbl, grp_cases), fam_clr in zip(series_specs, series_colors):
+        mkr = _PARETO_MARKERS[marker_idx % len(_PARETO_MARKERS)]
+        marker_idx += 1
+        adj_clr = contrast_vendor_color(fam_clr, dark_mode=cfg.dark_mode)
+        family_order.append((fam_lbl, mkr, adj_clr))
+        for tc in grp_cases:
+            family_by_cid[tc["id"]] = (fam_lbl, mkr, adj_clr)
+
+    # Compute 2D Pareto frontier & optional 3D Pareto frontier
+    pareto_2d = compute_pareto_frontier_2d(
+        [(p["tc"]["id"], p["x"], p["y"]) for p in plotted_raw],
+        x_dir=x_spec["direction"],
+        y_dir=y_spec["direction"],
+    )
+    frontier_2d_ids = set(pareto_2d.frontier_ids)
+
+    frontier_3d_ids: set[int] = set()
+    if cfg.pareto_third_dim == "pareto_3d":
+        lat_key_3d = y_key if y_spec.get("is_latency") else (x_key if x_spec.get("is_latency") else "latency_geomean_ms")
+        frontier_3d_ids = compute_pareto_frontier_3d(
+            [p["tc"] for p in plotted_raw],
+            latency_key=lat_key_3d,
+            latency_stage=cfg.latency_stage,
+        )
+
+    # Enrich each plotted point
+    by_cid: dict[int, dict[str, Any]] = {}
+    for p in plotted_raw:
+        cid = p["tc"]["id"]
+        fam_lbl, mkr, fam_clr = family_by_cid.get(cid, ("Other", "o", pal["accent"]))
+        if cid in cfg.custom_colors and cfg.custom_colors[cid]:
+            fam_clr = cfg.custom_colors[cid]
+        p["family_label"] = fam_lbl
+        p["marker"] = mkr
+        p["family_color"] = fam_clr
+        p["is_frontier_2d"] = cid in frontier_2d_ids
+        p["is_frontier_3d_only"] = cid in frontier_3d_ids and cid not in frontier_2d_ids
+        p["title"] = _pareto_short_title(p["tc"], common_set, cfg.custom_labels)
+        p["sub"] = _pareto_callout_subtitle(
+            p["metrics"], x_key, y_key, cfg.pareto_third_dim, p["weighted_score"]
+        )
+        by_cid[cid] = p
+
+    ax = _setup_canvas(fig, pal)
+
+    # Compute axis bounds with breathing room for callouts & error bars
+    xs_all = [p["x"] for p in plotted_raw]
+    ys_all = [p["y"] for p in plotted_raw]
+    x_sds = [
+        float(p["metrics"].get("latency_stddev_ms") or 0.0)
+        if (cfg.pareto_error_bars != "off" and x_spec.get("is_latency"))
+        else 0.0
+        for p in plotted_raw
+    ]
+    y_sds = [
+        float(p["metrics"].get("latency_stddev_ms") or 0.0)
+        if (cfg.pareto_error_bars != "off" and y_spec.get("is_latency"))
+        else 0.0
+        for p in plotted_raw
+    ]
+
+    if x_key == "weighted_score":
+        x_lo, x_hi = -4.0, 106.0
+    else:
+        x_min_r = min(x - sd for x, sd in zip(xs_all, x_sds))
+        x_max_r = max(x + sd for x, sd in zip(xs_all, x_sds))
+        x_span_r = max(1.0, x_max_r - x_min_r)
+        x_lo = max(0.0, x_min_r - x_span_r * 0.14) if x_min_r >= 0 else x_min_r - x_span_r * 0.14
+        x_hi = x_max_r + x_span_r * 0.18
+
+    if y_key == "weighted_score":
+        auto_y_lo, auto_y_hi = 0.0, 106.0
+    else:
+        y_min_r = min(y - sd for y, sd in zip(ys_all, y_sds))
+        y_max_r = max(y + sd for y, sd in zip(ys_all, y_sds))
+        y_span_r = max(1.0, y_max_r - y_min_r)
+        auto_y_lo = max(0.0, y_min_r - y_span_r * 0.18) if y_min_r >= 0 else y_min_r - y_span_r * 0.18
+        auto_y_hi = y_max_r + y_span_r * 0.22
+
+    y_lo, y_hi = _resolve_y_limits(auto_y_lo, auto_y_hi, cfg)
+    ax.set_xlim(x_lo, x_hi)
+    ax.set_ylim(y_lo, y_hi)
+
+    # 1. Baseline reference crosshairs + inline axis value pills
+    baseline_pts = [p for p in plotted_raw if p["is_baseline"]]
+    if cfg.pareto_show_baseline and baseline_pts:
+        bx = float(np.mean([p["x"] for p in baseline_pts]))
+        by = float(np.mean([p["y"] for p in baseline_pts]))
+        ax.axhline(by, color=pal["text_muted"], linestyle="--", linewidth=1.1, alpha=0.62, zorder=2)
+        ax.axvline(bx, color=pal["text_muted"], linestyle="--", linewidth=1.1, alpha=0.62, zorder=2)
+        ax.text(
+            x_lo + (x_hi - x_lo) * 0.012,
+            by,
+            f"Baseline: {format_pareto_metric(by, y_key)}",
+            color=pal["chip_text"],
+            fontsize=7.8 * font_scale,
+            fontweight="bold",
+            ha="left",
+            va="center",
+            zorder=3.2,
+            bbox=dict(
+                boxstyle="round,pad=0.22,rounding_size=0.12",
+                fc=pal["chip_bg"],
+                ec=pal["chip_ec"],
+                lw=0.75,
+                alpha=0.92,
+            ),
+        )
+        ax.text(
+            bx,
+            y_lo + (y_hi - y_lo) * 0.025,
+            f"Baseline: {format_pareto_metric(bx, x_key)}",
+            color=pal["chip_text"],
+            fontsize=7.8 * font_scale,
+            fontweight="bold",
+            ha="center",
+            va="bottom",
+            zorder=3.2,
+            bbox=dict(
+                boxstyle="round,pad=0.22,rounding_size=0.12",
+                fc=pal["chip_bg"],
+                ec=pal["chip_ec"],
+                lw=0.75,
+                alpha=0.92,
+            ),
+        )
+
+    # 2. Family trajectory dashed lines (connect scaling steps within each tech/version family)
+    if cfg.pareto_show_trajectories:
+        by_fam: dict[str, list[dict[str, Any]]] = {}
+        for p in plotted_raw:
+            if not p["is_baseline"]:
+                by_fam.setdefault(p["family_label"], []).append(p)
+        for fam_lbl, fam_pts in by_fam.items():
+            if len(fam_pts) < 2:
+                continue
+            ordered_fam = sorted(
+                fam_pts,
+                key=lambda item: (item["fg_mult"] if item["fg_mult"] is not None else 0.0, item["x"]),
+            )
+            ax.plot(
+                [item["x"] for item in ordered_fam],
+                [item["y"] for item in ordered_fam],
+                color=ordered_fam[0]["family_color"],
+                linestyle="--",
+                linewidth=1.35,
+                alpha=0.52,
+                zorder=3,
+            )
+
+    # 3. Bold solid 2D Pareto frontier curve + soft accent glow
+    frontier_coords: list[tuple[float, float]] = [
+        (by_cid[cid]["x"], by_cid[cid]["y"])
+        for cid in pareto_2d.frontier_ids
+        if cid in by_cid
+    ]
+    if len(frontier_coords) >= 2:
+        fx = [pt[0] for pt in frontier_coords]
+        fy = [pt[1] for pt in frontier_coords]
+        ax.plot(
+            fx,
+            fy,
+            color=pal["accent"],
+            linewidth=5.6,
+            alpha=0.16,
+            solid_capstyle="round",
+            solid_joinstyle="round",
+            zorder=3.8,
+        )
+        ax.plot(
+            fx,
+            fy,
+            color=pal["accent"],
+            linewidth=2.5,
+            alpha=0.95,
+            solid_capstyle="round",
+            solid_joinstyle="round",
+            zorder=4.2,
+        )
+
+    # 4. Prepare continuous 3rd-dimension color scale (GPU Power W or Weighted Score) if selected
+    use_cmap = cfg.pareto_third_dim in ("gpu_power_w", "weighted_score")
+    cmap_obj = None
+    norm_obj = None
+    if use_cmap:
+        if cfg.pareto_third_dim == "gpu_power_w":
+            c_vals = [float(p["metrics"]["gpu_power_w"]) for p in plotted_raw if p["metrics"].get("gpu_power_w") is not None]
+            cmap_obj = plt.get_cmap("plasma_r")
+            vmin = min(c_vals) if c_vals else 0.0
+            vmax = max(c_vals) if c_vals else 100.0
+            if vmax <= vmin:
+                vmax = vmin + 1.0
+            norm_obj = plt.Normalize(vmin=vmin, vmax=vmax)
+        else:
+            cmap_obj = plt.get_cmap("viridis")
+            norm_obj = plt.Normalize(vmin=0.0, vmax=100.0)
+
+    def _point_face_color(p: dict[str, Any]) -> Any:
+        if not use_cmap or cmap_obj is None or norm_obj is None:
+            return p["family_color"]
+        v = p["metrics"].get("gpu_power_w") if cfg.pareto_third_dim == "gpu_power_w" else p["weighted_score"]
+        if v is None:
+            return pal["text_subtle"]
+        return cmap_obj(norm_obj(float(v)))
+
+    # 5. Optional ±SD error bars on latency axis
+    if cfg.pareto_error_bars in ("frontier", "all") and (x_spec.get("is_latency") or y_spec.get("is_latency")):
+        for p in plotted_raw:
+            if cfg.pareto_error_bars == "frontier" and not p["is_frontier_2d"]:
+                continue
+            sd = p["metrics"].get("latency_stddev_ms")
+            if sd is None or sd <= 0:
+                continue
+            err_clr = pal["accent"] if p["is_frontier_2d"] else pal["text_muted"]
+            ax.errorbar(
+                p["x"],
+                p["y"],
+                xerr=sd if x_spec.get("is_latency") else None,
+                yerr=sd if y_spec.get("is_latency") else None,
+                fmt="none",
+                ecolor=err_clr,
+                elinewidth=1.2,
+                capsize=3.2,
+                alpha=0.72 if p["is_frontier_2d"] else 0.45,
+                zorder=4.4,
+            )
+
+    # 6. Scatter markers (dominated softened, 2D frontier ringed, optional 3D optimal gold halo)
+    for p in plotted_raw:
+        fc = _point_face_color(p)
+        if p["is_frontier_2d"]:
+            ax.scatter(
+                [p["x"]],
+                [p["y"]],
+                s=175,
+                marker=p["marker"],
+                facecolors="none",
+                edgecolors=pal["accent"],
+                linewidths=1.4,
+                alpha=0.9,
+                zorder=5.6,
+            )
+            ax.scatter(
+                [p["x"]],
+                [p["y"]],
+                s=88,
+                marker=p["marker"],
+                facecolors=[fc],
+                edgecolors=pal["text"],
+                linewidths=1.4,
+                alpha=1.0,
+                zorder=6.0,
+            )
+        else:
+            if p["is_frontier_3d_only"]:
+                ax.scatter(
+                    [p["x"]],
+                    [p["y"]],
+                    s=175,
+                    marker=p["marker"],
+                    facecolors="none",
+                    edgecolors=pal["warning"],
+                    linewidths=1.8,
+                    alpha=0.95,
+                    zorder=5.7,
+                )
+            ax.scatter(
+                [p["x"]],
+                [p["y"]],
+                s=58,
+                marker=p["marker"],
+                facecolors=[fc],
+                edgecolors=pal["ax_bg"],
+                linewidths=1.0,
+                alpha=0.78 if p["is_frontier_3d_only"] else 0.65,
+                zorder=5.2,
+            )
+
+    # Colorbar for continuous 3rd dimension
+    if use_cmap and cmap_obj is not None and norm_obj is not None:
+        sm = plt.cm.ScalarMappable(cmap=cmap_obj, norm=norm_obj)
+        sm.set_array([])
+        cbar = fig.colorbar(sm, ax=ax, pad=0.022, fraction=0.032, aspect=26)
+        cbar_lbl = (
+            "GPU Power (W) — lower is better"
+            if cfg.pareto_third_dim == "gpu_power_w"
+            else "Weighted Score (0–100) — higher is better"
+        )
+        cbar.set_label(cbar_lbl, color=pal["text_muted"], fontsize=8.8 * font_scale, labelpad=8)
+        cbar.ax.tick_params(colors=pal["text_muted"], labelsize=8.2 * font_scale)
+        cbar.outline.set_edgecolor(pal["spine"])
+
+    # 7. Two-line collision-avoided callout labels with leader lines
+    if cfg.pareto_show_labels:
+        placed_norm = _place_pareto_callouts(
+            plotted_raw,
+            x_lo,
+            x_hi,
+            y_lo,
+            y_hi,
+            frontier_coords,
+            font_scale=font_scale,
+        )
+        for p, (nx, ny) in zip(plotted_raw, placed_norm):
+            tx = x_lo + nx * (x_hi - x_lo)
+            ty = y_lo + ny * (y_hi - y_lo)
+            txt = f"{p['title']}\n{p['sub']}" if p["sub"] else p["title"]
+            is_f2 = p["is_frontier_2d"]
+            is_f3 = p["is_frontier_3d_only"]
+            box_ec = pal["accent"] if is_f2 else (pal["warning"] if is_f3 else pal["chip_ec"])
+            box_fc = pal["surface"] if is_f2 else pal["chip_bg"]
+            txt_clr = pal["text"] if (is_f2 or is_f3) else pal["text_muted"]
+            ax.annotate(
+                txt,
+                xy=(p["x"], p["y"]),
+                xytext=(tx, ty),
+                ha="center",
+                va="center",
+                color=txt_clr,
+                fontsize=(8.0 if is_f2 else 7.4) * font_scale,
+                fontweight="bold" if is_f2 else "medium",
+                linespacing=1.22,
+                zorder=7.2 if is_f2 else 6.6,
+                bbox=dict(
+                    boxstyle="round,pad=0.26,rounding_size=0.14",
+                    fc=box_fc,
+                    ec=box_ec,
+                    lw=1.1 if is_f2 else 0.75,
+                    alpha=0.94 if is_f2 else 0.86,
+                ),
+                arrowprops=dict(
+                    arrowstyle="-",
+                    color=box_ec,
+                    lw=0.95 if is_f2 else 0.75,
+                    alpha=0.78 if is_f2 else 0.55,
+                    shrinkA=2,
+                    shrinkB=6,
+                ),
+            )
+
+    # 8. Optimal-direction corner pill badge
+    x_dir, y_dir = x_spec["direction"], y_spec["direction"]
+    corner_cfg = {
+        ("higher", "lower"): (0.985, 0.03, "right", "bottom", "↘"),
+        ("lower", "lower"): (0.015, 0.03, "left", "bottom", "↙"),
+        ("higher", "higher"): (0.985, 0.965, "right", "top", "↗"),
+        ("lower", "higher"): (0.015, 0.965, "left", "top", "↖"),
+    }
+    cx, cy, cha, cva, arrow = corner_cfg[(x_dir, y_dir)]
+    x_word = "Higher" if x_dir == "higher" else "Lower"
+    y_word = "Higher" if y_dir == "higher" else "Lower"
+    ax.text(
+        cx,
+        cy,
+        f"{arrow} Better ({x_word} {x_spec['short_label']}, {y_word} {y_spec['short_label']})",
+        transform=ax.transAxes,
+        ha=cha,
+        va=cva,
+        color=pal["ok_text"],
+        fontsize=8.2 * font_scale,
+        fontweight="bold",
+        zorder=8.0,
+        bbox=dict(
+            boxstyle="round,pad=0.28,rounding_size=0.14",
+            fc=pal["ok_bg"],
+            ec=pal["ok_ec"],
+            lw=0.9,
+            alpha=0.94,
+        ),
+    )
+
+    # 9. Clean top legend (family shapes + Pareto Frontier + optional 3D optimal)
+    legend_handles: list[Line2D] = []
+    for fam_lbl, mkr, fam_clr in family_order:
+        legend_handles.append(
+            Line2D(
+                [0],
+                [0],
+                marker=mkr,
+                color=fam_clr if not use_cmap else pal["text_muted"],
+                linestyle="--" if (cfg.pareto_show_trajectories and fam_lbl != "Baseline") else "None",
+                linewidth=1.2,
+                markersize=6.5,
+                markerfacecolor=fam_clr if not use_cmap else pal["chip_bg"],
+                markeredgecolor=pal["text"] if use_cmap else pal["ax_bg"],
+                label=fam_lbl,
+            )
+        )
+    if len(frontier_coords) >= 2:
+        legend_handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=pal["accent"],
+                linewidth=2.4,
+                label="2D Pareto Frontier",
+            )
+        )
+    if cfg.pareto_third_dim == "pareto_3d":
+        legend_handles.append(
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="none",
+                markerfacecolor="none",
+                markeredgecolor=pal["warning"],
+                markeredgewidth=1.8,
+                markersize=7.5,
+                label="3D Pareto Optimal (FPS + Lat + W)",
+            )
+        )
+
+    if legend_handles:
+        leg = ax.legend(
+            handles=legend_handles,
+            loc="lower left",
+            bbox_to_anchor=(0.0, 1.015),
+            ncol=min(len(legend_handles), 6),
+            frameon=False,
+            fontsize=8.3 * font_scale,
+            handlelength=1.8,
+            columnspacing=1.2,
+            borderaxespad=0.0,
+        )
+        for txt_item in leg.get_texts():
+            txt_item.set_color(pal["text_muted"])
+
+    # 10. Axes styling
+    ax.yaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
+    ax.xaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, alpha=0.75, zorder=0)
+    ax.set_axisbelow(True)
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["left"].set_color(pal["spine"])
+    ax.spines["bottom"].set_color(pal["spine"])
+    ax.tick_params(axis="both", colors=pal["text_muted"], labelsize=9.0 * font_scale)
+
+    x_dir_txt = "higher is better" if x_dir == "higher" else "lower is better"
+    y_dir_txt = "higher is better" if y_dir == "higher" else "lower is better"
+    ax.set_xlabel(f"{x_spec['label']} — {x_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
+    ax.set_ylabel(f"{y_spec['label']} — {y_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
+
+    footer_note = None
+    if omitted > 0:
+        footer_note = f"{omitted} case(s) omitted: missing {x_spec['short_label']} or {y_spec['short_label']} telemetry"
+    _finalize_figure(fig, ax, cfg, auto_pills, pal, footer_note=footer_note)
+
+
 def draw_chart(
     fig: Figure,
     cases: list[dict[str, Any]],
@@ -2342,6 +3134,7 @@ def draw_chart(
         "range": _draw_range_plot,
         "scaling": _draw_scaling_curves,
         "waterfall": _draw_pipeline_waterfall,
+        "pareto": _draw_pareto_frontier,
     }
     renderer = renderers.get(cfg.chart_type, _draw_horizontal_bars)
     renderer(fig, cases, common_set, auto_pills, cfg)

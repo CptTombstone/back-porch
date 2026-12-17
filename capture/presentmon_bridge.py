@@ -143,9 +143,11 @@ def play_audio_cue(
     """
     Play subtle single-monitor audio feedback via winsound.Beep:
       - 'locked':            mid-low ascending chime (fullscreen swapchain ready / standby)
+      - 'ready_button':      crisp double chime (Auto-Converge locked & waiting for OSLTT button)
       - 'recording_started': high ascending chime (OSLTT button triggered recording)
       - 'stopped':           lower descending chime (capture finished cleanly)
-      - 'warn':              low long warning tone (error, 0 frames, or early unscale)
+      - 'converged':         ascending 3-tone major triad (Auto-Converge target precision reached)
+      - 'warn':              low long warning tone (error, 0 frames, early unscale, or drift halt)
     """
     fn = beep_fn if beep_fn is not None else (_winsound.Beep if _winsound is not None else None)
     if fn is None:
@@ -153,8 +155,10 @@ def play_audio_cue(
 
     sequences: dict[str, tuple[tuple[int, int], ...]] = {
         "locked": ((880, 90), (0, 55), (1047, 100)),
+        "ready_button": ((1047, 70), (0, 45), (1319, 95)),
         "recording_started": ((1320, 85), (0, 50), (1760, 110)),
         "stopped": ((660, 90), (0, 55), (523, 130)),
+        "converged": ((523, 95), (0, 45), (659, 95), (0, 45), (784, 150)),
         "warn": ((440, 160), (0, 70), (330, 220)),
     }
     sequence = sequences.get(kind, sequences["warn"])

@@ -1,9 +1,28 @@
 from __future__ import annotations
 
+import io
 import unittest
+import warnings
 
-from analysis.pareto import compute_pareto_frontier
+from matplotlib.figure import Figure
+
+from analysis.pareto import (
+    PARETO_AXIS_METRICS,
+    compute_pareto_frontier,
+    compute_pareto_frontier_2d,
+    compute_pareto_frontier_3d,
+    compute_weighted_scores,
+    extract_case_pareto_metrics,
+    format_pareto_metric,
+)
 from stats import compute_latency_stats
+from ui.chart_renderers import (
+    ChartConfig,
+    build_grouped_subtitle_pills,
+    compute_auto_y_limits,
+    draw_chart,
+    figure_size,
+)
 from ui.echart_helpers import (
     build_group_range_option,
     build_group_tradeoff_option,
@@ -138,6 +157,243 @@ class TestParetoFrontier(unittest.TestCase):
             self.assertEqual(tf_pwr["frontier_ids"], [1])
             self.assertEqual(tf_pwr["dominated_by"], {2: 1})
             self.assertIn("Best: Low Power", tf_pwr["option"]["graphic"][0]["style"]["text"])
+
+    def test_pareto_2d_all_four_directions(self) -> None:
+        # 1. higher X, lower Y (e.g., Effective FPS vs Latency)
+        pts = [(1, 60.0, 12.0), (2, 180.0, 20.0), (3, 120.0, 24.0)]
+        r_hl = compute_pareto_frontier_2d(pts, x_dir="higher", y_dir="lower")
+        self.assertEqual(r_hl.frontier_ids, [1, 2])
+        self.assertEqual(r_hl.dominated_by, {3: 2})
+
+        # 2. lower X, lower Y (e.g., GPU Power vs Latency)
+        pts_ll = [(1, 100.0, 25.0), (2, 200.0, 15.0), (3, 220.0, 20.0)]
+        r_ll = compute_pareto_frontier_2d(pts_ll, x_dir="lower", y_dir="lower")
+        self.assertEqual(r_ll.frontier_ids, [1, 2])
+        self.assertEqual(r_ll.dominated_by, {3: 2})
+
+        # 3. higher X, higher Y (e.g., Effective FPS vs Weighted Score)
+        pts_hh = [(1, 120.0, 90.0), (2, 240.0, 80.0), (3, 180.0, 75.0)]
+        r_hh = compute_pareto_frontier_2d(pts_hh, x_dir="higher", y_dir="higher")
+        self.assertEqual(r_hh.frontier_ids, [1, 2])
+        self.assertEqual(r_hh.dominated_by, {3: 2})
+
+        # 4. lower X, higher Y (e.g., GPU Power vs FPS/Watt)
+        pts_lh = [(1, 120.0, 2.5), (2, 200.0, 3.2), (3, 210.0, 2.8)]
+        r_lh = compute_pareto_frontier_2d(pts_lh, x_dir="lower", y_dir="higher")
+        self.assertEqual(r_lh.frontier_ids, [1, 2])
+        self.assertEqual(r_lh.dominated_by, {3: 2})
+
+        with self.assertRaises(ValueError):
+            compute_pareto_frontier_2d(pts, x_dir="sideways", y_dir="lower")
+        with self.assertRaises(ValueError):
+            compute_pareto_frontier_2d(pts, x_dir="higher", y_dir="diagonal")
+
+    def test_pareto_3d_preserves_low_power_optimal_case(self) -> None:
+        # Case #1: 60 FPS, 11 ms, 180 W -> 2D & 3D optimal
+        # Case #2: 240 FPS, 20 ms, 320 W -> 2D & 3D optimal
+        # Case #3: 180 FPS, 22 ms, 110 W -> Dominated in 2D FPS-vs-Latency by #2,
+        #          but 3D-optimal because its 110 W GPU power beats both #1 and #2!
+        # Case #4: 180 FPS, 25 ms, 340 W -> Dominated in 3D by #2 (more FPS, less latency, less power)
+        # Case #5: missing GPU power -> excluded from 3D frontier
+        cases = [
+            {"id": 1, "stats": compute_latency_stats([10.5, 11.0, 11.5]), "avg_disp_ms": 1000.0 / 60.0, "avg_gpu_power_w": 180.0},
+            {"id": 2, "stats": compute_latency_stats([19.5, 20.0, 20.5]), "avg_disp_ms": 1000.0 / 240.0, "avg_gpu_power_w": 320.0},
+            {"id": 3, "stats": compute_latency_stats([21.5, 22.0, 22.5]), "avg_disp_ms": 1000.0 / 180.0, "avg_gpu_power_w": 110.0},
+            {"id": 4, "stats": compute_latency_stats([24.5, 25.0, 25.5]), "avg_disp_ms": 1000.0 / 180.0, "avg_gpu_power_w": 340.0},
+            {"id": 5, "stats": compute_latency_stats([15.0, 15.5, 16.0]), "avg_disp_ms": 1000.0 / 120.0, "avg_gpu_power_w": None},
+        ]
+        f2d = compute_pareto_frontier_2d(
+            [(c["id"], extract_case_pareto_metrics(c)["effective_fps"], extract_case_pareto_metrics(c)["latency_geomean_ms"]) for c in cases[:4]],
+            x_dir="higher",
+            y_dir="lower",
+        )
+        self.assertEqual(f2d.frontier_ids, [1, 2])
+        self.assertIn(3, f2d.dominated_by)
+
+        f3d = compute_pareto_frontier_3d(cases)
+        self.assertEqual(f3d, {1, 2, 3})
+        self.assertNotIn(4, f3d)
+        self.assertNotIn(5, f3d)
+
+    def test_weighted_scores_normalization_and_edge_cases(self) -> None:
+        # Case #1: lowest latency, lowest FPS, lowest power
+        # Case #2: highest latency, highest FPS, highest power
+        cases = [
+            {"id": 1, "stats": compute_latency_stats([10.0, 10.0, 10.0]), "avg_disp_ms": 1000.0 / 60.0, "avg_gpu_power_w": 100.0},
+            {"id": 2, "stats": compute_latency_stats([30.0, 30.0, 30.0]), "avg_disp_ms": 1000.0 / 240.0, "avg_gpu_power_w": 300.0},
+        ]
+        # Pure latency preference -> Case #1 = 100, Case #2 = 0
+        s_lat = compute_weighted_scores(cases, w_latency=100, w_fps=0, w_power=0)
+        self.assertAlmostEqual(s_lat[1], 100.0, places=4)
+        self.assertAlmostEqual(s_lat[2], 0.0, places=4)
+
+        # Default 50/35/15 -> Case #1 gets (0.50*1 + 0.35*0 + 0.15*1)*100 = 65.0; Case #2 gets 35.0
+        s_def = compute_weighted_scores(cases, w_latency=50, w_fps=35, w_power=15)
+        self.assertAlmostEqual(s_def[1], 65.0, places=4)
+        self.assertAlmostEqual(s_def[2], 35.0, places=4)
+
+        # Zero-weight fallback behaves identically to default 50/35/15
+        s_zero = compute_weighted_scores(cases, w_latency=0, w_fps=0, w_power=0)
+        self.assertAlmostEqual(s_zero[1], 65.0, places=4)
+        self.assertAlmostEqual(s_zero[2], 35.0, places=4)
+
+        # Constant metric (zero spread on power) does not divide by zero and awards neutral 1.0
+        const_pwr = [
+            {"id": 1, "stats": compute_latency_stats([10.0, 10.0]), "avg_disp_ms": 1000.0 / 60.0, "avg_gpu_power_w": 200.0},
+            {"id": 2, "stats": compute_latency_stats([20.0, 20.0]), "avg_disp_ms": 1000.0 / 120.0, "avg_gpu_power_w": 200.0},
+        ]
+        s_const = compute_weighted_scores(const_pwr, w_latency=50, w_fps=35, w_power=15)
+        self.assertAlmostEqual(s_const[1], 65.0, places=4)  # 0.50*1 + 0.35*0 + 0.15*1
+        self.assertAlmostEqual(s_const[2], 50.0, places=4)  # 0.50*0 + 0.35*1 + 0.15*1
+
+        # Missing power re-normalizes across available dimensions cleanly
+        missing_pwr = [
+            {"id": 1, "stats": compute_latency_stats([10.0, 10.0]), "avg_disp_ms": 1000.0 / 60.0, "avg_gpu_power_w": None},
+            {"id": 2, "stats": compute_latency_stats([20.0, 20.0]), "avg_disp_ms": 1000.0 / 120.0, "avg_gpu_power_w": 200.0},
+        ]
+        s_miss = compute_weighted_scores(missing_pwr, w_latency=50, w_fps=50, w_power=50)
+        self.assertIsNotNone(s_miss[1])
+        self.assertAlmostEqual(s_miss[1], 50.0, places=4)  # 50/(50+50) * 1.0 + 50/(50+50) * 0.0
+
+        # Case with no metrics at all yields None
+        empty_case = [{"id": 99, "stats": {}, "avg_disp_ms": None, "avg_gpu_power_w": None}]
+        self.assertIsNone(compute_weighted_scores(empty_case)[99])
+
+    def test_extract_case_pareto_metrics_and_formatting(self) -> None:
+        tc = {
+            "id": 10,
+            "stats": compute_latency_stats([20.0, 22.0, 24.0, 26.0, 30.0]),
+            "stage_stats": {
+                "PC_LATENCY": compute_latency_stats([12.0, 13.0, 14.0]),
+            },
+            "avg_disp_ms": 1000.0 / 240.0,
+            "avg_gpu_power_w": 120.0,
+        }
+        m_auto = extract_case_pareto_metrics(tc)
+        self.assertAlmostEqual(m_auto["effective_fps"], 240.0, places=4)
+        self.assertAlmostEqual(m_auto["fps_per_watt"], 2.0, places=4)
+        self.assertIsNotNone(m_auto["latency_p95_ms"])
+        self.assertIsNotNone(m_auto["latency_stddev_ms"])
+
+        m_sw = extract_case_pareto_metrics(tc, latency_stage="PC_LATENCY")
+        self.assertLess(m_sw["latency_geomean_ms"], m_auto["latency_geomean_ms"])
+
+        self.assertEqual(format_pareto_metric(138.2, "gpu_power_w"), "138W")
+        self.assertEqual(format_pareto_metric(480.0, "effective_fps"), "480 FPS")
+        self.assertEqual(format_pareto_metric(None, "effective_fps"), "n/a")
+        self.assertIn("weighted_score", PARETO_AXIS_METRICS)
+
+    def test_chart_studio_pareto_renderer_modes_and_exports(self) -> None:
+        base_fields = {
+            "tested_app": "Aperture Grille BtW",
+            "tested_framerate_cap": 60,
+            "tested_framerate_cap_provider": "APP",
+            "display_model": "LG 27GX790B",
+            "tested_refresh_rate_hz": 540,
+            "tested_resolution_w": 2560,
+            "tested_resolution_h": 1440,
+            "tested_vrr": "ON",
+            "tested_vsync_condition": "OFF",
+        }
+        cases = [
+            {
+                **base_fields,
+                "id": 1,
+                "fg_technology": None,
+                "fg_mode": None,
+                "fg_multiplier": None,
+                "stats": compute_latency_stats([10.8, 11.2, 11.4, 11.7, 12.1]),
+                "avg_disp_ms": 1000.0 / 60.0,
+                "avg_gpu_power_w": 95.0,
+            },
+            {
+                **base_fields,
+                "id": 2,
+                "fg_technology": "LSFG",
+                "fg_app_version": "3.2.2",
+                "fg_model_version": "3.1",
+                "fg_mode": "FIXED",
+                "fg_multiplier": 2.0,
+                "stats": compute_latency_stats([26.0, 27.1, 27.5, 28.0, 29.0]),
+                "avg_disp_ms": 1000.0 / 120.0,
+                "avg_gpu_power_w": 115.0,
+            },
+            {
+                **base_fields,
+                "id": 3,
+                "fg_technology": "LSFG",
+                "fg_app_version": "3.3.0",
+                "fg_model_version": "4.0",
+                "fg_mode": "FIXED",
+                "fg_multiplier": 4.0,
+                "stats": compute_latency_stats([20.2, 21.0, 21.4, 22.1, 22.8]),
+                "avg_disp_ms": 1000.0 / 240.0,
+                "avg_gpu_power_w": 128.0,
+            },
+            {
+                **base_fields,
+                "id": 4,
+                "fg_technology": "LSFG",
+                "fg_app_version": "3.3.0",
+                "fg_model_version": "4.0",
+                "fg_mode": "FIXED",
+                "fg_multiplier": 8.0,
+                "stats": compute_latency_stats([18.1, 18.8, 19.0, 19.4, 20.1]),
+                "avg_disp_ms": 1000.0 / 480.0,
+                "avg_gpu_power_w": 138.0,
+            },
+            {
+                **base_fields,
+                "id": 5,
+                "fg_technology": "LSFG",
+                "fg_app_version": "3.2.2",
+                "fg_model_version": "3.1",
+                "fg_mode": "FIXED",
+                "fg_multiplier": 6.0,
+                "stats": compute_latency_stats([24.0, 25.0, 25.5]),
+                "avg_disp_ms": None,  # Missing FPS telemetry -> cleanly omitted with footer note
+                "avg_gpu_power_w": None,
+            },
+        ]
+
+        ref_data: dict[str, list[dict]] = {}
+        combos = [
+            (True, "effective_fps", "latency_geomean_ms", "none", "off", "comfortable"),
+            (False, "effective_fps", "latency_geomean_ms", "gpu_power_w", "frontier", "compact"),
+            (True, "fps_per_watt", "weighted_score", "weighted_score", "all", "comfortable"),
+            (False, "gpu_power_w", "latency_p95_ms", "pareto_3d", "frontier", "comfortable"),
+        ]
+        for dark, x_m, y_m, dim3, err_b, dens in combos:
+            cfg = ChartConfig(
+                chart_type="pareto",
+                title="Pareto Trade-off Test",
+                dark_mode=dark,
+                pareto_x_metric=x_m,
+                pareto_y_metric=y_m,
+                pareto_third_dim=dim3,
+                pareto_error_bars=err_b,
+                ui_density=dens,
+            )
+            c_set, pills = build_grouped_subtitle_pills(cases, ref_data, cfg)
+            auto_lims = compute_auto_y_limits(cases, c_set, cfg)
+            self.assertIsNotNone(auto_lims)
+            self.assertLess(auto_lims[0], auto_lims[1])
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                fig = Figure(figsize=figure_size("pareto", len(cases)), dpi=150)
+                draw_chart(fig, cases, c_set, pills, cfg)
+
+                png_buf = io.BytesIO()
+                fig.savefig(png_buf, format="png", dpi=150, facecolor=fig.get_facecolor())
+                self.assertGreater(len(png_buf.getvalue()), 2000)
+
+                svg_buf = io.BytesIO()
+                fig.savefig(svg_buf, format="svg", facecolor=fig.get_facecolor())
+                self.assertIn(b"<svg", svg_buf.getvalue())
+
+            font_warns = [w for w in caught if "font" in str(w.message).lower() or "glyph" in str(w.message).lower()]
+            self.assertEqual(font_warns, [], f"Unexpected font warnings: {[str(w.message) for w in font_warns]}")
 
 
 if __name__ == "__main__":

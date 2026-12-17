@@ -47,15 +47,23 @@ def resolve_capture_header_status(
     armed_tc: Any = None,
     watching: bool = False,
     bridge_snap: Any = None,
+    ac_snap: Any = None,
 ) -> tuple[str, str]:
     """Resolve (dot_color, label_text) for the global Live Capture header button."""
     fallback = HEADER_STATUS_DOT_COLORS.get("idle", "rgba(255,255,255,0.45)")
     state = getattr(snap, "state", None)
     b_state = getattr(bridge_snap, "state", None) if bridge_snap is not None else None
+    ac_running = bool(getattr(ac_snap, "running", False)) if ac_snap is not None else False
     if state == "RUNNING":
         shots = getattr(snap, "shots", ()) or ()
         target = getattr(snap, "target_shots", 0)
         return HEADER_STATUS_DOT_COLORS.get("ok", fallback), f"Capturing {len(shots)}/{target}"
+    if ac_running:
+        ac_runs = int(getattr(ac_snap, "completed_runs", 0) or 0)
+        ac_max = int(getattr(ac_snap, "max_runs", 10) or 10)
+        ac_state = str(getattr(ac_snap, "state", "") or "")
+        dot = HEADER_STATUS_DOT_COLORS.get("ok" if ac_state == "TRIGGERING_OSLTT" else "armed", fallback)
+        return dot, f"Auto {min(ac_runs + 1, ac_max)}/{ac_max}"
     if getattr(snap, "last_error", None) or b_state == "ERROR":
         return HEADER_STATUS_DOT_COLORS.get("error", fallback), "Capture Error"
     if b_state == "RECORDING":
@@ -261,6 +269,9 @@ def open_watcher_settings_dialog(
                     bridge_auto_stop_idle_ms=max(0, int(bridge_idle_in.value or 0)),
                     target_precision_ms=max(0.1, min(25.0, float(target_prec_in.value or 2.0))),
                     ui_density=s.ui_density,
+                    auto_converge_max_runs=s.auto_converge_max_runs,
+                    auto_converge_ls_hotkey=s.auto_converge_ls_hotkey,
+                    auto_converge_cooldown_s=s.auto_converge_cooldown_s,
                 )
             )
             ui.notify("Capture, bridge & precision settings saved", type="positive")
@@ -526,8 +537,10 @@ def create_capture_drawer(
             "bridge_process": "",
             "bridge_require_fullscreen": False,
             "bridge_inspect_text": "",
+            "ac_reset_ls": False,
         },
     )
+    deck_state.setdefault("ac_reset_ls", False)
 
     def _sync_defaults_from_armed_case() -> dict[str, Any] | None:
         cid = manager.armed_case_id
@@ -542,11 +555,13 @@ def create_capture_drawer(
             deck_state["mouse_action"] = infer_mouse_action_from_case(tc)
             deck_state["shot_count"] = _round_shots_10(int(tc.get("min_valid_shots_per_run") or 30))
             inferred_proc = infer_target_process_from_case(tc)
+            is_ls = is_lossless_scaling_process(inferred_proc)
             deck_state["bridge_process"] = inferred_proc
-            deck_state["bridge_require_fullscreen"] = is_lossless_scaling_process(inferred_proc)
+            deck_state["bridge_require_fullscreen"] = is_ls
+            deck_state["ac_reset_ls"] = is_ls
             manager.configure_bridge_target(
                 inferred_proc,
-                require_fullscreen=bool(deck_state["bridge_require_fullscreen"]),
+                require_fullscreen=is_ls,
             )
         return tc
 
@@ -576,11 +591,12 @@ def create_capture_drawer(
         armed_tc = _sync_defaults_from_armed_case()
         snap = manager.osltt.snapshot()
         b_snap = manager.bridge.snapshot()
+        ac_snap = manager.auto_converge.snapshot()
         watching = manager.is_watching()
         drawer_open = bool(ui_state.get("capture_drawer_open", False))
 
         dot_color, label_txt = resolve_capture_header_status(
-            snap, armed_tc=armed_tc, watching=watching, bridge_snap=b_snap
+            snap, armed_tc=armed_tc, watching=watching, bridge_snap=b_snap, ac_snap=ac_snap
         )
 
         btn_cls = "ll-btn-header-active" if drawer_open else "ll-btn-header"
@@ -595,6 +611,47 @@ def create_capture_drawer(
     def live_progress_strip() -> None:
         snap = manager.osltt.snapshot()
         b_snap = manager.bridge.snapshot()
+        ac_snap = manager.auto_converge.snapshot()
+
+        # Live Auto-Converge status strip
+        if ac_snap.running or (ac_snap.state == "FINISHED" and ac_snap.halt_reason):
+            ac_state_labels = {
+                "CHECKING_PRECISION": "Checking Precision",
+                "ARMING_BRIDGE": "Arming Bridge",
+                "TOGGLING_LS_ON": "Toggling LS On",
+                "WAITING_LOCK": "Waiting for Lock",
+                "TRIGGERING_OSLTT": "Waiting for OSLTT button...",
+                "RECORDING": "Recording Burst",
+                "INGESTING": "Flushing & Ingesting",
+                "COOLDOWN": "Phase-Reset Cooldown",
+                "FINISHED": "Finished",
+            }
+            if ac_snap.running:
+                run_disp = min(ac_snap.completed_runs + 1, ac_snap.max_runs)
+                ci_txt = f"±{ac_snap.current_moe_ms:.2f} ms" if ac_snap.current_moe_ms is not None else "n/a"
+                st_txt = ac_state_labels.get(ac_snap.state, ac_snap.state)
+                c_cls = "ll-callout-ok" if ac_snap.state == "TRIGGERING_OSLTT" else "ll-callout-info"
+                t_cls = "ll-text-positive" if ac_snap.state == "TRIGGERING_OSLTT" else "ll-text-info"
+                with ui.column().classes(f"w-full ll-callout {c_cls} gap-1"):
+                    ui.label(
+                        f"Auto-Converge: Run {run_disp}/{ac_snap.max_runs} · CI {ci_txt} (target ±{ac_snap.target_precision_ms:g} ms)"
+                    ).classes(f"text-xs font-semibold ll-num {t_cls}")
+                    ui.label(f"State: {st_txt}").classes("text-[0.6875rem] ll-text")
+                    if ac_snap.message:
+                        ui.label(ac_snap.message).classes("text-[0.6875rem] ll-text-muted break-words")
+            else:
+                reason = ac_snap.halt_reason or "stopped"
+                if reason == "converged":
+                    c_cls, t_cls = "ll-callout-ok", "ll-text-positive"
+                elif reason in ("systemic_drift", "lock_timeout", "bridge_error", "osltt_error", "ingest_timeout"):
+                    c_cls, t_cls = "ll-callout-warn", "ll-text-warning"
+                else:
+                    c_cls, t_cls = "ll-callout-info", "ll-text-muted"
+                with ui.column().classes(f"w-full ll-callout {c_cls} gap-0.5"):
+                    ui.label(f"Auto-Converge: {reason.replace('_', ' ').title()}").classes(f"text-xs font-semibold {t_cls}")
+                    if ac_snap.message:
+                        ui.label(ac_snap.message).classes("text-[0.6875rem] ll-text-muted break-words")
+
         if snap.connected or snap.last_error:
             if snap.state in ("ARMED", "RUNNING"):
                 n_valid = len(snap.shots)
@@ -834,6 +891,7 @@ def create_capture_drawer(
                         deck_state["bridge_process"] = val
                         if is_lossless_scaling_process(val):
                             deck_state["bridge_require_fullscreen"] = True
+                            deck_state["ac_reset_ls"] = True
                         manager.configure_bridge_target(
                             val,
                             require_fullscreen=bool(deck_state.get("bridge_require_fullscreen")),
@@ -855,10 +913,12 @@ def create_capture_drawer(
 
                     def _apply_preset(exe_name: str) -> None:
                         deck_state["bridge_process"] = exe_name
-                        deck_state["bridge_require_fullscreen"] = is_lossless_scaling_process(exe_name)
+                        is_ls = is_lossless_scaling_process(exe_name)
+                        deck_state["bridge_require_fullscreen"] = is_ls
+                        deck_state["ac_reset_ls"] = is_ls
                         manager.configure_bridge_target(
                             exe_name,
-                            require_fullscreen=bool(deck_state["bridge_require_fullscreen"]),
+                            require_fullscreen=is_ls,
                         )
                         _refresh_all_capture()
 
@@ -998,6 +1058,121 @@ def create_capture_drawer(
                         )
                         ui.label(f"Companion Hotkey: {hk_txt}").classes("ll-num")
                         ui.label(f"Auto-Pair Window: {s.pair_window_s}s").classes("ll-num")
+
+            # 4B. Auto-Converge Capture Loop (Assisted Mode)
+            ac_snap = manager.auto_converge.snapshot()
+            ac_running = bool(ac_snap.running)
+
+            def _persist_ac_settings(**overrides: Any) -> None:
+                merged = {**manager.settings.__dict__, **overrides}
+                manager.update_settings(CaptureSettings(**merged))
+
+            with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
+                with ui.row().classes("w-full items-center justify-between gap-1"):
+                    ui.label("Auto-Converge Loop").classes("ll-section-label")
+                    ui.label(f"Target ±{float(s.target_precision_ms or 2.0):g} ms · Assisted").classes(
+                        "text-[0.6875rem] ll-num ll-text-subtle"
+                    )
+
+                with ui.grid(columns=2).classes("w-full gap-2"):
+                    ac_max_in = ui.number(
+                        "Max Runs",
+                        value=int(s.auto_converge_max_runs),
+                        min=3,
+                        max=50,
+                        step=1,
+                        on_change=lambda e: _persist_ac_settings(
+                            auto_converge_max_runs=max(3, min(50, int(e.value or 10)))
+                        ),
+                    ).props("dense outlined").classes("ll-num")
+                    ac_cd_in = ui.number(
+                        "Cooldown (s)",
+                        value=float(s.auto_converge_cooldown_s),
+                        min=0.0,
+                        max=30.0,
+                        step=0.5,
+                        on_change=lambda e: _persist_ac_settings(
+                            auto_converge_cooldown_s=max(0.0, min(30.0, float(e.value if e.value not in (None, "") else 2.0)))
+                        ),
+                    ).props("dense outlined").classes("ll-num")
+
+                with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
+                    ac_ls_chk = ui.checkbox(
+                        "Reset LS Hotkey",
+                        value=bool(deck_state.get("ac_reset_ls")),
+                        on_change=lambda e: deck_state.__setitem__("ac_reset_ls", bool(e.value)),
+                    ).props("dense").classes("text-xs ll-text shrink-0").tooltip(
+                        "Toggle Lossless Scaling off/on between runs so WGC resets its capture-phase lock"
+                    )
+                    ac_hk_in = ui.input(
+                        "LS Hotkey",
+                        value=str(s.auto_converge_ls_hotkey or "Ctrl+Alt+S"),
+                        placeholder="Ctrl+Alt+S",
+                        on_change=lambda e: _persist_ac_settings(
+                            auto_converge_ls_hotkey=(str(e.value or "").strip() or "Ctrl+Alt+S")
+                        ),
+                    ).props("dense outlined").classes("flex-1 min-w-0 ll-num")
+
+                if ac_running:
+                    for ctrl in (ac_max_in, ac_cd_in, ac_ls_chk, ac_hk_in):
+                        ctrl.disable()
+
+                    def _do_stop_ac() -> None:
+                        manager.stop_auto_converge(wait=False)
+                        ui.notify("Stopping Auto-Converge loop (ingested runs preserved)...", type="info")
+                        _refresh_all_capture()
+
+                    ui.button("Stop Loop", icon="stop_circle", on_click=_do_stop_ac).props(
+                        "dense no-caps"
+                    ).classes("ll-btn-danger text-xs w-full")
+                else:
+                    def _do_start_ac() -> None:
+                        if manager.armed_case_id is None:
+                            ui.notify("Arm a Test Case in Workbench first.", type="warning")
+                            return
+                        if not snap.connected:
+                            ui.notify("Connect your OSLTT device first.", type="warning")
+                            return
+                        hk_val = (str(ac_hk_in.value or "").strip() or "Ctrl+Alt+S")
+                        if deck_state.get("ac_reset_ls"):
+                            try:
+                                parse_hotkey(hk_val)
+                            except ValueError as exc:
+                                ui.notify(f"Invalid LS Hotkey: {exc}", type="warning")
+                                return
+                        cfg = OslttConfig(
+                            sensor_type=1,
+                            trigger_mode=deck_state["trigger_mode"],
+                            auto_click=bool(deck_state["auto_click"]),
+                            test_source=3,
+                            shot_count=_round_shots_10(int(deck_state["shot_count"] or 30)),
+                            time_between_s=float(deck_state["time_between_s"] or 0.5),
+                            mouse_action=int(deck_state["mouse_action"]),
+                        )
+                        label_prefix = build_osltt_label(armed_tc) if armed_tc else ""
+                        try:
+                            manager.start_auto_converge(
+                                osltt_config=cfg,
+                                case_id=manager.armed_case_id,
+                                label_prefix=label_prefix,
+                                max_runs=max(3, int(ac_max_in.value or s.auto_converge_max_runs)),
+                                reset_ls_between_runs=bool(deck_state.get("ac_reset_ls")),
+                                ls_hotkey=hk_val,
+                                cooldown_s=max(0.0, float(ac_cd_in.value if ac_cd_in.value not in (None, "") else s.auto_converge_cooldown_s)),
+                                bridge_process=(deck_state.get("bridge_process") or "").strip(),
+                                bridge_require_fullscreen=bool(deck_state.get("bridge_require_fullscreen")),
+                            )
+                        except Exception as exc:
+                            ui.notify(f"Could not start Auto-Converge: {exc}", type="negative")
+                        _refresh_all_capture()
+
+                    start_ac_btn = ui.button(
+                        "Start Auto-Converge",
+                        icon="autorenew",
+                        on_click=_do_start_ac,
+                    ).props("dense no-caps").classes("ll-btn-primary text-xs w-full")
+                    if manager.armed_case_id is None or not snap.connected:
+                        start_ac_btn.disable()
 
             # 5. Recent Ingest Log
             log_entries = manager.activity_log()

@@ -119,12 +119,14 @@ def main_page() -> None:
         nav_tabs.refresh()
         main_view.refresh()
 
-    def send_group_to_studio(visible_case_ids: list[int]) -> None:
+    def send_group_to_studio(visible_case_ids: list[int], *, chart_type: str | None = None) -> None:
         state["studio_focus_case_ids"] = set(int(i) for i in visible_case_ids) if visible_case_ids else None
+        state["studio_initial_chart_type"] = chart_type
         state["active_tab"] = "chart_studio"
         nav_tabs.refresh()
         main_view.refresh()
-        ui.notify(f"Loaded {len(visible_case_ids)} case(s) into Chart Studio", type="info")
+        target_lbl = "Pareto Frontier" if chart_type == "pareto" else "Chart Studio"
+        ui.notify(f"Loaded {len(visible_case_ids)} case(s) into {target_lbl}", type="info")
 
     def open_project_dialog(editing_proj: dict[str, Any] | None = None) -> None:
         is_edit = editing_proj is not None
@@ -531,6 +533,15 @@ def main_page() -> None:
                 elif kind == "error":
                     ui.notify(ev.get("message") or "PresentMon Bridge error", type="negative")
                     need_deck_refresh = True
+            elif src == "AUTO_CONVERGE":
+                if ev.get("notify") and ev.get("message"):
+                    ui.notify(ev["message"], type=ev.get("level", "info"))
+                if ev.get("refresh"):
+                    need_workspace_refresh = True
+                elif kind in ("started", "finished"):
+                    need_deck_refresh = True
+                else:
+                    need_progress_refresh = True
 
         if ingested_case_id is not None:
             _auto_select_latest_run(ingested_case_id)
@@ -700,14 +711,17 @@ def main_page() -> None:
             if measured_ids & focus_ids:
                 initial_excluded = measured_ids - focus_ids
 
+        init_chart_type = state.pop("studio_initial_chart_type", None)
         render_chart_studio_workspace(
             proj,
             cases,
             ref_data,
             omnibus=omnibus,
             dark_mode=state["dark_mode"],
+            ui_density=state.get("ui_density", "comfortable"),
             height_css="calc(100vh - 70px)",
             initial_excluded_ids=initial_excluded,
+            initial_chart_type=init_chart_type,
         )
 
     # --- Tab 4: Library & DB ---

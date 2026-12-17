@@ -18,7 +18,6 @@ from ui.echart_helpers import (
     build_case_timeline_option,
     build_group_bars_option,
     build_group_range_option,
-    build_group_tradeoff_option,
     build_run_scatter_option,
     echart_palette,
     echart_renderer_for_points,
@@ -1061,16 +1060,13 @@ def render_workbench(
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
                         group_mode = wb.get("group_chart_mode", "range")
-                        tradeoff_x = wb.get("tradeoff_x_metric", "fps")
+                        if group_mode not in ("bars", "range"):
+                            group_mode = "range"
+                            wb["group_chart_mode"] = "range"
 
                         def set_group_chart_mode(mode: str) -> None:
                             if wb.get("group_chart_mode") != mode:
                                 wb["group_chart_mode"] = mode
-                                detail_pane.refresh()
-
-                        def set_tradeoff_x_metric(metric: str) -> None:
-                            if wb.get("tradeoff_x_metric") != metric:
-                                wb["tradeoff_x_metric"] = metric
                                 detail_pane.refresh()
 
                         if measured:
@@ -1078,25 +1074,16 @@ def render_workbench(
                                 [
                                     ("bars", "Bars", "bar_chart"),
                                     ("range", "Range", "linear_scale"),
-                                    ("tradeoff", "2D Trade-off", "scatter_plot"),
                                 ],
                                 group_mode,
                                 set_group_chart_mode,
                             )
-                            if group_mode == "tradeoff":
-                                segmented_toggle(
-                                    [
-                                        ("fps", "X: Effective FPS", None),
-                                        ("gpu_power_w", "X: GPU Power (W)", None),
-                                    ],
-                                    tradeoff_x,
-                                    set_tradeoff_x_metric,
-                                )
 
+                        meas_ids = [int(c["id"]) for c in measured]
                         ui.button(
                             "Send to Chart Studio",
                             icon="arrow_forward",
-                            on_click=lambda ids=[int(c["id"]) for c in measured]: on_send_to_studio(ids),
+                            on_click=lambda ids=meas_ids: on_send_to_studio(ids),
                         ).props("dense no-caps").classes("ll-btn-primary text-xs px-2.5")
 
             if not measured:
@@ -1112,10 +1099,9 @@ def render_workbench(
                         ).props("dense no-caps").classes("ll-btn-positive text-xs px-3")
                 return
 
-            # Upper ECharts Pane (~47%): Bars | Range | 2D Trade-off
+            # Upper ECharts Pane (~47%): Bars | Range
             rev = list(reversed(measured))
             labels = []
-            labels_by_id: dict[int, str] = {}
             colors_by_id: dict[int, str] = {}
             for c in rev:
                 extra_tag = ""
@@ -1127,11 +1113,11 @@ def render_workbench(
                     extra_tag = f" ({c['tested_latency_reduction_tech']})"
                 lbl = f"#{c['id']} {fg_title(c)}{extra_tag}"
                 labels.append(lbl)
-                labels_by_id[int(c["id"])] = lbl
                 colors_by_id[int(c["id"])] = bar_color_for_case(c)
 
             group_mode = wb.get("group_chart_mode", "range")
-            tradeoff_x = wb.get("tradeoff_x_metric", "fps")
+            if group_mode not in ("bars", "range"):
+                group_mode = "range"
 
             with ui.element("div").classes("ll-upper-chart relative"):
                 if group_mode == "range":
@@ -1149,41 +1135,6 @@ def render_workbench(
                             select_level2(int(rev[e.data_index]["id"]))
 
                     ui.echart(range_opt, on_point_click=on_range_click, renderer="svg").classes("ll-echart-box")
-
-                elif group_mode == "tradeoff":
-                    tradeoff_res = build_group_tradeoff_option(
-                        measured,
-                        labels_by_id,
-                        pal,
-                        colors_by_id,
-                        x_metric=tradeoff_x,
-                    )
-                    if tradeoff_res["option"] is None:
-                        metric_lbl = "Effective FPS" if tradeoff_x == "fps" else "GPU Power (W)"
-                        with ui.column().classes("w-full h-full items-center justify-center gap-1 p-4"):
-                            ui.label(f"No cases in this group have valid {metric_lbl} telemetry.").classes(
-                                "text-xs ll-text-muted"
-                            )
-                            ui.label(
-                                f"{tradeoff_res['omitted_count']} case(s) omitted: missing FPS/Power telemetry"
-                            ).classes("text-[0.6875rem] ll-text-subtle")
-                    else:
-                        if tradeoff_res["omitted_count"] > 0:
-                            ui.label(
-                                f"{tradeoff_res['omitted_count']} case(s) omitted: missing FPS/Power telemetry"
-                            ).classes("text-[0.6875rem] ll-text-subtle").style(
-                                "position: absolute; top: 5px; right: 26px; z-index: 10; pointer-events: none;"
-                            )
-
-                        def on_tradeoff_click(e: Any) -> None:
-                            if isinstance(e.data, dict) and e.data.get("caseId"):
-                                select_level2(int(e.data["caseId"]))
-
-                        ui.echart(
-                            tradeoff_res["option"],
-                            on_point_click=on_tradeoff_click,
-                            renderer="svg",
-                        ).classes("ll-echart-box")
 
                 else:
                     bars_opt = build_group_bars_option(
