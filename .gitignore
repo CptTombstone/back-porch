@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 *.db
+*.bak
 *.db-wal
 *.db-shm
 *.sqlite
