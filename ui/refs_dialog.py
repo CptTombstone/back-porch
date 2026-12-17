@@ -6,13 +6,16 @@ from typing import Any, Callable
 
 from nicegui import ui
 
+from analysis.case_matrix import detect_vendor_casing_duplicates
 import services
+from ui.colors import VENDOR_COLORS, vendor_family_for_tech
 from ui.helpers import fg_factor_label, is_warp_tech, parse_extra
 
 
 _TABS_CONFIG = [
     ("app", "Applications"),
     ("tech", "Pipeline Tech Configs"),
+    ("technologies", "Technologies & DB"),
     ("display", "Displays"),
     ("system", "System Profiles"),
     ("os", "Operating Systems"),
@@ -20,6 +23,8 @@ _TABS_CONFIG = [
 ]
 
 _TECH_MODES = ["ON", "BOOST", "FIXED", "ADAPTIVE", "DYNAMIC", "WARP_ONLY", "WARP_EXTRA_FRAMES", "CUSTOM"]
+_INTEGRATION_LAYERS = ["IN_GAME", "INJECTOR_MOD", "DRIVER", "EXTERNAL_APP"]
+_MECHANISMS = ["CPU_GPU_SYNC", "QUEUE_LIMIT", "AI_INTERP", "OPTICAL_FLOW", "REPROJECTION_WARP", "OTHER"]
 
 
 @dataclass(frozen=True)
@@ -194,6 +199,8 @@ def render_refs_workspace(
                 _render_applications_tab(ref_data, state, handle_delete, modal_content.refresh, on_changed)
             elif state["tab"] == "tech":
                 _render_tech_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
+            elif state["tab"] == "technologies":
+                _render_technologies_tab(ref_data, state, handle_delete, modal_content.refresh, on_changed)
             else:
                 _render_generic_ref_tab(
                     _GENERIC_TAB_SPECS[state["tab"]],
@@ -812,3 +819,295 @@ def _render_applications_tab(
                                     icon="delete_outline",
                                     on_click=lambda xid=pid: on_delete("application_presets", xid),
                                 ).props("flat round dense size=xs").classes("ll-btn-danger-ghost").tooltip("Delete Preset")
+
+
+# --- Technologies Editor & Vendor Reconciliation Tab ---
+
+
+def _render_technologies_tab(
+    ref_data: dict[str, list[dict[str, Any]]],
+    state: dict[str, Any],
+    on_delete: Callable[[str, int], None],
+    refresh_modal: Callable[[], None],
+    on_changed: Callable[[], None],
+) -> None:
+    """Manage pipeline_technology rows inline and reconcile/merge vendor naming duplicates."""
+    techs = sorted(
+        ref_data.get("pipeline_technologies") or [],
+        key=lambda t: (str(t.get("vendor") or "").lower(), str(t.get("name") or "").lower()),
+    )
+    duplicates = detect_vendor_casing_duplicates(techs)
+
+    # Distinct vendors with (tech_count, config_count) for manual rename/merge
+    vendor_stats: dict[str, dict[str, int]] = {}
+    for t in techs:
+        v = str(t.get("vendor") or "").strip()
+        if not v:
+            continue
+        st = vendor_stats.setdefault(v, {"techs": 0, "configs": 0})
+        st["techs"] += 1
+        st["configs"] += int(t.get("config_count") or 0)
+    vendor_names = sorted(vendor_stats.keys(), key=lambda s: (s.lower(), s))
+
+    with ui.column().classes("w-full flex-1 min-h-0 gap-3 flex-nowrap overflow-hidden"):
+        # 1. Vendor Normalization & Reconciliation Panel
+        with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
+            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                ui.label("Vendor Normalization & Reconciliation").classes("ll-section-label")
+                ui.label(f"{len(vendor_names)} distinct vendor(s) · {len(techs)} technologies").classes(
+                    "text-xs ll-text-subtle ll-num"
+                )
+
+            if duplicates:
+                with ui.column().classes("w-full ll-callout ll-callout-warn gap-2"):
+                    with ui.row().classes("items-center gap-1.5"):
+                        ui.icon("warning_amber", size="16px").classes("ll-text-warning shrink-0")
+                        ui.label(
+                            f"Detected {len(duplicates)} case-insensitive vendor duplicate group(s):"
+                        ).classes("text-xs font-semibold ll-text-warning")
+
+                    for grp in duplicates:
+                        variants = grp["variants"]
+                        target_holder = {"val": grp["canonical_suggestion"]}
+
+                        with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                            with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                                for var in variants:
+                                    ui.label(
+                                        f"{var['vendor']} ({var['tech_count']} tech · {var['config_count']} cfg)"
+                                    ).classes("ll-tag ll-tag-neutral ll-num")
+
+                            with ui.row().classes("items-center gap-1.5 shrink-0 flex-nowrap"):
+                                v_opts = [v["vendor"] for v in variants]
+                                ui.select(
+                                    v_opts,
+                                    value=target_holder["val"],
+                                    label="Canonical",
+                                    on_change=lambda e, h=target_holder: h.__setitem__("val", str(e.value)),
+                                ).props("dense outlined").classes("w-36")
+
+                                def _merge_dup_group(
+                                    vs: list[dict[str, Any]] = variants,
+                                    h: dict[str, str] = target_holder,
+                                ) -> None:
+                                    target = h["val"]
+                                    total_upd = 0
+                                    try:
+                                        for var in vs:
+                                            if var["vendor"] != target:
+                                                total_upd += services.merge_technology_vendor(var["vendor"], target)
+                                        ui.notify(
+                                            f"Merged duplicate variants into '{target}' ({total_upd} technology row(s) updated)",
+                                            type="positive",
+                                        )
+                                        refresh_modal()
+                                        on_changed()
+                                    except Exception as exc:
+                                        ui.notify(f"Vendor merge failed: {exc}", type="negative")
+
+                                ui.button("Merge Group", icon="merge_type", on_click=_merge_dup_group).props(
+                                    "dense no-caps"
+                                ).classes("ll-btn-warn text-xs px-2.5 shrink-0")
+            else:
+                with ui.row().classes("w-full items-center gap-1.5 ll-callout ll-callout-ok"):
+                    ui.icon("check_circle", size="15px").classes("ll-text-positive shrink-0")
+                    ui.label("No case-insensitive vendor duplicates detected.").classes("text-xs ll-text-positive")
+
+            # Manual Vendor Rename / Merge strip
+            if vendor_names:
+                src_opts = {
+                    v: f"{v} ({vendor_stats[v]['techs']} tech · {vendor_stats[v]['configs']} cfg)"
+                    for v in vendor_names
+                }
+                with ui.row().classes("w-full items-center gap-2 flex-wrap pt-1 ll-divider-t"):
+                    src_sel = ui.select(src_opts, value=vendor_names[0], label="Source Vendor").props("dense outlined").classes("w-60")
+                    ui.icon("arrow_forward", size="16px").classes("ll-text-subtle shrink-0")
+                    dst_in = ui.input(
+                        "Target Canonical Vendor",
+                        placeholder="Type new name or pick existing...",
+                    ).props("dense outlined").classes("flex-1 min-w-[12rem]")
+
+                    dst_quick = ui.select(
+                        {v: v for v in vendor_names},
+                        value=None,
+                        label="Quick-fill Existing",
+                        on_change=lambda e: dst_in.set_value(e.value) if e.value else None,
+                    ).props("dense outlined clearable").classes("w-44")
+                    _ = dst_quick
+
+                    def _do_manual_merge() -> None:
+                        src_v = str(src_sel.value or "").strip()
+                        dst_v = str(dst_in.value or "").strip()
+                        if not src_v or not dst_v:
+                            ui.notify("Select a Source Vendor and enter a Target Vendor.", type="warning")
+                            return
+                        if src_v == dst_v:
+                            ui.notify("Source and Target vendor names are identical.", type="warning")
+                            return
+                        try:
+                            n_upd = services.merge_technology_vendor(src_v, dst_v)
+                            ui.notify(
+                                f"Merged '{src_v}' → '{dst_v}' ({n_upd} technology row(s) updated)",
+                                type="positive",
+                            )
+                            refresh_modal()
+                            on_changed()
+                        except Exception as exc:
+                            ui.notify(f"Vendor merge failed: {exc}", type="negative")
+
+                    ui.button("Merge / Rename Vendor", icon="merge_type", on_click=_do_manual_merge).props(
+                        "dense no-caps"
+                    ).classes("ll-btn-primary text-xs px-3 shrink-0")
+
+        # 2. Compact "+ Add Technology" Strip
+        with ui.expansion("Add New Technology", icon="add").props("dense header-class='text-xs font-semibold ll-text'").classes(
+            "w-full ll-panel shrink-0"
+        ):
+            with ui.row().classes("w-full items-center gap-2 p-2.5 flex-wrap"):
+                new_name = ui.input("Name *", placeholder="e.g. FSR 4").props("dense outlined").classes("w-44")
+                new_vendor = ui.input("Vendor *", placeholder="e.g. AMD").props("dense outlined").classes("w-36")
+                new_layer = ui.select(_INTEGRATION_LAYERS, value="IN_GAME", label="Layer").props("dense outlined").classes("w-36")
+                new_mech = ui.select(_MECHANISMS, value="AI_INTERP", label="Mechanism").props("dense outlined").classes("w-40")
+                new_lat = ui.checkbox("Reduces Latency", value=False).props("dense").classes("text-xs ll-text-muted")
+                new_fg = ui.checkbox("Generates Frames", value=True).props("dense").classes("text-xs ll-text-muted")
+
+                def _add_new_tech() -> None:
+                    try:
+                        services.save_pipeline_technology(
+                            {
+                                "name": new_name.value,
+                                "vendor": new_vendor.value,
+                                "integration_layer": new_layer.value,
+                                "mechanism": new_mech.value,
+                                "reduces_latency": bool(new_lat.value),
+                                "generates_frames": bool(new_fg.value),
+                            }
+                        )
+                        ui.notify(f"Added technology '{(new_name.value or '').strip()}'", type="positive")
+                        refresh_modal()
+                        on_changed()
+                    except Exception as exc:
+                        ui.notify(f"Failed adding technology: {exc}", type="negative")
+
+                ui.button("Add Technology", on_click=_add_new_tech).props("dense no-caps").classes(
+                    "ll-btn-primary text-xs px-3 shrink-0"
+                )
+
+        # 3. Technologies Table with Row-Level Inline Editing
+        @ui.refreshable
+        def tech_table() -> None:
+            with ui.element("div").classes("w-full flex-1 min-h-0 ll-panel overflow-y-auto"):
+                with ui.row().classes("w-full ll-table-head px-3 py-1.5 sticky top-0 z-10 flex-nowrap gap-2"):
+                    ui.label("Technology Name").classes("flex-1 min-w-[10rem]")
+                    ui.label("Vendor").classes("w-44 shrink-0")
+                    ui.label("Layer").classes("w-36 shrink-0")
+                    ui.label("Mechanism").classes("w-36 shrink-0")
+                    ui.label("Role").classes("w-24 shrink-0")
+                    ui.label("Configs").classes("w-16 text-right shrink-0")
+                    ui.label("Actions").classes("w-24 text-right shrink-0")
+
+                if not techs:
+                    ui.label("No pipeline technologies defined.").classes("text-xs ll-text-subtle p-3")
+                    return
+
+                for t in techs:
+                    tid = int(t["id"])
+                    is_editing = state.get("editing_id") == tid
+
+                    if is_editing:
+                        with ui.row().classes("w-full items-center text-xs px-3 py-1.5 ll-divider-t ll-surface-alt flex-nowrap gap-2"):
+                            ed_name = ui.input(value=t["name"]).props("dense outlined").classes("flex-1 min-w-[10rem]")
+                            ed_vendor = ui.input(value=t["vendor"]).props("dense outlined").classes("w-44 shrink-0")
+                            ed_layer = ui.select(
+                                _INTEGRATION_LAYERS, value=t["integration_layer"]
+                            ).props("dense outlined").classes("w-36 shrink-0")
+                            ed_mech = ui.select(
+                                _MECHANISMS, value=t["mechanism"]
+                            ).props("dense outlined").classes("w-36 shrink-0")
+                            with ui.row().classes("w-24 shrink-0 items-center gap-1 flex-nowrap"):
+                                ed_lat = ui.checkbox("Lat", value=bool(t.get("reduces_latency"))).props("dense").classes("text-[0.6875rem]")
+                                ed_fg = ui.checkbox("FG", value=bool(t.get("generates_frames"))).props("dense").classes("text-[0.6875rem]")
+                            ui.label(str(int(t.get("config_count") or 0))).classes(
+                                "w-16 text-right shrink-0 ll-num ll-text-muted"
+                            )
+
+                            def _save_inline(
+                                xid: int = tid,
+                                n_in=ed_name,
+                                v_in=ed_vendor,
+                                l_sel=ed_layer,
+                                m_sel=ed_mech,
+                                lat_c=ed_lat,
+                                fg_c=ed_fg,
+                            ) -> None:
+                                try:
+                                    services.save_pipeline_technology(
+                                        {
+                                            "name": n_in.value,
+                                            "vendor": v_in.value,
+                                            "integration_layer": l_sel.value,
+                                            "mechanism": m_sel.value,
+                                            "reduces_latency": bool(lat_c.value),
+                                            "generates_frames": bool(fg_c.value),
+                                        },
+                                        item_id=xid,
+                                    )
+                                    state["editing_id"] = None
+                                    ui.notify(f"Updated technology '{(n_in.value or '').strip()}'", type="positive")
+                                    refresh_modal()
+                                    on_changed()
+                                except Exception as exc:
+                                    ui.notify(f"Update failed: {exc}", type="negative")
+
+                            def _cancel_inline() -> None:
+                                state["editing_id"] = None
+                                tech_table.refresh()
+
+                            with ui.row().classes("w-24 justify-end gap-0.5 shrink-0"):
+                                ui.button(icon="check", on_click=_save_inline).props("flat round dense size=xs").classes(
+                                    "ll-btn-positive"
+                                ).tooltip("Save")
+                                ui.button(icon="close", on_click=_cancel_inline).props("flat round dense size=xs").classes(
+                                    "ll-btn-ghost"
+                                ).tooltip("Cancel")
+                    else:
+                        fam = vendor_family_for_tech(t["name"], t["vendor"])
+                        v_hex = VENDOR_COLORS.get(fam) or VENDOR_COLORS["OTHER"]
+                        cfg_cnt = int(t.get("config_count") or 0)
+                        role_bits = []
+                        if t.get("generates_frames"):
+                            role_bits.append("FG")
+                        if t.get("reduces_latency"):
+                            role_bits.append("Lat")
+                        role_str = " + ".join(role_bits) if role_bits else "Other"
+
+                        with ui.row().classes(
+                            "w-full items-center text-xs px-3 py-1.5 ll-divider-t ll-row-hover flex-nowrap gap-2"
+                        ):
+                            ui.label(t["name"]).classes("flex-1 min-w-[10rem] font-medium ll-text truncate")
+                            with ui.row().classes("w-44 shrink-0 items-center gap-1.5 flex-nowrap min-w-0"):
+                                ui.element("span").classes("ll-dot").style(f"background-color: {v_hex};")
+                                ui.label(t["vendor"]).classes("ll-text truncate")
+                            ui.label(t["integration_layer"]).classes(
+                                "w-36 shrink-0 ll-text-muted text-[0.6875rem] ll-num truncate"
+                            )
+                            ui.label(t["mechanism"]).classes(
+                                "w-36 shrink-0 ll-text-subtle text-[0.6875rem] ll-num truncate"
+                            )
+                            ui.label(role_str).classes("w-24 shrink-0 ll-tag ll-tag-neutral")
+                            ui.label(str(cfg_cnt)).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
+                            with ui.row().classes("w-24 justify-end gap-0.5 shrink-0"):
+                                ui.button(
+                                    icon="edit",
+                                    on_click=lambda xid=tid: (state.__setitem__("editing_id", xid), tech_table.refresh()),
+                                ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip("Edit inline")
+                                del_btn = ui.button(
+                                    icon="delete_outline",
+                                    on_click=lambda xid=tid: on_delete("pipeline_technology", xid),
+                                ).props("flat round dense size=xs").classes("ll-btn-danger-ghost").tooltip(
+                                    "Delete" if cfg_cnt == 0 else f"In use by {cfg_cnt} config(s)"
+                                )
+                                if cfg_cnt > 0:
+                                    del_btn.disable()
+
+        tech_table()

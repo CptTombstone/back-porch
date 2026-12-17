@@ -1,0 +1,1698 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from itertools import product
+import re
+import sqlite3
+from typing import Any
+
+from analysis.invariants import fg_factor_label, format_quality_preset, scalar_extra_params
+
+
+class _MixedSentinel:
+    """Singleton sentinel representing differing values across a group of test cases."""
+
+    def __repr__(self) -> str:
+        return "<MIXED>"
+
+    def __str__(self) -> str:
+        return "Mixed — keep existing"
+
+
+MIXED_SENTINEL = _MixedSentinel()
+
+VSYNC_CONDITIONS: tuple[str, ...] = ("OFF", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX")
+VSYNC_PROVIDERS: tuple[str | None, ...] = (None, "APP", "DRIVER")
+CAP_PROVIDERS: tuple[str | None, ...] = (None, "APP", "DRIVER", "RTSS", "SPECIALK")
+INPUT_STIMULI: tuple[str, ...] = ("CLICK", "MOUSE_MOVE", "HOLD_CLICK", "KEY_PRESS", "GAMEPAD", "AUDIO")
+CASE_STATUSES: tuple[str, ...] = ("PLANNED", "IN-PROGRESS", "COMPLETED")
+
+DEFAULT_ACTION_BY_STIMULUS: dict[str, str] = {
+    "CLICK": "Left Click",
+    "MOUSE_MOVE": "(L) Small Move",
+    "HOLD_CLICK": "Hold Left Click",
+    "KEY_PRESS": "Key Press",
+    "GAMEPAD": "Button Press",
+    "AUDIO": "Audio Cue",
+}
+
+QUICK_FPS_CAPS: tuple[tuple[int | None, str | None], ...] = (
+    (None, None),
+    (50, "APP"),
+    (60, "DRIVER"),
+    (120, "DRIVER"),
+    (158, "DRIVER"),
+    (235, "DRIVER"),
+)
+
+QUICK_REFRESH_RATES: tuple[float, ...] = (60.0, 120.0, 144.0, 165.0, 240.0, 330.0, 360.0)
+
+QUICK_RESOLUTIONS: tuple[tuple[int, int], ...] = (
+    (1920, 1080),
+    (2560, 1080),
+    (2560, 1440),
+    (3440, 1440),
+    (3840, 2160),
+    (5120, 2160),
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def normalize_tech_stack(raw_ids: Any) -> tuple[int, ...]:
+    """Normalize a pipeline tech config ID list/tuple into deduplicated ordered ints."""
+    if raw_ids is None:
+        return ()
+    if isinstance(raw_ids, int):
+        return (int(raw_ids),)
+    seen: set[int] = set()
+    out: list[int] = []
+    for item in raw_ids:
+        if item in (None, ""):
+            continue
+        cid = int(item)
+        if cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return tuple(out)
+
+
+def normalize_cap_pair(cap: Any, provider: Any) -> tuple[int | None, str | None]:
+    """Normalize (framerate_cap, cap_provider); Uncapped forces provider=None."""
+    if cap in (None, "", 0, "0"):
+        return (None, None)
+    cap_int = int(float(cap))
+    if cap_int <= 0:
+        return (None, None)
+    prov = str(provider).strip().upper() if provider not in (None, "") else None
+    return (cap_int, prov if prov in ("APP", "DRIVER", "RTSS", "SPECIALK") else None)
+
+
+def normalize_resolution(res_w: Any, res_h: Any) -> tuple[int | None, int | None]:
+    if res_w in (None, "") or res_h in (None, ""):
+        return (None, None)
+    w, h = int(float(res_w)), int(float(res_h))
+    return (w, h) if (w > 0 and h > 0) else (None, None)
+
+
+def format_cap_pair(pair: tuple[int | None, str | None] | None) -> str:
+    if not pair or pair[0] is None:
+        return "Uncapped"
+    cap, prov = pair
+    return f"{int(cap)} FPS ({prov})" if prov else f"{int(cap)} FPS"
+
+
+def format_resolution(pair: tuple[int | None, int | None] | None) -> str:
+    if not pair or pair[0] is None or pair[1] is None:
+        return "Native / Default"
+    return f"{int(pair[0])}×{int(pair[1])}"
+
+
+def _format_entity(val: Any, items: Sequence[dict[str, Any]], fmt_item: Callable[[dict[str, Any]], str], none_txt: str = "None") -> str:
+    if val is MIXED_SENTINEL:
+        return "Mixed"
+    if val is None:
+        return none_txt
+    target = int(val)
+    for it in items:
+        if int(it["id"]) == target:
+            return fmt_item(it)
+    return f"#{target}"
+
+
+_NATURAL_SPLIT_RX = re.compile(r"(\d+)")
+
+
+def _natural_sort_key(text: str | None) -> tuple[tuple[int, Any], ...]:
+    """Natural/version sort key so '3.10.0' > '3.3.0' and 'X10' > 'X2'."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ()
+    out: list[tuple[int, Any]] = []
+    for part in _NATURAL_SPLIT_RX.split(raw):
+        if not part:
+            continue
+        if part.isdigit():
+            out.append((0, int(part)))
+        else:
+            out.append((1, part.lower()))
+    return tuple(out)
+
+
+def _config_extra_facet_map(cfg: dict[str, Any]) -> dict[str, str]:
+    """Extract canonical normalized extra_params key->value strings for a pipeline_tech_config."""
+    raw_extra = cfg.get("extra_params")
+    if raw_extra is None:
+        raw_extra = cfg.get("extra_params_json")
+    ex = scalar_extra_params(raw_extra)
+    out: dict[str, str] = {}
+    for k, v in ex.items():
+        if k == "capture_api":
+            out[k] = str(v).strip().upper()
+        elif k == "flow_scale":
+            out[k] = str(v).strip().rstrip("%")
+        else:
+            out[k] = str(v).strip()
+    return out
+
+
+FACET_NONE_TOKEN = "__NONE__"
+
+_SCOPED_FACET_KEY_ORDER: tuple[str, ...] = (
+    "multiplier",
+    "quality_preset",
+    "target_fps",
+    "mode",
+    "capture_api",
+    "queue_target",
+    "flow_scale",
+    "draw_ahead",
+    "input_delay",
+    "warp_generated_frames",
+)
+
+FACET_GROUP_LABELS: dict[str, str] = {
+    "multiplier": "Multiplier",
+    "quality_preset": "Preset",
+    "target_fps": "Target",
+    "mode": "Mode",
+    "capture_api": "Capture",
+    "queue_target": "QT",
+    "flow_scale": "FS",
+    "draw_ahead": "Draw Ahead",
+    "input_delay": "Input Delay",
+    "warp_generated_frames": "Warp FG",
+}
+
+
+def facet_group_label(key: str) -> str:
+    """Human-friendly short group heading for a procedural facet attribute key."""
+    return FACET_GROUP_LABELS.get(key) or key.replace("_", " ").strip().title()
+
+
+def _normalize_facet_value(key: str, val: Any) -> str:
+    """Normalize a raw or formatted attribute value into its canonical facet representation."""
+    raw = str(val if val is not None else "").strip()
+    if not raw:
+        return ""
+    if raw == FACET_NONE_TOKEN:
+        return FACET_NONE_TOKEN
+    if key == "multiplier":
+        s = raw.upper()
+        if s.startswith("X"):
+            s = s[1:]
+        try:
+            num = float(s)
+            return f"X{int(num)}" if num.is_integer() else f"X{num:g}"
+        except ValueError:
+            return raw.upper()
+    if key == "quality_preset":
+        return format_quality_preset(raw) or raw
+    if key == "target_fps":
+        s = raw.upper().replace("FPS", "").strip()
+        try:
+            return f"{int(float(s))} FPS"
+        except ValueError:
+            return raw
+    if key in ("mode", "capture_api"):
+        return raw.upper()
+    if key == "flow_scale":
+        return raw.rstrip("%").strip()
+    return raw
+
+
+def format_extra_facet_chip_label(key: str, value: str) -> str:
+    """Format a single attribute/extra_params (key, value) pair as a compact filter chip label."""
+    if value == FACET_NONE_TOKEN:
+        return "None"
+    if key in ("multiplier", "quality_preset", "target_fps", "mode"):
+        return str(value)
+    if key == "capture_api":
+        return str(value).upper()
+    if key == "queue_target":
+        return f"QT={value}"
+    if key == "flow_scale":
+        return f"FS={str(value).rstrip('%')}%"
+    if key == "draw_ahead":
+        return f"DA={value}"
+    if key == "input_delay":
+        return f"ID={value}ms"
+    if key == "warp_generated_frames":
+        return f"WarpFG={value}"
+    v_txt = str(value)
+    if len(v_txt) > 20:
+        v_txt = v_txt[:17] + "..."
+    return f"{key}={v_txt}"
+
+
+def _tech_identity_key(config: dict[str, Any]) -> tuple[str, Any]:
+    """Stable per-technology grouping key (prefers technology_id, falls back to technology_name)."""
+    tid = config.get("technology_id")
+    if tid not in (None, ""):
+        return ("id", int(tid))
+    return ("name", str(config.get("technology_name") or config.get("name") or "").strip().lower())
+
+
+_NON_NULLABLE_FACET_KEYS: frozenset[str] = frozenset({"multiplier", "target_fps"})
+
+
+def _enrich_attrs_with_tech_nulls(
+    configs: Sequence[dict[str, Any]],
+) -> list[tuple[dict[str, Any], dict[str, str]]]:
+    """
+    Extract attributes per config and inject ``FACET_NONE_TOKEN`` ('__NONE__') ONLY for
+    optional/nullable keys (``quality_preset``, ``mode``, and ``extra_params`` keys) that
+    appear on at least one config of the SAME technology (never across unrelated technologies,
+    and never on mutually-exclusive factor keys like ``multiplier`` / ``target_fps``).
+    """
+    raw_pairs: list[tuple[dict[str, Any], dict[str, str]]] = [
+        (cfg, extract_config_attributes(cfg)) for cfg in (configs or ())
+    ]
+    keys_by_tech: dict[tuple[str, Any], set[str]] = {}
+    for cfg, attrs in raw_pairs:
+        nullable_present = set(attrs.keys()) - _NON_NULLABLE_FACET_KEYS
+        keys_by_tech.setdefault(_tech_identity_key(cfg), set()).update(nullable_present)
+
+    enriched_pairs: list[tuple[dict[str, Any], dict[str, str]]] = []
+    for cfg, attrs in raw_pairs:
+        tech_keys = keys_by_tech.get(_tech_identity_key(cfg)) or set()
+        missing = tech_keys - attrs.keys()
+        if not missing:
+            enriched_pairs.append((cfg, attrs))
+        else:
+            full = dict(attrs)
+            for k in missing:
+                full[k] = FACET_NONE_TOKEN
+            enriched_pairs.append((cfg, full))
+    return enriched_pairs
+
+
+def extract_config_attributes(config: dict[str, Any]) -> dict[str, str]:
+    """
+    Procedurally extract all non-empty leaf attributes from a pipeline_tech_configs row:
+      - multiplier (e.g. 'X2', 'X3', 'X4', 'X6', 'X8')
+      - quality_preset (e.g. 'Preset B', 'Preset C', 'Performance')
+      - target_fps (e.g. '144 FPS')
+      - mode (e.g. 'FIXED', 'ADAPTIVE', 'ON')
+      - every scalar (key, value) inside extra_params / extra_params_json
+    """
+    attrs: dict[str, str] = {}
+    mult = config.get("multiplier")
+    if mult not in (None, ""):
+        norm_m = _normalize_facet_value("multiplier", mult)
+        if norm_m:
+            attrs["multiplier"] = norm_m
+
+    preset = format_quality_preset(config.get("quality_preset"))
+    if preset:
+        attrs["quality_preset"] = preset
+
+    tfps = config.get("target_fps")
+    if tfps not in (None, ""):
+        norm_t = _normalize_facet_value("target_fps", tfps)
+        if norm_t:
+            attrs["target_fps"] = norm_t
+
+    mode = str(config.get("mode") or "").strip().upper()
+    if mode:
+        attrs["mode"] = mode
+
+    for k, v in _config_extra_facet_map(config).items():
+        if v and k not in attrs:
+            attrs[k] = v
+
+    return attrs
+
+
+def extract_scoped_facets(
+    configs: Sequence[dict[str, Any]],
+    scoped_config_ids: Sequence[int] | set[int] | None = None,
+) -> dict[str, list[str]]:
+    """
+    Procedurally compute available facet keys and naturally sorted distinct values
+    from the scoped configs (falling back to all configs when scoped_config_ids is empty).
+    Includes ``mode`` only when 2+ distinct modes exist in the active scope.
+    """
+    scoped_set = {int(cid) for cid in scoped_config_ids} if scoped_config_ids else None
+    target_cfgs = (
+        [c for c in (configs or ()) if int(c["id"]) in scoped_set]
+        if scoped_set
+        else list(configs or ())
+    )
+    if not target_cfgs:
+        return {}
+
+    values_by_key: dict[str, set[str]] = {}
+    for _cfg, attrs in _enrich_attrs_with_tech_nulls(target_cfgs):
+        for k, v in attrs.items():
+            if v:
+                values_by_key.setdefault(k, set()).add(v)
+
+    # Only surface 'mode' when more than one distinct mode exists in the active scope
+    if "mode" in values_by_key and len(values_by_key["mode"]) <= 1:
+        values_by_key.pop("mode", None)
+
+    def _key_rank(k: str) -> tuple[int, str]:
+        try:
+            return (_SCOPED_FACET_KEY_ORDER.index(k), k)
+        except ValueError:
+            return (len(_SCOPED_FACET_KEY_ORDER), k.lower())
+
+    def _val_sort_key(v: str) -> tuple[int, tuple[tuple[int, Any], ...]]:
+        if v == FACET_NONE_TOKEN:
+            return (0, ())
+        return (1, _natural_sort_key(v))
+
+    return {
+        k: sorted(vals, key=_val_sort_key)
+        for k, vals in sorted(values_by_key.items(), key=lambda kv: _key_rank(kv[0]))
+        if vals
+    }
+
+
+def filter_configs_by_facets(
+    configs: Sequence[dict[str, Any]],
+    active_facets: dict[str, set[str] | Sequence[str]] | None,
+) -> list[dict[str, Any]]:
+    """
+    Applicable-key facet filtering across heterogeneous technologies:
+      - For each active facet key ``k`` with selected values ``V``:
+        * If a config HAS attribute ``k`` (including ``'__NONE__'`` when partially populated on its
+          own technology), it must satisfy ``attrs[k] in V`` (OR within key, AND across keys).
+        * If a config's technology DOES NOT use attribute ``k`` at all (e.g. Reflex has no
+          quality_preset on any row; DLSS-FG has no capture_api), it is NOT disqualified on key ``k``.
+    """
+    norm_active: dict[str, set[str]] = {}
+    for k, vals in (active_facets or {}).items():
+        norm_set = {_normalize_facet_value(k, v) for v in (vals or ()) if str(v if v is not None else "").strip()}
+        norm_set.discard("")
+        if norm_set:
+            norm_active[k] = norm_set
+
+    if not norm_active:
+        return list(configs or ())
+
+    matched: list[dict[str, Any]] = []
+    for cfg, attrs in _enrich_attrs_with_tech_nulls(configs):
+        ok = True
+        for fkey, allowed in norm_active.items():
+            if fkey in attrs and attrs[fkey] not in allowed:
+                ok = False
+                break
+        if ok:
+            matched.append(cfg)
+    return matched
+
+
+def extract_tech_extra_facets(tech_configs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Extract distinct (key, value) filter chips from extra_params across all pipeline_tech_configs.
+    Returns ordered list of {'key', 'value', 'label', 'count'}.
+    """
+    counts: dict[tuple[str, str], int] = {}
+    for cfg in tech_configs or ():
+        for k, v in _config_extra_facet_map(cfg).items():
+            if not v:
+                continue
+            counts[(k, v)] = counts.get((k, v), 0) + 1
+
+    if not counts:
+        return []
+
+    def _key_rank(k: str) -> tuple[int, str]:
+        try:
+            return (_SCOPED_FACET_KEY_ORDER.index(k), k)
+        except ValueError:
+            return (len(_SCOPED_FACET_KEY_ORDER), k.lower())
+
+    ordered = sorted(
+        counts.items(),
+        key=lambda kv: (_key_rank(kv[0][0]), _natural_sort_key(kv[0][1])),
+    )
+    return [
+        {
+            "key": k,
+            "value": v,
+            "label": format_extra_facet_chip_label(k, v),
+            "count": cnt,
+        }
+        for (k, v), cnt in ordered
+    ]
+
+
+def filter_tech_config_tree(
+    nodes: Sequence[dict[str, Any]],
+    *,
+    query: str = "",
+    extra_filters: dict[str, set[str] | Sequence[str]] | None = None,
+    applicable_only: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Filter a tech config tree by search tokens and/or procedural attribute facets:
+      - AND across different keys (e.g. capture_api=WGC AND queue_target=0)
+      - OR within the same key (e.g. queue_target=0 OR queue_target=1)
+      - When ``applicable_only=True``, leaves lacking an attribute key are not disqualified on that key.
+    Recomputes ``leaf_count`` and ``config_ids`` on every surviving branch node.
+    """
+    tokens = [tok for tok in (query or "").strip().lower().split() if tok]
+    active_facets: dict[str, set[str]] = {}
+    for k, vals in (extra_filters or {}).items():
+        norm_set = {_normalize_facet_value(k, v) for v in (vals or ()) if str(v if v is not None else "").strip()}
+        norm_set.discard("")
+        if norm_set:
+            active_facets[k] = norm_set
+
+    if not tokens and not active_facets:
+        return list(nodes)
+
+    # Pre-scan leaves so partially-populated per-technology optional keys get explicit FACET_NONE_TOKEN
+    keys_by_tech: dict[tuple[str, Any], set[str]] = {}
+    if active_facets:
+        def _scan_leaves(n: dict[str, Any]) -> None:
+            if n["kind"] == "leaf":
+                c = n.get("config") or {}
+                nullable_present = set(extract_config_attributes(c).keys()) - _NON_NULLABLE_FACET_KEYS
+                keys_by_tech.setdefault(_tech_identity_key(c), set()).update(nullable_present)
+                return
+            for ch in n.get("children") or ():
+                _scan_leaves(ch)
+
+        for root in nodes:
+            _scan_leaves(root)
+
+    def _leaf_matches(leaf: dict[str, Any]) -> bool:
+        if tokens:
+            blob = leaf.get("search_text") or ""
+            if not all(t in blob for t in tokens):
+                return False
+        if active_facets:
+            cfg = leaf.get("config") or {}
+            attrs = extract_config_attributes(cfg)
+            t_keys = keys_by_tech.get(_tech_identity_key(cfg)) or set()
+            for fkey, allowed in active_facets.items():
+                if fkey in attrs:
+                    if attrs[fkey] not in allowed:
+                        return False
+                elif fkey in t_keys:
+                    if FACET_NONE_TOKEN not in allowed:
+                        return False
+                elif not applicable_only:
+                    return False
+        return True
+
+    def _walk(node: dict[str, Any]) -> dict[str, Any] | None:
+        if node["kind"] == "leaf":
+            return node if _leaf_matches(node) else None
+        kept = [ch for ch in (_walk(c) for c in (node.get("children") or ())) if ch is not None]
+        if not kept:
+            return None
+        cids = tuple(cid for ch in kept for cid in (ch.get("config_ids") or ()))
+        return {**node, "children": kept, "leaf_count": len(cids), "config_ids": cids}
+
+    return [n for n in (_walk(root) for root in nodes) if n is not None]
+
+
+def collect_branch_leaf_ids(node: dict[str, Any]) -> list[int]:
+    """Return ordered visible leaf config IDs under a tech tree branch node."""
+    return [int(cid) for cid in (node.get("config_ids") or ())]
+
+
+def detect_vendor_casing_duplicates(
+    technologies: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    Detect case-insensitive vendor string duplicates across pipeline_technology rows
+    (e.g., 'NVIDIA' vs 'Nvidia') and recommend a canonical target spelling.
+    """
+    by_lower: dict[str, dict[str, dict[str, int]]] = {}
+    for tech in technologies or ():
+        raw_v = str(tech.get("vendor") or "").strip()
+        if not raw_v:
+            continue
+        low = raw_v.lower()
+        bucket = by_lower.setdefault(low, {}).setdefault(raw_v, {"tech_count": 0, "config_count": 0})
+        bucket["tech_count"] += 1
+        bucket["config_count"] += int(tech.get("config_count") or 0)
+
+    duplicates: list[dict[str, Any]] = []
+    for low_key in sorted(by_lower):
+        variants_map = by_lower[low_key]
+        if len(variants_map) < 2:
+            continue
+        variants = [
+            {
+                "vendor": v_name,
+                "tech_count": counts["tech_count"],
+                "config_count": counts["config_count"],
+            }
+            for v_name, counts in sorted(
+                variants_map.items(),
+                key=lambda item: (
+                    -item[1]["tech_count"],
+                    -item[1]["config_count"],
+                    -sum(1 for ch in item[0] if ch.isupper()),
+                    item[0],
+                ),
+            )
+        ]
+        duplicates.append(
+            {
+                "normalized": low_key,
+                "canonical_suggestion": variants[0]["vendor"],
+                "variants": variants,
+            }
+        )
+    return duplicates
+
+
+def format_tech_config_extra_summary(cfg: dict[str, Any]) -> str:
+    """Build a compact 'WGC · QT=0 · FS=100%' summary of quality_preset + extra_params."""
+    parts: list[str] = []
+    preset = format_quality_preset(cfg.get("quality_preset"))
+    if preset:
+        parts.append(preset)
+
+    raw_extra = cfg.get("extra_params")
+    if raw_extra is None:
+        raw_extra = cfg.get("extra_params_json")
+    ex = scalar_extra_params(raw_extra)
+
+    if ex.get("capture_api"):
+        parts.append(str(ex["capture_api"]).upper())
+    if ex.get("queue_target") is not None:
+        parts.append(f"QT={ex['queue_target']}")
+    if ex.get("flow_scale") is not None:
+        fs = str(ex["flow_scale"]).rstrip("%")
+        parts.append(f"FS={fs}%")
+    if ex.get("draw_ahead") is not None:
+        parts.append(f"DA={ex['draw_ahead']}")
+    if ex.get("input_delay") is not None:
+        parts.append(f"ID={ex['input_delay']}ms")
+    if ex.get("warp_generated_frames") is not None:
+        parts.append(f"WarpFG={ex['warp_generated_frames']}")
+
+    handled = {"capture_api", "queue_target", "flow_scale", "draw_ahead", "input_delay", "warp_generated_frames"}
+    for k in sorted(ex):
+        if k in handled:
+            continue
+        v = str(ex[k])
+        if len(v) > 24:
+            v = v[:21] + "..."
+        parts.append(f"{k}={v}")
+
+    return " · ".join(parts)
+
+
+def format_tech_config_leaf_label(cfg: dict[str, Any]) -> tuple[str, str]:
+    """Return (short_label, extra_summary) for a pipeline_tech_config leaf node."""
+    factor = fg_factor_label(cfg.get("mode"), cfg.get("multiplier"), cfg.get("target_fps"))
+    if factor:
+        short = factor
+    else:
+        mode = str(cfg.get("mode") or "ON").strip().upper()
+        short = mode or "ON"
+    extra = format_tech_config_extra_summary(cfg)
+    return short, extra
+
+
+def format_tech_config_chip_label(cfg: dict[str, Any]) -> str:
+    """Compact human-readable label for a single pipeline_tech_config record."""
+    name = str(cfg.get("technology_name") or cfg.get("name") or f"#{cfg.get('id')}")
+    factor = fg_factor_label(cfg.get("mode"), cfg.get("multiplier"), cfg.get("target_fps"))
+    mode = str(cfg.get("mode") or "ON").strip().upper()
+    if factor:
+        bit = f"{name} {factor}"
+    elif mode not in ("ON", "WARP_ONLY", ""):
+        bit = f"{name} {mode}"
+    else:
+        bit = name
+
+    detail_bits: list[str] = []
+    ver_bits = [str(v).strip() for v in (cfg.get("app_version"), cfg.get("model_version")) if str(v or "").strip()]
+    if ver_bits:
+        detail_bits.append("/".join(ver_bits))
+    extra_sum = format_tech_config_extra_summary(cfg)
+    if extra_sum:
+        detail_bits.append(extra_sum)
+    if detail_bits:
+        bit += f" ({' · '.join(detail_bits)})"
+    return bit
+
+
+def build_tech_config_tree(tech_configs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Build a deterministic hierarchical tree from pipeline_tech_configs rows:
+      Vendor -> Technology -> [App Version] -> [Model Version] -> Config Leaf
+
+    Empty app_version / model_version levels are automatically omitted so configs
+    without versions sit directly under their Technology (or App Version).
+    """
+    by_vendor: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for raw in tech_configs or ():
+        cfg = dict(raw)
+        vendor = str(cfg.get("vendor") or "").strip() or "Other"
+        tech_name = str(cfg.get("technology_name") or cfg.get("name") or f"Tech #{cfg.get('technology_id') or cfg.get('id')}").strip()
+        by_vendor.setdefault(vendor, {}).setdefault(tech_name, []).append(cfg)
+
+    def _make_leaf(cfg: dict[str, Any], vendor: str, tech_name: str, parent_key: str) -> dict[str, Any]:
+        cid = int(cfg["id"])
+        short_lbl, extra_sum = format_tech_config_leaf_label(cfg)
+        display_lbl = f"{short_lbl} · {extra_sum}" if extra_sum else short_lbl
+        chip_lbl = format_tech_config_chip_label(cfg)
+        app_ver = str(cfg.get("app_version") or "").strip() or None
+        model_ver = str(cfg.get("model_version") or "").strip() or None
+        preset = format_quality_preset(cfg.get("quality_preset"))
+        search_blob = " ".join(
+            p for p in (vendor, tech_name, app_ver, model_ver, short_lbl, preset, extra_sum, f"#{cid}") if p
+        ).lower()
+        return {
+            "kind": "leaf",
+            "key": f"{parent_key}|cfg:{cid}",
+            "label": short_lbl,
+            "vendor": vendor,
+            "technology_name": tech_name,
+            "config_id": cid,
+            "config": cfg,
+            "short_label": short_lbl,
+            "extra_summary": extra_sum,
+            "quality_preset": preset,
+            "display_label": display_lbl,
+            "chip_label": chip_lbl,
+            "search_text": search_blob,
+            "leaf_count": 1,
+            "config_ids": (cid,),
+            "children": [],
+        }
+
+    def _leaf_sort_key(leaf: dict[str, Any]) -> tuple[Any, ...]:
+        cfg = leaf["config"]
+        mult = cfg.get("multiplier")
+        tfps = cfg.get("target_fps")
+        return (
+            (0, float(mult)) if mult not in (None, "") else (1, 0.0),
+            (0, int(tfps)) if tfps not in (None, "") else (1, 0),
+            _natural_sort_key(leaf["short_label"]),
+            _natural_sort_key(leaf["quality_preset"] or ""),
+            _natural_sort_key(leaf["extra_summary"]),
+            int(leaf["config_id"]),
+        )
+
+    def _build_model_children(
+        cfgs: list[dict[str, Any]],
+        vendor: str,
+        tech_name: str,
+        parent_key: str,
+    ) -> list[dict[str, Any]]:
+        direct_leaves: list[dict[str, Any]] = []
+        by_model: dict[str, list[dict[str, Any]]] = {}
+        for cfg in cfgs:
+            mv = str(cfg.get("model_version") or "").strip()
+            if mv:
+                by_model.setdefault(mv, []).append(cfg)
+            else:
+                direct_leaves.append(_make_leaf(cfg, vendor, tech_name, parent_key))
+
+        direct_leaves.sort(key=_leaf_sort_key)
+        nodes: list[dict[str, Any]] = list(direct_leaves)
+
+        for mv in sorted(by_model, key=_natural_sort_key):
+            m_key = f"{parent_key}|model:{mv}"
+            leaves = [_make_leaf(c, vendor, tech_name, m_key) for c in by_model[mv]]
+            leaves.sort(key=_leaf_sort_key)
+            nodes.append(
+                {
+                    "kind": "model_version",
+                    "key": m_key,
+                    "label": mv,
+                    "vendor": vendor,
+                    "technology_name": tech_name,
+                    "children": leaves,
+                    "leaf_count": len(leaves),
+                    "config_ids": tuple(l["config_id"] for l in leaves),
+                }
+            )
+        return nodes
+
+    tree: list[dict[str, Any]] = []
+    for vendor in sorted(by_vendor, key=lambda s: s.lower()):
+        v_key = f"vendor:{vendor}"
+        tech_nodes: list[dict[str, Any]] = []
+        v_cids: list[int] = []
+
+        for tech_name in sorted(by_vendor[vendor], key=lambda s: s.lower()):
+            t_key = f"{v_key}|tech:{tech_name}"
+            cfgs = by_vendor[vendor][tech_name]
+
+            no_app_cfgs: list[dict[str, Any]] = []
+            by_app: dict[str, list[dict[str, Any]]] = {}
+            for cfg in cfgs:
+                av = str(cfg.get("app_version") or "").strip()
+                if av:
+                    by_app.setdefault(av, []).append(cfg)
+                else:
+                    no_app_cfgs.append(cfg)
+
+            t_children: list[dict[str, Any]] = []
+            if no_app_cfgs:
+                t_children.extend(_build_model_children(no_app_cfgs, vendor, tech_name, t_key))
+
+            for av in sorted(by_app, key=_natural_sort_key):
+                a_key = f"{t_key}|app:{av}"
+                a_children = _build_model_children(by_app[av], vendor, tech_name, a_key)
+                a_cids = tuple(cid for ch in a_children for cid in ch["config_ids"])
+                t_children.append(
+                    {
+                        "kind": "app_version",
+                        "key": a_key,
+                        "label": av,
+                        "vendor": vendor,
+                        "technology_name": tech_name,
+                        "children": a_children,
+                        "leaf_count": len(a_cids),
+                        "config_ids": a_cids,
+                    }
+                )
+
+            t_cids = tuple(cid for ch in t_children for cid in ch["config_ids"])
+            v_cids.extend(t_cids)
+            tech_nodes.append(
+                {
+                    "kind": "tech",
+                    "key": t_key,
+                    "label": tech_name,
+                    "vendor": vendor,
+                    "technology_name": tech_name,
+                    "children": t_children,
+                    "leaf_count": len(t_cids),
+                    "config_ids": t_cids,
+                }
+            )
+
+        tree.append(
+            {
+                "kind": "vendor",
+                "key": v_key,
+                "label": vendor,
+                "vendor": vendor,
+                "technology_name": None,
+                "children": tech_nodes,
+                "leaf_count": len(v_cids),
+                "config_ids": tuple(v_cids),
+            }
+        )
+
+    return tree
+
+
+def compose_tech_stacks(
+    pinned_tech_ids: Sequence[int] | None,
+    varied_tech_stacks: Sequence[Sequence[int]] | None,
+) -> list[tuple[int, ...]]:
+    """
+    Combine constant pinned tech IDs with variable tech stack layers.
+
+    - Each permutation's stack is ``tuple(sorted(set(pinned) | set(var_stack)))``.
+    - ``[]`` in ``varied_tech_stacks`` represents Baseline / Pinned-Only.
+    - If ``varied_tech_stacks`` is empty and ``pinned_tech_ids`` is non-empty,
+      returns a single constant stack equal to ``sorted(set(pinned_tech_ids))``.
+    """
+    pinned = set(normalize_tech_stack(pinned_tech_ids))
+    var_list = list(varied_tech_stacks) if varied_tech_stacks is not None else []
+    if not var_list:
+        return [tuple(sorted(pinned))] if pinned else []
+
+    out: list[tuple[int, ...]] = []
+    seen: set[tuple[int, ...]] = set()
+    for vs in var_list:
+        combined = tuple(sorted(pinned | set(normalize_tech_stack(vs))))
+        if combined not in seen:
+            seen.add(combined)
+            out.append(combined)
+    return out
+
+
+def decompose_tech_stacks(
+    stacks: Sequence[Sequence[int]],
+) -> tuple[list[int], list[list[int]]]:
+    """
+    Decompose a group's existing tech stacks into ``(pinned_tech_ids, varied_tech_stacks)``
+    by pulling the common intersection across all cases into ``pinned_tech_ids``.
+    """
+    norm_sets = [set(normalize_tech_stack(st)) for st in stacks]
+    if not norm_sets:
+        return [], [[]]
+    common = set.intersection(*norm_sets)
+    pinned = sorted(common)
+    remainders: list[list[int]] = []
+    seen: set[tuple[int, ...]] = set()
+    for s in norm_sets:
+        rem = tuple(sorted(s - common))
+        if rem not in seen:
+            seen.add(rem)
+            remainders.append(list(rem))
+    # All cases shared the exact same non-empty stack -> pure Constant pinned
+    if pinned and remainders == [[]]:
+        return pinned, []
+    return pinned, remainders
+
+
+def format_tech_stack_label(stack_ids: Sequence[int] | None, ref_data: dict[str, Any] | None) -> str:
+    ids = normalize_tech_stack(stack_ids)
+    if not ids:
+        return "Baseline"
+    cfgs = {int(c["id"]): c for c in ((ref_data or {}).get("pipeline_tech_configs") or [])}
+    # Display Frame-Gen / Warp stages before latency-only stages (e.g. "LSFG X2 + Reflex")
+    ordered_ids = sorted(
+        ids,
+        key=lambda cid: (
+            0 if (cfgs.get(cid) or {}).get("generates_frames") else 1,
+            str((cfgs.get(cid) or {}).get("technology_name") or "").lower(),
+            int(cid),
+        ),
+    )
+    parts: list[str] = []
+    for cid in ordered_ids:
+        c = cfgs.get(cid)
+        if not c:
+            parts.append(f"#{cid}")
+            continue
+        parts.append(format_tech_config_chip_label(c))
+    return " + ".join(parts)
+
+
+@dataclass(frozen=True)
+class CaseFieldSpec:
+    """Single source of truth metadata for a configurable test-case dimension."""
+
+    key: str
+    label: str
+    kind: str  # 'entity' | 'coupled_entity' | 'enum' | 'coupled_enum' | 'bool' | 'numeric' | 'resolution' | 'numeric_with_provider' | 'multi_tech' | 'text'
+    default_mode: str = "const"  # 'const' | 'var'
+    parent_key: str | None = None
+    nullable: bool = False
+    options_loader: Callable[[dict[str, Any], Any], list[tuple[Any, str]]] | None = None
+    formatter: Callable[[Any, dict[str, Any] | None], str] | None = None
+
+
+def _load_apps(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    out: list[tuple[Any, str]] = []
+    for a in ref_data.get("applications") or []:
+        bits = [str(a["title"])]
+        if a.get("version"):
+            bits.append(f"v{a['version']}")
+        out.append((int(a["id"]), " · ".join(bits)))
+    return out
+
+
+def _load_presets(ref_data: dict[str, Any], parent_app_ids: Any = None) -> list[tuple[Any, str]]:
+    out: list[tuple[Any, str]] = [(None, "None (No Preset)")]
+    allowed: set[int] | None = None
+    if isinstance(parent_app_ids, (list, tuple, set)):
+        allowed = {int(x) for x in parent_app_ids if x is not None}
+    elif parent_app_ids is not None:
+        allowed = {int(parent_app_ids)}
+    multi_app = allowed is None or len(allowed) > 1
+    for p in ref_data.get("application_presets") or []:
+        aid = int(p["application_id"])
+        if allowed is not None and aid not in allowed:
+            continue
+        lbl = f"{p.get('app_title', f'App #{aid}')}: {p['name']}" if multi_app else str(p["name"])
+        out.append((int(p["id"]), lbl))
+    return out
+
+
+def _load_displays(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    return [
+        (int(d["id"]), f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)")
+        for d in (ref_data.get("displays") or [])
+    ]
+
+
+def _load_systems(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    return [(None, "None")] + [
+        (int(s["id"]), f"{s['gpu']} / {s['cpu']} ({s['gpu_driver']})")
+        for s in (ref_data.get("system_profiles") or [])
+    ]
+
+
+def _load_os(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    return [(None, "None")] + [
+        (int(o["id"]), " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p))
+        for o in (ref_data.get("operating_systems") or [])
+    ]
+
+
+def _load_peripherals(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    return [(None, "None")] + [
+        (int(p["id"]), f"{p['model']} ({p['type']})")
+        for p in (ref_data.get("peripherals") or [])
+    ]
+
+
+def _load_tech_configs(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    out: list[tuple[Any, str]] = [((), "Pure Baseline")]
+    for c in ref_data.get("pipeline_tech_configs") or []:
+        cid = int(c["id"])
+        out.append(((cid,), format_tech_stack_label((cid,), ref_data)))
+    return out
+
+
+CASE_FIELD_REGISTRY: tuple[CaseFieldSpec, ...] = (
+    CaseFieldSpec(
+        key="application_id",
+        label="Application",
+        kind="entity",
+        default_mode="const",
+        options_loader=_load_apps,
+        formatter=lambda v, rd: _format_entity(v, (rd or {}).get("applications") or [], lambda a: str(a["title"])),
+    ),
+    CaseFieldSpec(
+        key="application_preset_id",
+        label="Settings Preset",
+        kind="coupled_entity",
+        default_mode="const",
+        parent_key="application_id",
+        nullable=True,
+        options_loader=_load_presets,
+        formatter=lambda v, rd: _format_entity(v, (rd or {}).get("application_presets") or [], lambda p: str(p["name"]), none_txt="None"),
+    ),
+    CaseFieldSpec(
+        key="display_id",
+        label="Display",
+        kind="entity",
+        default_mode="const",
+        options_loader=_load_displays,
+        formatter=lambda v, rd: _format_entity(v, (rd or {}).get("displays") or [], lambda d: str(d["model"])),
+    ),
+    CaseFieldSpec(
+        key="tested_refresh_rate_hz",
+        label="Refresh Rate (Hz)",
+        kind="numeric",
+        default_mode="const",
+        options_loader=lambda _rd, _p=None: [(hz, f"{hz:g} Hz") for hz in QUICK_REFRESH_RATES],
+        formatter=lambda v, _rd: f"{float(v):g} Hz" if v not in (None, MIXED_SENTINEL) else str(v),
+    ),
+    CaseFieldSpec(
+        key="resolution",
+        label="Resolution",
+        kind="resolution",
+        default_mode="const",
+        nullable=True,
+        options_loader=lambda _rd, _p=None: [(r, format_resolution(r)) for r in QUICK_RESOLUTIONS],
+        formatter=lambda v, _rd: format_resolution(v) if v is not MIXED_SENTINEL else "Mixed",
+    ),
+    CaseFieldSpec(
+        key="tested_v_sync_condition",
+        label="V-Sync",
+        kind="enum",
+        default_mode="const",
+        options_loader=lambda _rd, _p=None: [(v, v) for v in VSYNC_CONDITIONS],
+        formatter=lambda v, _rd: str(v),
+    ),
+    CaseFieldSpec(
+        key="tested_v_sync_provider",
+        label="V-Sync Provider",
+        kind="coupled_enum",
+        default_mode="const",
+        parent_key="tested_v_sync_condition",
+        nullable=True,
+        options_loader=lambda _rd, _p=None: [(v, v or "None") for v in VSYNC_PROVIDERS],
+        formatter=lambda v, _rd: "None" if v is None else str(v),
+    ),
+    CaseFieldSpec(
+        key="tested_vrr_condition",
+        label="VRR",
+        kind="bool",
+        default_mode="const",
+        options_loader=lambda _rd, _p=None: [(True, "ON"), (False, "OFF")],
+        formatter=lambda v, _rd: ("ON" if v else "OFF") if isinstance(v, bool) else str(v),
+    ),
+    CaseFieldSpec(
+        key="framerate_cap_pair",
+        label="Framerate Cap",
+        kind="numeric_with_provider",
+        default_mode="const",
+        nullable=True,
+        options_loader=lambda _rd, _p=None: [(p, format_cap_pair(p)) for p in QUICK_FPS_CAPS],
+        formatter=lambda v, _rd: format_cap_pair(v) if v is not MIXED_SENTINEL else "Mixed",
+    ),
+    CaseFieldSpec(
+        key="tech_config_ids",
+        label="Pipeline Tech Stack",
+        kind="multi_tech",
+        default_mode="var",
+        options_loader=_load_tech_configs,
+        formatter=lambda v, rd: format_tech_stack_label(v, rd) if v is not MIXED_SENTINEL else "Mixed",
+    ),
+    CaseFieldSpec(
+        key="input_stimulus",
+        label="Input Stimulus",
+        kind="enum",
+        default_mode="const",
+        options_loader=lambda _rd, _p=None: [(s, s) for s in INPUT_STIMULI],
+        formatter=lambda v, _rd: str(v),
+    ),
+    CaseFieldSpec(
+        key="input_action",
+        label="Input Action",
+        kind="text",
+        default_mode="const",
+        nullable=True,
+        formatter=lambda v, _rd: "—" if v in (None, "") else str(v),
+    ),
+    CaseFieldSpec(
+        key="system_profile_id",
+        label="System Profile",
+        kind="entity",
+        default_mode="const",
+        nullable=True,
+        options_loader=_load_systems,
+        formatter=lambda v, rd: _format_entity(v, (rd or {}).get("system_profiles") or [], lambda s: f"{s['gpu']} / {s['cpu']}", none_txt="None"),
+    ),
+    CaseFieldSpec(
+        key="operating_system_id",
+        label="Operating System",
+        kind="entity",
+        default_mode="const",
+        nullable=True,
+        options_loader=_load_os,
+        formatter=lambda v, rd: _format_entity(
+            v,
+            (rd or {}).get("operating_systems") or [],
+            lambda o: " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p),
+            none_txt="None",
+        ),
+    ),
+    CaseFieldSpec(
+        key="peripheral_id",
+        label="Peripheral",
+        kind="entity",
+        default_mode="const",
+        nullable=True,
+        options_loader=_load_peripherals,
+        formatter=lambda v, rd: _format_entity(v, (rd or {}).get("peripherals") or [], lambda p: str(p["model"]), none_txt="None"),
+    ),
+    CaseFieldSpec(
+        key="status",
+        label="Status",
+        kind="enum",
+        default_mode="const",
+        options_loader=lambda _rd, _p=None: [(s, s) for s in CASE_STATUSES],
+        formatter=lambda v, _rd: str(v),
+    ),
+)
+
+CASE_FIELD_BY_KEY: dict[str, CaseFieldSpec] = {spec.key: spec for spec in CASE_FIELD_REGISTRY}
+
+
+def _extract_case_field_value(tc: dict[str, Any], key: str) -> Any:
+    if key == "framerate_cap_pair":
+        return normalize_cap_pair(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+    if key == "resolution":
+        return normalize_resolution(tc.get("tested_resolution_w"), tc.get("tested_resolution_h"))
+    if key == "tech_config_ids":
+        raw = tc.get("tech_config_ids")
+        if raw is None and tc.get("tech_stack"):
+            raw = [s["tech_config_id"] for s in tc["tech_stack"] if s.get("tech_config_id") is not None]
+        return normalize_tech_stack(raw)
+    if key == "tested_vrr_condition":
+        return bool(tc.get("tested_vrr_condition", True))
+    if key == "tested_refresh_rate_hz":
+        val = tc.get("tested_refresh_rate_hz")
+        return float(val) if val is not None else None
+    if key == "tested_v_sync_provider":
+        if str(tc.get("tested_v_sync_condition") or "OFF") == "OFF":
+            return None
+        v = tc.get("tested_v_sync_provider")
+        return str(v) if v not in (None, "") else None
+    if key == "input_action":
+        v = tc.get("input_action")
+        s = str(v).strip() if v is not None else ""
+        return s or None
+    if key in ("application_id", "application_preset_id", "display_id", "system_profile_id", "operating_system_id", "peripheral_id"):
+        v = tc.get(key)
+        return int(v) if v not in (None, "") else None
+    return tc.get(key)
+
+
+def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
+    """Canonical full-condition signature for duplicate detection in the Matrix Planner."""
+    vsync = str(row.get("tested_v_sync_condition") or "OFF")
+    vsync_prov = str(row.get("tested_v_sync_provider")) if (vsync != "OFF" and row.get("tested_v_sync_provider")) else None
+    cap, cap_prov = normalize_cap_pair(row.get("tested_framerate_cap"), row.get("tested_framerate_cap_provider"))
+    res_w, res_h = normalize_resolution(row.get("tested_resolution_w"), row.get("tested_resolution_h"))
+    preset_raw = row.get("application_preset_id")
+    preset_id = int(preset_raw) if preset_raw not in (None, "") else None
+    action_raw = row.get("input_action")
+    action_norm = (str(action_raw).strip() or None) if action_raw is not None else None
+    tech_sorted = tuple(sorted(normalize_tech_stack(row.get("tech_config_ids"))))
+
+    return (
+        int(row["application_id"]),
+        preset_id,
+        int(row["display_id"]),
+        round(float(row["tested_refresh_rate_hz"]), 4),
+        res_w,
+        res_h,
+        vsync,
+        vsync_prov,
+        bool(row.get("tested_vrr_condition", True)),
+        cap,
+        cap_prov,
+        str(row.get("input_stimulus") or "CLICK"),
+        action_norm,
+        tech_sorted,
+    )
+
+
+def summarize_group_fields(cases: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Return {field_key: shared_value | MIXED_SENTINEL} across a group of test cases."""
+    if not cases:
+        return {spec.key: None for spec in CASE_FIELD_REGISTRY}
+    summary: dict[str, Any] = {}
+    for spec in CASE_FIELD_REGISTRY:
+        vals = [_extract_case_field_value(tc, spec.key) for tc in cases]
+        first = vals[0]
+        if all(v == first for v in vals[1:]):
+            summary[spec.key] = first
+        else:
+            summary[spec.key] = MIXED_SENTINEL
+    return summary
+
+
+def seed_matrix_from_cases(
+    cases: Sequence[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+    """Derive (constants, variables) from an existing group of cases for 'Clone into Matrix...'."""
+    summary = summarize_group_fields(cases)
+    constants: dict[str, Any] = {}
+    variables: dict[str, list[Any]] = {}
+    for spec in CASE_FIELD_REGISTRY:
+        if spec.key == "status":
+            constants["status"] = "PLANNED"
+            continue
+        val = summary[spec.key]
+        if val is MIXED_SENTINEL:
+            uniq: list[Any] = []
+            for tc in cases:
+                v = _extract_case_field_value(tc, spec.key)
+                if v not in uniq:
+                    uniq.append(v)
+            variables[spec.key] = uniq
+        else:
+            constants[spec.key] = val
+    # If everything in a 1-case group was constant, default tech_config_ids to Var so the planner has an active axis
+    if not variables and "tech_config_ids" in constants:
+        variables["tech_config_ids"] = [constants.pop("tech_config_ids")]
+    return constants, variables
+
+
+def build_bulk_patch(
+    initial_summary: dict[str, Any],
+    edited_values: dict[str, Any],
+    *,
+    presets_by_id: dict[int, dict[str, Any]] | None = None,
+    ref_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Compare edited values against initial_summary and produce an explicit minimal SQL patch.
+    Untouched fields (including MIXED_SENTINEL) are omitted.
+    Enforces relational coupling between application_id and application_preset_id.
+    """
+    if presets_by_id is None and ref_data is not None:
+        presets_by_id = {int(p["id"]): p for p in (ref_data.get("application_presets") or [])}
+
+    changed_keys: list[str] = []
+    normalized_changes: dict[str, Any] = {}
+
+    for spec in CASE_FIELD_REGISTRY:
+        k = spec.key
+        if k not in edited_values:
+            continue
+        new_val = edited_values[k]
+        if new_val is MIXED_SENTINEL:
+            continue
+
+        # Normalize incoming value by field kind
+        if k == "framerate_cap_pair":
+            if isinstance(new_val, (tuple, list)) and len(new_val) == 2:
+                new_val = normalize_cap_pair(new_val[0], new_val[1])
+            else:
+                new_val = normalize_cap_pair(new_val, None)
+        elif k == "resolution":
+            if isinstance(new_val, (tuple, list)) and len(new_val) == 2:
+                new_val = normalize_resolution(new_val[0], new_val[1])
+            else:
+                new_val = (None, None)
+        elif k == "tech_config_ids":
+            new_val = normalize_tech_stack(new_val)
+        elif k == "tested_vrr_condition":
+            new_val = bool(new_val)
+        elif k == "tested_refresh_rate_hz":
+            new_val = float(new_val) if new_val not in (None, "") else None
+        elif k == "input_action":
+            s = str(new_val).strip() if new_val is not None else ""
+            new_val = s or None
+        elif k in ("application_id", "application_preset_id", "display_id", "system_profile_id", "operating_system_id", "peripheral_id"):
+            new_val = int(new_val) if new_val not in (None, "") else None
+
+        init_val = initial_summary.get(k, MIXED_SENTINEL)
+        if init_val is not MIXED_SENTINEL and new_val == init_val:
+            continue
+        changed_keys.append(k)
+        normalized_changes[k] = new_val
+
+    # --- Coupled Field Enforcement ---
+    # 1. application_id <-> application_preset_id
+    if "application_id" in normalized_changes:
+        new_app_id = normalized_changes["application_id"]
+        if new_app_id is None:
+            raise ValueError("Application cannot be cleared to None.")
+        if "application_preset_id" in normalized_changes:
+            pid = normalized_changes["application_preset_id"]
+            if pid is not None and presets_by_id is not None:
+                pr = presets_by_id.get(int(pid))
+                if pr is None or int(pr["application_id"]) != int(new_app_id):
+                    raise ValueError("Selected Settings Preset does not belong to the chosen Application.")
+        else:
+            # Application changed without choosing a matching preset -> clear preset to None so no invalid pair survives
+            normalized_changes["application_preset_id"] = None
+            if "application_preset_id" not in changed_keys:
+                changed_keys.append("application_preset_id")
+    elif "application_preset_id" in normalized_changes:
+        pid = normalized_changes["application_preset_id"]
+        if pid is not None:
+            init_app = initial_summary.get("application_id", MIXED_SENTINEL)
+            if init_app is MIXED_SENTINEL:
+                raise ValueError("Cannot assign a Settings Preset across cases with mixed Applications.")
+            if presets_by_id is not None:
+                pr = presets_by_id.get(int(pid))
+                if pr is None or int(pr["application_id"]) != int(init_app):
+                    raise ValueError("Selected Settings Preset belongs to a different Application.")
+
+    # 2. tested_v_sync_condition == 'OFF' clears tested_v_sync_provider
+    if normalized_changes.get("tested_v_sync_condition") == "OFF":
+        normalized_changes["tested_v_sync_provider"] = None
+        if "tested_v_sync_provider" not in changed_keys and initial_summary.get("tested_v_sync_provider") is not None:
+            changed_keys.append("tested_v_sync_provider")
+
+    # --- Translate to SQL columns + human-readable patch summary ---
+    db_fields: dict[str, Any] = {}
+    tech_config_ids: tuple[int, ...] | None = None
+    summary_lines: list[str] = []
+
+    for k in changed_keys:
+        val = normalized_changes[k]
+        spec = CASE_FIELD_BY_KEY[k]
+        if k == "framerate_cap_pair":
+            cap, prov = val
+            db_fields["tested_framerate_cap"] = cap
+            db_fields["tested_framerate_cap_provider"] = prov
+        elif k == "resolution":
+            w, h = val
+            db_fields["tested_resolution_w"] = w
+            db_fields["tested_resolution_h"] = h
+        elif k == "tech_config_ids":
+            tech_config_ids = val
+        elif k == "tested_vrr_condition":
+            db_fields["tested_vrr_condition"] = 1 if val else 0
+        else:
+            db_fields[k] = val
+
+        val_txt = spec.formatter(val, ref_data) if spec.formatter else str(val)
+        summary_lines.append(f"{spec.label} → {val_txt}")
+
+    return {
+        "fields": db_fields,
+        "tech_config_ids": tech_config_ids,
+        "changed_keys": changed_keys,
+        "summary_lines": summary_lines,
+    }
+
+
+def generate_matrix_permutations(
+    constants: dict[str, Any],
+    variables: dict[str, Sequence[Any]],
+    presets_by_app: dict[int, Sequence[int]],
+    existing_signatures: set[tuple[Any, ...]] | None = None,
+    *,
+    pinned_tech_ids: Sequence[int] | None = None,
+    varied_tech_stacks: Sequence[Sequence[int]] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Generate relationally valid test-case permutations from Constants and Variation Axes.
+
+    Supports composable Pipeline Tech Stacks via ``pinned_tech_ids`` (constant layers
+    applied to every permutation) and ``varied_tech_stacks`` (variable options swept across
+    permutations, where ``[]`` represents Baseline / Pinned-only). Each final stack is
+    computed as ``sorted(set(pinned_tech_ids) | set(var_stack))``.
+
+    Enforces relational coupling:
+      - `application_preset_id` is paired ONLY with its owning `application_id` (falling back
+        to `None` when an app has no selected/available preset).
+      - `tested_v_sync_condition == 'OFF'` forces `tested_v_sync_provider = None`.
+      - `framerate_cap_pair` unpacks `(cap, provider)` with `Uncapped -> (None, None)`.
+    Tags each emitted row with `exists: bool` against `existing_signatures`.
+    """
+    existing = existing_signatures or set()
+
+    # 1. Build valid (application_id, application_preset_id) pairs
+    raw_apps = list(variables["application_id"]) if "application_id" in variables else [constants.get("application_id")]
+    app_ids = [int(a) for a in raw_apps if a not in (None, "")]
+    if not app_ids:
+        return []
+
+    if "application_preset_id" in variables:
+        raw_presets = list(variables["application_preset_id"])
+    else:
+        raw_presets = [constants.get("application_preset_id")]
+    selected_presets = [int(p) if p not in (None, "") else None for p in raw_presets]
+
+    app_preset_pairs: list[tuple[int, int | None]] = []
+    seen_ap: set[tuple[int, int | None]] = set()
+    for aid in app_ids:
+        valid_for_app = {int(pid) for pid in (presets_by_app.get(aid) or ())}
+        matching = [pid for pid in selected_presets if pid is None or pid in valid_for_app]
+        if not matching:
+            matching = [None]
+        for pid in matching:
+            pair = (aid, pid)
+            if pair not in seen_ap:
+                seen_ap.add(pair)
+                app_preset_pairs.append(pair)
+
+    # 2. Collect all other axes (excluding coupled app/preset keys)
+    use_composable_tech = pinned_tech_ids is not None or varied_tech_stacks is not None
+    other_keys = [
+        spec.key
+        for spec in CASE_FIELD_REGISTRY
+        if spec.key not in ("application_id", "application_preset_id")
+    ]
+    axis_keys: list[str] = []
+    axis_values: list[list[Any]] = []
+    fixed_other: dict[str, Any] = {}
+
+    for k in other_keys:
+        if k == "tech_config_ids" and use_composable_tech:
+            composed_stacks = compose_tech_stacks(pinned_tech_ids, varied_tech_stacks)
+            if not composed_stacks:
+                return []
+            if len(composed_stacks) == 1:
+                fixed_other[k] = composed_stacks[0]
+            else:
+                axis_keys.append(k)
+                axis_values.append(composed_stacks)
+            continue
+
+        if k in variables:
+            vals = list(variables[k])
+            if not vals:
+                return []
+            axis_keys.append(k)
+            axis_values.append(vals)
+        else:
+            fixed_other[k] = constants.get(k)
+
+    # 3. Expand Cartesian product over (app_preset_pairs x other variable axes)
+    results: list[dict[str, Any]] = []
+    seen_sigs: set[tuple[Any, ...]] = set()
+
+    combos = product(app_preset_pairs, *axis_values) if axis_values else ((ap,) for ap in app_preset_pairs)
+    for combo in combos:
+        aid, pid = combo[0]
+        merged: dict[str, Any] = dict(fixed_other)
+        for idx, k in enumerate(axis_keys):
+            merged[k] = combo[idx + 1]
+
+        vsync = str(merged.get("tested_v_sync_condition") or "OFF")
+        vsync_prov = None if vsync == "OFF" else (merged.get("tested_v_sync_provider") or None)
+
+        cap_raw = merged.get("framerate_cap_pair")
+        if isinstance(cap_raw, (tuple, list)) and len(cap_raw) == 2:
+            cap_val, cap_prov = normalize_cap_pair(cap_raw[0], cap_raw[1])
+        else:
+            cap_val, cap_prov = normalize_cap_pair(
+                merged.get("tested_framerate_cap"),
+                merged.get("tested_framerate_cap_provider"),
+            )
+
+        res_raw = merged.get("resolution")
+        if isinstance(res_raw, (tuple, list)) and len(res_raw) == 2:
+            res_w, res_h = normalize_resolution(res_raw[0], res_raw[1])
+        else:
+            res_w, res_h = normalize_resolution(
+                merged.get("tested_resolution_w"),
+                merged.get("tested_resolution_h"),
+            )
+
+        stim = str(merged.get("input_stimulus") or "CLICK")
+        raw_action = merged.get("input_action")
+        action_val = (str(raw_action).strip() or None) if raw_action not in (None, "") else DEFAULT_ACTION_BY_STIMULUS.get(stim)
+
+        tech_ids = list(normalize_tech_stack(merged.get("tech_config_ids")))
+        disp_raw = merged.get("display_id")
+        if disp_raw in (None, ""):
+            continue
+        hz_raw = merged.get("tested_refresh_rate_hz")
+        hz_val = float(hz_raw) if hz_raw not in (None, "") else 240.0
+
+        row: dict[str, Any] = {
+            "application_id": int(aid),
+            "application_preset_id": pid,
+            "display_id": int(disp_raw),
+            "operating_system_id": int(merged["operating_system_id"]) if merged.get("operating_system_id") not in (None, "") else None,
+            "system_profile_id": int(merged["system_profile_id"]) if merged.get("system_profile_id") not in (None, "") else None,
+            "peripheral_id": int(merged["peripheral_id"]) if merged.get("peripheral_id") not in (None, "") else None,
+            "tested_resolution_w": res_w,
+            "tested_resolution_h": res_h,
+            "tested_refresh_rate_hz": hz_val,
+            "tested_v_sync_condition": vsync,
+            "tested_v_sync_provider": vsync_prov,
+            "tested_vrr_condition": bool(merged.get("tested_vrr_condition", True)),
+            "tested_framerate_cap": cap_val,
+            "tested_framerate_cap_provider": cap_prov,
+            "input_stimulus": stim,
+            "input_action": action_val,
+            "tech_config_ids": tech_ids,
+            "status": str(merged.get("status") or "PLANNED"),
+        }
+
+        sig = case_condition_signature(row)
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        exists = sig in existing
+        row["signature"] = sig
+        row["exists"] = exists
+        row["selected"] = not exists
+        results.append(row)
+
+    return results
+
+
+def load_project_case_signatures(conn: sqlite3.Connection, project_id: int) -> set[tuple[Any, ...]]:
+    """Query existing test_case condition signatures for a project directly from SQLite."""
+    rows = conn.execute(
+        "SELECT * FROM test_case WHERE project_id = ?;",
+        (int(project_id),),
+    ).fetchall()
+    if not rows:
+        return set()
+    cids = [int(r["id"]) for r in rows]
+    placeholders = ", ".join("?" for _ in cids)
+    stack_by_case: dict[int, list[int]] = {cid: [] for cid in cids}
+    for lnk in conn.execute(
+        f"""
+        SELECT test_case_id, tech_config_id
+        FROM lnk_case_tech_config
+        WHERE test_case_id IN ({placeholders})
+        ORDER BY test_case_id ASC, pipeline_order ASC;
+        """,
+        cids,
+    ):
+        stack_by_case[int(lnk["test_case_id"])].append(int(lnk["tech_config_id"]))
+
+    sigs: set[tuple[Any, ...]] = set()
+    for r in rows:
+        d = dict(r)
+        d["tech_config_ids"] = stack_by_case.get(int(d["id"]), [])
+        sigs.add(case_condition_signature(d))
+    return sigs
+
+
+def apply_bulk_patch(
+    conn: sqlite3.Connection,
+    case_ids: Sequence[int],
+    patch: dict[str, Any],
+) -> int:
+    """
+    Atomically apply an explicit bulk patch to `case_ids` on an open SQLite connection.
+    Only columns present in `patch['fields']` (and optional `tech_config_ids`) are modified.
+    """
+    unique_ids = sorted({int(cid) for cid in case_ids})
+    fields = dict(patch.get("fields") or {})
+    tech_ids = patch.get("tech_config_ids")
+    if not unique_ids or (not fields and tech_ids is None):
+        return 0
+
+    placeholders = ", ".join("?" for _ in unique_ids)
+    rows = conn.execute(
+        f"SELECT id, project_id, application_id, application_preset_id FROM test_case WHERE id IN ({placeholders});",
+        unique_ids,
+    ).fetchall()
+    if not rows:
+        return 0
+
+    # Coupled relational safety check at the SQL boundary
+    if "application_preset_id" in fields and fields["application_preset_id"] is not None:
+        pid = int(fields["application_preset_id"])
+        p_row = conn.execute(
+            "SELECT application_id FROM application_presets WHERE id = ?;",
+            (pid,),
+        ).fetchone()
+        if not p_row:
+            raise ValueError(f"Settings preset #{pid} does not exist.")
+        preset_app_id = int(p_row["application_id"])
+        target_app_override = int(fields["application_id"]) if "application_id" in fields else None
+        for r in rows:
+            eff_app = target_app_override if target_app_override is not None else int(r["application_id"])
+            if eff_app != preset_app_id:
+                raise ValueError(
+                    f"Cannot assign Settings Preset #{pid} to Case #{r['id']} (different Application)."
+                )
+    elif "application_id" in fields and "application_preset_id" not in fields:
+        # Changing application_id without an explicit preset clears incompatible presets automatically
+        fields["application_preset_id"] = None
+
+    if tech_ids is not None:
+        norm_tech = list(normalize_tech_stack(tech_ids))
+        fields["tech_stack_key"] = ">".join(str(x) for x in norm_tech)
+    else:
+        norm_tech = None
+
+    updated = len(rows)
+    if fields:
+        set_clause = ", ".join(f"{col} = ?" for col in fields)
+        cur = conn.execute(
+            f"UPDATE test_case SET {set_clause} WHERE id IN ({placeholders});",
+            [*fields.values(), *unique_ids],
+        )
+        updated = max(0, int(cur.rowcount or 0))
+
+    if norm_tech is not None:
+        conn.execute(
+            f"DELETE FROM lnk_case_tech_config WHERE test_case_id IN ({placeholders});",
+            unique_ids,
+        )
+        if norm_tech:
+            link_rows = [
+                (cid, cfg_id, order_idx)
+                for cid in unique_ids
+                for order_idx, cfg_id in enumerate(norm_tech, start=1)
+            ]
+            conn.executemany(
+                "INSERT INTO lnk_case_tech_config (test_case_id, tech_config_id, pipeline_order) VALUES (?, ?, ?);",
+                link_rows,
+            )
+
+    now = _now_iso()
+    for pid_proj in {int(r["project_id"]) for r in rows}:
+        conn.execute("UPDATE project SET ts_last_modified = ? WHERE id = ?;", (now, pid_proj))
+
+    return updated
+
+
+def create_planned_cases(
+    conn: sqlite3.Connection,
+    project_id: int,
+    planned_rows: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Atomically insert planned matrix cases into `test_case` + `lnk_case_tech_config`.
+    Re-checks project signatures inside the transaction to guarantee zero duplicate creation.
+    """
+    pid_int = int(project_id)
+    existing_sigs = load_project_case_signatures(conn, pid_int)
+    created_ids: list[int] = []
+    skipped_existing = 0
+
+    for row in planned_rows:
+        sig = case_condition_signature(row)
+        if sig in existing_sigs:
+            skipped_existing += 1
+            continue
+
+        preset_raw = row.get("application_preset_id")
+        preset_id = int(preset_raw) if preset_raw not in (None, "") else None
+        app_id = int(row["application_id"])
+        if preset_id is not None:
+            p_row = conn.execute(
+                "SELECT application_id FROM application_presets WHERE id = ?;",
+                (preset_id,),
+            ).fetchone()
+            if not p_row or int(p_row["application_id"]) != app_id:
+                raise ValueError(
+                    f"Invalid permutation: preset #{preset_id} does not belong to application #{app_id}."
+                )
+
+        tech_ids = list(normalize_tech_stack(row.get("tech_config_ids")))
+        stack_key = ">".join(str(x) for x in tech_ids)
+        vsync = str(row.get("tested_v_sync_condition") or "OFF")
+        vsync_prov = None if vsync == "OFF" else (row.get("tested_v_sync_provider") or None)
+        cap_val, cap_prov = normalize_cap_pair(row.get("tested_framerate_cap"), row.get("tested_framerate_cap_provider"))
+        res_w, res_h = normalize_resolution(row.get("tested_resolution_w"), row.get("tested_resolution_h"))
+
+        cur = conn.execute(
+            """
+            INSERT INTO test_case (
+                project_id, application_id, application_preset_id,
+                operating_system_id, system_profile_id, display_id, peripheral_id,
+                tested_resolution_w, tested_resolution_h, tested_refresh_rate_hz,
+                tested_v_sync_condition, tested_v_sync_provider, tested_vrr_condition,
+                tested_framerate_cap, tested_framerate_cap_provider,
+                input_stimulus, input_action, tech_stack_key, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                pid_int,
+                app_id,
+                preset_id,
+                row.get("operating_system_id"),
+                row.get("system_profile_id"),
+                int(row["display_id"]),
+                row.get("peripheral_id"),
+                res_w,
+                res_h,
+                float(row["tested_refresh_rate_hz"]),
+                vsync,
+                vsync_prov,
+                1 if bool(row.get("tested_vrr_condition", True)) else 0,
+                cap_val,
+                cap_prov,
+                str(row.get("input_stimulus") or "CLICK"),
+                (str(row.get("input_action")).strip() or None) if row.get("input_action") is not None else None,
+                stack_key,
+                str(row.get("status") or "PLANNED"),
+            ),
+        )
+        new_id = int(cur.lastrowid)
+        if tech_ids:
+            conn.executemany(
+                "INSERT INTO lnk_case_tech_config (test_case_id, tech_config_id, pipeline_order) VALUES (?, ?, ?);",
+                [(new_id, cfg_id, idx) for idx, cfg_id in enumerate(tech_ids, start=1)],
+            )
+        existing_sigs.add(sig)
+        created_ids.append(new_id)
+
+    if created_ids:
+        conn.execute("UPDATE project SET ts_last_modified = ? WHERE id = ?;", (_now_iso(), pid_int))
+
+    return {
+        "created_ids": created_ids,
+        "created_count": len(created_ids),
+        "skipped_existing": skipped_existing,
+    }

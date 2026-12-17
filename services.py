@@ -10,6 +10,11 @@ from typing import Any, Callable
 
 import numpy as np
 
+from analysis.case_matrix import (
+    apply_bulk_patch as _apply_bulk_patch_conn,
+    create_planned_cases as _create_planned_cases_conn,
+    load_project_case_signatures as _load_project_case_signatures_conn,
+)
 from analysis.patterns import PatternResult, aggregate_case_patterns, classify_run_pattern
 from db import get_connection
 from parsers.capframex import parse_capframex_json
@@ -33,6 +38,7 @@ _REF_TABLES = {
     "system_profile",
     "display",
     "peripheral",
+    "pipeline_technology",
     "pipeline_tech_config",
 }
 
@@ -383,8 +389,10 @@ def get_reference_data() -> dict[str, list[dict[str, Any]]]:
         "displays": "SELECT * FROM display ORDER BY id DESC;",
         "peripherals": "SELECT * FROM peripheral ORDER BY id DESC;",
         "pipeline_technologies": """
-            SELECT * FROM pipeline_technology
-            ORDER BY generates_frames ASC, reduces_latency DESC, name ASC;
+            SELECT t.*,
+                   (SELECT COUNT(*) FROM pipeline_tech_config cfg WHERE cfg.technology_id = t.id) AS config_count
+            FROM pipeline_technology t
+            ORDER BY t.generates_frames ASC, t.reduces_latency DESC, t.name ASC;
         """,
         "pipeline_tech_configs": """
             SELECT cfg.*,
@@ -477,6 +485,47 @@ def save_peripheral(data: dict[str, Any], item_id: int | None = None) -> int:
     }
     with get_connection() as conn:
         return _upsert_row(conn, "peripheral", fields, item_id)
+
+
+def save_pipeline_technology(data: dict[str, Any], item_id: int | None = None) -> int:
+    name = str(data.get("name") or "").strip()
+    vendor = str(data.get("vendor") or "").strip()
+    if not name:
+        raise ValueError("Technology name is required.")
+    if not vendor:
+        raise ValueError("Vendor name is required.")
+    layer = str(data.get("integration_layer") or "IN_GAME").strip().upper()
+    if layer not in ("IN_GAME", "INJECTOR_MOD", "DRIVER", "EXTERNAL_APP"):
+        raise ValueError(f"Unsupported integration layer: {layer}")
+    mechanism = str(data.get("mechanism") or "OTHER").strip().upper()
+    if mechanism not in ("CPU_GPU_SYNC", "QUEUE_LIMIT", "AI_INTERP", "OPTICAL_FLOW", "REPROJECTION_WARP", "OTHER"):
+        raise ValueError(f"Unsupported mechanism: {mechanism}")
+    fields = {
+        "name": name,
+        "vendor": vendor,
+        "integration_layer": layer,
+        "mechanism": mechanism,
+        "reduces_latency": 1 if bool(data.get("reduces_latency", False)) else 0,
+        "generates_frames": 1 if bool(data.get("generates_frames", False)) else 0,
+    }
+    with get_connection() as conn:
+        return _upsert_row(conn, "pipeline_technology", fields, item_id)
+
+
+def merge_technology_vendor(source_vendor: str, target_vendor: str) -> int:
+    """Atomically rename/merge a vendor string on pipeline_technology rows."""
+    src = str(source_vendor or "").strip()
+    dst = str(target_vendor or "").strip()
+    if not src or not dst:
+        raise ValueError("Both source and target vendor names are required.")
+    if src == dst:
+        return 0
+    with get_connection() as conn:
+        cur = conn.execute(
+            "UPDATE pipeline_technology SET vendor = ? WHERE vendor = ?;",
+            (dst, src),
+        )
+        return max(0, int(cur.rowcount or 0))
 
 
 def save_tech_config(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -1254,6 +1303,24 @@ def bulk_reassign_preset(case_ids: list[int] | tuple[int, ...], application_pres
         for pid in {int(r["project_id"]) for r in rows}:
             _touch_project(conn, pid)
         return max(0, int(cur.rowcount or 0))
+
+
+def apply_bulk_case_patch(case_ids: list[int] | tuple[int, ...], patch: dict[str, Any]) -> int:
+    """Apply a multi-field bulk patch to test_case rows in a single atomic SQLite transaction."""
+    with get_connection() as conn:
+        return _apply_bulk_patch_conn(conn, case_ids, patch)
+
+
+def list_project_case_signatures(project_id: int) -> set[tuple[Any, ...]]:
+    """Return canonical full-condition signatures for all existing test_cases in a project."""
+    with get_connection() as conn:
+        return _load_project_case_signatures_conn(conn, int(project_id))
+
+
+def create_planned_cases_batch(project_id: int, planned_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Create multiple planned matrix test cases atomically, skipping exact duplicates."""
+    with get_connection() as conn:
+        return _create_planned_cases_conn(conn, int(project_id), planned_rows)
 
 
 def update_test_case_status(test_case_id: int, status: str) -> None:

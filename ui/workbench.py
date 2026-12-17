@@ -11,6 +11,7 @@ from capture.watcher import CaptureManager
 import services
 from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
+from ui.case_matrix_dialogs import open_bulk_edit_group_dialog, open_matrix_planner_dialog
 from ui.colors import INK_ON_DARK, INK_ON_WARN, bar_color_for_case, pill_style_css, resolve_tech_pill_colors
 from ui.echart_helpers import (
     build_case_boxplot_option,
@@ -526,6 +527,13 @@ def render_workbench(
                             proj["id"], ref_data, on_saved=on_case_saved, template_case=ui_state.get("last_template")
                         ),
                     ).props("dense no-caps").classes("ll-btn-primary text-[0.6875rem] px-2 shrink-0")
+                    ui.button(
+                        "+ Plan Matrix",
+                        color=None,
+                        on_click=lambda: open_matrix_planner_dialog(proj["id"], on_created=on_data_changed),
+                    ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0").tooltip(
+                        "Plan an experiment matrix of test case permutations"
+                    )
 
                 with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
                     def on_search_change(e: Any) -> None:
@@ -678,7 +686,33 @@ def render_workbench(
                                         ):
                                             ui.icon("chevron_right" if g_collapsed else "expand_more", size="16px")
                                         ui.label(grp["label"]).classes("truncate text-[0.72rem] font-semibold").tooltip(grp_tip)
-                                    ui.label(str(len(grp["cases"]))).classes("ll-badge ll-badge-neutral ll-num shrink-0")
+                                    with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
+                                        "click.stop", lambda: None
+                                    ):
+                                        ui.label(str(len(grp["cases"]))).classes("ll-badge ll-badge-neutral ll-num shrink-0")
+                                        with ui.button(icon="more_vert").props(
+                                            "flat round dense size=xs"
+                                        ).classes("ll-btn-ghost").tooltip("Group actions"):
+                                            with ui.menu():
+                                                with ui.menu_item(
+                                                    on_click=lambda gl=grp["label"], gc=list(grp["cases"]): open_bulk_edit_group_dialog(
+                                                        gl, gc, on_applied=on_data_changed
+                                                    )
+                                                ):
+                                                    with ui.row().classes("items-center gap-2 text-xs"):
+                                                        ui.icon("edit_note", size="15px").classes("ll-text-muted")
+                                                        ui.label("Bulk Edit Group…")
+                                                with ui.menu_item(
+                                                    on_click=lambda gl=grp["label"], gc=list(grp["cases"]): open_matrix_planner_dialog(
+                                                        proj["id"],
+                                                        on_created=on_data_changed,
+                                                        seed_cases=gc,
+                                                        seed_title=gl,
+                                                    )
+                                                ):
+                                                    with ui.row().classes("items-center gap-2 text-xs"):
+                                                        ui.icon("grid_on", size="14px").classes("ll-text-accent")
+                                                        ui.label("Clone into Matrix…")
 
                                 if not g_collapsed:
                                     with ui.element("div").classes("ll-ol-children"):
@@ -1024,73 +1058,6 @@ def render_workbench(
                                                     with ui.row().classes("w-full gap-1 flex-wrap"):
                                                         for tok in app_settings:
                                                             ui.label(tok).classes("ll-tag ll-tag-neutral")
-
-                            # Quick bulk preset reassignment when all cases in this group share one Application
-                            grp_app_ids = {
-                                int(c["application_id"])
-                                for c in visible_cases
-                                if c.get("application_id") is not None
-                            }
-                            if len(grp_app_ids) == 1 and visible_cases:
-                                only_app_id = next(iter(grp_app_ids))
-                                app_presets = [
-                                    p
-                                    for p in (ref_data.get("application_presets") or [])
-                                    if int(p["application_id"]) == only_app_id
-                                ]
-                                cur_preset_ids = {c.get("application_preset_id") for c in visible_cases}
-                                target_case_ids = [int(c["id"]) for c in visible_cases]
-
-                                def _do_bulk_preset(
-                                    new_pid: int | None,
-                                    new_label: str,
-                                    cids: list[int] = target_case_ids,
-                                ) -> None:
-                                    try:
-                                        n_upd = services.bulk_reassign_preset(cids, new_pid)
-                                        ui.notify(
-                                            f"Reassigned preset to '{new_label}' for {n_upd} case(s)",
-                                            type="positive",
-                                        )
-                                        on_data_changed()
-                                    except Exception as exc:
-                                        ui.notify(f"Preset reassignment failed: {exc}", type="negative")
-
-                                with ui.button(
-                                    "Reassign Preset",
-                                    icon="bookmarks",
-                                    color=None,
-                                ).props("flat dense no-caps").classes(
-                                    "ll-chip-off text-[0.6875rem] px-2 shrink-0"
-                                ).tooltip(
-                                    f"Bulk-assign Settings Preset across all {len(target_case_ids)} case(s) in this group"
-                                ):
-                                    with ui.menu().classes("ll-dialog py-1").style("min-width: 14rem;"):
-                                        ui.label(f"Assign Preset ({len(target_case_ids)} cases)").classes(
-                                            "ll-facet-label px-3 py-1"
-                                        )
-                                        ui.separator()
-                                        with ui.menu_item(
-                                            on_click=lambda: _do_bulk_preset(None, "None")
-                                        ):
-                                            with ui.row().classes("items-center justify-between w-full gap-2 text-xs"):
-                                                ui.label("None (Clear Preset)").classes("ll-text-muted")
-                                                if cur_preset_ids == {None}:
-                                                    ui.icon("check", size="14px").classes("ll-text-positive")
-                                        for pr in app_presets:
-                                            pr_id = int(pr["id"])
-                                            pr_name = str(pr["name"])
-                                            with ui.menu_item(
-                                                on_click=lambda xpid=pr_id, xnm=pr_name: _do_bulk_preset(xpid, xnm)
-                                            ):
-                                                with ui.row().classes("items-center justify-between w-full gap-2 text-xs"):
-                                                    ui.label(pr_name).classes("ll-text font-medium")
-                                                    if cur_preset_ids == {pr_id}:
-                                                        ui.icon("check", size="14px").classes("ll-text-positive")
-                                        if not app_presets:
-                                            ui.label("No presets for this app yet (add in Library & DB)").classes(
-                                                "text-[0.6875rem] ll-text-subtle px-3 py-1.5"
-                                            )
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
                         group_mode = wb.get("group_chart_mode", "range")

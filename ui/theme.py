@@ -1186,6 +1186,110 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
     text-decoration: line-through;
 }
 
+/* Hierarchical Pipeline Tech Tree (Matrix Planner & Bulk Edit) */
+.ll-tech-tree {
+    border: 1px solid var(--ll-border);
+    border-radius: 2px;
+    background-color: var(--ll-surface-inset);
+    max-height: 16.5rem;
+    overflow-y: auto;
+    padding: 0.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.125rem;
+}
+.ll-tech-tree--fill {
+    flex: 1 1 0%;
+    min-height: 0;
+    max-height: none;
+}
+.ll-tech-node {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.375rem;
+    padding: 0.1875rem 0.375rem;
+    border-radius: 2px;
+    cursor: pointer;
+    user-select: none;
+    width: 100%;
+}
+.ll-tech-node:hover {
+    background-color: var(--ll-hover);
+}
+.ll-tech-rail {
+    margin-left: 0.5625rem;
+    padding-left: 0.4375rem;
+    border-left: 1px solid var(--ll-border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 0.0625rem;
+}
+.ll-tech-leaf {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.375rem;
+    padding: 0.1875rem 0.375rem;
+    border-radius: 2px;
+    width: 100%;
+}
+.ll-tech-leaf:hover {
+    background-color: var(--ll-hover);
+}
+.q-btn.ll-btn-pin-off,
+.q-btn.ll-btn-vary-off,
+.q-btn.ll-btn-scope-off {
+    background-color: transparent !important;
+    border: 1px solid var(--ll-border) !important;
+    color: var(--ll-text-muted) !important;
+    border-radius: 2px !important;
+    font-size: 0.6875rem !important;
+    font-weight: 600 !important;
+    padding: 0.0625rem 0.375rem !important;
+    min-height: 1.375rem !important;
+    box-shadow: none !important;
+}
+.q-btn.ll-btn-pin-off:hover,
+.q-btn.ll-btn-vary-off:hover,
+.q-btn.ll-btn-scope-off:hover {
+    background-color: var(--ll-hover) !important;
+    color: var(--ll-text) !important;
+}
+.q-btn.ll-btn-pin-on {
+    background-color: var(--ll-warning-bg) !important;
+    border: 1px solid var(--ll-warning-border) !important;
+    color: var(--ll-warning) !important;
+    border-radius: 2px !important;
+    font-size: 0.6875rem !important;
+    font-weight: 600 !important;
+    padding: 0.0625rem 0.375rem !important;
+    min-height: 1.375rem !important;
+    box-shadow: none !important;
+}
+.q-btn.ll-btn-vary-on {
+    background-color: var(--ll-accent-bg) !important;
+    border: 1px solid var(--ll-accent-border) !important;
+    color: var(--ll-accent) !important;
+    border-radius: 2px !important;
+    font-size: 0.6875rem !important;
+    font-weight: 600 !important;
+    padding: 0.0625rem 0.375rem !important;
+    min-height: 1.375rem !important;
+    box-shadow: none !important;
+}
+.q-btn.ll-btn-scope-on {
+    background-color: var(--ll-positive-bg) !important;
+    border: 1px solid var(--ll-positive-border) !important;
+    color: var(--ll-positive) !important;
+    border-radius: 2px !important;
+    font-size: 0.6875rem !important;
+    font-weight: 600 !important;
+    padding: 0.0625rem 0.375rem !important;
+    min-height: 1.375rem !important;
+    box-shadow: none !important;
+}
+
 @media (max-width: 1020px) {
     .ll-lower-split {
         flex-direction: column;
