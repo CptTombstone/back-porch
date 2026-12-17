@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import unittest
 import warnings
 
@@ -379,21 +380,39 @@ class TestParetoFrontier(unittest.TestCase):
             self.assertIsNotNone(auto_lims)
             self.assertLess(auto_lims[0], auto_lims[1])
 
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                fig = Figure(figsize=figure_size("pareto", len(cases)), dpi=150)
-                draw_chart(fig, cases, c_set, pills, cfg)
+            fm_logger = logging.getLogger("matplotlib.font_manager")
+            fm_records: list[logging.LogRecord] = []
 
-                png_buf = io.BytesIO()
-                fig.savefig(png_buf, format="png", dpi=150, facecolor=fig.get_facecolor())
-                self.assertGreater(len(png_buf.getvalue()), 2000)
+            class _Cap(logging.Handler):
+                def emit(self, record: logging.LogRecord) -> None:
+                    fm_records.append(record)
 
-                svg_buf = io.BytesIO()
-                fig.savefig(svg_buf, format="svg", facecolor=fig.get_facecolor())
-                self.assertIn(b"<svg", svg_buf.getvalue())
+            cap_h = _Cap(level=logging.WARNING)
+            fm_logger.addHandler(cap_h)
+            try:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    fig = Figure(figsize=figure_size("pareto", len(cases)), dpi=150)
+                    draw_chart(fig, cases, c_set, pills, cfg)
+
+                    png_buf = io.BytesIO()
+                    fig.savefig(png_buf, format="png", dpi=150, facecolor=fig.get_facecolor())
+                    self.assertGreater(len(png_buf.getvalue()), 2000)
+
+                    svg_buf = io.BytesIO()
+                    fig.savefig(svg_buf, format="svg", facecolor=fig.get_facecolor())
+                    self.assertIn(b"<svg", svg_buf.getvalue())
+                    self.assertIn(b"RobotoCondensed", svg_buf.getvalue())
+            finally:
+                fm_logger.removeHandler(cap_h)
 
             font_warns = [w for w in caught if "font" in str(w.message).lower() or "glyph" in str(w.message).lower()]
             self.assertEqual(font_warns, [], f"Unexpected font warnings: {[str(w.message) for w in font_warns]}")
+            self.assertEqual(
+                [r.getMessage() for r in fm_records],
+                [],
+                f"Unexpected matplotlib.font_manager logs: {[r.getMessage() for r in fm_records]}",
+            )
 
 
 if __name__ == "__main__":

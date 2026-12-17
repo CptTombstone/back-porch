@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from nicegui import app, run, ui
+from nicegui import app, background_tasks, run, ui
 
 from capture.watcher import CaptureSettings, get_capture_manager
 from db import init_db
@@ -702,27 +702,70 @@ def main_page() -> None:
                 ui.icon("bar_chart", size="36px").classes("ll-text-subtle")
                 ui.label("Select or create a project to open Chart Studio.").classes("text-sm ll-text-muted")
             return
-        ref_data = services.get_reference_data()
-        cases, omnibus = services.list_test_cases_with_stats(proj["id"])
-        focus_ids = state.get("studio_focus_case_ids")
-        initial_excluded: set[int] | None = None
-        if focus_ids:
-            measured_ids = {int(c["id"]) for c in cases if c["stats"].get("geomean") is not None}
-            if measured_ids & focus_ids:
-                initial_excluded = measured_ids - focus_ids
 
+        proj_id = int(proj["id"])
+        focus_ids = state.get("studio_focus_case_ids")
         init_chart_type = state.pop("studio_initial_chart_type", None)
-        render_chart_studio_workspace(
-            proj,
-            cases,
-            ref_data,
-            omnibus=omnibus,
-            dark_mode=state["dark_mode"],
-            ui_density=state.get("ui_density", "comfortable"),
-            height_css="calc(100vh - 70px)",
-            initial_excluded_ids=initial_excluded,
-            initial_chart_type=init_chart_type,
-        )
+
+        def _mount_workspace(
+            ref_data: dict[str, list[dict[str, Any]]],
+            cases: list[dict[str, Any]],
+            omnibus: dict[str, Any] | None,
+        ) -> None:
+            initial_excluded: set[int] | None = None
+            if focus_ids:
+                measured_ids = {int(c["id"]) for c in cases if c["stats"].get("geomean") is not None}
+                if measured_ids & focus_ids:
+                    initial_excluded = measured_ids - focus_ids
+            render_chart_studio_workspace(
+                proj,
+                cases,
+                ref_data,
+                omnibus=omnibus,
+                dark_mode=state["dark_mode"],
+                ui_density=state.get("ui_density", "comfortable"),
+                height_css="calc(100vh - 70px)",
+                initial_excluded_ids=initial_excluded,
+                initial_chart_type=init_chart_type,
+            )
+
+        # Hot-cache fast path (~0.3 ms): mount immediately with zero flicker
+        if services.is_project_summary_cached(proj_id):
+            ref_data = services.get_reference_data()
+            cases, omnibus = services.list_test_cases_with_stats(proj_id)
+            _mount_workspace(ref_data, cases, omnibus)
+            return
+
+        # Cold-cache non-blocking path: paint loading frame immediately and compute off-thread
+        studio_host = ui.column().classes("w-full gap-0 p-0")
+        with studio_host:
+            with ui.column().classes("w-full items-center justify-center py-24 gap-3"):
+                ui.spinner(size="md", color="primary")
+                ui.label(f"Loading {proj['name']} summaries for Chart Studio…").classes(
+                    "text-xs ll-text-muted"
+                )
+
+        def _load_cold_payload() -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], dict[str, Any]]:
+            rd = services.get_reference_data()
+            cs, om = services.list_test_cases_with_stats(proj_id)
+            return rd, cs, om
+
+        async def _hydrate_studio() -> None:
+            try:
+                ref_data, cases, omnibus = await run.io_bound(_load_cold_payload)
+            except Exception as exc:
+                if not studio_host.is_deleted:
+                    studio_host.clear()
+                    with studio_host:
+                        ui.label(f"Failed to load Chart Studio: {exc}").classes("text-xs ll-text-danger p-6")
+                return
+            if studio_host.is_deleted or state["active_tab"] != "chart_studio" or state["project_id"] != proj_id:
+                return
+            studio_host.clear()
+            with studio_host:
+                _mount_workspace(ref_data, cases, omnibus)
+
+        background_tasks.create(_hydrate_studio())
 
     # --- Tab 4: Library & DB ---
     def _render_library_tab() -> None:

@@ -277,7 +277,7 @@ html.density-compact {
     font-size: 16px;
 }
 html, body {
-    font-family: var(--ll-font-sans);
+    font-family: var(--ll-font-sans) !important;
     background-color: var(--ll-bg) !important;
     color: var(--ll-text) !important;
     line-height: 1.45;
@@ -285,10 +285,13 @@ html, body {
 body {
     font-size: 0.875rem;
 }
+.q-btn, .q-field, .q-menu, .q-dialog, .q-tooltip, .q-card, input, textarea, button, select {
+    font-family: var(--ll-font-sans);
+}
 
 /* Protect Monospace / Code elements from sans-serif inheritance; Material Icons / .q-icon keep Quasar's exact icon fonts */
 .font-mono, code, pre {
-    font-family: var(--ll-font-mono);
+    font-family: var(--ll-font-mono) !important;
 }
 
 /* Remove NiceGUI/Quasar default page padding & heavy shadows */

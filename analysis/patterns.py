@@ -113,19 +113,32 @@ def _detect_regime_shift(y: np.ndarray, r1: float, bc: float) -> PatternResult |
     if n < 12:
         return None
 
-    total_ss = float(np.sum((y - np.mean(y)) ** 2))
+    y_mean = float(np.mean(y))
+    total_ss = float(np.sum((y - y_mean) ** 2))
     if total_ss <= 1e-9:
         return None
 
+    # Exact O(n) vectorized R^2 across all valid split points k in [6, n - 5).
+    # If no split achieves R^2 >= 0.45, the best split cannot pass the gate below -> exact early exit.
+    cs = np.cumsum(y, dtype=float)
+    total_sum = float(cs[-1])
+    total_sq = float(np.dot(y, y))
+    ks = np.arange(6, n - 5, dtype=float)
+    left_sums = cs[5 : n - 6]
+    right_sums = total_sum - left_sums
+    within_all = total_sq - (left_sums * left_sums) / ks - (right_sums * right_sums) / (n - ks)
+    r_sq_all = 1.0 - (within_all / total_ss)
+    if float(np.max(r_sq_all)) < 0.45:
+        return None
+
     best: tuple[float, int, float, float, float, float] | None = None
-    for k in range(6, n - 5):
+    for idx, k in enumerate(range(6, n - 5)):
         left, right = y[:k], y[k:]
         med_l, med_r = float(np.median(left)), float(np.median(right))
         diff = med_r - med_l
         abs_diff = abs(diff)
         pooled_mad = max(0.5 * (mad_sigma(left) + mad_sigma(right)), 0.5)
-        within_ss = float(np.sum((left - np.mean(left)) ** 2) + np.sum((right - np.mean(right)) ** 2))
-        r_sq = 1.0 - (within_ss / total_ss)
+        r_sq = float(r_sq_all[idx])
         score = abs_diff / pooled_mad
         if best is None or score > best[0]:
             best = (score, k, diff, pooled_mad, r_sq, 0.0)

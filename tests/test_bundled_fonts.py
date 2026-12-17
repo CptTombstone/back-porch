@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from pathlib import Path
 import re
 import unittest
@@ -180,23 +181,41 @@ class TestBundledRobotoCondensedFonts(unittest.TestCase):
                 "stage_stats": {},
             },
         ]
-        cfg = ChartConfig(
-            chart_type="bars",
-            title="Roboto Condensed Test — ±1 SD · Δ -10.6 ms → ★",
-            subtitle_mode="auto",
-            dark_mode=True,
-        )
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            common_set, pills = build_grouped_subtitle_pills(cases, ref_data, cfg, total_measured=len(cases))
-            fig = Figure(figsize=figure_size(cfg.chart_type, len(cases)), dpi=150)
-            draw_chart(fig, cases, common_set, pills, cfg)
-            buf = io.BytesIO()
-            fig.savefig(buf, format="png", dpi=150)
+        fm_logger = logging.getLogger("matplotlib.font_manager")
+        log_records: list[logging.LogRecord] = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                log_records.append(record)
+
+        handler = _ListHandler(level=logging.WARNING)
+        fm_logger.addHandler(handler)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                for ctype in ("bars", "vbars", "range", "scaling", "waterfall", "pareto"):
+                    cfg = ChartConfig(
+                        chart_type=ctype,
+                        title="Roboto Condensed Test — ±1 SD · Δ -10.6 ms → ★",
+                        subtitle_mode="auto",
+                        dark_mode=True,
+                    )
+                    common_set, pills = build_grouped_subtitle_pills(cases, ref_data, cfg, total_measured=len(cases))
+                    fig = Figure(figsize=figure_size(cfg.chart_type, len(cases)), dpi=150)
+                    draw_chart(fig, cases, common_set, pills, cfg)
+                    buf = io.BytesIO()
+                    fig.savefig(buf, format="png", dpi=150)
+                    self.assertGreater(len(buf.getvalue()), 2000)
+                    svg_buf = io.BytesIO()
+                    fig.savefig(svg_buf, format="svg")
+                    self.assertIn(b"RobotoCondensed", svg_buf.getvalue())
+        finally:
+            fm_logger.removeHandler(handler)
 
         font_warnings = [str(w.message) for w in caught if "Glyph" in str(w.message) or "font" in str(w.message).lower()]
         self.assertEqual(font_warnings, [], f"Unexpected font warnings: {font_warnings}")
-        self.assertGreater(len(buf.getvalue()), 5000)
+        fm_logs = [r.getMessage() for r in log_records]
+        self.assertEqual(fm_logs, [], f"Unexpected matplotlib.font_manager logs: {fm_logs}")
 
 
 if __name__ == "__main__":

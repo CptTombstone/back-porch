@@ -2992,7 +2992,7 @@ def _draw_pareto_frontier(
                 va="center",
                 color=txt_clr,
                 fontsize=(8.0 if is_f2 else 7.4) * font_scale,
-                fontweight="bold" if is_f2 else "medium",
+                fontweight="bold" if is_f2 else "normal",
                 linespacing=1.22,
                 zorder=7.2 if is_f2 else 6.6,
                 bbox=dict(

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
 import io
 import math
 import re
+import threading
+import time
 from typing import Any
 
 from matplotlib.figure import Figure
-from nicegui import ui
+from nicegui import background_tasks, run, ui
 
 from analysis.pareto import PARETO_AXIS_METRICS
+import services
 from ui.chart_renderers import (
     ChartConfig,
     METRIC_SPECS,
@@ -45,6 +49,86 @@ _BD_BADGE = {
     "PM_ONLY": "PM-only",
     "OSLTT_ONLY": "OSLTT-only",
 }
+
+_DEBOUNCE_S = 0.12
+_MPL_RENDER_LOCK = threading.Lock()
+
+
+def _snapshot_cfg(cfg: ChartConfig) -> ChartConfig:
+    """Create an isolated shallow copy of ChartConfig safe to pass to a worker thread."""
+    return dc_replace(
+        cfg,
+        pill_groups=set(cfg.pill_groups),
+        custom_labels=dict(cfg.custom_labels),
+        custom_colors=dict(cfg.custom_colors),
+    )
+
+
+def _render_chart_svg_sync(
+    cfg_snap: ChartConfig,
+    chosen: list[dict[str, Any]],
+    props_cases: list[dict[str, Any]],
+    ref_data: dict[str, list[dict[str, Any]]],
+    total_measured: int,
+    target_runs_per_case: int,
+    omnibus: dict[str, Any] | None,
+) -> tuple[str, float]:
+    """Render Chart Studio figure to an SVG string off the asyncio event loop (thread-safe)."""
+    t0 = time.perf_counter()
+    with _MPL_RENDER_LOCK:
+        fig = Figure(figsize=figure_size(cfg_snap.chart_type, len(chosen), cfg_snap.waterfall_layout))
+        c_set, auto_pills = build_grouped_subtitle_pills(
+            props_cases,
+            ref_data,
+            cfg_snap,
+            total_measured=total_measured,
+            target_runs_per_case=target_runs_per_case,
+            fallback_omnibus=omnibus,
+            omnibus_cases=chosen,
+        )
+        draw_chart(fig, chosen, c_set, auto_pills, cfg_snap)
+        buf = io.StringIO()
+        fig.savefig(buf, format="svg")
+        svg_str = buf.getvalue()
+        fig.clear()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return svg_str, elapsed_ms
+
+
+def _export_chart_bytes_sync(
+    fmt: str,
+    cfg_snap: ChartConfig,
+    chosen: list[dict[str, Any]],
+    props_cases: list[dict[str, Any]],
+    ref_data: dict[str, list[dict[str, Any]]],
+    total_measured: int,
+    target_runs_per_case: int,
+    omnibus: dict[str, Any] | None,
+) -> bytes:
+    """Render Chart Studio figure to PNG (300 DPI) or SVG bytes off the event loop."""
+    with _MPL_RENDER_LOCK:
+        fig = Figure(
+            figsize=figure_size(cfg_snap.chart_type, len(chosen), cfg_snap.waterfall_layout),
+            dpi=300,
+        )
+        c_set, auto_pills = build_grouped_subtitle_pills(
+            props_cases,
+            ref_data,
+            cfg_snap,
+            total_measured=total_measured,
+            target_runs_per_case=target_runs_per_case,
+            fallback_omnibus=omnibus,
+            omnibus_cases=chosen,
+        )
+        draw_chart(fig, chosen, c_set, auto_pills, cfg_snap)
+        buf = io.BytesIO()
+        save_kwargs: dict[str, Any] = {"format": fmt, "facecolor": fig.get_facecolor()}
+        if fmt == "png":
+            save_kwargs["dpi"] = 300
+        fig.savefig(buf, **save_kwargs)
+        data = buf.getvalue()
+        fig.clear()
+    return data
 
 
 def render_chart_studio_workspace(
@@ -151,17 +235,85 @@ def render_chart_studio_workspace(
                 return [focus]
         return chosen
 
-    def render_into(fig: Figure, chosen: list[dict[str, Any]]) -> None:
-        c_set, auto_pills = build_grouped_subtitle_pills(
-            _props_cases_for_mode(chosen),
+    target_runs_per_case = int(proj.get("target_runs_per_case") or 3)
+    preview_state: dict[str, Any] = {
+        "seq": 0,
+        "debounce_timer": None,
+        "host": None,
+        "empty_lbl": None,
+        "spinner": None,
+        "has_rendered": False,
+    }
+
+    async def _run_preview_render(seq: int) -> None:
+        host = preview_state["host"]
+        empty_lbl = preview_state["empty_lbl"]
+        spinner = preview_state["spinner"]
+        if host is None or host.is_deleted:
+            return
+        chosen = get_ordered_cases()
+        if not chosen:
+            if spinner is not None and not spinner.is_deleted:
+                spinner.set_visibility(False)
+            host.set_visibility(False)
+            if empty_lbl is not None and not empty_lbl.is_deleted:
+                empty_lbl.set_visibility(True)
+            return
+
+        if empty_lbl is not None and not empty_lbl.is_deleted:
+            empty_lbl.set_visibility(False)
+        if not preview_state["has_rendered"] and spinner is not None and not spinner.is_deleted:
+            spinner.set_visibility(True)
+
+        cfg_snap = _snapshot_cfg(cfg)
+        props_cases = _props_cases_for_mode(chosen)
+        svg_str, render_ms = await run.io_bound(
+            _render_chart_svg_sync,
+            cfg_snap,
+            list(chosen),
+            list(props_cases),
             ref_data,
-            cfg,
-            total_measured=len(measured),
-            target_runs_per_case=int(proj.get("target_runs_per_case") or 3),
-            fallback_omnibus=omnibus,
-            omnibus_cases=chosen,
+            len(measured),
+            target_runs_per_case,
+            omnibus,
         )
-        draw_chart(fig, chosen, c_set, auto_pills, cfg)
+        # Latest-wins guard: discard stale renders if user changed another control
+        if seq != preview_state["seq"] or host.is_deleted:
+            return
+        preview_state["has_rendered"] = True
+        if spinner is not None and not spinner.is_deleted:
+            spinner.set_visibility(False)
+        host.set_visibility(True)
+        host._props["innerHTML"] = svg_str
+        host.update()
+        services._record_profile(
+            "chart_studio_render",
+            {
+                "chart_type": cfg_snap.chart_type,
+                "cases": len(chosen),
+                "render_ms": round(render_ms, 2),
+                "svg_kb": round(len(svg_str.encode("utf-8")) / 1024.0, 1),
+            },
+        )
+
+    def schedule_preview(*, debounce: bool = False) -> None:
+        """Schedule a non-blocking in-place preview update (optionally debounced by 120 ms)."""
+        timer = preview_state["debounce_timer"]
+        if timer is not None:
+            timer.cancel()
+            preview_state["debounce_timer"] = None
+        preview_state["seq"] += 1
+        seq = preview_state["seq"]
+
+        def _kick() -> None:
+            preview_state["debounce_timer"] = None
+            if seq == preview_state["seq"]:
+                background_tasks.create(_run_preview_render(seq))
+
+        if debounce:
+            preview_state["debounce_timer"] = ui.timer(_DEBOUNCE_S, _kick, once=True)
+        else:
+            _kick()
 
     def _nice_range_bounds(auto_lo: float, auto_hi: float, cur_lo: float, cur_hi: float, is_pct: bool) -> tuple[float, float, float]:
         raw_top = max(auto_hi * (1.15 if is_pct else 1.5), cur_hi, 10.0)
@@ -351,25 +503,29 @@ def render_chart_studio_workspace(
 
                                 def _on_dir_move(e: Any) -> None:
                                     if e.value is not None:
-                                        dir_lbl.text = f"Direction: {active_dir_map.get(int(e.value), '±')}"
+                                        cfg.vendor_shift_direction = int(round(float(e.value)))
+                                        dir_lbl.text = f"Direction: {active_dir_map.get(cfg.vendor_shift_direction, '±')}"
+                                        schedule_preview(debounce=True)
 
                                 def _on_dir_release(e: Any) -> None:
                                     val = e.args if isinstance(e.args, (int, float)) else dir_slider.value
                                     if val is not None:
                                         cfg.vendor_shift_direction = int(round(float(val)))
                                         dir_lbl.text = f"Direction: {active_dir_map.get(cfg.vendor_shift_direction, '±')}"
-                                        preview.refresh()
+                                        schedule_preview(debounce=False)
 
                                 def _on_mag_move(e: Any) -> None:
                                     if e.value is not None:
-                                        mag_lbl.text = f"Magnitude: {int(round(float(e.value) * 100))}%"
+                                        cfg.vendor_shift_magnitude = round(float(e.value), 2)
+                                        mag_lbl.text = f"Magnitude: {int(round(cfg.vendor_shift_magnitude * 100))}%"
+                                        schedule_preview(debounce=True)
 
                                 def _on_mag_release(e: Any) -> None:
                                     val = e.args if isinstance(e.args, (int, float)) else mag_slider.value
                                     if val is not None:
                                         cfg.vendor_shift_magnitude = round(float(val), 2)
                                         mag_lbl.text = f"Magnitude: {int(round(cfg.vendor_shift_magnitude * 100))}%"
-                                        preview.refresh()
+                                        schedule_preview(debounce=False)
 
                                 dir_slider.on_value_change(_on_dir_move)
                                 dir_slider.on("change", _on_dir_release)
@@ -453,11 +609,12 @@ def render_chart_studio_workspace(
                                             if e.value is None:
                                                 return
                                             v = int(round(float(e.value)))
+                                            setattr(cfg, attr_name, v)
                                             lbl.text = f"{label_prefix}: {v}%"
-                                            wl = v if attr_name == "pareto_w_latency" else cfg.pareto_w_latency
-                                            wf = v if attr_name == "pareto_w_fps" else cfg.pareto_w_fps
-                                            wp = v if attr_name == "pareto_w_power" else cfg.pareto_w_power
-                                            norm_lbl.text = _norm_pct_text(wl, wf, wp)
+                                            norm_lbl.text = _norm_pct_text(
+                                                cfg.pareto_w_latency, cfg.pareto_w_fps, cfg.pareto_w_power
+                                            )
+                                            schedule_preview(debounce=True)
 
                                         def _on_release(e: Any) -> None:
                                             val = e.args if isinstance(e.args, (int, float)) else sl.value
@@ -470,7 +627,7 @@ def render_chart_studio_workspace(
                                                 cfg.pareto_w_latency, cfg.pareto_w_fps, cfg.pareto_w_power
                                             )
                                             y_axis_range_section.refresh()
-                                            preview.refresh()
+                                            schedule_preview(debounce=False)
 
                                         sl.on_value_change(_on_move)
                                         sl.on("change", _on_release)
@@ -557,7 +714,7 @@ def render_chart_studio_workspace(
                                     cfg.y_min = None
                                     cfg.y_max = None
                                     y_axis_range_section.refresh()
-                                    preview.refresh()
+                                    schedule_preview(debounce=False)
 
                                 ui.button("Auto", on_click=reset_y_auto).props("flat dense no-caps").classes(
                                     "ll-btn-ghost text-[0.6875rem] px-1.5"
@@ -606,7 +763,7 @@ def render_chart_studio_workspace(
                             cfg.y_min = lo
                             cfg.y_max = hi
                             y_axis_range_section.refresh()
-                            preview.refresh()
+                            schedule_preview(debounce=True)
 
                         def _on_number_edit(_e: Any) -> None:
                             if syncing["flag"]:
@@ -628,7 +785,7 @@ def render_chart_studio_workspace(
                                     range_slider.value = {"min": cfg.y_min, "max": cfg.y_max}
                                 finally:
                                     syncing["flag"] = False
-                            preview.refresh()
+                            schedule_preview(debounce=True)
 
                         range_slider.on_value_change(_on_slider_move)
                         range_slider.on("change", _on_slider_release)
@@ -661,7 +818,7 @@ def render_chart_studio_workspace(
                                 def _toggle_grp(group_id: str = gid) -> None:
                                     cfg.pill_groups.symmetric_difference_update({group_id})
                                     pill_groups_section.refresh()
-                                    preview.refresh()
+                                    schedule_preview(debounce=False)
 
                                 ui.button(glabel, color=None, on_click=_toggle_grp).props(
                                     "flat dense no-caps"
@@ -674,31 +831,34 @@ def render_chart_studio_workspace(
                 ).props("dense outlined rows=2").classes("w-full")
                 subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
 
-                def _export_chart(fmt: str) -> None:
+                async def _export_chart(fmt: str) -> None:
                     chosen = get_ordered_cases()
                     if not chosen:
                         ui.notify("Select at least one test case.", type="warning")
                         return
-                    fig = Figure(
-                        figsize=figure_size(cfg.chart_type, len(chosen), cfg.waterfall_layout),
-                        dpi=300,
+                    cfg_snap = _snapshot_cfg(cfg)
+                    props_cases = _props_cases_for_mode(chosen)
+                    payload = await run.io_bound(
+                        _export_chart_bytes_sync,
+                        fmt,
+                        cfg_snap,
+                        list(chosen),
+                        list(props_cases),
+                        ref_data,
+                        len(measured),
+                        target_runs_per_case,
+                        omnibus,
                     )
-                    render_into(fig, chosen)
-                    buf = io.BytesIO()
-                    save_kwargs: dict[str, Any] = {"format": fmt, "facecolor": fig.get_facecolor()}
-                    if fmt == "png":
-                        save_kwargs["dpi"] = 300
-                    fig.savefig(buf, **save_kwargs)
                     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", proj["name"]).strip("_") or "latency_chart"
-                    if cfg.chart_type == "waterfall":
-                        suffix = f"waterfall_{cfg.waterfall_layout}"
-                    elif cfg.chart_type == "scaling":
-                        suffix = f"scaling_{cfg.metric}"
-                    elif cfg.chart_type == "pareto":
-                        suffix = f"pareto_{cfg.pareto_x_metric}_vs_{cfg.pareto_y_metric}"
+                    if cfg_snap.chart_type == "waterfall":
+                        suffix = f"waterfall_{cfg_snap.waterfall_layout}"
+                    elif cfg_snap.chart_type == "scaling":
+                        suffix = f"scaling_{cfg_snap.metric}"
+                    elif cfg_snap.chart_type == "pareto":
+                        suffix = f"pareto_{cfg_snap.pareto_x_metric}_vs_{cfg_snap.pareto_y_metric}"
                     else:
-                        suffix = cfg.chart_type
-                    ui.download(buf.getvalue(), filename=f"{safe_name}_{suffix}.{fmt}")
+                        suffix = cfg_snap.chart_type
+                    ui.download(payload, filename=f"{safe_name}_{suffix}.{fmt}")
 
                 with ui.row().classes("w-full gap-1.5 flex-nowrap"):
                     ui.button(
@@ -757,22 +917,20 @@ def render_chart_studio_workspace(
 
                 filters_section()
 
-        # 2. Center: Live Preview
+        # 2. Center: Live Preview (persistent in-place SVG host — never torn down on toggles)
         with ui.element("div").classes(
             "flex-1 min-w-0 h-full overflow-auto ll-surface-inset p-4 flex items-center justify-center"
         ):
-            @ui.refreshable
-            def preview() -> None:
-                chosen = get_ordered_cases()
-                if not chosen:
-                    ui.label("Select at least one test case.").classes("ll-text-muted py-16 text-sm")
-                    return
-                with ui.matplotlib(
-                    figsize=figure_size(cfg.chart_type, len(chosen), cfg.waterfall_layout)
-                ).figure as fig:
-                    render_into(fig, chosen)
-
-            preview()
+            preview_state["spinner"] = ui.spinner(size="md", color="primary")
+            preview_state["empty_lbl"] = ui.label("Select at least one test case.").classes(
+                "ll-text-muted py-16 text-sm"
+            )
+            preview_state["empty_lbl"].set_visibility(False)
+            preview_state["host"] = ui.element("div").classes(
+                "nicegui-matplotlib flex items-center justify-center"
+            )
+            preview_state["host"].set_visibility(False)
+            schedule_preview(debounce=False)
 
         # 3. Right Sidebar: Matching Cases
         with ui.element("div").classes(
@@ -793,7 +951,7 @@ def render_chart_studio_workspace(
                         def reset_labels() -> None:
                             cfg.custom_labels.clear()
                             cases_editor.refresh()
-                            preview.refresh()
+                            schedule_preview(debounce=False)
 
                         ui.button("Reset Labels", on_click=reset_labels).props("flat dense no-caps").classes(
                             "ll-btn-ghost text-[0.6875rem] px-1.5"
@@ -846,7 +1004,7 @@ def render_chart_studio_workspace(
                                             finally:
                                                 state["suppress_update"] = False
                                             cases_editor.refresh()
-                                            preview.refresh()
+                                            schedule_preview(debounce=False)
 
                                         ui.button(
                                             "Focused" if is_focused else "Focus",
@@ -859,7 +1017,7 @@ def render_chart_studio_workspace(
                                     if show_colors:
                                         def on_color(e: Any, case_id: int = cid) -> None:
                                             cfg.custom_colors[case_id] = e.value
-                                            preview.refresh()
+                                            schedule_preview(debounce=True)
 
                                         ui.color_input(
                                             value=cfg.custom_colors.get(cid, bar_color_for_case(tc)),
@@ -869,7 +1027,7 @@ def render_chart_studio_workspace(
                                 if included and show_case_labels:
                                     def on_label_change(e: Any, case_id: int = cid) -> None:
                                         cfg.custom_labels[case_id] = e.value
-                                        preview.refresh()
+                                        schedule_preview(debounce=True)
 
                                     ui.textarea(value=current_lbl, on_change=on_label_change).props(
                                         "dense outlined autogrow"
@@ -905,7 +1063,7 @@ def render_chart_studio_workspace(
                 filters_section.refresh()
             y_axis_range_section.refresh()
             cases_editor.refresh()
-            preview.refresh()
+            schedule_preview(debounce=refresh_filters)
 
         def _apply_control_visibility() -> None:
             is_waterfall = cfg.chart_type == "waterfall"
@@ -993,7 +1151,7 @@ def render_chart_studio_workspace(
                 y_axis_range_section.refresh()
             if key in {"chart_type", "waterfall_layout", "waterfall_case_id", "bar_style", "sort_order", "metric", "latency_stage"}:
                 cases_editor.refresh()
-            preview.refresh()
+            schedule_preview(debounce=key in {"title", "subtitle"})
 
         _apply_control_visibility()
 

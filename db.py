@@ -2,14 +2,67 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import closing, contextmanager
+import os
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Iterator
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "latency_lab.db"
 SCHEMA_PATH = BASE_DIR / "schema.sql"
 EXPECTED_SCHEMA_VERSION = 2
+
+_DB_VERSION_LOCK = threading.Lock()
+_DB_MUTATION_VERSIONS: dict[str, int] = defaultdict(int)
+
+
+def _norm_db_key(db_path: Path | str) -> str:
+    raw = str(db_path)
+    if not raw or raw == ":memory:":
+        return ":memory:"
+    try:
+        return str(Path(raw).resolve())
+    except OSError:
+        return raw
+
+
+def bump_db_mutation_version(db_path: Path | str = DB_PATH) -> int:
+    """Increment and return the in-process mutation counter for ``db_path``."""
+    key = _norm_db_key(db_path)
+    with _DB_VERSION_LOCK:
+        _DB_MUTATION_VERSIONS[key] += 1
+        return _DB_MUTATION_VERSIONS[key]
+
+
+def get_db_mutation_version(db_path: Path | str = DB_PATH) -> int:
+    """Return the current in-process mutation counter for ``db_path``."""
+    key = _norm_db_key(db_path)
+    with _DB_VERSION_LOCK:
+        return _DB_MUTATION_VERSIONS[key]
+
+
+def _file_stat_sig(path: str) -> tuple[int, int]:
+    try:
+        st = os.stat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
+
+
+def get_db_cache_token(conn: sqlite3.Connection) -> tuple[str, int, tuple[int, int], tuple[int, int]] | None:
+    """Return a fast cache-validation token for ``conn`` combining path, write version, and file/WAL stats."""
+    cur = conn.cursor()
+    cur.row_factory = None
+    row = cur.execute("PRAGMA database_list;").fetchone()
+    raw_file = str(row[2]) if row and len(row) >= 3 else ""
+    if not raw_file or raw_file == ":memory:":
+        return None
+    key = _norm_db_key(raw_file)
+    mut_ver = get_db_mutation_version(key)
+    db_stat = _file_stat_sig(key)
+    wal_stat = _file_stat_sig(f"{key}-wal")
+    return (key, mut_ver, db_stat, wal_stat)
 
 
 @contextmanager
@@ -20,7 +73,10 @@ def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
     conn.execute("PRAGMA busy_timeout = 30000;")
     try:
         yield conn
+        mutated = conn.total_changes > 0
         conn.commit()
+        if mutated:
+            bump_db_mutation_version(db_path)
     except Exception:
         conn.rollback()
         raise
@@ -294,11 +350,26 @@ def migrate_application_presets(db_path: Path = DB_PATH) -> dict[str, Any]:
     }
 
 
+def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure foreign-key and latency-filter indexes exist on existing DBs."""
+    index_stmts = (
+        "CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_run_case ON test_run(test_case_id);",
+        "CREATE INDEX IF NOT EXISTS idx_lnk_run_capture_cap ON lnk_run_capture(capture_id);",
+        "CREATE INDEX IF NOT EXISTS idx_sat_osltt_lat_cap ON sat_osltt_latency(capture_id, is_excluded);",
+        "CREATE INDEX IF NOT EXISTS idx_sat_pm_lat_cap ON sat_pm_latency(capture_id, is_excluded);",
+        "CREATE INDEX IF NOT EXISTS idx_sat_cfx_lat_cap ON sat_cfx_latency(capture_id, is_excluded);",
+    )
+    for stmt in index_stmts:
+        conn.execute(stmt)
+
+
 def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing v2 SQLite database."""
     with get_connection(db_path) as conn:
         ensure_project_published_column(conn)
         ensure_capframex_v192_schema(conn)
+        ensure_performance_indexes(conn)
     return migrate_application_presets(db_path)
 
 
@@ -324,6 +395,7 @@ def init_db(db_path: Path = DB_PATH) -> dict[str, Any]:
             conn.executescript(schema_sql)
         ensure_project_published_column(conn)
         ensure_capframex_v192_schema(conn)
+        ensure_performance_indexes(conn)
     return migrate_application_presets(db_path)
 
 
