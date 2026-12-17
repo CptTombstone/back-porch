@@ -93,6 +93,11 @@ class CaptureSettings:
     bridge_poll_ms: int = 250
     bridge_auto_stop_idle_ms: int = 2000
     target_precision_ms: float = 2.0
+    ui_density: str = "comfortable"  # 'comfortable' | 'compact'
+
+    def __post_init__(self) -> None:
+        raw_density = str(self.ui_density or "").strip().lower()
+        self.ui_density = raw_density if raw_density in ("comfortable", "compact") else "comfortable"
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> CaptureSettings:

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections import defaultdict
+from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
-from typing import Iterator
+from typing import Any, Iterator
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "latency_lab.db"
@@ -79,8 +80,230 @@ def ensure_capframex_v192_schema(conn: sqlite3.Connection) -> None:
             conn.executescript(schema_sql[start_idx:end_idx])
 
 
-def init_db(db_path: Path = DB_PATH) -> None:
-    """Initialize a fresh v2 database (with WAL enabled) or verify an existing DB is already on v2."""
+def _create_pre_presets_backup(db_path: Path) -> Path | None:
+    """Create a one-time self-contained SQLite backup alongside db_path before presets migration."""
+    if not db_path.exists():
+        return None
+    backup_path = db_path.with_name(f"{db_path.name}.pre_presets.bak")
+    if backup_path.exists():
+        return backup_path
+    with closing(sqlite3.connect(db_path, timeout=30.0)) as src_conn:
+        with closing(sqlite3.connect(backup_path)) as dst_conn:
+            src_conn.backup(dst_conn)
+    return backup_path
+
+
+def _needs_application_presets_migration(conn: sqlite3.Connection) -> bool:
+    """Return True if application_presets / test_case.application_preset_id are missing or legacy app rows remain."""
+    tables = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        )
+    }
+    if "application" not in tables or "test_case" not in tables:
+        return False
+    if "application_presets" not in tables:
+        return True
+    tc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(test_case);")}
+    if "application_preset_id" not in tc_cols:
+        return True
+
+    app_cols = {r["name"] for r in conn.execute("PRAGMA table_info(application);")}
+    has_legacy_preset = "preset_name" in app_cols
+    has_legacy_settings = "settings_json" in app_cols
+    if has_legacy_preset or has_legacy_settings:
+        conds: list[str] = []
+        if has_legacy_preset:
+            conds.append("TRIM(COALESCE(preset_name, '')) != ''")
+        if has_legacy_settings:
+            conds.append("TRIM(COALESCE(settings_json, '')) != ''")
+        row = conn.execute(f"SELECT 1 FROM application WHERE {' OR '.join(conds)} LIMIT 1;").fetchone()
+        if row is not None:
+            return True
+
+    # Also catch remaining duplicate (title, executable_name, version) rows
+    dup_row = conn.execute(
+        """
+        SELECT 1
+        FROM application
+        GROUP BY LOWER(TRIM(COALESCE(title, ''))),
+                 LOWER(TRIM(COALESCE(executable_name, ''))),
+                 LOWER(TRIM(COALESCE(version, '')))
+        HAVING COUNT(*) > 1
+        LIMIT 1;
+        """
+    ).fetchone()
+    return dup_row is not None
+
+
+def migrate_application_presets(db_path: Path = DB_PATH) -> dict[str, Any]:
+    """
+    Idempotently normalize legacy application(preset_name, settings_json) into application_presets
+    and test_case.application_preset_id, deduplicating application rows by (title, executable_name, version).
+    Creates a one-time `<db>.pre_presets.bak` backup before modifying an older DB.
+    """
+    with get_connection(db_path) as probe_conn:
+        needs = _needs_application_presets_migration(probe_conn)
+    if not needs:
+        return {
+            "migrated": False,
+            "backup_path": None,
+            "presets_created": 0,
+            "apps_deduplicated": 0,
+            "cases_updated": 0,
+        }
+
+    backup_path = _create_pre_presets_backup(db_path)
+    presets_created = 0
+    apps_deduplicated = 0
+    cases_updated = 0
+
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS application_presets (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+                name           TEXT NOT NULL,
+                settings_json  TEXT
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_application_presets_app ON application_presets(application_id);"
+        )
+
+        tc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(test_case);")}
+        if "application_preset_id" not in tc_cols:
+            conn.execute(
+                "ALTER TABLE test_case ADD COLUMN application_preset_id INTEGER REFERENCES application_presets(id) ON DELETE SET NULL;"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);"
+        )
+
+        app_cols = {r["name"] for r in conn.execute("PRAGMA table_info(application);")}
+        has_legacy_preset = "preset_name" in app_cols
+        has_legacy_settings = "settings_json" in app_cols
+
+        apps = [dict(r) for r in conn.execute("SELECT * FROM application ORDER BY id ASC;")]
+        groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        for row in apps:
+            key = (
+                str(row.get("title") or "").strip().lower(),
+                str(row.get("executable_name") or "").strip().lower(),
+                str(row.get("version") or "").strip().lower(),
+            )
+            groups[key].append(row)
+
+        old_to_canonical: dict[int, int] = {}
+        old_to_preset_id: dict[int, int] = {}
+
+        for grp_rows in groups.values():
+            canonical_id = int(grp_rows[0]["id"])
+            existing_presets = {
+                str(r["name"]).strip().lower(): int(r["id"])
+                for r in conn.execute(
+                    "SELECT id, name FROM application_presets WHERE application_id = ?;",
+                    (canonical_id,),
+                )
+            }
+
+            rows_with_preset: list[tuple[dict[str, Any], str, str | None]] = []
+            base_name_counts: dict[str, int] = defaultdict(int)
+            for row in grp_rows:
+                old_id = int(row["id"])
+                old_to_canonical[old_id] = canonical_id
+                p_name = str(row.get("preset_name") or "").strip() if has_legacy_preset else ""
+                s_json_raw = str(row.get("settings_json") or "").strip() if has_legacy_settings else ""
+                s_json = s_json_raw or None
+                if p_name or s_json:
+                    base_name = p_name or "Default"
+                    rows_with_preset.append((row, base_name, s_json))
+                    base_name_counts[base_name.lower()] += 1
+
+            used_names = set(existing_presets.keys())
+            for row, base_name, s_json in rows_with_preset:
+                old_id = int(row["id"])
+                if base_name_counts[base_name.lower()] > 1 or base_name.lower() in used_names:
+                    cand_name = f"{base_name} (#{old_id})"
+                    suffix = 2
+                    while cand_name.lower() in used_names:
+                        cand_name = f"{base_name} (#{old_id}-{suffix})"
+                        suffix += 1
+                else:
+                    cand_name = base_name
+                used_names.add(cand_name.lower())
+                cur = conn.execute(
+                    "INSERT INTO application_presets (application_id, name, settings_json) VALUES (?, ?, ?);",
+                    (canonical_id, cand_name, s_json),
+                )
+                old_to_preset_id[old_id] = int(cur.lastrowid)
+                presets_created += 1
+
+        # Re-point test_case rows to canonical application_id + newly created application_preset_id
+        for old_id, canonical_id in old_to_canonical.items():
+            preset_id = old_to_preset_id.get(old_id)
+            if preset_id is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE test_case
+                    SET application_id = ?,
+                        application_preset_id = COALESCE(application_preset_id, ?)
+                    WHERE application_id = ?;
+                    """,
+                    (canonical_id, preset_id, old_id),
+                )
+                cases_updated += max(0, int(cur.rowcount or 0))
+            elif old_id != canonical_id:
+                cur = conn.execute(
+                    "UPDATE test_case SET application_id = ? WHERE application_id = ?;",
+                    (canonical_id, old_id),
+                )
+                cases_updated += max(0, int(cur.rowcount or 0))
+
+        # Clear legacy columns on application rows so re-running migration is a guaranteed no-op
+        if has_legacy_preset or has_legacy_settings:
+            set_bits: list[str] = []
+            if has_legacy_preset:
+                set_bits.append("preset_name = NULL")
+            if has_legacy_settings:
+                set_bits.append("settings_json = NULL")
+            conn.execute(f"UPDATE application SET {', '.join(set_bits)};")
+
+        # Delete now-unreferenced duplicate application rows
+        for old_id, canonical_id in old_to_canonical.items():
+            if old_id != canonical_id:
+                cur = conn.execute(
+                    """
+                    DELETE FROM application
+                    WHERE id = ?
+                      AND NOT EXISTS (SELECT 1 FROM test_case WHERE application_id = application.id);
+                    """,
+                    (old_id,),
+                )
+                apps_deduplicated += max(0, int(cur.rowcount or 0))
+
+    return {
+        "migrated": True,
+        "backup_path": str(backup_path) if backup_path else None,
+        "presets_created": presets_created,
+        "apps_deduplicated": apps_deduplicated,
+        "cases_updated": cases_updated,
+    }
+
+
+def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
+    """Run all idempotent schema migrations against an existing v2 SQLite database."""
+    with get_connection(db_path) as conn:
+        ensure_project_published_column(conn)
+        ensure_capframex_v192_schema(conn)
+    return migrate_application_presets(db_path)
+
+
+def init_db(db_path: Path = DB_PATH) -> dict[str, Any]:
+    """Initialize a fresh v2 database (with WAL enabled) or migrate an existing v2 DB cleanly."""
     with get_connection(db_path) as conn:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
@@ -101,6 +324,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
             conn.executescript(schema_sql)
         ensure_project_published_column(conn)
         ensure_capframex_v192_schema(conn)
+    return migrate_application_presets(db_path)
 
 
 if __name__ == "__main__":

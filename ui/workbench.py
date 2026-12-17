@@ -20,6 +20,7 @@ from ui.echart_helpers import (
     build_group_tradeoff_option,
     build_run_scatter_option,
     echart_palette,
+    echart_renderer_for_points,
 )
 from ui.helpers import (
     build_osltt_label,
@@ -402,7 +403,10 @@ def render_workbench(
     cases_by_id = {int(c["id"]): c for c in cases}
     facet_catalog = _build_facet_catalog(cases)
     dark_mode = bool(ui_state.get("dark_mode", True))
-    pal = echart_palette(dark_mode)
+    pal = echart_palette(
+        dark_mode,
+        density=str(ui_state.get("ui_density") or getattr(capture_mgr.settings, "ui_density", "comfortable")),
+    )
 
     def get_visible_groups() -> list[dict[str, Any]]:
         filtered = [c for c in cases if _case_matches_filters(c, wb["active_facets"], wb["search"])]
@@ -494,7 +498,7 @@ def render_workbench(
             # Outliner Controls
             with ui.element("div").classes("ll-ol-controls"):
                 with ui.row().classes("w-full items-center gap-1.5 flex-nowrap"):
-                    ui.label("Group:").classes("text-[11px] ll-text-muted shrink-0")
+                    ui.label("Group:").classes("text-[0.6875rem] ll-text-muted shrink-0")
 
                     def on_group_change(e: Any) -> None:
                         wb["group_by"] = e.value
@@ -521,7 +525,7 @@ def render_workbench(
                         on_click=lambda: open_case_dialog(
                             proj["id"], ref_data, on_saved=on_case_saved, template_case=ui_state.get("last_template")
                         ),
-                    ).props("dense no-caps").classes("ll-btn-primary text-[11px] px-2 shrink-0")
+                    ).props("dense no-caps").classes("ll-btn-primary text-[0.6875rem] px-2 shrink-0")
 
                 with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
                     def on_search_change(e: Any) -> None:
@@ -549,7 +553,7 @@ def render_workbench(
                             facets_panel.refresh()
 
                         ui.button(lbl, on_click=toggle_facets, color=None).props("dense no-caps").classes(
-                            f"{cls} text-[11px] px-2 shrink-0"
+                            f"{cls} text-[0.6875rem] px-2 shrink-0"
                         ).tooltip("Toggle Atomic Facet Filters")
 
                     facets_toggle_btn()
@@ -590,10 +594,10 @@ def render_workbench(
                     if cnt == 0 and not wb["search"].strip():
                         return
                     vis_count = sum(len(g["cases"]) for g in get_visible_groups())
-                    with ui.row().classes("w-full items-center justify-between text-[11px]"):
+                    with ui.row().classes("w-full items-center justify-between text-[0.6875rem]"):
                         ui.label(f"Filtered: {vis_count} / {len(cases)} cases").classes("ll-num ll-text-accent")
                         ui.button("Clear", on_click=reset_filters).props("flat dense no-caps").classes(
-                            "text-[11px] ll-text-accent px-1"
+                            "text-[0.6875rem] ll-text-accent px-1"
                         )
 
                 facets_bar()
@@ -673,7 +677,7 @@ def render_workbench(
                                             "click.stop", lambda _e, fn=_toggle_grp: fn()
                                         ):
                                             ui.icon("chevron_right" if g_collapsed else "expand_more", size="16px")
-                                        ui.label(grp["label"]).classes("truncate text-[11.5px] font-semibold").tooltip(grp_tip)
+                                        ui.label(grp["label"]).classes("truncate text-[0.72rem] font-semibold").tooltip(grp_tip)
                                     ui.label(str(len(grp["cases"]))).classes("ll-badge ll-badge-neutral ll-num shrink-0")
 
                                 if not g_collapsed:
@@ -711,7 +715,7 @@ def render_workbench(
                                                             else:
                                                                 ui.icon("fiber_manual_record", size="6px").classes("opacity-40")
 
-                                                        ui.label(f"#{cid}").classes("ll-num text-[11px] ll-text-muted shrink-0")
+                                                        ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
                                                         with ui.element("div").classes("flex-1 min-w-0"):
                                                             render_pipeline_tech_tags(
                                                                 tc,
@@ -729,7 +733,7 @@ def render_workbench(
                                                     ):
                                                         run_cnt = int(tc["run_count"])
                                                         target_cnt = int(proj["target_runs_per_case"])
-                                                        with ui.row().classes("items-baseline gap-1 ll-num text-[11px] min-w-0 truncate flex-nowrap"):
+                                                        with ui.row().classes("items-baseline gap-1 ll-num text-[0.6875rem] min-w-0 truncate flex-nowrap"):
                                                             ui.label(f"{run_cnt}/{target_cnt}").classes(
                                                                 "ll-text-positive font-semibold" if run_cnt >= target_cnt else "ll-text-muted"
                                                             )
@@ -746,9 +750,9 @@ def render_workbench(
                                                             "click.stop", lambda: None
                                                         ):
                                                             arm_cls = (
-                                                                "ll-btn-positive text-[10.5px] px-1.5 py-0 min-h-0"
+                                                                "ll-btn-positive text-[0.66rem] px-1.5 py-0 min-h-0"
                                                                 if is_armed
-                                                                else "ll-btn-secondary ll-ol-case-arm text-[10.5px] px-1.5 py-0 min-h-0"
+                                                                else "ll-btn-secondary ll-ol-case-arm text-[0.66rem] px-1.5 py-0 min-h-0"
                                                             )
                                                             ui.button(
                                                                 "Armed" if is_armed else "Arm",
@@ -938,7 +942,7 @@ def render_workbench(
                     with ui.column().classes("gap-1 min-w-0 flex-1 max-w-full"):
                         with ui.row().classes("w-full items-center gap-2 flex-wrap min-w-0"):
                             ui.label(grp["label"] if grp else proj["name"]).classes(
-                                "text-[13.5px] font-semibold ll-text break-words min-w-0"
+                                "text-[0.845rem] font-semibold ll-text break-words min-w-0"
                             )
                             if is_filtered:
                                 ui.label(f"Filtered ({len(visible_cases)} / {len(cases)} cases)").classes(
@@ -964,7 +968,7 @@ def render_workbench(
 
                         with ui.row().classes("w-full items-center gap-x-2 gap-y-1 flex-wrap min-w-0"):
                             ui.label(" · ".join(sub_bits)).classes(
-                                "text-[11.5px] ll-text-muted break-words min-w-0"
+                                "text-[0.72rem] ll-text-muted break-words min-w-0"
                             )
                             for s_item in grp_invariants["summary_items"]:
                                 s_clrs = resolve_tech_pill_colors(
@@ -998,7 +1002,7 @@ def render_workbench(
                                     icon="tune",
                                     color=None,
                                 ).props("flat dense no-caps").classes(
-                                    "ll-chip-off text-[11px] px-2 shrink-0"
+                                    "ll-chip-off text-[0.6875rem] px-2 shrink-0"
                                 ).tooltip("\n".join(tip_lines)):
                                     with ui.menu().classes("ll-dialog p-3").style("max-width: 440px;"):
                                         with ui.column().classes("w-full gap-2.5"):
@@ -1020,6 +1024,73 @@ def render_workbench(
                                                     with ui.row().classes("w-full gap-1 flex-wrap"):
                                                         for tok in app_settings:
                                                             ui.label(tok).classes("ll-tag ll-tag-neutral")
+
+                            # Quick bulk preset reassignment when all cases in this group share one Application
+                            grp_app_ids = {
+                                int(c["application_id"])
+                                for c in visible_cases
+                                if c.get("application_id") is not None
+                            }
+                            if len(grp_app_ids) == 1 and visible_cases:
+                                only_app_id = next(iter(grp_app_ids))
+                                app_presets = [
+                                    p
+                                    for p in (ref_data.get("application_presets") or [])
+                                    if int(p["application_id"]) == only_app_id
+                                ]
+                                cur_preset_ids = {c.get("application_preset_id") for c in visible_cases}
+                                target_case_ids = [int(c["id"]) for c in visible_cases]
+
+                                def _do_bulk_preset(
+                                    new_pid: int | None,
+                                    new_label: str,
+                                    cids: list[int] = target_case_ids,
+                                ) -> None:
+                                    try:
+                                        n_upd = services.bulk_reassign_preset(cids, new_pid)
+                                        ui.notify(
+                                            f"Reassigned preset to '{new_label}' for {n_upd} case(s)",
+                                            type="positive",
+                                        )
+                                        on_data_changed()
+                                    except Exception as exc:
+                                        ui.notify(f"Preset reassignment failed: {exc}", type="negative")
+
+                                with ui.button(
+                                    "Reassign Preset",
+                                    icon="bookmarks",
+                                    color=None,
+                                ).props("flat dense no-caps").classes(
+                                    "ll-chip-off text-[0.6875rem] px-2 shrink-0"
+                                ).tooltip(
+                                    f"Bulk-assign Settings Preset across all {len(target_case_ids)} case(s) in this group"
+                                ):
+                                    with ui.menu().classes("ll-dialog py-1").style("min-width: 14rem;"):
+                                        ui.label(f"Assign Preset ({len(target_case_ids)} cases)").classes(
+                                            "ll-facet-label px-3 py-1"
+                                        )
+                                        ui.separator()
+                                        with ui.menu_item(
+                                            on_click=lambda: _do_bulk_preset(None, "None")
+                                        ):
+                                            with ui.row().classes("items-center justify-between w-full gap-2 text-xs"):
+                                                ui.label("None (Clear Preset)").classes("ll-text-muted")
+                                                if cur_preset_ids == {None}:
+                                                    ui.icon("check", size="14px").classes("ll-text-positive")
+                                        for pr in app_presets:
+                                            pr_id = int(pr["id"])
+                                            pr_name = str(pr["name"])
+                                            with ui.menu_item(
+                                                on_click=lambda xpid=pr_id, xnm=pr_name: _do_bulk_preset(xpid, xnm)
+                                            ):
+                                                with ui.row().classes("items-center justify-between w-full gap-2 text-xs"):
+                                                    ui.label(pr_name).classes("ll-text font-medium")
+                                                    if cur_preset_ids == {pr_id}:
+                                                        ui.icon("check", size="14px").classes("ll-text-positive")
+                                        if not app_presets:
+                                            ui.label("No presets for this app yet (add in Library & DB)").classes(
+                                                "text-[0.6875rem] ll-text-subtle px-3 py-1.5"
+                                            )
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
                         group_mode = wb.get("group_chart_mode", "range")
@@ -1110,7 +1181,7 @@ def render_workbench(
                         elif isinstance(e.data_index, int) and 0 <= e.data_index < len(rev):
                             select_level2(int(rev[e.data_index]["id"]))
 
-                    ui.echart(range_opt, on_point_click=on_range_click).classes("ll-echart-box")
+                    ui.echart(range_opt, on_point_click=on_range_click, renderer="svg").classes("ll-echart-box")
 
                 elif group_mode == "tradeoff":
                     tradeoff_res = build_group_tradeoff_option(
@@ -1128,12 +1199,12 @@ def render_workbench(
                             )
                             ui.label(
                                 f"{tradeoff_res['omitted_count']} case(s) omitted: missing FPS/Power telemetry"
-                            ).classes("text-[11px] ll-text-subtle")
+                            ).classes("text-[0.6875rem] ll-text-subtle")
                     else:
                         if tradeoff_res["omitted_count"] > 0:
                             ui.label(
                                 f"{tradeoff_res['omitted_count']} case(s) omitted: missing FPS/Power telemetry"
-                            ).classes("text-[11px] ll-text-subtle").style(
+                            ).classes("text-[0.6875rem] ll-text-subtle").style(
                                 "position: absolute; top: 5px; right: 26px; z-index: 10; pointer-events: none;"
                             )
 
@@ -1141,7 +1212,11 @@ def render_workbench(
                             if isinstance(e.data, dict) and e.data.get("caseId"):
                                 select_level2(int(e.data["caseId"]))
 
-                        ui.echart(tradeoff_res["option"], on_point_click=on_tradeoff_click).classes("ll-echart-box")
+                        ui.echart(
+                            tradeoff_res["option"],
+                            on_point_click=on_tradeoff_click,
+                            renderer="svg",
+                        ).classes("ll-echart-box")
 
                 else:
                     bars_opt = build_group_bars_option(
@@ -1155,7 +1230,7 @@ def render_workbench(
                         if isinstance(e.data, dict) and e.data.get("caseId"):
                             select_level2(int(e.data["caseId"]))
 
-                    ui.echart(bars_opt, on_point_click=on_bar_click).classes("ll-echart-box")
+                    ui.echart(bars_opt, on_point_click=on_bar_click, renderer="svg").classes("ll-echart-box")
 
             # Lower 2-Column Split (~53%): Left Comparison Table (65%) + Right Group Diagnostics (35%)
             baseline = next((c for c in measured if not c.get("has_frame_gen")), measured[0])
@@ -1166,7 +1241,7 @@ def render_workbench(
                 with ui.element("div").classes("ll-lower-col ll-lower-col-left").style("flex: 0 0 65%;"):
                     with ui.row().classes("w-full items-center justify-between ll-col-head"):
                         ui.label("Group Comparison Table (click row to inspect case)").classes("ll-section-label")
-                        ui.label(f"Baseline: #{baseline['id']} ({fmt(base_gm)} ms)").classes("ll-num text-[11px] ll-text-subtle")
+                        ui.label(f"Baseline: #{baseline['id']} ({fmt(base_gm)} ms)").classes("ll-num text-[0.6875rem] ll-text-subtle")
 
                     with ui.element("div").classes("ll-col-scroll"):
                         with ui.row().classes("w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"):
@@ -1242,7 +1317,7 @@ def render_workbench(
 
                         run_p = None if mixed_cls else (grp_om.get("run_level") or {}).get("p_value")
                         if not mixed_cls and (shot_p is not None or run_p is not None):
-                            with ui.column().classes("gap-0.5 ll-num text-[11px] pt-2 ll-divider-t"):
+                            with ui.column().classes("gap-0.5 ll-num text-[0.6875rem] pt-2 ll-divider-t"):
                                 if shot_p is not None:
                                     ui.label(f"Sample-Level KW p = {fmt_p(shot_p)}").classes(
                                         "ll-text-positive" if shot_p < 0.05 else "ll-text-warning"
@@ -1287,7 +1362,7 @@ def render_workbench(
                     with ui.column().classes("gap-1 min-w-0 flex-1"):
                         with ui.row().classes("items-center gap-2 flex-wrap"):
                             ui.label(f"#{cid}").classes("ll-num text-xs ll-text-muted")
-                            ui.label(f"{tc['tested_app']} — {fg_title(tc)}").classes("text-[13.5px] font-semibold ll-text")
+                            ui.label(f"{tc['tested_app']} — {fg_title(tc)}").classes("text-[0.845rem] font-semibold ll-text")
                             render_pipeline_tech_tags(tc, dark_mode=dark_mode)
                             _render_pattern_badge(data.get("case_pattern"))
 
@@ -1295,10 +1370,10 @@ def render_workbench(
                             ui.label(
                                 f"Combined ({agg['count']} valid samples): Geomean {fmt(agg['geomean'])} ms · "
                                 f"Median {fmt(agg['median'])} ms · SD ±{fmt(agg['stddev'])} · P95 {fmt(agg['p95'])} ms"
-                            ).classes("text-[11.5px] ll-text-muted ll-num")
+                            ).classes("text-[0.72rem] ll-text-muted ll-num")
                         else:
                             ui.label("PLANNED — 0 runs captured yet. Arm this case or import a CSV.").classes(
-                                "text-[11.5px] ll-text-subtle"
+                                "text-[0.72rem] ll-text-subtle"
                             )
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
@@ -1326,7 +1401,7 @@ def render_workbench(
                             ["PLANNED", "IN-PROGRESS", "COMPLETED"],
                             value=tc["status"],
                             on_change=on_status_change,
-                        ).props("dense outlined options-dense").classes("w-40 min-w-[155px] text-xs")
+                        ).props("dense outlined options-dense").classes("w-40 min-w-[10rem] text-xs")
 
                         ui.button(
                             "Armed" if is_armed else "Arm Case",
@@ -1380,7 +1455,12 @@ def render_workbench(
                         if isinstance(e.data, dict) and e.data.get("runId"):
                             select_level3(cid, int(e.data["runId"]))
 
-                    ui.echart(tl_opt, on_point_click=on_timeline_click).classes("ll-echart-box")
+                    tl_pts = sum(len(v) for _, _, v, _ in runs_with_vals)
+                    ui.echart(
+                        tl_opt,
+                        on_point_click=on_timeline_click,
+                        renderer=echart_renderer_for_points(tl_pts),
+                    ).classes("ll-echart-box")
                 else:
                     box_opt, run_ids_by_idx = build_case_boxplot_option(
                         runs_with_vals, pal, pooled_fences=pooled_fences
@@ -1392,7 +1472,7 @@ def render_workbench(
                         elif isinstance(e.data_index, int) and 0 <= e.data_index < len(run_ids_by_idx):
                             select_level3(cid, run_ids_by_idx[e.data_index])
 
-                    ui.echart(box_opt, on_point_click=on_box_click).classes("ll-echart-box")
+                    ui.echart(box_opt, on_point_click=on_box_click, renderer="svg").classes("ll-echart-box")
 
             # Lower 2-Column Split (~53%): Left Consistency & Runs Table (60%) + Right Pooled Pipeline/Telemetry (40%)
             with ui.element("div").classes("ll-lower-split"):
@@ -1413,7 +1493,7 @@ def render_workbench(
                             else:
                                 ui.label("Need ≥ 2 runs").classes("ll-badge ll-badge-neutral")
                             _render_pattern_badge(data.get("case_pattern"))
-                        ui.label("Click a run to inspect samples").classes("text-[11px] ll-text-subtle")
+                        ui.label("Click a run to inspect samples").classes("text-[0.6875rem] ll-text-subtle")
 
                     suff = consistency.get("sufficiency")
                     if suff and int(suff.get("run_count") or 0) > 0:
@@ -1443,7 +1523,7 @@ def render_workbench(
                                     ui.icon(icon_name, size="12px")
                                     ui.label(str(suff.get("verdict_label") or "Precision"))
 
-                                with ui.row().classes("items-center gap-2.5 flex-wrap ll-num text-[11.5px]"):
+                                with ui.row().classes("items-center gap-2.5 flex-wrap ll-num text-[0.72rem]"):
                                     if moe_val is not None:
                                         ci_tip = f"Cluster-aware 95% MoE across {suff['run_count']} runs (target ±{tgt_val:.1f} ms)"
                                         if gm_lo is not None and gm_hi is not None and gm_pct is not None:
@@ -1470,7 +1550,7 @@ def render_workbench(
                                         )
 
                             if suff.get("guidance"):
-                                ui.label(str(suff["guidance"])).classes("text-[11.5px] ll-text")
+                                ui.label(str(suff["guidance"])).classes("text-[0.72rem] ll-text")
 
                     with ui.element("div").classes("ll-col-scroll"):
                         if matching_sources:
@@ -1514,11 +1594,11 @@ def render_workbench(
                                     ui.label(f"Run {idx + 1}").classes("w-14 shrink-0 font-semibold ll-text")
                                     with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-nowrap"):
                                         ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
-                                            "truncate ll-num text-[11px] ll-text-muted min-w-0"
+                                            "truncate ll-num text-[0.6875rem] ll-text-muted min-w-0"
                                         ).tooltip(r["file_name"] or r["title"])
                                         if not in_agg:
                                             ui.label("SW-only (excluded from HW aggregate)").classes(
-                                                "ll-badge ll-badge-neutral shrink-0 text-[10px]"
+                                                "ll-badge ll-badge-neutral shrink-0 text-[0.625rem]"
                                             ).tooltip(
                                                 "Unpaired PresentMon/CapFrameX run kept separate from OSLTT HW E2E aggregate"
                                             )
@@ -1559,7 +1639,7 @@ def render_workbench(
                                             color=None,
                                             on_click=lambda xrid=rid: discard_run(cid, xrid, rearm=True),
                                         ).props("dense no-caps").classes(
-                                            "ll-btn-danger-soft text-[11px] px-2 whitespace-nowrap"
+                                            "ll-btn-danger-soft text-[0.6875rem] px-2 whitespace-nowrap"
                                         )
                                         with ui.button(icon="more_vert", color=None).props(
                                             "flat round dense size=xs"
@@ -1578,7 +1658,7 @@ def render_workbench(
                                         b = label_by_id.get(p["run_b_id"], p["run_b_title"])
                                         bg = "background-color: var(--ll-warning-bg);" if p["significant"] else ""
                                         with ui.row().classes(
-                                            "items-center justify-between gap-2 px-2 py-1 ll-border text-[11px]"
+                                            "items-center justify-between gap-2 px-2 py-1 ll-border text-[0.6875rem]"
                                         ).style(f"border-radius: 2px; {bg}").tooltip(
                                             f"Raw p = {fmt_p(p['p_raw'])} | Holm p = {fmt_p(p['p_adj'])}"
                                         ):
@@ -1593,7 +1673,7 @@ def render_workbench(
                 with ui.element("div").classes("ll-lower-col").style("flex: 1;"):
                     with ui.row().classes("w-full items-center justify-between ll-col-head"):
                         ui.label("Pooled Pipeline & Telemetry").classes("ll-section-label")
-                        ui.label("OSLTT + PM / CFX").classes("ll-num text-[11px] ll-text-subtle")
+                        ui.label("OSLTT + PM / CFX").classes("ll-num text-[0.6875rem] ll-text-subtle")
 
                     with ui.element("div").classes("ll-col-scroll"):
                         pc_meds = [
@@ -1607,7 +1687,7 @@ def render_workbench(
                             pooled_hw = total_med - pooled_sw
                             sw_pct = min(90.0, max(15.0, (pooled_sw / max(total_med, 0.1)) * 100.0)) if pooled_hw >= 0 else 100.0
                             with ui.column().classes("w-full p-3 ll-border-b gap-1.5"):
-                                with ui.row().classes("w-full items-center justify-between text-[11px]"):
+                                with ui.row().classes("w-full items-center justify-between text-[0.6875rem]"):
                                     ui.label("E2E Pipeline Decomposition (Median)").classes("ll-text-muted")
                                     ui.label(f"{fmt(total_med)} ms Total E2E").classes("ll-num font-semibold ll-text")
                                 with ui.element("div").classes("ll-pipe-bar"):
@@ -1622,7 +1702,7 @@ def render_workbench(
                                             ui.label(f"HW: {fmt(pooled_hw, 1)} ms")
                                 if pooled_hw < 0.0 and has_reprojection_warp(tc):
                                     ui.label(f"Frame Warp Savings vs SW PC: {pooled_hw:+.2f} ms").classes(
-                                        "ll-num text-[11px] ll-text-info font-semibold"
+                                        "ll-num text-[0.6875rem] ll-text-info font-semibold"
                                     )
 
                         ref_run = max(
@@ -1706,12 +1786,12 @@ def render_workbench(
                     with ui.column().classes("gap-0.5 min-w-0 flex-1"):
                         with ui.row().classes("items-center gap-2 flex-wrap"):
                             ui.label(r["title"] or r["file_name"] or f"Run #{run_id}").classes(
-                                "ll-num text-[13px] font-semibold ll-text truncate"
+                                "ll-num text-[0.8125rem] font-semibold ll-text truncate"
                             ).tooltip(r["file_name"] or r["title"])
                             latency_source_pill(lat_src)
                             _render_pattern_badge(r.get("pattern"))
                             if prov_txt:
-                                ui.label(prov_txt).classes("text-[11px] ll-text-muted")
+                                ui.label(prov_txt).classes("text-[0.6875rem] ll-text-muted")
                             for flag in diag.get("flags", []):
                                 is_hard_flag = "hard anomal" in flag.lower()
                                 b_cls = "ll-badge ll-badge-danger" if is_hard_flag else "ll-badge ll-badge-warn"
@@ -1719,7 +1799,7 @@ def render_workbench(
                                     ui.icon("flag", size="12px")
                                     ui.label(flag)
 
-                        with ui.row().classes("items-center gap-1.5 text-[11.5px] ll-num ll-text-muted flex-wrap"):
+                        with ui.row().classes("items-center gap-1.5 text-[0.72rem] ll-num ll-text-muted flex-wrap"):
                             ui.label(f"Case #{cid} ({fg_title(tc)}) · Geomean")
                             ui.label(f"{fmt(r['stats']['geomean'])} ms").classes("ll-text font-semibold")
                             ui.label(f"· Median {fmt(r['stats']['median'])} ms · SD ±{fmt(r['stats']['stddev'])} · Hard:")
@@ -1788,7 +1868,11 @@ def render_workbench(
                                 int(e.data.get("sampleIndex", 0)),
                             )
 
-                    ui.echart(scatter_opt, on_point_click=on_dot_click).classes("ll-echart-box")
+                    ui.echart(
+                        scatter_opt,
+                        on_point_click=on_dot_click,
+                        renderer=echart_renderer_for_points(len(measurements)),
+                    ).classes("ll-echart-box")
 
             # Lower 2-Column Split (~54%): Left Derived Overhead & Telemetry (45%) + Right Samples Grid (55%)
             with ui.element("div").classes("ll-lower-split"):
@@ -1801,7 +1885,7 @@ def render_workbench(
                         pc_med = float(r["pc_latency_stats"]["median"])
                         oh = float(r["peripheral_display_overhead_ms"])
                         has_warp = has_reprojection_warp(tc)
-                        with ui.column().classes("w-full ll-callout ll-callout-ok ll-border-b gap-0.5 ll-num text-[11.5px] shrink-0"):
+                        with ui.column().classes("w-full ll-callout ll-callout-ok ll-border-b gap-0.5 ll-num text-[0.72rem] shrink-0"):
                             ui.label(f"OSLTT E2E Med: {fmt(r['stats']['median'])} ms").classes("ll-text font-semibold")
                             ui.label(f"{r.get('pc_latency_source') or 'PC Latency'} Med: {fmt(pc_med)} ms").classes("ll-text-info")
                             if oh < 0.0 and has_warp:
@@ -1828,7 +1912,7 @@ def render_workbench(
                 with ui.element("div").classes("ll-lower-col").style("flex: 1;"):
                     with ui.row().classes("w-full items-center justify-between ll-col-head gap-2"):
                         ui.label(f"Samples ({incl_n} included · {excl_n} excluded)").classes("ll-section-label")
-                        ui.label("Click dot on chart or checkbox to toggle").classes("text-[11px] ll-text-subtle")
+                        ui.label("Click dot on chart or checkbox to toggle").classes("text-[0.6875rem] ll-text-subtle")
 
                     with ui.element("div").classes("ll-col-scroll"):
                         if len(measurements) > _MAX_INLINE_SAMPLES:
@@ -1841,7 +1925,7 @@ def render_workbench(
                                 ui.label(
                                     f"Inline per-sample checkboxes are enabled for captures with ≤ {_MAX_INLINE_SAMPLES} samples. "
                                     "You can still click individual dots on the chart above or use 'Exclude Hard Anomalies'."
-                                ).classes("text-[11px] ll-text-subtle")
+                                ).classes("text-[0.6875rem] ll-text-subtle")
                         else:
                             with ui.row().classes(
                                 "w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"

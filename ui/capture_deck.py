@@ -162,7 +162,7 @@ def open_watcher_settings_dialog(
                     ui.label(
                         "Uses Windows SendInput (with extended-key scan codes). "
                         "Use 'Start Only' when PM/CFX stops on its own timer; 'Toggle' sends it again on AUTO FINISHED."
-                    ).classes("text-[11px] ll-text-subtle flex-1")
+                    ).classes("text-[0.6875rem] ll-text-subtle flex-1")
                     ui.button("Test Hotkey (2s)", icon="keyboard", color=None, on_click=do_test_hotkey).props(
                         "dense no-caps"
                     ).classes("ll-btn-secondary text-xs px-2.5 shrink-0")
@@ -174,18 +174,18 @@ def open_watcher_settings_dialog(
                     value=s.presentmon_bridge_path,
                     placeholder=r"e.g. D:\Development\presentmon-bridge\build\Release\presentmon-bridge.exe",
                 ).props("dense outlined").classes("w-full ll-num")
-                bridge_status_lbl = ui.label("").classes("text-[11px] ll-num ll-text-muted")
+                bridge_status_lbl = ui.label("").classes("text-[0.6875rem] ll-num ll-text-muted")
 
                 def _refresh_bridge_probe(run_inspect: bool = False) -> None:
                     path_val = (bridge_in.value or "").strip()
                     avail = check_bridge_availability(path_val)
                     if not avail["available"]:
                         bridge_status_lbl.set_text(f"Unavailable: {avail['reason']}")
-                        bridge_status_lbl.classes(replace="text-[11px] ll-num ll-text-warning")
+                        bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-warning")
                         return
                     if not run_inspect:
                         bridge_status_lbl.set_text(f"Ready: {avail['exe_path']} (PresentMonAPI2Loader.dll verified)")
-                        bridge_status_lbl.classes(replace="text-[11px] ll-num ll-text-positive")
+                        bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-positive")
                         return
                     try:
                         info = inspect_bridge(path_val)
@@ -193,10 +193,10 @@ def open_watcher_settings_dialog(
                             f"OK · PM Service v{info.get('api_version', '?')} · {info.get('gpu', 'Unknown GPU')} "
                             f"({info.get('frame_metrics_count', 0)} frame / {info.get('dynamic_metrics_count', 0)} HW metrics)"
                         )
-                        bridge_status_lbl.classes(replace="text-[11px] ll-num ll-text-positive")
+                        bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-positive")
                     except Exception as exc:
                         bridge_status_lbl.set_text(f"Inspect failed: {exc}")
-                        bridge_status_lbl.classes(replace="text-[11px] ll-num ll-text-danger")
+                        bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-danger")
 
                 _refresh_bridge_probe(run_inspect=False)
 
@@ -232,7 +232,7 @@ def open_watcher_settings_dialog(
                     ).props("dense outlined").classes("w-56 ll-num")
                     ui.label(
                         "Used by Level 2 Run-to-Run Consistency to judge convergence and forecast how many independent runs are needed."
-                    ).classes("text-[11px] ll-text-subtle flex-1 min-w-[200px]")
+                    ).classes("text-[0.6875rem] ll-text-subtle flex-1 min-w-[12.5rem]")
 
         def save() -> None:
             combo = (hk_combo_in.value or "").strip() or "Shift+PageDown"
@@ -260,6 +260,7 @@ def open_watcher_settings_dialog(
                     bridge_poll_ms=max(50, min(5000, int(bridge_poll_in.value or 250))),
                     bridge_auto_stop_idle_ms=max(0, int(bridge_idle_in.value or 0)),
                     target_precision_ms=max(0.1, min(25.0, float(target_prec_in.value or 2.0))),
+                    ui_density=s.ui_density,
                 )
             )
             ui.notify("Capture, bridge & precision settings saved", type="positive")
@@ -327,7 +328,7 @@ def _render_hw_connection_section(
     else:
         with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
             ui.label(f"{snap.port} · {snap.board_name or 'OSLTT'} · FW {snap.firmware_version or '?'}").classes(
-                "ll-num text-[11px] ll-text-positive truncate"
+                "ll-num text-[0.6875rem] ll-text-positive truncate"
             )
 
             def do_disconnect() -> None:
@@ -336,7 +337,7 @@ def _render_hw_connection_section(
                 refresh_deck()
 
             ui.button("Disconnect", on_click=do_disconnect).props("flat dense no-caps").classes(
-                "ll-btn-danger-ghost text-[11px] px-2 shrink-0"
+                "ll-btn-danger-ghost text-[0.6875rem] px-2 shrink-0"
             )
 
 
@@ -482,10 +483,10 @@ def _render_hw_controls_section(
 
 def _render_activity_log(entries: list[dict[str, str]]) -> None:
     if not entries:
-        ui.label("No ingest activity yet.").classes("text-[11px] ll-text-subtle")
+        ui.label("No ingest activity yet.").classes("text-[0.6875rem] ll-text-subtle")
         return
     with ui.column().classes(
-        "w-full ll-surface-inset ll-border px-2.5 py-2 gap-0.5 max-h-40 overflow-y-auto ll-num text-[11px]"
+        "w-full ll-surface-inset ll-border px-2.5 py-2 gap-0.5 max-h-40 overflow-y-auto ll-num text-[0.6875rem]"
     ).style("border-radius: 2px;"):
         for item in entries:
             clr = {
@@ -615,17 +616,17 @@ def create_capture_drawer(
                         if manager.settings.capture_source == "PRESENTMON_BRIDGE":
                             b_proc = (deck_state.get("bridge_process") or b_snap.process_name or "target").strip()
                             ui.label(f"Bridge ({b_proc}) records from Shot #1 → Finish").classes(
-                                "text-[11px] ll-text-muted ll-num"
+                                "text-[0.6875rem] ll-text-muted ll-num"
                             )
                         elif manager.settings.hotkey_enabled and manager.settings.hotkey_combo:
                             ui.label(f"Auto-triggers {manager.settings.hotkey_combo} on Shot #1").classes(
-                                "text-[11px] ll-text-muted ll-num"
+                                "text-[0.6875rem] ll-text-muted ll-num"
                             )
                     if st and last_ms is not None:
                         ui.label(
                             f"Last {fmt(last_ms)} · Med {fmt(st['median'])} · GM {fmt(st['geomean'])} · SD ±{fmt(st['stddev'])} ms"
                             + (f" · {snap.failed_shots} missed" if snap.failed_shots else "")
-                        ).classes("ll-num text-[11px] ll-text")
+                        ).classes("ll-num text-[0.6875rem] ll-text")
                     ui.linear_progress(value=frac, show_value=False).props("color=positive").classes("w-full")
             elif snap.last_error:
                 with ui.row().classes("w-full items-start gap-2 ll-callout ll-callout-err text-xs"):
@@ -655,7 +656,7 @@ def create_capture_drawer(
                             f"font-semibold ll-num {'ll-text-positive' if is_ready_or_rec else 'll-text-warning'}"
                         )
                         if b_snap.lock_fps:
-                            ui.label(f"{b_snap.lock_fps:.0f} FPS").classes("ll-num text-[11px] ll-text-muted")
+                            ui.label(f"{b_snap.lock_fps:.0f} FPS").classes("ll-num text-[0.6875rem] ll-text-muted")
                     meta_bits: list[str] = []
                     if b_snap.pid:
                         meta_bits.append(f"PID {b_snap.pid}")
@@ -664,7 +665,7 @@ def create_capture_drawer(
                     if b_snap.fullscreen_window:
                         meta_bits.append(f"{b_snap.fullscreen_window['w']}×{b_snap.fullscreen_window['h']}")
                     if meta_bits:
-                        ui.label(" · ".join(meta_bits)).classes("ll-num text-[11px] ll-text-muted")
+                        ui.label(" · ".join(meta_bits)).classes("ll-num text-[0.6875rem] ll-text-muted")
                     tele_bits: list[str] = []
                     if b_snap.gpu_power_w is not None:
                         tele_bits.append(f"{b_snap.gpu_power_w:.0f}W")
@@ -675,7 +676,7 @@ def create_capture_drawer(
                     if b_snap.vram_used_mb is not None:
                         tele_bits.append(f"{b_snap.vram_used_mb / 1024.0:.1f} GB")
                     if tele_bits:
-                        ui.label(" · ".join(tele_bits)).classes("ll-num text-[11px] ll-text")
+                        ui.label(" · ".join(tele_bits)).classes("ll-num text-[0.6875rem] ll-text")
 
     @ui.refreshable
     def drawer_body() -> None:
@@ -687,7 +688,7 @@ def create_capture_drawer(
         # Drawer Header
         with ui.row().classes("w-full items-center justify-between px-3 py-2 ll-border-b shrink-0"):
             with ui.row().classes("items-center gap-2"):
-                ui.label("Live Capture").classes("text-[13px] font-semibold ll-text")
+                ui.label("Live Capture").classes("text-[0.8125rem] font-semibold ll-text")
                 if snap.connected:
                     badge_cls = "ll-badge-warn" if snap.state in ("ARMED", "RUNNING") else "ll-badge-ok"
                     ui.label(snap.state).classes(f"ll-badge ll-num {badge_cls}")
@@ -726,14 +727,14 @@ def create_capture_drawer(
                                 ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip("Jump to Armed Case")
                             ui.button("Disarm", on_click=lambda: smart_arm_case(None)).props(
                                 "flat dense no-caps"
-                            ).classes("ll-btn-ghost text-[11px] px-1.5")
+                            ).classes("ll-btn-ghost text-[0.6875rem] px-1.5")
                     ui.label(f"{armed_tc['tested_app']} · {fg_title(armed_tc)}").classes("text-xs font-medium ll-text")
-                    ui.label(f"Stimulus: {stim_txt}").classes("text-[11px] ll-text-muted")
+                    ui.label(f"Stimulus: {stim_txt}").classes("text-[0.6875rem] ll-text-muted")
             else:
                 with ui.column().classes("w-full ll-callout gap-0.5"):
                     ui.label("No Test Case Armed").classes("text-xs font-medium ll-text-muted")
                     ui.label("Click Arm on any test case in Workbench to bind live captures.").classes(
-                        "text-[11px] ll-text-subtle"
+                        "text-[0.6875rem] ll-text-subtle"
                     )
 
             # 2. Live Progress Strip
@@ -774,7 +775,7 @@ def create_capture_drawer(
                         on_click=lambda: open_watcher_settings_dialog(
                             manager, lambda: (_refresh_all_capture(), on_workspace_refresh())
                         ),
-                    ).props("flat dense no-caps").classes("ll-btn-ghost text-[11px] px-1.5")
+                    ).props("flat dense no-caps").classes("ll-btn-ghost text-[0.6875rem] px-1.5")
 
                 with ui.row().classes("w-full gap-1 flex-nowrap"):
                     for src_key, src_lbl in (
@@ -787,7 +788,7 @@ def create_capture_drawer(
                             color=None,
                             on_click=lambda k=src_key: _set_capture_source(k),
                         ).props("dense no-caps").classes(
-                            ("ll-btn-primary" if active else "ll-btn-secondary") + " text-[11.5px] flex-1"
+                            ("ll-btn-primary" if active else "ll-btn-secondary") + " text-[0.72rem] flex-1"
                         )
 
                 if cur_source == "PRESENTMON_BRIDGE":
@@ -804,7 +805,7 @@ def create_capture_drawer(
                             ui.notify(str(exc), type="negative")
                         _refresh_all_capture()
 
-                    with ui.row().classes("w-full items-center justify-between gap-1 text-[11px]"):
+                    with ui.row().classes("w-full items-center justify-between gap-1 text-[0.6875rem]"):
                         with ui.row().classes("items-center gap-1.5 min-w-0 flex-1"):
                             ui.element("span").classes("ll-dot").style(
                                 "background-color: var(--ll-positive);"
@@ -862,7 +863,7 @@ def create_capture_drawer(
                         _refresh_all_capture()
 
                     with ui.row().classes("w-full items-center gap-1 flex-wrap"):
-                        ui.label("Preset:").classes("text-[11px] ll-text-subtle")
+                        ui.label("Preset:").classes("text-[0.6875rem] ll-text-subtle")
                         for p_exe in preset_exes:
                             is_cur = (deck_state.get("bridge_process") or "").strip().lower() == p_exe.lower()
                             btn = ui.button(
@@ -871,7 +872,7 @@ def create_capture_drawer(
                                 on_click=lambda pe=p_exe: _apply_preset(pe),
                             ).props("dense no-caps").classes(
                                 ("ll-btn-primary" if is_cur else "ll-btn-secondary")
-                                + " ll-num text-[10.5px] px-1.5 py-0 min-h-0"
+                                + " ll-num text-[0.66rem] px-1.5 py-0 min-h-0"
                             )
                             if b_active:
                                 btn.disable()
@@ -955,7 +956,7 @@ def create_capture_drawer(
 
                     if b_snap.stop_reason and b_snap.state == "IDLE":
                         ui.label(f"Last stop: {b_snap.stop_reason} ({b_snap.frames:,} frames)").classes(
-                            "ll-num text-[11px] ll-text-muted"
+                            "ll-num text-[0.6875rem] ll-text-muted"
                         )
                 else:
                     def toggle_watcher() -> None:
@@ -991,7 +992,7 @@ def create_capture_drawer(
                         if (s.hotkey_enabled and s.hotkey_combo)
                         else "OFF"
                     )
-                    with ui.column().classes("w-full gap-0.5 text-[11px] ll-text-muted"):
+                    with ui.column().classes("w-full gap-0.5 text-[0.6875rem] ll-text-muted"):
                         ui.label(
                             f"Folders: {' + '.join(configured_dirs)}" if configured_dirs else "Folders: None configured"
                         )

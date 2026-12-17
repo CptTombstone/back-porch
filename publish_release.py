@@ -182,11 +182,12 @@ def _collect_exports(
             SELECT tc.*,
                    p.name AS project_name,
                    a.title AS app_title,
-                   a.preset_name AS app_preset_name,
+                   ap.name AS app_preset_name,
                    d.model AS display_model
             FROM test_case tc
             JOIN project p ON p.id = tc.project_id
             JOIN application a ON a.id = tc.application_id
+            LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             JOIN display d ON d.id = tc.display_id
             ORDER BY tc.project_id ASC, tc.id ASC;
             """

@@ -5,11 +5,64 @@ from typing import Any
 
 from nicegui import app as nicegui_app, ui
 
-# Centralized Typography Tokens (Self-hosted Roboto Condensed + tabular monospace)
+# Centralized Typography & Density Tokens (Self-hosted Roboto Condensed + tabular monospace)
 FONT_FAMILY_NAME = "Roboto Condensed"
 FONT_SANS = "'Roboto Condensed', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
 FONT_MONO = "'JetBrains Mono', 'Cascadia Code', 'Consolas', 'Courier New', monospace"
 BUNDLED_FONTS_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+
+UI_DENSITY_VALUES: tuple[str, ...] = ("comfortable", "compact")
+DEFAULT_UI_DENSITY: str = "comfortable"
+
+
+def normalize_ui_density(value: Any) -> str:
+    """Return canonical UI density ('comfortable' | 'compact'), defaulting to 'comfortable'."""
+    raw = str(value or "").strip().lower()
+    return raw if raw in UI_DENSITY_VALUES else DEFAULT_UI_DENSITY
+
+
+def chart_font_sizes(density: str = DEFAULT_UI_DENSITY) -> dict[str, int]:
+    """Return density-scaled ECharts font sizes (~2px larger in Comfortable vs Compact)."""
+    d = normalize_ui_density(density)
+    if d == "compact":
+        return {
+            "axis_label": 11,
+            "axis_name": 11,
+            "data_label": 11,
+            "legend": 11,
+            "tooltip": 11,
+            "mark_label": 10,
+            "annotation": 10,
+        }
+    return {
+        "axis_label": 13,
+        "axis_name": 13,
+        "data_label": 13,
+        "legend": 13,
+        "tooltip": 13,
+        "mark_label": 12,
+        "annotation": 12,
+    }
+
+
+def apply_density_js(density: str = DEFAULT_UI_DENSITY) -> str:
+    """Build client-side JS to apply html.density-* class and resize mounted ECharts."""
+    d = normalize_ui_density(density)
+    return (
+        "(function () {"
+        "  var r = document.documentElement;"
+        "  r.classList.remove('density-comfortable', 'density-compact');"
+        f"  r.classList.add('density-{d}');"
+        "  requestAnimationFrame(function () {"
+        "    document.querySelectorAll('[_echarts_instance_]').forEach(function (el) {"
+        "      try {"
+        "        var proxy = el.__vueParentComponent && el.__vueParentComponent.proxy;"
+        "        if (proxy && proxy.chart) proxy.chart.resize();"
+        "      } catch (_) {}"
+        "    });"
+        "  });"
+        "})();"
+    )
 
 _STATIC_FONT_FACES: tuple[tuple[str, int, str], ...] = (
     ("RobotoCondensed-Regular.ttf", 400, "normal"),
@@ -102,9 +155,13 @@ _LIGHT_CHART_PALETTE: dict[str, Any] = {
 }
 
 
-def get_chart_palette(dark: bool = True) -> dict[str, Any]:
-    """Return surface, grid, text, and semantic colors for ECharts & Matplotlib."""
-    return dict(_DARK_CHART_PALETTE if dark else _LIGHT_CHART_PALETTE)
+def get_chart_palette(dark: bool = True, density: str = DEFAULT_UI_DENSITY) -> dict[str, Any]:
+    """Return surface, grid, text, semantic colors, and density-scaled font sizes for ECharts & Matplotlib."""
+    d = normalize_ui_density(density)
+    pal = dict(_DARK_CHART_PALETTE if dark else _LIGHT_CHART_PALETTE)
+    pal["density"] = d
+    pal["fonts"] = chart_font_sizes(d)
+    return pal
 
 
 _THEME_CSS = f"""
@@ -210,12 +267,23 @@ body.body--light {
     --ll-ol-rail: #A8B1BF;
 }
 
+html {
+    font-size: 19px;
+}
+html.density-comfortable {
+    font-size: 19px;
+}
+html.density-compact {
+    font-size: 16px;
+}
 html, body {
     font-family: var(--ll-font-sans);
     background-color: var(--ll-bg) !important;
     color: var(--ll-text) !important;
-    font-size: 14px;
     line-height: 1.45;
+}
+body {
+    font-size: 0.875rem;
 }
 
 /* Protect Monospace / Code elements from sans-serif inheritance; Material Icons / .q-icon keep Quasar's exact icon fonts */
@@ -277,9 +345,9 @@ html, body {
     background-color: var(--ll-header-bg) !important;
     border-bottom: 1px solid var(--ll-header-border);
     color: var(--ll-header-text) !important;
-    height: 44px;
-    min-height: 44px;
-    padding: 0 10px !important;
+    height: 2.75rem;
+    min-height: 2.75rem;
+    padding: 0 0.625rem !important;
 }
 .ll-header .q-btn,
 .ll-header .q-icon {
@@ -289,10 +357,10 @@ html, body {
     background-color: var(--ll-header-hover) !important;
 }
 .ll-header-tab {
-    height: 44px !important;
+    height: 2.75rem !important;
     border-radius: 0 !important;
-    padding: 0 12px !important;
-    font-size: 12.5px !important;
+    padding: 0 0.75rem !important;
+    font-size: 0.78rem !important;
     font-weight: 500 !important;
     color: rgba(255, 255, 255, 0.86) !important;
     border-bottom: 2px solid transparent !important;
@@ -308,11 +376,11 @@ html, body {
 }
 .ll-header-select .q-field__inner,
 .ll-header-select .q-field__control {
-    min-height: 28px !important;
-    height: 28px !important;
+    min-height: 1.75rem !important;
+    height: 1.75rem !important;
     background: rgba(0, 0, 0, 0.16) !important;
     border-radius: 2px !important;
-    padding: 0 8px !important;
+    padding: 0 0.5rem !important;
     align-items: center !important;
 }
 .ll-header-select .q-field__inner {
@@ -326,20 +394,20 @@ html, body {
     border-color: rgba(255, 255, 255, 0.65) !important;
 }
 .ll-header-select .q-field__control-container {
-    height: 28px !important;
-    min-height: 28px !important;
+    height: 1.75rem !important;
+    min-height: 1.75rem !important;
     padding: 0 !important;
     display: flex !important;
     align-items: center !important;
 }
 .ll-header-select .q-field__native {
-    min-height: 28px !important;
-    height: 28px !important;
+    min-height: 1.75rem !important;
+    height: 1.75rem !important;
     padding: 0 !important;
     display: flex !important;
     align-items: center !important;
     color: #FFFFFF !important;
-    font-size: 12.5px !important;
+    font-size: 0.78rem !important;
 }
 .ll-header-select .q-field__native span {
     color: #FFFFFF !important;
@@ -351,31 +419,31 @@ html, body {
 .ll-header-select .q-field__marginal,
 .ll-header-select .q-icon {
     color: #FFFFFF !important;
-    height: 28px !important;
-    min-height: 28px !important;
+    height: 1.75rem !important;
+    min-height: 1.75rem !important;
     padding: 0 !important;
     display: flex !important;
     align-items: center !important;
 }
 
-/* Persistent 26px Bottom Status Bar */
+/* Persistent Bottom Status Bar */
 .ll-statusbar {
-    height: 26px !important;
-    min-height: 26px !important;
-    max-height: 26px !important;
+    height: 1.625rem !important;
+    min-height: 1.625rem !important;
+    max-height: 1.625rem !important;
     background-color: var(--ll-surface-inset) !important;
     border-top: 1px solid var(--ll-border) !important;
     color: var(--ll-text-muted) !important;
-    font-size: 12px !important;
+    font-size: 0.75rem !important;
     line-height: 1 !important;
-    padding: 0 10px !important;
+    padding: 0 0.625rem !important;
 }
 .ll-status-btn {
-    height: 22px !important;
-    min-height: 22px !important;
-    padding: 0 6px !important;
+    height: 1.375rem !important;
+    min-height: 1.375rem !important;
+    padding: 0 0.375rem !important;
     border-radius: 2px !important;
-    font-size: 12px !important;
+    font-size: 0.75rem !important;
     color: var(--ll-text-muted) !important;
 }
 .ll-status-btn:hover {
@@ -444,7 +512,7 @@ html, body {
 .ll-text-info { color: var(--ll-info); }
 
 .ll-section-label {
-    font-size: 12px;
+    font-size: 0.75rem;
     font-weight: 600;
     letter-spacing: 0.05em;
     text-transform: uppercase;
@@ -456,12 +524,12 @@ html, body {
 }
 .ll-code-inline {
     font-family: var(--ll-font-mono);
-    font-size: 12px;
+    font-size: 0.75rem;
     color: var(--ll-text-muted);
     background-color: var(--ll-surface-inset);
     border: 1px solid var(--ll-border-subtle);
     border-radius: 2px;
-    padding: 1px 6px;
+    padding: 0.0625rem 0.375rem;
 }
 
 /* Table Header & Rows */
@@ -469,7 +537,7 @@ html, body {
     background-color: var(--ll-surface-alt);
     border-bottom: 1px solid var(--ll-border);
     color: var(--ll-text-muted);
-    font-size: 12px;
+    font-size: 0.75rem;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
@@ -599,10 +667,10 @@ html, body {
 .ll-badge {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 1px 6px;
+    gap: 0.25rem;
+    padding: 0.0625rem 0.375rem;
     border-radius: 2px;
-    font-size: 12px;
+    font-size: 0.75rem;
     font-weight: 600;
     line-height: 1.45;
     border: 1px solid transparent;
@@ -638,9 +706,9 @@ html, body {
 .ll-tag {
     display: inline-flex;
     align-items: center;
-    padding: 1px 5px;
+    padding: 0.0625rem 0.3125rem;
     border-radius: 2px;
-    font-size: 11.5px;
+    font-size: 0.72rem;
     font-weight: 600;
     line-height: 1.35;
     border: 1px solid transparent;
@@ -649,7 +717,7 @@ html, body {
 .ll-tag-mono {
     font-family: var(--ll-font-mono);
     font-variant-numeric: tabular-nums;
-    font-size: 11.5px;
+    font-size: 0.72rem;
     font-weight: 500;
 }
 
@@ -732,16 +800,16 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
     border: 1px solid var(--ll-accent-border) !important;
     color: var(--ll-accent) !important;
     border-radius: 2px !important;
-    font-size: 11px !important;
-    padding: 1px 7px !important;
+    font-size: 0.6875rem !important;
+    padding: 0.0625rem 0.4375rem !important;
 }
 .ll-chip-off {
     background-color: transparent !important;
     border: 1px solid var(--ll-border) !important;
     color: var(--ll-text-muted) !important;
     border-radius: 2px !important;
-    font-size: 11px !important;
-    padding: 1px 7px !important;
+    font-size: 0.6875rem !important;
+    padding: 0.0625rem 0.4375rem !important;
 }
 .ll-chip-off:hover {
     background-color: var(--ll-hover) !important;
@@ -753,8 +821,8 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
     color: var(--ll-text-muted) !important;
     border-bottom: 2px solid transparent !important;
     border-radius: 0 !important;
-    padding: 4px 10px !important;
-    font-size: 12px !important;
+    padding: 0.25rem 0.625rem !important;
+    font-size: 0.75rem !important;
     font-weight: 500;
 }
 .ll-tab:hover {
@@ -782,14 +850,14 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
 .ll-wb-split {
     display: flex;
     width: 100%;
-    height: calc(100vh - 70px);
+    height: calc(100vh - 4.375rem);
     min-height: 0;
     overflow: hidden;
 }
 .ll-ol-pane {
-    width: 355px;
-    min-width: 335px;
-    max-width: 380px;
+    width: 22.5rem;
+    min-width: 21rem;
+    max-width: 25rem;
     background-color: var(--ll-surface-alt);
     border-right: 1px solid var(--ll-border);
     display: flex;
@@ -798,32 +866,32 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
     flex-shrink: 0;
 }
 .ll-ol-controls {
-    padding: 8px 10px;
+    padding: 0.5rem 0.625rem;
     border-bottom: 1px solid var(--ll-border);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 0.375rem;
     background-color: var(--ll-surface-alt);
     flex-shrink: 0;
 }
 .ll-facets-panel {
     background-color: var(--ll-surface-inset);
     border-bottom: 1px solid var(--ll-border);
-    padding: 8px 10px;
+    padding: 0.5rem 0.625rem;
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    max-height: 220px;
+    gap: 0.4375rem;
+    max-height: 14rem;
     overflow-y: auto;
     flex-shrink: 0;
 }
 .ll-facet-label {
-    font-size: 10px;
+    font-size: 0.65rem;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--ll-text-subtle);
-    margin-bottom: 2px;
+    margin-bottom: 0.125rem;
 }
 
 /* Recessed Outliner Well */
@@ -865,14 +933,14 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    padding: 5px 8px;
+    gap: 0.375rem;
+    padding: 0.3125rem 0.5rem;
     background-color: var(--ll-ol-l1-bg);
     border: 1px solid var(--ll-ol-l1-border);
     border-left: 3px solid var(--ll-ol-l1-accent);
     border-radius: 2px;
     cursor: pointer;
-    font-size: 12.5px;
+    font-size: 0.78rem;
     font-weight: 600;
     color: var(--ll-text);
     width: 100%;
@@ -960,14 +1028,14 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    padding: 4px 8px;
+    gap: 0.375rem;
+    padding: 0.25rem 0.5rem;
     background-color: var(--ll-ol-l3-bg);
     border: 1px solid var(--ll-ol-l3-border);
     border-left: 2px solid var(--ll-ol-l3-accent);
     border-radius: 2px;
     cursor: pointer;
-    font-size: 12px;
+    font-size: 0.75rem;
     color: var(--ll-text-muted);
     width: 100%;
 }
@@ -1075,7 +1143,7 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
     min-width: 0;
 }
 .ll-tele-label {
-    font-size: 11px;
+    font-size: 0.6875rem;
     color: var(--ll-text-subtle);
     text-transform: uppercase;
     letter-spacing: 0.03em;
@@ -1083,20 +1151,20 @@ body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80;
 .ll-tele-val {
     font-family: var(--ll-font-mono);
     font-variant-numeric: tabular-nums;
-    font-size: 12.5px;
+    font-size: 0.78rem;
     font-weight: 600;
     color: var(--ll-text);
-    margin-top: 2px;
+    margin-top: 0.125rem;
 }
 .ll-pipe-bar {
-    height: 20px;
+    height: 1.25rem;
     display: flex;
     width: 100%;
     border: 1px solid var(--ll-border);
     border-radius: 2px;
     overflow: hidden;
     font-family: var(--ll-font-mono);
-    font-size: 10.5px;
+    font-size: 0.66rem;
     font-weight: 600;
 }
 .ll-flat-row {
@@ -1217,8 +1285,9 @@ def register_static_fonts(target_app: Any = None) -> bool:
     return mounted
 
 
-def install_theme(*, dark: bool = True) -> Any:
-    """Apply Quasar brand colors, register bundled fonts, inject theme CSS, and return DarkMode."""
+def install_theme(*, dark: bool = True, density: str = DEFAULT_UI_DENSITY) -> Any:
+    """Apply Quasar brand colors, register bundled fonts, inject theme CSS & initial density, and return DarkMode."""
+    d = normalize_ui_density(density)
     register_static_fonts(nicegui_app)
     ui.colors(
         primary=BRAND_BLUE,
@@ -1231,5 +1300,8 @@ def install_theme(*, dark: bool = True) -> Any:
         dark="#252526",
         dark_page="#1E1E1E",
     )
-    ui.add_head_html(_THEME_CSS)
+    ui.add_head_html(
+        _THEME_CSS
+        + f"\n<script>(function(){{var r=document.documentElement;r.classList.remove('density-comfortable','density-compact');r.classList.add('density-{d}');}})();</script>"
+    )
     return ui.dark_mode(dark)

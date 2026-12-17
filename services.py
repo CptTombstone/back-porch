@@ -28,6 +28,7 @@ from stats import (
 
 _REF_TABLES = {
     "application",
+    "application_presets",
     "operating_system",
     "system_profile",
     "display",
@@ -168,6 +169,7 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
     p = f"{alias}." if alias else ""
     clauses = [
         f"{p}application_id = ?",
+        f"{p}application_preset_id IS ?",
         f"{p}operating_system_id IS ?",
         f"{p}system_profile_id IS ?",
         f"{p}display_id = ?",
@@ -187,8 +189,11 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
     if stack_key is None:
         stack_key = _tech_stack_key(_normalize_tech_ids(data.get("tech_config_ids")))
 
+    raw_preset_id = data.get("application_preset_id")
+    preset_id = int(raw_preset_id) if raw_preset_id not in (None, "") else None
     params: list[Any] = [
         int(data["application_id"]),
+        preset_id,
         data.get("operating_system_id"),
         data.get("system_profile_id"),
         int(data["display_id"]),
@@ -362,7 +367,17 @@ def _attach_stack_summary(tc: dict[str, Any], stack: list[dict[str, Any]]) -> No
 
 def get_reference_data() -> dict[str, list[dict[str, Any]]]:
     queries = {
-        "applications": "SELECT * FROM application ORDER BY LOWER(title) ASC, id DESC;",
+        "applications": "SELECT id, title, executable_name, version FROM application ORDER BY LOWER(title) ASC, id ASC;",
+        "application_presets": """
+            SELECT ap.id,
+                   ap.application_id,
+                   ap.name,
+                   ap.settings_json,
+                   a.title AS app_title
+            FROM application_presets ap
+            JOIN application a ON a.id = ap.application_id
+            ORDER BY LOWER(a.title) ASC, LOWER(ap.name) ASC, ap.id ASC;
+        """,
         "operating_systems": "SELECT * FROM operating_system ORDER BY id DESC;",
         "system_profiles": "SELECT * FROM system_profile ORDER BY id DESC;",
         "displays": "SELECT * FROM display ORDER BY id DESC;",
@@ -392,15 +407,31 @@ def get_reference_data() -> dict[str, list[dict[str, Any]]]:
 
 
 def save_application(data: dict[str, Any], item_id: int | None = None) -> int:
+    title = str(data.get("title") or "").strip()
+    if not title:
+        raise ValueError("Application title is required.")
     fields = {
-        "title": data["title"].strip(),
+        "title": title,
         "executable_name": (data.get("executable_name") or "").strip() or None,
         "version": (data.get("version") or "").strip() or None,
-        "preset_name": (data.get("preset_name") or "").strip() or None,
-        "settings_json": _canonical_json(data.get("settings_json")),
     }
     with get_connection() as conn:
         return _upsert_row(conn, "application", fields, item_id)
+
+
+def save_application_preset(data: dict[str, Any], item_id: int | None = None) -> int:
+    name = str(data.get("name") or "").strip()
+    if not name:
+        raise ValueError("Preset name is required.")
+    if data.get("application_id") in (None, ""):
+        raise ValueError("Application is required for a settings preset.")
+    fields = {
+        "application_id": int(data["application_id"]),
+        "name": name,
+        "settings_json": _canonical_json(data.get("settings_json")),
+    }
+    with get_connection() as conn:
+        return _upsert_row(conn, "application_presets", fields, item_id)
 
 
 def save_operating_system(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -889,8 +920,8 @@ def list_test_cases_with_stats(
                    a.title AS app_title,
                    a.executable_name AS app_executable,
                    a.version AS app_version,
-                   a.preset_name AS app_preset_name,
-                   a.settings_json AS app_settings_json,
+                   ap.name AS app_preset_name,
+                   ap.settings_json AS app_settings_json,
                    d.model AS display_model,
                    COALESCE(rc.run_count, 0) AS run_count,
                    hw_agg.avg_gpu_load_pct,
@@ -902,6 +933,7 @@ def list_test_cases_with_stats(
                    ft_agg.avg_gpu_busy_pct
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
+            LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             JOIN display d ON d.id = tc.display_id
             LEFT JOIN (
                 SELECT test_case_id, COUNT(*) AS run_count
@@ -1137,11 +1169,15 @@ def _assert_not_duplicate_test_case(
 def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int:
     tech_ids = _normalize_tech_ids(data.get("tech_config_ids"))
     stack_key = _tech_stack_key(tech_ids)
+    raw_preset_id = data.get("application_preset_id")
+    preset_id = int(raw_preset_id) if raw_preset_id not in (None, "") else None
+    app_id = int(data["application_id"])
 
-    payload_for_check = {**data, "tech_stack_key": stack_key}
+    payload_for_check = {**data, "application_id": app_id, "application_preset_id": preset_id, "tech_stack_key": stack_key}
     fields = {
         "project_id": int(data["project_id"]),
-        "application_id": int(data["application_id"]),
+        "application_id": app_id,
+        "application_preset_id": preset_id,
         "operating_system_id": data.get("operating_system_id"),
         "system_profile_id": data.get("system_profile_id"),
         "display_id": int(data["display_id"]),
@@ -1161,6 +1197,14 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
     }
 
     with get_connection() as conn:
+        if preset_id is not None:
+            p_row = conn.execute(
+                "SELECT application_id FROM application_presets WHERE id = ?;", (preset_id,)
+            ).fetchone()
+            if not p_row:
+                raise ValueError(f"Settings preset #{preset_id} does not exist.")
+            if int(p_row["application_id"]) != app_id:
+                raise ValueError("Selected Settings Preset belongs to a different Application.")
         _assert_not_duplicate_test_case(conn, payload_for_check, exclude_id=test_case_id)
         saved_id = _upsert_row(conn, "test_case", fields, test_case_id)
 
@@ -1172,6 +1216,44 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
             )
         _touch_project(conn, fields["project_id"])
         return saved_id
+
+
+def bulk_reassign_preset(case_ids: list[int] | tuple[int, ...], application_preset_id: int | None) -> int:
+    """Reassign `application_preset_id` (or clear to None) for a group of test cases atomically."""
+    unique_ids = sorted({int(cid) for cid in case_ids})
+    if not unique_ids:
+        return 0
+    preset_id = int(application_preset_id) if application_preset_id not in (None, "") else None
+    placeholders = ", ".join("?" for _ in unique_ids)
+
+    with get_connection() as conn:
+        rows = conn.execute(
+            f"SELECT id, project_id, application_id FROM test_case WHERE id IN ({placeholders});",
+            unique_ids,
+        ).fetchall()
+        if not rows:
+            return 0
+        if preset_id is not None:
+            p_row = conn.execute(
+                "SELECT application_id FROM application_presets WHERE id = ?;",
+                (preset_id,),
+            ).fetchone()
+            if not p_row:
+                raise ValueError(f"Settings preset #{preset_id} does not exist.")
+            preset_app_id = int(p_row["application_id"])
+            mismatched = [int(r["id"]) for r in rows if int(r["application_id"]) != preset_app_id]
+            if mismatched:
+                raise ValueError(
+                    f"Cannot assign preset #{preset_id} to test case(s) with a different application: {mismatched}"
+                )
+
+        cur = conn.execute(
+            f"UPDATE test_case SET application_preset_id = ? WHERE id IN ({placeholders});",
+            [preset_id, *unique_ids],
+        )
+        for pid in {int(r["project_id"]) for r in rows}:
+            _touch_project(conn, pid)
+        return max(0, int(cur.rowcount or 0))
 
 
 def update_test_case_status(test_case_id: int, status: str) -> None:
@@ -1354,10 +1436,11 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str
             SELECT tc.*,
                    a.title AS app_title,
                    a.executable_name AS app_executable,
-                   a.preset_name AS app_preset_name,
-                   a.settings_json AS app_settings_json
+                   ap.name AS app_preset_name,
+                   ap.settings_json AS app_settings_json
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
+            LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             WHERE tc.id = ?;
             """,
             (test_case_id,),
@@ -2046,13 +2129,15 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
             SELECT tc.*,
                    a.title AS app_title,
                    a.executable_name AS app_executable,
-                   a.preset_name AS app_preset_name,
+                   ap.name AS app_preset_name,
+                   ap.settings_json AS app_settings_json,
                    d.model AS display_model,
                    p.name AS project_name,
                    p.target_runs_per_case,
                    p.min_valid_shots_per_run
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
+            LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             JOIN display d ON d.id = tc.display_id
             JOIN project p ON p.id = tc.project_id
             WHERE tc.id = ?;

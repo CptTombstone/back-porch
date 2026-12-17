@@ -8,7 +8,7 @@ A local laboratory desktop-style web application for organizing, capturing, anal
 
 * **CapFrameX-Inspired Dark & Light Modes**: Flat, high-density desktop layout with tabbed workspaces (`1. Projects`, `2. Workbench`, `3. Chart Studio`, `4. Library & DB`), active project switcher, instant Dark/Light toggle, a persistent bottom status bar (`OSLTT`, `Watchers`, `Armed` target, `SQLite WAL` sample count), and a global slide-out **Live Capture** right drawer accessible from any tab.
 * **Projects Portfolio & Release Publishing (`1. Projects`)**: Create and edit projects, track run completion with progress bars and Data Health outlier badges, mark projects for publication (`is_published`), and export sanitized public release archives (**Publish Release ZIP** via `publish_release.py`).
-* **Hardware, Apps & Tech Library (`4. Library & DB`)**: Dedicated inline manager for reusable **Applications** (executable, version, preset, canonicalized `settings_json`), Displays, System Profiles, Operating Systems, Peripherals, and composable **Pipeline Tech Configs**.
+* **Hardware, Apps & Tech Library (`4. Library & DB`)**: Dedicated inline manager for normalized **Applications** (`title`, `executable`, `version`) and their linked **Settings Presets** (`name`, canonicalized `settings_json`), plus Displays, System Profiles, Operating Systems, Peripherals, and composable **Pipeline Tech Configs**.
 
 ### Experimental Design & Data Model (v2)
 
@@ -62,8 +62,9 @@ A local laboratory desktop-style web application for organizing, capturing, anal
 
 ### Quick Install (Windows)
 
-1. Double-click **`install.bat`** (or run `.\install.ps1` in PowerShell). This verifies Python 3.11+, creates `.venv`, installs `requirements.txt`, verifies all package imports, and initializes `latency_lab.db`.
-   *(To perform a clean rebuild of `.venv` later, run `.\install.ps1 -RecreateVenv`.)*
+1. Double-click **`install.bat`** (or run `.\install.ps1` in PowerShell). This verifies Python 3.11+, creates `.venv`, installs `requirements.txt`, verifies all package imports, and initializes or migrates `latency_lab.db`.
+   * **Fetch latest public dataset:** Run `.\install.ps1 -FetchLatestDb` (or answer `y` when prompted on a fresh install) to automatically download the latest release dataset ZIP from GitHub Releases, extract `latency_lab.db`, and run automatic schema migration (e.g., upgrading `dataset-v0.1.0` snapshots to the normalized `application_presets` schema). Add `-Force` to overwrite an existing local `latency_lab.db` (the previous DB is always backed up to `latency_lab.db.bak` first).
+   * *(To perform a clean rebuild of `.venv` later, run `.\install.ps1 -RecreateVenv`.)*
 2. Double-click **`run.bat`** to start Latency Lab (it will run `install.bat` automatically if `.venv` does not exist yet).
 3. Open `http://localhost:8080` in your browser.
 

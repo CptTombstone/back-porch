@@ -5,7 +5,7 @@ from typing import Any
 
 from nicegui import app, run, ui
 
-from capture.watcher import get_capture_manager
+from capture.watcher import CaptureSettings, get_capture_manager
 from db import init_db
 import publish_release as release_exporter
 import services
@@ -13,7 +13,7 @@ from ui.capture_deck import create_capture_drawer
 from ui.chart_studio import render_chart_studio_workspace
 from ui.helpers import confirm_dialog, fg_title
 from ui.refs_dialog import render_refs_workspace
-from ui.theme import install_theme, register_static_fonts
+from ui.theme import apply_density_js, install_theme, normalize_ui_density, register_static_fonts
 from ui.workbench import ensure_wb_state, render_workbench
 
 
@@ -27,11 +27,13 @@ _NAV_TABS: tuple[tuple[str, str], ...] = (
 
 @ui.page("/")
 def main_page() -> None:
-    dark_ctrl = install_theme(dark=True)
     capture_mgr = get_capture_manager()
+    initial_density = normalize_ui_density(capture_mgr.settings.ui_density)
+    dark_ctrl = install_theme(dark=True, density=initial_density)
 
     state: dict[str, Any] = {
         "dark_mode": True,
+        "ui_density": initial_density,
         "active_tab": "workbench",
         "capture_drawer_open": False,
         "projects": services.list_projects(),
@@ -92,6 +94,17 @@ def main_page() -> None:
         state["dark_mode"] = not state["dark_mode"]
         dark_ctrl.set_value(state["dark_mode"])
         theme_toggle_btn.refresh()
+        main_view.refresh()
+
+    def toggle_density() -> None:
+        new_density = "compact" if state["ui_density"] == "comfortable" else "comfortable"
+        state["ui_density"] = new_density
+        updated = CaptureSettings(**{**capture_mgr.settings.__dict__, "ui_density": new_density})
+        capture_mgr.update_settings(updated)
+        ui.run_javascript(apply_density_js(new_density))
+        if right_drawer is not None:
+            right_drawer.props(f"width={400 if new_density == 'comfortable' else 340} breakpoint=1200")
+        density_toggle_btn.refresh()
         main_view.refresh()
 
     def jump_to_case(cid: int) -> None:
@@ -272,7 +285,7 @@ def main_page() -> None:
         with ui.row().classes("items-center gap-0 flex-nowrap h-full"):
             with ui.row().classes("items-center gap-1.5 pr-3 mr-1 flex-nowrap"):
                 ui.icon("show_chart", size="18px").classes("text-white")
-                ui.label("Latency Lab").classes("text-[14px] font-semibold tracking-tight text-white whitespace-nowrap")
+                ui.label("Latency Lab").classes("text-sm font-semibold tracking-tight text-white whitespace-nowrap")
 
             @ui.refreshable
             def nav_tabs() -> None:
@@ -306,6 +319,21 @@ def main_page() -> None:
             capture_ui.render_header_button()
 
             @ui.refreshable
+            def density_toggle_btn() -> None:
+                is_comfy = state["ui_density"] == "comfortable"
+                ui.button(
+                    "Comfortable" if is_comfy else "Compact",
+                    icon="view_comfy" if is_comfy else "view_compact",
+                    on_click=toggle_density,
+                ).props("flat dense no-caps color=white").classes("ll-btn-header text-xs px-2").tooltip(
+                    "Density: Comfortable (~125% scale) — click to switch to Compact"
+                    if is_comfy
+                    else "Density: Compact — click to switch to Comfortable (~125% scale)"
+                )
+
+            density_toggle_btn()
+
+            @ui.refreshable
             def theme_toggle_btn() -> None:
                 is_dark = state["dark_mode"]
                 ui.button(
@@ -318,7 +346,7 @@ def main_page() -> None:
 
             theme_toggle_btn()
 
-    # --- 2. Global Slide-Out Right Drawer (340px Live Capture Deck) ---
+    # --- 2. Global Slide-Out Right Drawer (Live Capture Deck) ---
     def _on_drawer_change(e: Any) -> None:
         val = bool(e.value)
         if state["capture_drawer_open"] != val:
@@ -329,7 +357,7 @@ def main_page() -> None:
         value=False,
         fixed=True,
         bordered=False,
-    ).props("width=340 breakpoint=1200").on_value_change(_on_drawer_change).classes(
+    ).props(f"width={400 if initial_density == 'comfortable' else 340} breakpoint=1200").on_value_change(_on_drawer_change).classes(
         "ll-right-drawer p-0 flex flex-col flex-nowrap overflow-hidden"
     ) as right_drawer:
         capture_ui.render_drawer_body()
@@ -544,7 +572,7 @@ def main_page() -> None:
             with ui.element("div").classes("w-full overflow-x-auto"):
                 with ui.row().classes("w-full ll-table-head px-3 py-2 items-center flex-nowrap gap-3"):
                     ui.label("Publish").classes("w-16 shrink-0")
-                    ui.label("Project Name & Description").classes("flex-1 min-w-[220px]")
+                    ui.label("Project Name & Description").classes("flex-1 min-w-[14rem]")
                     ui.label("Progress").classes("w-40 shrink-0")
                     ui.label("Runs").classes("w-14 text-right shrink-0")
                     ui.label("Data Health").classes("w-44 shrink-0")
@@ -578,8 +606,8 @@ def main_page() -> None:
                                 on_change=on_pub_toggle,
                             ).props("dense").tooltip("Include in cumulative GitHub Release ZIP (is_published)")
 
-                        with ui.column().classes("flex-1 min-w-[220px] gap-0.5"):
-                            ui.label(p["name"]).classes("text-[13.5px] font-semibold ll-text truncate")
+                        with ui.column().classes("flex-1 min-w-[14rem] gap-0.5"):
+                            ui.label(p["name"]).classes("text-[0.845rem] font-semibold ll-text truncate")
                             desc_bits: list[str] = []
                             if p.get("description"):
                                 desc_bits.append(str(p["description"]))

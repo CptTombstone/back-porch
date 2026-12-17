@@ -96,13 +96,15 @@ def format_fg_version_tag(
 
 def app_option(app: dict[str, Any]) -> str:
     bits = [f"#{app['id']}", app["title"]]
-    if app.get("preset_name"):
-        bits.append(f"[{app['preset_name']}]")
     if app.get("version"):
         bits.append(f"v{app['version']}")
     if app.get("executable_name"):
         bits.append(f"({app['executable_name']})")
     return " · ".join(bits)
+
+
+def app_preset_option(preset: dict[str, Any]) -> str:
+    return f"#{preset['id']} · {preset['name']}"
 
 
 def tech_stage_short(stage: dict[str, Any]) -> str:

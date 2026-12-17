@@ -176,7 +176,7 @@ def render_chart_studio_workspace(
         # 1. Left Control Sidebar (responsive width so dropdown labels stay fully readable)
         with ui.element("div").classes(
             "shrink-0 h-full overflow-y-auto p-3 space-y-2.5 ll-surface-alt ll-border-r"
-        ).style("width: clamp(340px, 23vw, 400px);"):
+        ).style("width: clamp(21.5rem, 23vw, 26rem);"):
                 with ui.grid(columns=2).classes("w-full gap-2"):
                     chart_type_sel = ui.select(
                         {
@@ -317,12 +317,12 @@ def render_chart_studio_workspace(
                                     {"hue": "Hue", "saturation": "Saturation", "luminosity": "Luminosity"},
                                     value=cfg.vendor_shift_mode,
                                     on_change=lambda e: _update("vendor_shift_mode", e.value),
-                                ).props("dense no-caps unelevated spread size=sm").classes("w-full text-[11px]")
+                                ).props("dense no-caps unelevated spread size=sm").classes("w-full text-[0.6875rem]")
 
                                 with ui.column().classes("w-full gap-0.5"):
                                     dir_lbl = ui.label(
                                         f"Direction: {active_dir_map.get(int(cfg.vendor_shift_direction), '±')}"
-                                    ).classes("text-[11px] ll-text-subtle ll-num")
+                                    ).classes("text-[0.6875rem] ll-text-subtle ll-num")
                                     dir_slider = ui.slider(
                                         min=-1,
                                         max=1,
@@ -333,7 +333,7 @@ def render_chart_studio_workspace(
                                 with ui.column().classes("w-full gap-0.5"):
                                     mag_lbl = ui.label(
                                         f"Magnitude: {int(round(cfg.vendor_shift_magnitude * 100))}%"
-                                    ).classes("text-[11px] ll-text-subtle ll-num")
+                                    ).classes("text-[0.6875rem] ll-text-subtle ll-num")
                                     mag_slider = ui.slider(
                                         min=0.05,
                                         max=1.0,
@@ -419,7 +419,7 @@ def render_chart_studio_workspace(
                                     preview.refresh()
 
                                 ui.button("Auto", on_click=reset_y_auto).props("flat dense no-caps").classes(
-                                    "ll-btn-ghost text-[11px] px-1.5"
+                                    "ll-btn-ghost text-[0.6875rem] px-1.5"
                                 )
 
                         range_slider = ui.range(
@@ -512,7 +512,7 @@ def render_chart_studio_workspace(
                     if cfg.subtitle_mode != "auto":
                         return
                     with ui.column().classes("w-full gap-1"):
-                        ui.label("Visible Pill Groups").classes("text-[11px] ll-text-subtle")
+                        ui.label("Visible Pill Groups").classes("text-[0.6875rem] ll-text-subtle")
                         with ui.row().classes("w-full gap-1 flex-wrap"):
                             for gid, glabel in PILL_GROUPS:
                                 is_on = gid in cfg.pill_groups
@@ -572,7 +572,7 @@ def render_chart_studio_workspace(
                                 _sync(refresh_filters=True)
 
                             ui.button("Clear Filters", on_click=clear_filters).props("flat dense no-caps").classes(
-                                "text-[11px] ll-text-warning"
+                                "text-[0.6875rem] ll-text-warning"
                             )
 
                     pill_on = "ll-chip-on"
@@ -583,7 +583,7 @@ def render_chart_studio_workspace(
                             if key == "stimulus" and len(vals) <= 1:
                                 continue
                             with ui.column().classes("w-full gap-1"):
-                                ui.label(label).classes("text-[11px] ll-text-subtle")
+                                ui.label(label).classes("text-[0.6875rem] ll-text-subtle")
                                 with ui.row().classes("w-full gap-1 flex-wrap"):
                                     for v in vals:
                                         def toggle_facet(k: str = key, val: str = v) -> None:
@@ -596,7 +596,7 @@ def render_chart_studio_workspace(
 
                         if key == "app" and has_baselines:
                             with ui.column().classes("w-full gap-1"):
-                                ui.label("Baseline Reference").classes("text-[11px] ll-text-subtle")
+                                ui.label("Baseline Reference").classes("text-[0.6875rem] ll-text-subtle")
 
                                 def toggle_baseline() -> None:
                                     state["include_baseline"] = not state["include_baseline"]
@@ -628,7 +628,7 @@ def render_chart_studio_workspace(
         # 3. Right Sidebar: Matching Cases
         with ui.element("div").classes(
             "shrink-0 h-full overflow-y-auto p-3 space-y-2 ll-surface-alt ll-border-l"
-        ).style("width: clamp(310px, 21vw, 370px);"):
+        ).style("width: clamp(19.5rem, 21vw, 24rem);"):
                 @ui.refreshable
                 def cases_editor() -> None:
                     filtered = sort_cases(get_filtered_cases())
@@ -647,7 +647,7 @@ def render_chart_studio_workspace(
                             preview.refresh()
 
                         ui.button("Reset Labels", on_click=reset_labels).props("flat dense no-caps").classes(
-                            "ll-btn-ghost text-[11px] px-1.5"
+                            "ll-btn-ghost text-[0.6875rem] px-1.5"
                         )
 
                     if not filtered:
@@ -703,7 +703,7 @@ def render_chart_studio_workspace(
                                             "Focused" if is_focused else "Focus",
                                             on_click=focus_case,
                                         ).props("flat dense no-caps").classes(
-                                            "text-[11px] shrink-0 "
+                                            "text-[0.6875rem] shrink-0 "
                                             + ("ll-text-positive font-semibold" if is_focused else "ll-text-accent")
                                         )
 
@@ -724,7 +724,7 @@ def render_chart_studio_workspace(
 
                                     ui.textarea(value=current_lbl, on_change=on_label_change).props(
                                         "dense outlined autogrow"
-                                    ).classes("w-full text-[11px] ll-num")
+                                    ).classes("w-full text-[0.6875rem] ll-num")
 
                 cases_editor()
 

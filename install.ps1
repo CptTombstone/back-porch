@@ -1,11 +1,14 @@
 <#
 .SYNOPSIS
     Sets up a local Python virtual environment, installs dependencies,
+    optionally fetches the latest public release dataset from GitHub,
     and initializes (or migrates) the Latency Lab v2 SQLite database.
 #>
 [CmdletBinding()]
 param(
     [switch]$RecreateVenv,
+    [switch]$FetchLatestDb,
+    [switch]$Force,
     [switch]$NoPause
 )
 
@@ -110,13 +113,145 @@ for mod, dist in pkgs:
 & $venvPy -c $verifyScript
 if ($LASTEXITCODE -ne 0) { throw "Package verification failed." }
 
-# 5. Initialize or migrate SQLite database
+function Invoke-FetchLatestReleaseDb {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDbPath,
+        [Parameter(Mandatory = $true)][string]$VenvPython,
+        [switch]$ForceOverwrite,
+        [switch]$NonInteractive
+    )
+
+    $apiUrl = "https://api.github.com/repos/CptTombstone/latency-lab/releases/latest"
+    Write-Step "Fetching latest Latency Lab release dataset from GitHub"
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    } catch {}
+
+    $headers = @{
+        "User-Agent" = "LatencyLab-Installer"
+        "Accept"     = "application/vnd.github+json"
+    }
+    $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -Method Get
+    $releaseTag = if ($release.tag_name) { [string]$release.tag_name } else { "latest" }
+    $assets = @($release.assets)
+    if ($assets.Count -eq 0) {
+        throw "GitHub release '$releaseTag' contains no downloadable assets."
+    }
+
+    $asset = $assets | Where-Object { $_.name -like "*dataset*.zip" } | Select-Object -First 1
+    if (-not $asset) {
+        $asset = $assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
+    }
+    if (-not $asset) {
+        $asset = $assets | Where-Object { $_.name -like "*.db" } | Select-Object -First 1
+    }
+    if (-not $asset -or -not $asset.browser_download_url) {
+        throw "No *dataset*.zip, *.zip, or *.db asset found in GitHub release '$releaseTag'."
+    }
+
+    if (Test-Path -LiteralPath $TargetDbPath) {
+        if (-not $ForceOverwrite) {
+            if ($NonInteractive) {
+                Write-Host "Skipping release DB download: '$TargetDbPath' already exists (pass -Force to overwrite)." -ForegroundColor Yellow
+                return $false
+            }
+            $confirm = Read-Host "Local latency_lab.db already exists. Overwrite with release '$releaseTag'? (Existing DB will be backed up to latency_lab.db.bak) [y/N]"
+            if ($confirm -notmatch '^[Yy]') {
+                Write-Host "Keeping existing latency_lab.db." -ForegroundColor Yellow
+                return $false
+            }
+        }
+    }
+
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("llab_release_dl_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    try {
+        $tmpAsset = Join-Path $tmpDir $asset.name
+        Write-Host "Downloading $($asset.name) ($releaseTag)..." -ForegroundColor Cyan
+        $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if ($curlCmd) {
+            & curl.exe -fsSL $asset.browser_download_url -o $tmpAsset
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmpAsset)) {
+                throw "curl.exe failed to download $($asset.browser_download_url) (exit code $LASTEXITCODE)."
+            }
+        } else {
+            Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $tmpAsset -UseBasicParsing
+        }
+
+        $extractedDb = $null
+        if ($asset.name -like "*.zip") {
+            $extractDir = Join-Path $tmpDir "extracted"
+            Expand-Archive -LiteralPath $tmpAsset -DestinationPath $extractDir -Force
+            $dbCandidates = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter "*.db")
+            $extractedDb = $dbCandidates | Where-Object { $_.Name -ieq "latency_lab.db" } | Select-Object -First 1
+            if (-not $extractedDb) {
+                $extractedDb = $dbCandidates | Select-Object -First 1
+            }
+            if (-not $extractedDb) {
+                throw "Archive '$($asset.name)' did not contain any .db file."
+            }
+        } else {
+            $extractedDb = Get-Item -LiteralPath $tmpAsset
+        }
+
+        if (Test-Path -LiteralPath $TargetDbPath) {
+            $bakPath = "$TargetDbPath.bak"
+            Copy-Item -LiteralPath $TargetDbPath -Destination $bakPath -Force
+            Write-Host "Backed up existing database to $bakPath" -ForegroundColor Yellow
+        }
+        foreach ($sidecar in @("$TargetDbPath-wal", "$TargetDbPath-shm")) {
+            if (Test-Path -LiteralPath $sidecar) {
+                Remove-Item -LiteralPath $sidecar -Force
+            }
+        }
+
+        $stageTarget = "$TargetDbPath.incoming"
+        Copy-Item -LiteralPath $extractedDb.FullName -Destination $stageTarget -Force
+        Move-Item -LiteralPath $stageTarget -Destination $TargetDbPath -Force
+        Write-Host "Installed $($extractedDb.Name) from release '$releaseTag' -> $TargetDbPath" -ForegroundColor Green
+
+        $migCode = @"
+import db
+res = db.init_db()
+if res.get('migrated'):
+    print(f"[OK] Release DB migrated: {res['presets_created']} preset(s) created, {res['apps_deduplicated']} duplicate app(s) merged, {res['cases_updated']} case(s) updated.")
+else:
+    print("[OK] Release DB schema verified and up to date.")
+"@
+        & $VenvPython -c $migCode
+        if ($LASTEXITCODE -ne 0) {
+            throw "Automatic schema migration failed for downloaded release database."
+        }
+        return $true
+    } finally {
+        if (Test-Path -LiteralPath $tmpDir) {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# 5. Optional: Fetch latest GitHub release dataset, then initialize or migrate SQLite database
 $dbPath = Join-Path $PSScriptRoot "latency_lab.db"
 $schemaPath = Join-Path $PSScriptRoot "schema.sql"
 $migrateScript = Join-Path $PSScriptRoot "migrate_v1_to_v2.py"
 
-Write-Step "Checking SQLite database state"
-$dbState = (& $venvPy -c @"
+$fetchedReleaseDb = $false
+$shouldFetchDb = [bool]$FetchLatestDb
+if (-not $shouldFetchDb -and -not $NoPause -and -not (Test-Path -LiteralPath $dbPath)) {
+    Write-Step "Optional public dataset download"
+    $dlAns = Read-Host "Download the latest Latency Lab release dataset from GitHub? [y/N]"
+    if ($dlAns -match '^[Yy]') {
+        $shouldFetchDb = $true
+    }
+}
+
+if ($shouldFetchDb) {
+    $fetchedReleaseDb = Invoke-FetchLatestReleaseDb -TargetDbPath $dbPath -VenvPython $venvPy -ForceOverwrite:$Force -NonInteractive:$NoPause
+}
+
+if (-not $fetchedReleaseDb) {
+    Write-Step "Checking SQLite database state"
+    $dbState = (& $venvPy -c @"
 import sqlite3, pathlib
 p = pathlib.Path(r'$dbPath')
 if not p.exists():
@@ -133,28 +268,31 @@ else:
         print('EMPTY')
 "@).Trim()
 
-switch ($dbState) {
-    "V1" {
-        Write-Host "Detected a Latency Lab v1 database at latency_lab.db." -ForegroundColor Yellow
-        if (Test-Path $migrateScript) {
-            $ans = Read-Host "Upgrade to v2 now? (A timestamped v1 backup is saved automatically) [Y/n]"
-            if ($ans -eq "" -or $ans -match '^[Yy]') {
-                & $venvPy $migrateScript --schema $schemaPath --swap
-                if ($LASTEXITCODE -ne 0) { throw "v1 -> v2 migration failed." }
+    switch ($dbState) {
+        "V1" {
+            Write-Host "Detected a Latency Lab v1 database at latency_lab.db." -ForegroundColor Yellow
+            if (Test-Path $migrateScript) {
+                $ans = Read-Host "Upgrade to v2 now? (A timestamped v1 backup is saved automatically) [Y/n]"
+                if ($ans -eq "" -or $ans -match '^[Yy]') {
+                    & $venvPy $migrateScript --schema $schemaPath --swap
+                    if ($LASTEXITCODE -ne 0) { throw "v1 -> v2 migration failed." }
+                } else {
+                    Write-Host "Skipped migration. Run '.\.venv\Scripts\python.exe migrate_v1_to_v2.py --schema schema.sql --swap' before launching." -ForegroundColor Yellow
+                }
             } else {
-                Write-Host "Skipped migration. Run '.\.venv\Scripts\python.exe migrate_v1_to_v2.py --schema schema.sql --swap' before launching." -ForegroundColor Yellow
+                Write-Host "WARNING: migrate_v1_to_v2.py not found; please upgrade latency_lab.db to v2 before launching." -ForegroundColor Yellow
             }
-        } else {
-            Write-Host "WARNING: migrate_v1_to_v2.py not found; please upgrade latency_lab.db to v2 before launching." -ForegroundColor Yellow
         }
-    }
-    "V2" {
-        Write-Host "Existing v2 database verified (latency_lab.db)." -ForegroundColor Green
-    }
-    default {
-        Write-Host "Initializing fresh v2 database via db.py..." -ForegroundColor Cyan
-        & $venvPy (Join-Path $PSScriptRoot "db.py")
-        if ($LASTEXITCODE -ne 0) { throw "Database initialization failed." }
+        "V2" {
+            Write-Host "Verifying & migrating existing v2 database (latency_lab.db)..." -ForegroundColor Cyan
+            & $venvPy -c "import db; res = db.init_db(); print('[OK] Migrated database (' + str(res['presets_created']) + ' presets, ' + str(res['apps_deduplicated']) + ' merged apps).' if res.get('migrated') else '[OK] Existing v2 database verified (latency_lab.db).')"
+            if ($LASTEXITCODE -ne 0) { throw "Database verification/migration failed." }
+        }
+        default {
+            Write-Host "Initializing fresh v2 database via db.py..." -ForegroundColor Cyan
+            & $venvPy (Join-Path $PSScriptRoot "db.py")
+            if ($LASTEXITCODE -ne 0) { throw "Database initialization failed." }
+        }
     }
 }
 

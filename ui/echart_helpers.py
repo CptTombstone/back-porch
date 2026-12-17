@@ -10,16 +10,28 @@ from analysis.pareto import compute_pareto_frontier
 from stats import HARD_MIN_LATENCY_MS, classify_run_pooled_anomalies, detect_total_latency_outliers
 from ui.colors import contrast_vendor_color
 from ui.helpers import short_run_label
-from ui.theme import FONT_SANS, get_chart_palette
+from ui.theme import DEFAULT_UI_DENSITY, FONT_SANS, chart_font_sizes, get_chart_palette
 
 
 MONO_FONT = "JetBrains Mono, Consolas, monospace"
 SANS_FONT = FONT_SANS
 
 
-def echart_palette(dark: bool = True) -> dict[str, Any]:
-    """Return the standardized theme palette for ECharts views."""
-    return get_chart_palette(dark=dark)
+def echart_palette(dark: bool = True, density: str = DEFAULT_UI_DENSITY) -> dict[str, Any]:
+    """Return the standardized theme palette (including density-scaled font sizes) for ECharts views."""
+    return get_chart_palette(dark=dark, density=density)
+
+
+def _fonts(pal: dict[str, Any]) -> dict[str, int]:
+    f = pal.get("fonts")
+    if isinstance(f, dict):
+        return f
+    return chart_font_sizes(str(pal.get("density") or DEFAULT_UI_DENSITY))
+
+
+def echart_renderer_for_points(point_count: int, *, svg_threshold: int = 800) -> str:
+    """Use crisp SVG rendering for standard charts; fall back to Canvas only for huge traces."""
+    return "svg" if int(point_count) <= int(svg_threshold) else "canvas"
 
 
 def echart_tooltip(
@@ -29,12 +41,13 @@ def echart_tooltip(
     formatter_js: str | None = None,
     axis_pointer: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    fs = _fonts(pal)
     tip: dict[str, Any] = {
         "trigger": trigger,
         "backgroundColor": pal["bg"],
         "borderColor": pal["grid"],
         "borderWidth": 1,
-        "textStyle": {"color": pal["text"], "fontFamily": SANS_FONT, "fontSize": 12},
+        "textStyle": {"color": pal["text"], "fontFamily": SANS_FONT, "fontSize": fs["tooltip"]},
     }
     if axis_pointer:
         tip["axisPointer"] = axis_pointer
@@ -54,14 +67,15 @@ def echart_value_axis(
     show_axis_line: bool = False,
     name_location: str | None = None,
     name_gap: int | None = None,
-    name_font_size: float = 12,
+    name_font_size: float | None = None,
 ) -> dict[str, Any]:
+    fs = _fonts(pal)
     axis: dict[str, Any] = {
         "type": "value",
         "axisLabel": {
             "color": pal["text_muted"],
             "fontFamily": MONO_FONT,
-            "fontSize": 12,
+            "fontSize": fs["axis_label"],
         },
         "splitLine": {"lineStyle": {"color": pal["grid"]}} if show_grid else {"show": False},
     }
@@ -76,7 +90,7 @@ def echart_value_axis(
         axis["nameTextStyle"] = {
             "color": pal["text_muted"],
             "fontFamily": SANS_FONT,
-            "fontSize": name_font_size,
+            "fontSize": name_font_size if name_font_size is not None else fs["axis_name"],
         }
     if name_location:
         axis["nameLocation"] = name_location
@@ -96,10 +110,11 @@ def echart_category_axis(
     show_tick: bool = True,
     show_split: bool = False,
 ) -> dict[str, Any]:
+    fs = _fonts(pal)
     label_cfg: dict[str, Any] = {
         "color": pal["text_muted"] if text_muted else pal["text"],
         "fontFamily": MONO_FONT if mono else SANS_FONT,
-        "fontSize": 12,
+        "fontSize": fs["axis_label"],
     }
     axis: dict[str, Any] = {
         "type": "category",
@@ -143,6 +158,7 @@ def build_sd_reference_overlays(
     Returns (mark_lines, mark_areas, ref_y_vals) where ref_y_vals contains the reference y-levels
     that should be enclosed by the y-axis bounds.
     """
+    fs = _fonts(pal)
     mark_lines: list[dict[str, Any]] = []
     mark_areas: list[list[dict[str, Any]]] = []
     ref_y_vals: list[float] = []
@@ -159,7 +175,7 @@ def build_sd_reference_overlays(
                     "formatter": f"Median {med_f:.2f} ms",
                     "color": pal["accent"],
                     "fontFamily": MONO_FONT,
-                    "fontSize": 11.5,
+                    "fontSize": fs["mark_label"],
                 },
             }
         )
@@ -184,7 +200,7 @@ def build_sd_reference_overlays(
                     "formatter": f"+1 SD ({sd_plus:.2f} ms)",
                     "color": pal["info"],
                     "fontFamily": MONO_FONT,
-                    "fontSize": 11,
+                    "fontSize": fs["mark_label"],
                 },
             }
         )
@@ -197,7 +213,7 @@ def build_sd_reference_overlays(
                     "formatter": f"-1 SD ({sd_minus:.2f} ms)",
                     "color": pal["info"],
                     "fontFamily": MONO_FONT,
-                    "fontSize": 11,
+                    "fontSize": fs["mark_label"],
                 },
             }
         )
@@ -215,7 +231,7 @@ def build_sd_reference_overlays(
                     "formatter": f"IQR High ({fence_hi:.2f} ms)",
                     "color": pal["warning"],
                     "fontFamily": MONO_FONT,
-                    "fontSize": 11,
+                    "fontSize": fs["mark_label"],
                 },
             }
         )
@@ -233,7 +249,7 @@ def build_sd_reference_overlays(
                     "formatter": f"IQR Low ({fence_lo:.2f} ms)",
                     "color": pal["warning"],
                     "fontFamily": MONO_FONT,
-                    "fontSize": 11,
+                    "fontSize": fs["mark_label"],
                 },
             }
         )
@@ -276,6 +292,7 @@ def build_group_bars_option(
     else:
         x_max = round(max(max_upper * 1.15, 1.0), 1)
 
+    fs = _fonts(pal)
     render_err_js = (
         "function(params, api) {"
         "  const yIdx = api.value(0);"
@@ -291,7 +308,7 @@ def build_group_bars_option(
         "    { type: 'text', style: {"
         "        text: lbl, x: high[0] + 8, y: high[1],"
         f"        fill: '{pal['text']}',"
-        "        font: '600 12px JetBrains Mono, Consolas, monospace',"
+        f"        font: '600 {fs['data_label']}px JetBrains Mono, Consolas, monospace',"
         "        textVerticalAlign: 'middle', textAlign: 'left'"
         "    } }"
         "  ];"
@@ -299,11 +316,12 @@ def build_group_bars_option(
         "}"
     )
 
+    is_comfy = pal.get("density") == "comfortable"
     return {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
-        "grid": {"left": 225, "right": 135, "top": 14, "bottom": 34},
+        "grid": {"left": 245 if is_comfy else 225, "right": 150 if is_comfy else 135, "top": 14, "bottom": 36},
         "tooltip": echart_tooltip(
             pal,
             trigger="axis",
@@ -417,6 +435,8 @@ def build_group_range_option(
         x_max = round(max(max_upper * 1.15, 1.0), 1)
 
     fill_opacity = 0.30 if pal.get("is_dark", True) else 0.24
+    fs = _fonts(pal)
+    is_comfy = pal.get("density") == "comfortable"
     render_range_js = (
         "function(params, api) {"
         "  const yIdx = api.value(0);"
@@ -438,7 +458,7 @@ def build_group_range_option(
         "    { type: 'text', style: {"
         "        text: gm + ' ms', x: pMax[0] + 8, y: pMax[1],"
         f"        fill: '{pal['text']}',"
-        "        font: '600 12px JetBrains Mono, Consolas, monospace',"
+        f"        font: '600 {fs['data_label']}px JetBrains Mono, Consolas, monospace',"
         "        textVerticalAlign: 'middle', textAlign: 'left'"
         "    } }"
         "  ] };"
@@ -451,7 +471,7 @@ def build_group_range_option(
         "  const gmItem = arr.find(function(x) { return x && x.seriesName === 'Geomean'; }) || arr[0];"
         "  const d = (gmItem && gmItem.data) || {};"
         "  if (d.geomean === undefined) return '';"
-        "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px;line-height:1.45\">'"
+        f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px;line-height:1.45\">'"
         "    + '<b>' + (d.label || '') + '</b><br/>'"
         "    + 'Geomean: <b>' + Number(d.geomean).toFixed(2) + ' ms</b> (±' + Number(d.sd || 0).toFixed(2) + ')<br/>'"
         "    + 'Median:&nbsp; ' + Number(d.median).toFixed(2) + ' ms<br/>'"
@@ -465,7 +485,7 @@ def build_group_range_option(
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
-        "grid": {"left": 225, "right": 98, "top": 24, "bottom": 34},
+        "grid": {"left": 245 if is_comfy else 225, "right": 112 if is_comfy else 98, "top": 26, "bottom": 36},
         "tooltip": echart_tooltip(
             pal,
             trigger="axis",
@@ -481,7 +501,7 @@ def build_group_range_option(
                 "style": {
                     "text": "│—│ Min–Max   ▬ P5–P95   ┃ Median   ◆ Geomean",
                     "fill": pal["text_muted"],
-                    "font": f"500 11px {SANS_FONT}",
+                    "font": f"500 {fs['legend']}px {SANS_FONT}",
                 },
             }
         ],
@@ -669,6 +689,7 @@ def build_group_tradeoff_option(
         "}"
     )
 
+    fs = _fonts(pal)
     tooltip_js = (
         "function(p) {"
         "  const d = p.data || {};"
@@ -678,7 +699,7 @@ def build_group_tradeoff_option(
         f"  const statusHtml = d.isPareto"
         f"    ? '<span style=\"color:{pal['positive']};font-weight:600\">★ Pareto Optimal</span>'"
         f"    : '<span style=\"color:{pal['warning']}\">Dominated by #' + d.dominatedById + '</span>';"
-        "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px;line-height:1.45\">'"
+        f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px;line-height:1.45\">'"
         "    + '<b>' + (d.shortLabel || '') + '</b><br/>'"
         "    + 'Geomean: <b>' + Number(d.geomean).toFixed(2) + ' ms</b> (±' + Number(d.sd || 0).toFixed(2) + ')<br/>'"
         "    + 'P95:&nbsp;&nbsp;&nbsp;&nbsp; ' + Number(d.p95).toFixed(2) + ' ms<br/>'"
@@ -697,7 +718,7 @@ def build_group_tradeoff_option(
             "text": ideal_text,
             "fill": pal["positive"],
             "opacity": 0.85,
-            "font": f"600 11.5px {SANS_FONT}",
+            "font": f"600 {fs['annotation']}px {SANS_FONT}",
         },
     }
     if maximize_x:
@@ -757,7 +778,7 @@ def build_group_tradeoff_option(
                 "distance": 7,
                 ":formatter": "function(p) { return (p.data && p.data.shortLabel) || ''; }",
                 "color": pal["text"],
-                "fontSize": 11.5,
+                "fontSize": fs["data_label"],
                 "fontWeight": 600,
                 "textBorderColor": pal["surface"],
                 "textBorderWidth": 3,
@@ -834,6 +855,7 @@ def build_case_timeline_option(
         )
     )
 
+    fs = _fonts(pal)
     for run_pos, (orig_idx, r, _vals, _legacy_outs) in enumerate(runs_with_vals):
         rid = int(r["id"])
         run_lbl = f"Run {orig_idx + 1}"
@@ -857,7 +879,7 @@ def build_case_timeline_option(
                         "formatter": run_lbl,
                         "color": pal["text_muted"],
                         "fontFamily": SANS_FONT,
-                        "fontSize": 11.5,
+                        "fontSize": fs["mark_label"],
                     },
                 }
             )
@@ -871,7 +893,7 @@ def build_case_timeline_option(
                         "formatter": run_lbl,
                         "color": pal["text_muted"],
                         "fontFamily": SANS_FONT,
-                        "fontSize": 11.5,
+                        "fontSize": fs["mark_label"],
                     },
                 }
             )
@@ -924,7 +946,7 @@ def build_case_timeline_option(
         "  const clr = d.tier === 'hard_outlier' ? '" + pal["danger"] + "' : '" + pal["warning"] + "';"
         "  const tag = d.tier === 'hard_outlier' ? 'HARD ANOMALY · ' : (d.tier === 'soft_tail' ? 'SOFT TAIL · ' : '');"
         "  const reason = d.reason ? ('<br/><span style=\"color:' + clr + '\">' + tag + d.reason + '</span>') : '';"
-        "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px\">'"
+        f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\">'"
         "    + '<b>' + (d.runLabel || '') + ' · #' + (d.sampleIndex || '') + '</b>: ' + Number(val).toFixed(3) + ' ms'"
         "    + reason"
         "    + '<br/><span style=\"color:" + pal["text_muted"] + "\">Click dot to inspect run</span></div>';"
@@ -958,7 +980,7 @@ def build_case_timeline_option(
             show_axis_line=True,
             name_location="middle",
             name_gap=20,
-            name_font_size=11.5,
+            name_font_size=fs["axis_name"],
         ),
         "yAxis": echart_value_axis(
             pal,
@@ -1199,6 +1221,7 @@ def build_run_scatter_option(
         pad_hi=0.14,
     )
 
+    fs = _fonts(pal)
     dot_tooltip_js = (
         "function(p) {"
         "  const d = p.data || {};"
@@ -1211,7 +1234,7 @@ def build_run_scatter_option(
         "  const rClr = t === 'hard_outlier' ? '" + pal["danger"] + "'"
         "    : (t === 'soft_tail' ? '" + pal["warning"] + "' : '" + pal["info"] + "');"
         "  const reason = d.reason ? ('<br/><span style=\"color:' + rClr + '\">' + d.reason + '</span>') : '';"
-        "  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:12px\">'"
+        f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\">'"
         "    + '<b>' + p.name + '</b>: ' + Number(val).toFixed(3) + ' ms'"
         "    + '<br/>Status: <b>' + status + '</b>' + reason"
         "    + '<br/><span style=\"color:" + pal["text_muted"] + "\">Click dot to toggle exclude</span></div>';"

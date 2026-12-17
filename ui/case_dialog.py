@@ -4,8 +4,9 @@ from typing import Any, Callable
 
 from nicegui import ui
 
+from analysis.invariants import format_app_setting_entry
 import services
-from ui.helpers import app_option, layer_rank, tech_config_option
+from ui.helpers import app_option, layer_rank, parse_extra, tech_config_option
 
 
 _VSYNC_CONDITIONS = ["OFF", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX"]
@@ -70,6 +71,21 @@ def open_case_dialog(
     is_edit = editing_case is not None
 
     app_opts = _opt_map(ref_data["applications"], app_option, none_label=None)
+    all_presets = ref_data.get("application_presets") or []
+    presets_by_app: dict[int, list[dict[str, Any]]] = {}
+    preset_by_id: dict[int, dict[str, Any]] = {}
+    for pr in all_presets:
+        pid_int = int(pr["id"])
+        aid_int = int(pr["application_id"])
+        preset_by_id[pid_int] = pr
+        presets_by_app.setdefault(aid_int, []).append(pr)
+
+    def _preset_opts_for(app_id: Any) -> dict[Any, str]:
+        opts: dict[Any, str] = {None: "None (No Preset)"}
+        if app_id is not None:
+            for pr in presets_by_app.get(int(app_id), []):
+                opts[int(pr["id"])] = str(pr["name"])
+        return opts
     disp_opts = _opt_map(
         ref_data["displays"],
         lambda d: f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
@@ -123,18 +139,65 @@ def open_case_dialog(
                     ui.label(hint).classes("text-xs ll-text-accent")
                 ui.button(icon="close", on_click=dialog.close).props("flat round dense size=sm").classes("ll-btn-ghost")
 
+        init_app_id = _selected("application_id", app_opts, next(iter(app_opts)))
+        init_preset_opts = _preset_opts_for(init_app_id)
+        init_preset_id = _selected("application_preset_id", init_preset_opts, None)
+
         with ui.column().classes("w-full overflow-y-auto max-h-[74vh] pr-2 gap-3"):
             with ui.grid(columns=2).classes("w-full gap-3"):
                 app_sel = ui.select(
                     app_opts,
-                    value=_selected("application_id", app_opts, next(iter(app_opts))),
+                    value=init_app_id,
                     label="Application *",
                 ).props("dense outlined")
+                preset_sel = ui.select(
+                    init_preset_opts,
+                    value=init_preset_id,
+                    label="Settings Preset (optional)",
+                ).props("dense outlined")
+
+                @ui.refreshable
+                def preset_preview() -> None:
+                    cur_pid = preset_sel.value
+                    pr_obj = preset_by_id.get(int(cur_pid)) if cur_pid is not None else None
+                    if not pr_obj:
+                        return
+                    parsed_settings = parse_extra(pr_obj.get("settings_json"))
+                    with ui.column().classes(
+                        "col-span-2 w-full ll-surface-inset ll-border px-2.5 py-1.5 gap-1"
+                    ).style("border-radius: 2px;"):
+                        ui.label(f"Preset Settings Preview — {pr_obj['name']}").classes(
+                            "ll-facet-label"
+                        )
+                        if parsed_settings:
+                            with ui.row().classes("w-full gap-1 flex-wrap"):
+                                for k, v in sorted(parsed_settings.items()):
+                                    tok = format_app_setting_entry(str(k), v)
+                                    if tok:
+                                        ui.label(tok).classes("ll-tag ll-tag-neutral")
+                        else:
+                            ui.label("No settings_json keys defined for this preset.").classes(
+                                "text-[0.6875rem] ll-text-subtle"
+                            )
+
+                preset_preview()
+
+                def on_app_change(e: Any) -> None:
+                    new_opts = _preset_opts_for(e.value)
+                    preset_sel.options = new_opts
+                    if preset_sel.value not in new_opts:
+                        preset_sel.value = None
+                    preset_sel.update()
+                    preset_preview.refresh()
+
+                app_sel.on_value_change(on_app_change)
+                preset_sel.on_value_change(lambda _e: preset_preview.refresh())
+
                 disp_sel = ui.select(
                     disp_opts,
                     value=_selected("display_id", disp_opts, next(iter(disp_opts))),
                     label="Display *",
-                ).props("dense outlined")
+                ).props("dense outlined").classes("col-span-2")
 
                 hz_in = ui.number("Refresh Rate (Hz) *", value=src.get("tested_refresh_rate_hz", 240), min=1, step=0.01).props("dense outlined")
                 with ui.row().classes("w-full gap-2"):
@@ -163,7 +226,7 @@ def open_case_dialog(
                     ui.label("Pipeline Tech Stack (Latency Tech · Frame Gen · Frame Warp)").classes(
                         "ll-section-label"
                     )
-                    ui.label("Empty = Pure Baseline").classes("text-[11px] ll-text-subtle")
+                    ui.label("Empty = Pure Baseline").classes("text-[0.6875rem] ll-text-subtle")
 
                 if tech_opts:
                     with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
@@ -277,6 +340,7 @@ def open_case_dialog(
             payload = {
                 "project_id": project_id,
                 "application_id": int(app_sel.value),
+                "application_preset_id": int(preset_sel.value) if preset_sel.value is not None else None,
                 "display_id": int(disp_sel.value),
                 "operating_system_id": os_sel.value,
                 "system_profile_id": sys_sel.value,

@@ -51,34 +51,6 @@ class RefTabSpec:
 
 
 _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
-    "app": RefTabSpec(
-        collection_key="applications",
-        table_name="application",
-        form_title="Application Profile",
-        entity_label="Application",
-        grid_cols=4,
-        fields=(
-            FieldSpec("title", "Title *", required=True, placeholder="e.g. Cyberpunk 2077"),
-            FieldSpec("executable_name", "Executable (optional)", placeholder="e.g. Cyberpunk2077.exe"),
-            FieldSpec("version", "Version (optional)", placeholder="e.g. 2.21"),
-            FieldSpec("preset_name", "Preset Name (optional)", placeholder="e.g. RT Overdrive"),
-            FieldSpec(
-                "settings_json",
-                "Settings JSON (optional)",
-                kind="json",
-                placeholder='e.g. {"path_tracing": true, "upscaler": "DLSS Quality"}',
-                classes="col-span-4 font-mono",
-            ),
-        ),
-        save_fn=services.save_application,
-        columns=(
-            ("Title", "w-48", lambda a: a["title"], "font-medium ll-text truncate"),
-            ("Preset", "w-32", lambda a: a.get("preset_name") or "—", "ll-text-accent truncate"),
-            ("Version", "w-24", lambda a: a.get("version") or "—", "ll-num ll-text-muted"),
-            ("Executable", "w-40", lambda a: a.get("executable_name") or "—", "ll-num ll-text-muted truncate"),
-            ("Settings JSON", "flex-1", lambda a: a.get("settings_json") or "—", "ll-num ll-text-subtle truncate"),
-        ),
-    ),
     "display": RefTabSpec(
         collection_key="displays",
         table_name="display",
@@ -166,17 +138,30 @@ def render_refs_workspace(
     on_changed: Callable[[], None],
     initial_tab: str = "app",
     *,
-    height_css: str = "calc(100vh - 70px)",
+    height_css: str = "calc(100vh - 4.375rem)",
 ) -> None:
     """Render the tabbed Hardware, Applications & Pipeline Tech catalog inline (Tab 4 or modal)."""
-    state: dict[str, Any] = {"tab": initial_tab, "editing_id": None, "cloning_item": None}
+    state: dict[str, Any] = {
+        "tab": initial_tab,
+        "editing_id": None,
+        "cloning_item": None,
+        "selected_app_id": None,
+        "editing_preset_id": None,
+        "cloning_preset": None,
+    }
 
     @ui.refreshable
     def modal_content() -> None:
         ref_data = services.get_reference_data()
 
         def switch_tab(tab_id: str) -> None:
-            state.update(tab=tab_id, editing_id=None, cloning_item=None)
+            state.update(
+                tab=tab_id,
+                editing_id=None,
+                cloning_item=None,
+                editing_preset_id=None,
+                cloning_preset=None,
+            )
             modal_content.refresh()
 
         def get_source(collection_key: str) -> dict[str, Any] | None:
@@ -187,8 +172,12 @@ def render_refs_workspace(
         def handle_delete(table: str, item_id: int) -> None:
             try:
                 services.delete_reference_item(table, item_id)
-                if state["editing_id"] == item_id:
+                if table == "application_presets" and state["editing_preset_id"] == item_id:
+                    state["editing_preset_id"] = None
+                elif table != "application_presets" and state["editing_id"] == item_id:
                     state["editing_id"] = None
+                if table == "application" and state["selected_app_id"] == item_id:
+                    state["selected_app_id"] = None
                 ui.notify("Deleted", type="info")
                 modal_content.refresh()
                 on_changed()
@@ -201,7 +190,9 @@ def render_refs_workspace(
                     cls = "ll-tab ll-tab--active" if state["tab"] == tid else "ll-tab"
                     ui.button(label, on_click=lambda t=tid: switch_tab(t)).props("flat dense no-caps").classes(cls)
 
-            if state["tab"] == "tech":
+            if state["tab"] == "app":
+                _render_applications_tab(ref_data, state, handle_delete, modal_content.refresh, on_changed)
+            elif state["tab"] == "tech":
                 _render_tech_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
             else:
                 _render_generic_ref_tab(
@@ -540,7 +531,7 @@ def _render_tech_tab(
     _render_ref_table(
         columns=[
             ("Tech", "w-44", lambda c: c["technology_name"], "font-medium ll-text truncate"),
-            ("Layer", "w-28", lambda c: c.get("integration_layer") or "—", "ll-text-muted text-[11px]"),
+            ("Layer", "w-28", lambda c: c.get("integration_layer") or "—", "ll-text-muted text-[0.6875rem]"),
             ("App / Model", "w-28", lambda c: " / ".join(p for p in (c.get("app_version"), c.get("model_version")) if p) or "—", "ll-text"),
             ("Mode / Factor", "w-28", lambda c: fg_factor_label(c["mode"], c.get("multiplier"), c.get("target_fps"), adaptive_prefix="Target ") or c["mode"], "ll-num ll-text-accent"),
             ("Extra Params", "flex-1", lambda c: ", ".join(f"{k}: {v}" for k, v in parse_extra(c.get("extra_params")).items()) or "—", "ll-num ll-text-muted truncate"),
@@ -551,3 +542,273 @@ def _render_tech_tab(
         on_edit=start_edit,
         on_delete=on_delete,
     )
+
+
+# --- Normalized Applications & Linked Settings Presets Tab ---
+
+
+def _render_applications_tab(
+    ref_data: dict[str, list[dict[str, Any]]],
+    state: dict[str, Any],
+    on_delete: Callable[[str, int], None],
+    refresh_modal: Callable[[], None],
+    on_changed: Callable[[], None],
+) -> None:
+    apps = ref_data["applications"]
+    presets = ref_data.get("application_presets") or []
+    app_by_id = {int(a["id"]): a for a in apps}
+    preset_count_by_app: dict[int, int] = {}
+    for p in presets:
+        aid = int(p["application_id"])
+        preset_count_by_app[aid] = preset_count_by_app.get(aid, 0) + 1
+
+    sel_app_id = state.get("selected_app_id")
+    if sel_app_id is not None and int(sel_app_id) not in app_by_id:
+        sel_app_id = None
+        state["selected_app_id"] = None
+
+    with ui.row().classes("w-full flex-1 min-h-0 gap-4 flex-nowrap overflow-hidden"):
+        # Left Column (44%): Applications (title, executable, version)
+        with ui.column().classes("h-full min-h-0 gap-2.5 flex-nowrap overflow-hidden").style("flex: 0 0 44%;"):
+            @ui.refreshable
+            def app_form() -> None:
+                editing_app = (
+                    app_by_id.get(int(state["editing_id"]))
+                    if state["editing_id"] is not None
+                    else state["cloning_item"]
+                ) or {}
+
+                def cancel_app() -> None:
+                    state["editing_id"] = None
+                    state["cloning_item"] = None
+                    app_form.refresh()
+
+                with ui.column().classes("w-full pb-2.5 ll-divider-b gap-2 shrink-0"):
+                    _form_header("Application", state, cancel_app)
+                    with ui.grid(columns=3).classes("w-full gap-2"):
+                        title_in = ui.input(
+                            "Title *", value=editing_app.get("title") or "", placeholder="e.g. Cyberpunk 2077"
+                        ).props("dense outlined").classes("col-span-3")
+                        exe_in = ui.input(
+                            "Executable",
+                            value=editing_app.get("executable_name") or "",
+                            placeholder="e.g. Cyberpunk2077.exe",
+                        ).props("dense outlined").classes("col-span-2 ll-num")
+                        ver_in = ui.input(
+                            "Version", value=editing_app.get("version") or "", placeholder="e.g. 2.21"
+                        ).props("dense outlined").classes("ll-num")
+
+                    def save_app() -> None:
+                        t_val = (title_in.value or "").strip()
+                        if not t_val:
+                            ui.notify("Application Title is required.", type="warning")
+                            return
+                        payload = {
+                            "title": t_val,
+                            "executable_name": (exe_in.value or "").strip() or None,
+                            "version": (ver_in.value or "").strip() or None,
+                        }
+                        try:
+                            new_id = services.save_application(payload, item_id=state["editing_id"])
+                            state["editing_id"] = None
+                            state["cloning_item"] = None
+                            state["selected_app_id"] = int(new_id)
+                            ui.notify(f"Saved Application '{t_val}'", type="positive")
+                            refresh_modal()
+                            on_changed()
+                        except Exception as exc:
+                            ui.notify(f"Save failed: {exc}", type="negative")
+
+                    ui.button(
+                        "Update Application" if state["editing_id"] else "Add Application",
+                        on_click=save_app,
+                    ).props("dense no-caps").classes("ll-btn-primary text-xs px-3.5 w-fit")
+
+            app_form()
+
+            def select_app_filter(aid: int | None) -> None:
+                state["selected_app_id"] = aid
+                state["editing_preset_id"] = None
+                state["cloning_preset"] = None
+                refresh_modal()
+
+            with ui.element("div").classes("w-full flex-1 min-h-0 ll-panel overflow-y-auto"):
+                with ui.row().classes("w-full ll-table-head px-3 py-1.5 sticky top-0 z-10 flex-nowrap gap-2"):
+                    ui.label("Application").classes("flex-1 min-w-0")
+                    ui.label("Ver").classes("w-16 shrink-0")
+                    ui.label("Presets").classes("w-14 text-right shrink-0")
+                    ui.label("Actions").classes("w-16 text-right shrink-0")
+
+                for app in apps:
+                    aid = int(app["id"])
+                    is_sel = sel_app_id == aid
+                    p_cnt = preset_count_by_app.get(aid, 0)
+                    row_cls = "w-full items-center text-xs px-3 py-1.5 ll-divider-t cursor-pointer ll-row-hover flex-nowrap gap-2"
+                    row_style = "background-color: var(--ll-selected);" if is_sel else ""
+                    with ui.row().classes(row_cls).style(row_style).on(
+                        "click", lambda _e, xid=aid: select_app_filter(None if sel_app_id == xid else xid)
+                    ).tooltip("Click to filter Settings Presets on the right"):
+                        with ui.column().classes("flex-1 min-w-0 gap-0"):
+                            ui.label(app["title"]).classes("font-medium ll-text truncate")
+                            if app.get("executable_name"):
+                                ui.label(app["executable_name"]).classes("ll-num text-[0.6875rem] ll-text-subtle truncate")
+                        ui.label(app.get("version") or "—").classes("w-16 shrink-0 ll-num ll-text-muted truncate")
+                        ui.label(str(p_cnt)).classes(
+                            "w-14 text-right shrink-0 ll-num " + ("ll-text-accent font-semibold" if p_cnt else "ll-text-subtle")
+                        )
+                        with ui.row().classes("w-16 justify-end gap-0.5 shrink-0").on("click.stop", lambda: None):
+                            def _edit_app(xid: int = aid) -> None:
+                                state["cloning_item"] = None
+                                state["editing_id"] = xid
+                                state["selected_app_id"] = xid
+                                app_form.refresh()
+
+                            ui.button(icon="edit", on_click=_edit_app).props("flat round dense size=xs").classes(
+                                "ll-btn-ghost"
+                            ).tooltip("Edit Application")
+                            ui.button(
+                                icon="delete_outline",
+                                on_click=lambda xid=aid: on_delete("application", xid),
+                            ).props("flat round dense size=xs").classes("ll-btn-danger-ghost").tooltip("Delete Application")
+
+        # Right Column (56%): Linked Settings Presets (application_id, name, settings_json)
+        with ui.column().classes("flex-1 h-full min-h-0 min-w-0 gap-2.5 flex-nowrap overflow-hidden"):
+            app_opts = {int(a["id"]): f"#{a['id']} · {a['title']}" + (f" (v{a['version']})" if a.get("version") else "") for a in apps}
+            preset_by_id = {int(p["id"]): p for p in presets}
+
+            @ui.refreshable
+            def preset_form() -> None:
+                editing_p = (
+                    preset_by_id.get(int(state["editing_preset_id"]))
+                    if state["editing_preset_id"] is not None
+                    else state["cloning_preset"]
+                ) or {}
+
+                def cancel_preset() -> None:
+                    state["editing_preset_id"] = None
+                    state["cloning_preset"] = None
+                    preset_form.refresh()
+
+                with ui.column().classes("w-full pb-2.5 ll-divider-b gap-2 shrink-0"):
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        if state["editing_preset_id"]:
+                            hdr = f"Editing Settings Preset #{state['editing_preset_id']}"
+                        elif state["cloning_preset"]:
+                            hdr = "New Settings Preset (Copied)"
+                        else:
+                            hdr = "New Settings Preset"
+                        ui.label(hdr).classes("ll-section-label")
+                        with ui.row().classes("items-center gap-1.5"):
+                            if sel_app_id is not None and sel_app_id in app_by_id:
+                                ui.label(f"Filtered: {app_by_id[sel_app_id]['title']}").classes("ll-badge ll-badge-info")
+                                ui.button(
+                                    "Show All",
+                                    on_click=lambda: select_app_filter(None),
+                                ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-1.5")
+                            if state["editing_preset_id"] or state["cloning_preset"]:
+                                ui.button("Clear / Cancel", on_click=cancel_preset).props("flat dense no-caps").classes(
+                                    "text-xs ll-btn-ghost px-2"
+                                )
+
+                    if not app_opts:
+                        ui.label("Add an Application on the left before creating Settings Presets.").classes(
+                            "text-xs ll-text-subtle py-1"
+                        )
+                        return
+
+                    default_app_id = editing_p.get("application_id")
+                    if default_app_id not in app_opts:
+                        default_app_id = sel_app_id if sel_app_id in app_opts else next(iter(app_opts))
+
+                    with ui.grid(columns=2).classes("w-full gap-2"):
+                        p_app_sel = ui.select(app_opts, value=default_app_id, label="Application *").props("dense outlined")
+                        p_name_in = ui.input(
+                            "Preset Name *",
+                            value=editing_p.get("name") or "",
+                            placeholder="e.g. RT Overdrive",
+                        ).props("dense outlined")
+                        p_json_in = ui.input(
+                            "Settings JSON (optional)",
+                            value=editing_p.get("settings_json") or "",
+                            placeholder='e.g. {"path_tracing": true, "upscaler": "DLSS Performance"}',
+                        ).props("dense outlined").classes("col-span-2 font-mono")
+
+                    def save_preset() -> None:
+                        p_name = (p_name_in.value or "").strip()
+                        if not p_name or not p_app_sel.value:
+                            ui.notify("Application and Preset Name are required.", type="warning")
+                            return
+                        ok, parsed = _parse_json_object((p_json_in.value or "").strip(), "Settings JSON")
+                        if not ok:
+                            return
+                        payload = {
+                            "application_id": int(p_app_sel.value),
+                            "name": p_name,
+                            "settings_json": parsed,
+                        }
+                        try:
+                            services.save_application_preset(payload, item_id=state["editing_preset_id"])
+                            state["editing_preset_id"] = None
+                            state["cloning_preset"] = None
+                            ui.notify(f"Saved Preset '{p_name}'", type="positive")
+                            refresh_modal()
+                            on_changed()
+                        except Exception as exc:
+                            ui.notify(f"Save failed: {exc}", type="negative")
+
+                    ui.button(
+                        "Update Preset" if state["editing_preset_id"] else "Add Preset",
+                        on_click=save_preset,
+                    ).props("dense no-caps").classes("ll-btn-primary text-xs px-3.5 w-fit")
+
+            preset_form()
+
+            visible_presets = (
+                [p for p in presets if int(p["application_id"]) == int(sel_app_id)]
+                if sel_app_id is not None
+                else presets
+            )
+
+            with ui.element("div").classes("w-full flex-1 min-h-0 ll-panel overflow-y-auto"):
+                with ui.row().classes("w-full ll-table-head px-3 py-1.5 sticky top-0 z-10 flex-nowrap gap-2"):
+                    ui.label("Application").classes("w-36 shrink-0")
+                    ui.label("Preset Name").classes("w-36 shrink-0")
+                    ui.label("Settings JSON").classes("flex-1 min-w-0")
+                    ui.label("Actions").classes("w-16 text-right shrink-0")
+
+                if not visible_presets:
+                    ui.label("No settings presets yet for this selection.").classes("text-xs ll-text-subtle p-3")
+                else:
+                    for pr in visible_presets:
+                        pid = int(pr["id"])
+                        def _clone_preset(xid: int = pid) -> None:
+                            src_p = preset_by_id.get(xid)
+                            if not src_p:
+                                return
+                            state["editing_preset_id"] = None
+                            state["cloning_preset"] = {k: v for k, v in src_p.items() if k != "id"}
+                            preset_form.refresh()
+
+                        def _edit_preset(xid: int = pid) -> None:
+                            state["cloning_preset"] = None
+                            state["editing_preset_id"] = xid
+                            preset_form.refresh()
+
+                        with ui.row().classes(
+                            "w-full items-center text-xs px-3 py-1.5 ll-divider-t cursor-pointer ll-row-hover flex-nowrap gap-2"
+                        ).on("click", lambda _e, fn=_clone_preset: fn()).tooltip("Click row to clone preset into form"):
+                            ui.label(pr.get("app_title") or f"App #{pr['application_id']}").classes(
+                                "w-36 shrink-0 ll-text-muted truncate"
+                            )
+                            ui.label(pr["name"]).classes("w-36 shrink-0 font-medium ll-text-accent truncate")
+                            ui.label(pr.get("settings_json") or "—").classes(
+                                "flex-1 min-w-0 ll-num text-[0.6875rem] ll-text-subtle truncate"
+                            ).tooltip(pr.get("settings_json") or "")
+                            with ui.row().classes("w-16 justify-end gap-0.5 shrink-0").on("click.stop", lambda: None):
+                                ui.button(icon="edit", on_click=_edit_preset).props("flat round dense size=xs").classes(
+                                    "ll-btn-ghost"
+                                ).tooltip("Edit Preset")
+                                ui.button(
+                                    icon="delete_outline",
+                                    on_click=lambda xid=pid: on_delete("application_presets", xid),
+                                ).props("flat round dense size=xs").classes("ll-btn-danger-ghost").tooltip("Delete Preset")

@@ -57,12 +57,19 @@ CREATE TABLE IF NOT EXISTS application (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     title           TEXT NOT NULL,
     executable_name TEXT,
-    version         TEXT,
-    preset_name     TEXT,
-    settings_json   TEXT  -- Canonical JSON (sort_keys=True), e.g. {"path_tracing": true, "upscaler": "DLSS Quality"}
+    version         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_application_title ON application(LOWER(TRIM(title)));
+
+CREATE TABLE IF NOT EXISTS application_presets (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+    name           TEXT NOT NULL,
+    settings_json  TEXT  -- Canonical JSON (sort_keys=True), e.g. {"path_tracing": true, "upscaler": "DLSS Quality"}
+);
+
+CREATE INDEX IF NOT EXISTS idx_application_presets_app ON application_presets(application_id);
 
 -- Composable Pipeline Technologies (unifies Latency Reduction, Frame Gen, and Frame Warp)
 CREATE TABLE IF NOT EXISTS pipeline_technology (
@@ -99,6 +106,7 @@ CREATE TABLE IF NOT EXISTS test_case (
     id                            INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id                    INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
     application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
+    application_preset_id         INTEGER REFERENCES application_presets(id) ON DELETE SET NULL,
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
     display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
@@ -129,6 +137,7 @@ CREATE TABLE IF NOT EXISTS test_case (
 
 CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);
+CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);
 
 CREATE TABLE IF NOT EXISTS lnk_case_tech_config (
