@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import time
 from typing import Any, Callable
 
-from nicegui import ui
+from nicegui import run, ui
 import numpy as np
 
 from analysis.case_matrix import CASE_STATUS_LABELS, COMPLETED_STATUSES
@@ -660,9 +661,28 @@ def render_workbench(
         _refresh_selection_visuals(prev_sel, wb["sel"])
         _refresh_detail_safe()
 
-    def discard_run(case_id: int, run_id: int, *, rearm: bool) -> None:
-        services.delete_test_run(run_id)
-        capture_mgr.forget_run(run_id)
+    pending_mutations: set[str] = set()
+
+    async def discard_run(case_id: int, run_id: int, *, rearm: bool, btn: Any = None) -> None:
+        m_key = f"discard_run:{int(run_id)}"
+        if m_key in pending_mutations:
+            return
+        pending_mutations.add(m_key)
+        if btn is not None:
+            btn.props("loading")
+            btn.disable()
+        try:
+            await run.io_bound(services.delete_test_run, int(run_id))
+        except Exception as exc:
+            if btn is not None:
+                btn.props(remove="loading")
+                btn.enable()
+            ui.notify(f"Failed to discard run: {exc}", type="negative")
+            return
+        finally:
+            pending_mutations.discard(m_key)
+
+        capture_mgr.forget_run(int(run_id))
         wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": None}
         if rearm:
             on_smart_arm(case_id)
@@ -672,13 +692,14 @@ def render_workbench(
         _notify_case_mutated({int(case_id)}, structural=False)
 
     def delete_case(tc: dict[str, Any]) -> None:
-        def _do_delete() -> None:
-            if capture_mgr.armed_case_id == tc["id"]:
+        async def _do_delete() -> None:
+            cid_del = int(tc["id"])
+            if capture_mgr.armed_case_id == cid_del:
                 capture_mgr.arm_case(None)
-            services.delete_test_case(tc["id"])
-            if wb["sel"].get("case_id") == tc["id"]:
+            await run.io_bound(services.delete_test_case, cid_del)
+            if wb["sel"].get("case_id") == cid_del:
                 wb["sel"] = {"level": 1, "group_key": None, "case_id": None, "run_id": None}
-            ui.notify(f"Deleted test case #{tc['id']}", type="info")
+            ui.notify(f"Deleted test case #{cid_del}", type="info")
             on_data_changed()
 
         confirm_dialog(
@@ -1634,9 +1655,19 @@ def render_workbench(
                             set_case_chart_mode,
                         )
 
-                        def on_status_change(e: Any) -> None:
+                        async def on_status_change(e: Any) -> None:
+                            m_key = f"status:{cid}"
+                            if m_key in pending_mutations:
+                                return
+                            pending_mutations.add(m_key)
                             new_status = str(e.value or "").upper()
-                            services.update_test_case_status(cid, e.value)
+                            try:
+                                await run.io_bound(services.update_test_case_status, cid, e.value)
+                            except Exception as exc:
+                                ui.notify(f"Failed to update status: {exc}", type="negative")
+                                return
+                            finally:
+                                pending_mutations.discard(m_key)
                             if new_status in COMPLETED_STATUSES:
                                 wb["collapsed_cases"].add(cid)
                             elif new_status == "IN-PROGRESS":
@@ -1931,12 +1962,14 @@ def render_workbench(
                                         with ui.row().classes("w-36 justify-end items-center gap-1 shrink-0 flex-nowrap").on(
                                             "click.stop", lambda: None
                                         ):
-                                            ui.button(
+                                            d_btn = ui.button(
                                                 "Discard & Re-arm",
                                                 color=None,
-                                                on_click=lambda xrid=rid: discard_run(cid, xrid, rearm=True),
                                             ).props("dense no-caps").classes(
                                                 "ll-btn-danger-soft text-[0.6875rem] px-2 whitespace-nowrap"
+                                            )
+                                            d_btn.on_click(
+                                                lambda _e, xrid=rid, b=d_btn: discard_run(cid, xrid, rearm=True, btn=b)
                                             )
                                             with ui.button(icon="more_vert", color=None).props(
                                                 "flat round dense size=xs"
@@ -2122,18 +2155,47 @@ def render_workbench(
             captures = r.get("captures") or []
             prov_txt = " + ".join(cap["source_system"] for cap in captures) + (" · Shared" if r.get("is_shared") else "")
 
-            def toggle_sample(sample_row_id: int, new_excluded: bool, label_num: int) -> None:
-                services.set_sample_excluded(src_sys, sample_row_id, new_excluded)
+            async def toggle_sample(sample_row_id: int, new_excluded: bool, label_num: int) -> None:
+                m_key = f"sample:{int(sample_row_id)}"
+                if m_key in pending_mutations:
+                    return
+                pending_mutations.add(m_key)
+                try:
+                    await run.io_bound(services.set_sample_excluded, src_sys, int(sample_row_id), bool(new_excluded))
+                except Exception as exc:
+                    ui.notify(f"Failed to update sample: {exc}", type="negative")
+                    return
+                finally:
+                    pending_mutations.discard(m_key)
                 ui.notify(
                     f"Sample #{label_num} {'excluded' if new_excluded else 're-included'} — stats recalculated",
                     type="info",
                 )
                 _notify_case_mutated({cid}, structural=False)
 
-            def exclude_hard_anomalies() -> None:
+            excl_btn_ref: dict[str, Any] = {"btn": None}
+
+            async def exclude_hard_anomalies() -> None:
                 if not active_hard_ids:
                     return
-                n = services.set_samples_excluded_batch(src_sys, active_hard_ids, True)
+                m_key = f"excl_hard:{int(run_id)}"
+                if m_key in pending_mutations:
+                    return
+                pending_mutations.add(m_key)
+                btn = excl_btn_ref.get("btn")
+                if btn is not None:
+                    btn.props("loading")
+                    btn.disable()
+                try:
+                    n = await run.io_bound(services.set_samples_excluded_batch, src_sys, list(active_hard_ids), True)
+                except Exception as exc:
+                    if btn is not None:
+                        btn.props(remove="loading")
+                        btn.enable()
+                    ui.notify(f"Failed to exclude anomalies: {exc}", type="negative")
+                    return
+                finally:
+                    pending_mutations.discard(m_key)
                 ui.notify(f"Excluded {n} hard anomaly sample(s) — stats recalculated", type="positive")
                 _notify_case_mutated({cid}, structural=False)
 
@@ -2174,11 +2236,13 @@ def render_workbench(
                             )
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
-                        ui.button(
+                        l3_discard_btn = ui.button(
                             "Discard & Re-arm",
                             color=None,
-                            on_click=lambda: discard_run(cid, run_id, rearm=True),
                         ).props("dense no-caps").classes("ll-btn-danger-soft text-xs px-2.5")
+                        l3_discard_btn.on_click(
+                            lambda _e, b=l3_discard_btn: discard_run(cid, run_id, rearm=True, btn=b)
+                        )
 
                         excl_btn = ui.button(
                             f"Exclude Hard Anomalies ({hard_cnt})",
@@ -2188,6 +2252,7 @@ def render_workbench(
                             "Bulk-excludes only hard anomalies (<3.0 ms false triggers or >3× IQR); "
                             "soft 1.5× IQR tails are never bulk-excluded."
                         )
+                        excl_btn_ref["btn"] = excl_btn
                         if hard_cnt == 0:
                             excl_btn.disable()
 
@@ -2222,9 +2287,9 @@ def render_workbench(
                         outlier_reasons=outlier_reasons,
                     )
 
-                    def on_dot_click(e: Any) -> None:
+                    async def on_dot_click(e: Any) -> None:
                         if isinstance(e.data, dict) and e.data.get("sampleRowId") is not None:
-                            toggle_sample(
+                            await toggle_sample(
                                 int(e.data["sampleRowId"]),
                                 not bool(e.data.get("isExcluded")),
                                 int(e.data.get("sampleIndex", 0)),
@@ -2367,6 +2432,7 @@ def render_workbench(
         safe_detail_ref["fn"] = guard_refreshable(detail_pane)
 
     def _refresh_case_data(affected_case_ids: set[int] | frozenset[int] | None, structural: bool) -> None:
+        t0 = time.perf_counter()
         prev_sel = dict(wb["sel"])
         _reload_wb_data(reload_refs=structural)
         normalize_selection()
@@ -2410,6 +2476,12 @@ def render_workbench(
             in_place_ok = bool(active_l2_ref["update"]())
         if not in_place_ok:
             _refresh_detail_safe()
+        services.log_slow_operation(
+            "ui_workbench_refresh",
+            (time.perf_counter() - t0) * 1000.0,
+            threshold_ms=100.0,
+            detail=f"structural={structural} in_place={in_place_ok} cases={len(target_ids)}",
+        )
 
     def _refresh_arm_state(prev_armed: int | None, new_armed: int | None) -> None:
         touched = {int(x) for x in (prev_armed, new_armed) if x is not None}

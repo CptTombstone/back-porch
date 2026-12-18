@@ -157,11 +157,57 @@ def _mark_case_in_progress(conn: sqlite3.Connection, test_case_id: int) -> None:
     )
 
 
-def _cleanup_orphan_captures(conn: sqlite3.Connection) -> None:
-    """Remove immutable hub_capture rows no longer referenced by any test_run link."""
-    conn.execute(
-        "DELETE FROM hub_capture WHERE id NOT IN (SELECT DISTINCT capture_id FROM lnk_run_capture);"
-    )
+def _cleanup_orphan_captures(
+    conn: sqlite3.Connection,
+    candidate_capture_ids: Sequence[int] | None = None,
+) -> list[int]:
+    """Remove immutable hub_capture rows no longer referenced by any test_run link.
+
+    When ``candidate_capture_ids`` is provided, checks ONLY those capture IDs instead
+    of scanning the entire ``hub_capture`` table. Returns the deleted capture IDs.
+    """
+    if candidate_capture_ids is not None:
+        uniq = sorted({int(c) for c in candidate_capture_ids if c is not None})
+        if not uniq:
+            return []
+        deleted: list[int] = []
+        for i in range(0, len(uniq), 500):
+            chunk = uniq[i : i + 500]
+            ph = ", ".join("?" for _ in chunk)
+            orphans = [
+                int(r[0])
+                for r in conn.execute(
+                    f"""
+                    SELECT hc.id
+                    FROM hub_capture hc
+                    WHERE hc.id IN ({ph})
+                      AND NOT EXISTS (SELECT 1 FROM lnk_run_capture lrc WHERE lrc.capture_id = hc.id);
+                    """,
+                    chunk,
+                ).fetchall()
+            ]
+            if orphans:
+                oph = ", ".join("?" for _ in orphans)
+                conn.execute(f"DELETE FROM hub_capture WHERE id IN ({oph});", orphans)
+                deleted.extend(orphans)
+        return deleted
+
+    orphans = [
+        int(r[0])
+        for r in conn.execute(
+            """
+            SELECT hc.id
+            FROM hub_capture hc
+            WHERE NOT EXISTS (SELECT 1 FROM lnk_run_capture lrc WHERE lrc.capture_id = hc.id);
+            """
+        ).fetchall()
+    ]
+    if orphans:
+        for i in range(0, len(orphans), 500):
+            chunk = orphans[i : i + 500]
+            ph = ", ".join("?" for _ in chunk)
+            conn.execute(f"DELETE FROM hub_capture WHERE id IN ({ph});", chunk)
+    return orphans
 
 
 def _normalize_tech_ids(tech_config_ids: list[int] | None) -> list[int]:
@@ -382,7 +428,11 @@ _SUMMARY_CACHE_LOCK = threading.Lock()
 _PROJECT_CASES_CACHE: dict[tuple[Any, int], tuple[list[dict[str, Any]], dict[str, Any]]] = {}
 _REF_DATA_CACHE: dict[Any, dict[str, list[dict[str, Any]]]] = {}
 _PROJECTS_LIST_CACHE: dict[Any, list[dict[str, Any]]] = {}
-_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0}
+# Per-capture immutable sample/breakdown/stats cache keyed by (db_key, source_system, capture_id)
+_CAPTURE_SAMPLES_CACHE: dict[tuple[str, str, int], dict[str, Any]] = {}
+# Last db_mutation_version written by services.py (detects out-of-band raw SQL writes cleanly)
+_KNOWN_SERVICES_MUTATION_VER: dict[str, int] = {}
+_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0, "capture_hits": 0, "capture_misses": 0}
 _LAST_PROFILE: dict[str, dict[str, Any]] = {}
 
 
@@ -390,11 +440,21 @@ def _profiling_enabled() -> bool:
     return os.environ.get("LATENCY_LAB_PROFILE", "").strip().lower() in ("1", "true", "yes")
 
 
+def log_slow_operation(stage: str, elapsed_ms: float, *, threshold_ms: float = 50.0, detail: str = "") -> None:
+    """When LATENCY_LAB_PROFILE=1, warn if a SQL/stats/UI operation exceeds threshold_ms."""
+    if _profiling_enabled() and elapsed_ms >= threshold_ms:
+        suffix = f" ({detail})" if detail else ""
+        _PROFILE_LOGGER.warning("[slow:%s] %.1f ms (threshold %.0f ms)%s", stage, elapsed_ms, threshold_ms, suffix)
+
+
 def _record_profile(stage: str, metrics: dict[str, Any]) -> None:
     _LAST_PROFILE[stage] = dict(metrics)
     if _profiling_enabled():
         parts = " | ".join(f"{k}={v}" for k, v in metrics.items())
         _PROFILE_LOGGER.warning("[profile:%s] %s", stage, parts)
+        tot = metrics.get("total_ms")
+        if isinstance(tot, (int, float)) and tot >= 50.0:
+            _PROFILE_LOGGER.warning("[slow:%s] %.1f ms", stage, float(tot))
 
 
 def get_last_profile() -> dict[str, dict[str, Any]]:
@@ -402,11 +462,13 @@ def get_last_profile() -> dict[str, dict[str, Any]]:
 
 
 def invalidate_summary_cache() -> None:
-    """Clear all in-memory summary caches."""
+    """Clear all in-memory summary and per-capture caches."""
     with _SUMMARY_CACHE_LOCK:
         _PROJECT_CASES_CACHE.clear()
         _REF_DATA_CACHE.clear()
         _PROJECTS_LIST_CACHE.clear()
+        _CAPTURE_SAMPLES_CACHE.clear()
+        _KNOWN_SERVICES_MUTATION_VER.clear()
 
 
 def get_summary_cache_stats() -> dict[str, int]:
@@ -415,10 +477,505 @@ def get_summary_cache_stats() -> dict[str, int]:
         return {
             "hits": _CACHE_STATS["hits"],
             "misses": _CACHE_STATS["misses"],
+            "capture_hits": _CACHE_STATS["capture_hits"],
+            "capture_misses": _CACHE_STATS["capture_misses"],
             "project_entries": len(_PROJECT_CASES_CACHE),
             "ref_entries": len(_REF_DATA_CACHE),
             "projects_list_entries": len(_PROJECTS_LIST_CACHE),
+            "capture_entries": len(_CAPTURE_SAMPLES_CACHE),
         }
+
+
+def _mark_services_mutation(
+    *,
+    affected_project_ids: Sequence[int] | set[int] | None = None,
+    evicted_capture_ids: Sequence[int] | set[int] | None = None,
+    ref_data_changed: bool = False,
+) -> None:
+    """
+    Record an in-process mutation performed via services.py so:
+      1. Untouched captures remain hot in _CAPTURE_SAMPLES_CACHE (only evicted_capture_ids drop).
+      2. Untouched sibling projects in _PROJECT_CASES_CACHE are re-keyed to the new DB token
+         so deleting/updating a run in Project A does NOT evict Project B.
+      3. Reference data cache stays warm when no reference table changed.
+    Out-of-band direct SQL writes bypass this helper and automatically clear caches on next token check.
+    """
+    with get_connection() as conn:
+        new_token = get_db_cache_token(conn)
+    if new_token is None:
+        return
+    db_key, new_mut_ver = new_token[0], int(new_token[1])
+    aff_pids = {int(p) for p in (affected_project_ids or ()) if p is not None}
+    evict_caps = {int(c) for c in (evicted_capture_ids or ()) if c is not None}
+
+    with _SUMMARY_CACHE_LOCK:
+        _KNOWN_SERVICES_MUTATION_VER[db_key] = new_mut_ver
+        if evict_caps:
+            for k in [k for k in _CAPTURE_SAMPLES_CACHE if k[0] == db_key and k[2] in evict_caps]:
+                del _CAPTURE_SAMPLES_CACHE[k]
+
+        # Re-key untouched sibling projects to new_token; evict affected projects (or all if None)
+        if affected_project_ids is not None:
+            to_rekey: list[tuple[tuple[Any, int], tuple[list[dict[str, Any]], dict[str, Any]]]] = []
+            for k in list(_PROJECT_CASES_CACHE.keys()):
+                tok, pid = k
+                if tok[0] != db_key:
+                    continue
+                val = _PROJECT_CASES_CACHE.pop(k)
+                if pid not in aff_pids:
+                    to_rekey.append(((new_token, pid), val))
+            for nk, val in to_rekey:
+                _PROJECT_CASES_CACHE[nk] = val
+
+        # Preserve _REF_DATA_CACHE when only project/run/sample tables changed
+        if not ref_data_changed:
+            for k in list(_REF_DATA_CACHE.keys()):
+                if k[0] == db_key and k != new_token:
+                    val = _REF_DATA_CACHE.pop(k)
+                    _REF_DATA_CACHE[new_token] = val
+
+
+def _sync_capture_cache_for_token(token: Any) -> str | None:
+    """Verify _CAPTURE_SAMPLES_CACHE against token; clear DB entries if an out-of-band write occurred."""
+    if token is None:
+        return None
+    db_key, cur_mut_ver = token[0], int(token[1])
+    with _SUMMARY_CACHE_LOCK:
+        known = _KNOWN_SERVICES_MUTATION_VER.get(db_key)
+        if known is None:
+            _KNOWN_SERVICES_MUTATION_VER[db_key] = cur_mut_ver
+        elif known != cur_mut_ver:
+            # Out-of-band direct SQL write detected -> clear per-capture cache for this DB
+            for k in [k for k in _CAPTURE_SAMPLES_CACHE if k[0] == db_key]:
+                del _CAPTURE_SAMPLES_CACHE[k]
+            _KNOWN_SERVICES_MUTATION_VER[db_key] = cur_mut_ver
+    return db_key
+
+
+def _compute_pm_breakdown_for_rows(
+    rows: list[tuple[Any, ...]],
+    col_priority: list[tuple[int, str]],
+) -> dict[str, Any] | None:
+    """Compute exact PresentMon pipeline breakdown from (pc, ctp, aip, inst, render, ud) tuples."""
+    chosen = None
+    for col_idx, metric_code in col_priority:
+        valid = [r for r in rows if r[col_idx] is not None]
+        if valid:
+            chosen = (col_idx, metric_code, valid)
+            break
+    if not chosen:
+        return None
+    col_idx, metric_code, valid = chosen
+    inst_valid = [r for r in valid if r[3] is not None]
+    os_sampling: float | None = None
+    game_cpu: float | None = None
+    use_rows = valid
+    if len(inst_valid) >= max(1, int(len(valid) * 0.5)):
+        n_inst = float(len(inst_valid))
+        inst_pc = sum(float(r[col_idx]) for r in inst_valid) / n_inst
+        inst_val = sum(float(r[3]) for r in inst_valid) / n_inst
+        inst_ud = sum(float(r[5]) for r in inst_valid) / n_inst
+        cand_os = inst_pc - inst_val
+        cand_game = inst_val - inst_ud
+        if cand_os >= 0.0 and cand_game >= 0.0:
+            use_rows = inst_valid
+            os_sampling = cand_os
+            game_cpu = cand_game
+
+    n_use = float(len(use_rows))
+    pm_pc = sum(float(r[col_idx]) for r in use_rows) / n_use
+    until_disp = sum(float(r[5]) for r in use_rows) / n_use
+    render = sum(float(r[4]) for r in use_rows) / n_use
+    return {
+        "n_samples": len(use_rows),
+        "source_metric": metric_code,
+        "pm_pc_ms": pm_pc,
+        "os_sampling_ms": os_sampling,
+        "game_cpu_ms": game_cpu,
+        "os_game_cpu_ms": pm_pc - until_disp,
+        "render_ms": render,
+        "flip_wait_ms": until_disp - render,
+        "until_displayed_ms": until_disp,
+    }
+
+
+def _compute_cfx_breakdown_for_rows(rows: list[tuple[Any, Any, Any]]) -> dict[str, Any] | None:
+    if not rows:
+        return None
+    valid_ud = [r for r in rows if r[1] is not None]
+    if valid_ud:
+        use_rows = valid_ud
+        valid_urc = [
+            r for r in use_rows
+            if r[2] is not None and 0.0 < float(r[2]) <= float(r[1])
+        ]
+        if len(valid_urc) >= max(1, int(len(use_rows) * 0.5)):
+            use_rows = valid_urc
+            n_u = float(len(use_rows))
+            pm_pc = sum(float(r[0]) for r in use_rows) / n_u
+            until_disp: float | None = sum(float(r[1]) for r in use_rows) / n_u
+            render_ms: float | None = sum(float(r[2]) for r in use_rows) / n_u
+            flip_wait_ms: float | None = float(until_disp) - float(render_ms)
+        else:
+            n_u = float(len(use_rows))
+            pm_pc = sum(float(r[0]) for r in use_rows) / n_u
+            until_disp = sum(float(r[1]) for r in use_rows) / n_u
+            render_ms = None
+            flip_wait_ms = until_disp
+        os_game = pm_pc - float(until_disp)
+    else:
+        use_rows = rows
+        pm_pc = sum(float(r[0]) for r in use_rows) / float(len(use_rows))
+        until_disp = None
+        render_ms = None
+        flip_wait_ms = None
+        os_game = pm_pc
+
+    return {
+        "n_samples": len(use_rows),
+        "source_metric": "CFX_PC_LATENCY",
+        "source_system": "CAPFRAMEX",
+        "pm_pc_ms": pm_pc,
+        "os_sampling_ms": None,
+        "game_cpu_ms": None,
+        "os_game_cpu_ms": os_game,
+        "render_ms": render_ms,
+        "flip_wait_ms": flip_wait_ms,
+        "until_displayed_ms": until_disp,
+    }
+
+
+def _ensure_captures_cached(
+    conn: sqlite3.Connection,
+    cap_pairs: Sequence[tuple[int, str]] | set[tuple[int, str]],
+) -> dict[tuple[int, str], dict[str, Any]]:
+    """
+    Return exact per-capture latency arrays, precomputed PC stats, and pipeline breakdowns
+    for every ``(capture_id, source_system)`` in ``cap_pairs``, querying SQLite ONLY for
+    uncached captures in a single indexed pass per source table.
+    """
+    uniq_pairs = {(int(cid), str(src).upper()) for cid, src in cap_pairs if cid is not None and src}
+    if not uniq_pairs:
+        return {}
+
+    token = get_db_cache_token(conn)
+    db_key = _sync_capture_cache_for_token(token)
+
+    result: dict[tuple[int, str], dict[str, Any]] = {}
+    missing_by_src: dict[str, list[int]] = defaultdict(list)
+
+    if db_key is not None:
+        with _SUMMARY_CACHE_LOCK:
+            for cid, src in uniq_pairs:
+                hit = _CAPTURE_SAMPLES_CACHE.get((db_key, src, cid))
+                if hit is not None:
+                    result[(cid, src)] = hit
+                    _CACHE_STATS["capture_hits"] += 1
+                else:
+                    missing_by_src[src].append(cid)
+                    _CACHE_STATS["capture_misses"] += 1
+    else:
+        for cid, src in uniq_pairs:
+            missing_by_src[src].append(cid)
+
+    if not missing_by_src:
+        return result
+
+    t0 = time.perf_counter()
+    cur = conn.cursor()
+    cur.row_factory = None
+    newly_loaded: dict[tuple[int, str], dict[str, Any]] = {}
+
+    # 1. OSLTT captures (single pass: valid totals + breakdown means)
+    osltt_ids = sorted(missing_by_src.get("OSLTT") or ())
+    if osltt_ids:
+        o_totals: dict[int, list[float]] = {c: [] for c in osltt_ids}
+        o_clicks: dict[int, list[float]] = {c: [] for c in osltt_ids}
+        o_procs: dict[int, list[float]] = {c: [] for c in osltt_ids}
+        o_disps: dict[int, list[float]] = {c: [] for c in osltt_ids}
+        for i in range(0, len(osltt_ids), 500):
+            chunk = osltt_ids[i : i + 500]
+            ph = ", ".join("?" for _ in chunk)
+            for cap_id, clk, proc, disp, tot in cur.execute(
+                f"""
+                SELECT capture_id, click_time_ms, processing_latency_ms, display_latency_ms, total_system_input_lag_ms
+                FROM sat_osltt_latency
+                WHERE capture_id IN ({ph}) AND is_excluded = 0 AND total_system_input_lag_ms IS NOT NULL
+                ORDER BY capture_id ASC, shot_number ASC;
+                """,
+                chunk,
+            ):
+                o_totals[cap_id].append(float(tot))
+                if clk is not None:
+                    o_clicks[cap_id].append(float(clk))
+                if proc is not None:
+                    o_procs[cap_id].append(float(proc))
+                if disp is not None:
+                    o_disps[cap_id].append(float(disp))
+        for cap_id in osltt_ids:
+            tots = o_totals[cap_id]
+            bd = None
+            if tots:
+                n = len(tots)
+                bd = {
+                    "n_shots": n,
+                    "hid_ms": (sum(o_clicks[cap_id]) / len(o_clicks[cap_id])) if o_clicks[cap_id] else 0.0,
+                    "proc_ms": (sum(o_procs[cap_id]) / len(o_procs[cap_id])) if o_procs[cap_id] else 0.0,
+                    "disp_ms": (sum(o_disps[cap_id]) / len(o_disps[cap_id])) if o_disps[cap_id] else 0.0,
+                    "e2e_ms": sum(tots) / n,
+                }
+            newly_loaded[(cap_id, "OSLTT")] = {
+                "metrics": {"OSLTT_TOTAL": tots} if tots else {},
+                "valid_count": len(tots),
+                "pc_stats": {},
+                "breakdown": bd,
+            }
+
+    # 2. PresentMon captures (ONE indexed pass computes exact arrays, pc_stats, AND pipeline breakdowns!)
+    pm_ids = sorted(missing_by_src.get("PRESENTMON") or ())
+    if pm_ids:
+        pm_metrics: dict[int, dict[str, list[float]]] = {c: defaultdict(list) for c in pm_ids}
+        pm_counts: dict[int, int] = {c: 0 for c in pm_ids}
+        pm_bd_rows: dict[int, list[tuple[Any, ...]]] = {c: [] for c in pm_ids}
+        for i in range(0, len(pm_ids), 500):
+            chunk = pm_ids[i : i + 500]
+            ph = ", ".join("?" for _ in chunk)
+            for cap_id, pc_ms, ctp_ms, aip_ms, inst_ms, rp_ms, ud_ms in cur.execute(
+                f"""
+                SELECT capture_id,
+                       pc_latency_ms, click_to_photon_ms, all_input_to_photon_ms,
+                       instrumented_latency_ms, render_present_latency_ms, until_displayed_ms
+                FROM sat_pm_latency
+                WHERE capture_id IN ({ph}) AND is_excluded = 0
+                ORDER BY capture_id ASC, frame_idx ASC;
+                """,
+                chunk,
+            ):
+                pm_counts[cap_id] += 1
+                m_map = pm_metrics[cap_id]
+                if pc_ms is not None:
+                    m_map["PM_PC_LATENCY"].append(float(pc_ms))
+                if ctp_ms is not None:
+                    m_map["PM_CLICK_TO_PHOTON"].append(float(ctp_ms))
+                if aip_ms is not None:
+                    m_map["PM_ALL_INPUT_TO_PHOTON"].append(float(aip_ms))
+                if inst_ms is not None:
+                    m_map["PM_INSTRUMENTED"].append(float(inst_ms))
+                if ud_ms is not None and rp_ms is not None:
+                    pm_bd_rows[cap_id].append((pc_ms, ctp_ms, aip_ms, inst_ms, rp_ms, ud_ms))
+
+        click_prio = [(0, "PM_PC_LATENCY"), (1, "PM_CLICK_TO_PHOTON"), (2, "PM_ALL_INPUT_TO_PHOTON")]
+        move_prio = [(0, "PM_PC_LATENCY"), (2, "PM_ALL_INPUT_TO_PHOTON"), (1, "PM_CLICK_TO_PHOTON")]
+        for cap_id in pm_ids:
+            m_dict = {k: v for k, v in pm_metrics[cap_id].items() if v}
+            pc_st: dict[str, dict[str, Any]] = {}
+            for m_k in ("PM_PC_LATENCY", "PM_CLICK_TO_PHOTON", "PM_ALL_INPUT_TO_PHOTON"):
+                if m_k in m_dict:
+                    pc_st[m_k] = compute_latency_stats(m_dict[m_k])
+            b_rows = pm_bd_rows[cap_id]
+            newly_loaded[(cap_id, "PRESENTMON")] = {
+                "metrics": m_dict,
+                "valid_count": pm_counts[cap_id],
+                "pc_stats": pc_st,
+                "breakdown_click": _compute_pm_breakdown_for_rows(b_rows, click_prio) if b_rows else None,
+                "breakdown_nonclick": _compute_pm_breakdown_for_rows(b_rows, move_prio) if b_rows else None,
+            }
+
+    # 3. CapFrameX captures (single indexed pass)
+    cfx_ids = sorted(missing_by_src.get("CAPFRAMEX") or ())
+    if cfx_ids:
+        cfx_vals: dict[int, list[float]] = {c: [] for c in cfx_ids}
+        cfx_bd_rows: dict[int, list[tuple[Any, Any, Any]]] = {c: [] for c in cfx_ids}
+        for i in range(0, len(cfx_ids), 500):
+            chunk = cfx_ids[i : i + 500]
+            ph = ", ".join("?" for _ in chunk)
+            for cap_id, pc_ms, ud_ms, urc_ms in cur.execute(
+                f"""
+                SELECT capture_id, pc_latency_ms, until_displayed_ms, until_render_complete_ms
+                FROM sat_cfx_latency
+                WHERE capture_id IN ({ph}) AND is_excluded = 0 AND pc_latency_ms IS NOT NULL
+                ORDER BY capture_id ASC, frame_idx ASC;
+                """,
+                chunk,
+            ):
+                cfx_vals[cap_id].append(float(pc_ms))
+                cfx_bd_rows[cap_id].append((pc_ms, ud_ms, urc_ms))
+        for cap_id in cfx_ids:
+            vals = cfx_vals[cap_id]
+            newly_loaded[(cap_id, "CAPFRAMEX")] = {
+                "metrics": {"CFX_PC_LATENCY": vals} if vals else {},
+                "valid_count": len(vals),
+                "pc_stats": {"CFX_PC_LATENCY": compute_latency_stats(vals)} if vals else {},
+                "breakdown": _compute_cfx_breakdown_for_rows(cfx_bd_rows[cap_id]) if cfx_bd_rows[cap_id] else None,
+            }
+
+    if db_key is not None and newly_loaded:
+        with _SUMMARY_CACHE_LOCK:
+            for (cid, src), entry in newly_loaded.items():
+                _CAPTURE_SAMPLES_CACHE[(db_key, src, cid)] = entry
+
+    result.update(newly_loaded)
+    log_slow_operation(
+        "ensure_captures_cached",
+        (time.perf_counter() - t0) * 1000.0,
+        detail=f"loaded={len(newly_loaded)} (osltt={len(osltt_ids)}, pm={len(pm_ids)}, cfx={len(cfx_ids)})",
+    )
+    return result
+
+
+def _load_hw_and_ft_for_runs(
+    conn: sqlite3.Connection,
+    run_ids: Sequence[int],
+) -> tuple[dict[int, dict[str, Any]], dict[int, str], dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
+    """
+    Direct indexed fetch of coalesced HW telemetry + preferred Frame Time + raw PM frametime
+    for the given ``run_ids``, avoiding full-table view scans on ``vw_run_hw_telemetry_coalesced``
+    and ``vw_run_frame_time``.
+
+    Returns ``(hw_by_run, hw_source_by_run, ft_by_run, pm_ft_by_run)``.
+    """
+    uniq_runs = sorted({int(r) for r in run_ids if r is not None})
+    if not uniq_runs:
+        return {}, {}, {}, {}
+
+    cfx_hw_by_run: dict[int, dict[str, Any]] = {}
+    pm_hw_by_run: dict[int, dict[str, Any]] = {}
+    cfx_ft_by_run: dict[int, dict[str, Any]] = {}
+    pm_ft_by_run: dict[int, dict[str, Any]] = {}
+
+    for i in range(0, len(uniq_runs), 500):
+        chunk = uniq_runs[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+
+        for r in conn.execute(
+            f"""
+            SELECT lrc.test_run_id, s.*
+            FROM lnk_run_capture lrc
+            JOIN sat_cfx_hw_telemetry s ON s.capture_id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph});
+            """,
+            chunk,
+        ):
+            cfx_hw_by_run[int(r["test_run_id"])] = dict(r)
+
+        for r in conn.execute(
+            f"""
+            SELECT lrc.test_run_id, s.*
+            FROM lnk_run_capture lrc
+            JOIN sat_pm_hw_telemetry s ON s.capture_id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph});
+            """,
+            chunk,
+        ):
+            pm_hw_by_run[int(r["test_run_id"])] = dict(r)
+
+        for r in conn.execute(
+            f"""
+            SELECT lrc.test_run_id, s.*
+            FROM lnk_run_capture lrc
+            JOIN sat_pm_frametime s ON s.capture_id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph});
+            """,
+            chunk,
+        ):
+            pm_ft_by_run[int(r["test_run_id"])] = dict(r)
+
+        for r in conn.execute(
+            f"""
+            SELECT lrc.test_run_id, s.*
+            FROM lnk_run_capture lrc
+            JOIN sat_cfx_frametime s ON s.capture_id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph});
+            """,
+            chunk,
+        ):
+            cfx_ft_by_run[int(r["test_run_id"])] = dict(r)
+
+    hw_by_run: dict[int, dict[str, Any]] = {}
+    hw_source_by_run: dict[int, str] = {}
+    ft_by_run: dict[int, dict[str, Any]] = {}
+
+    def _coal(cfx_d: dict[str, Any] | None, cfx_k: str, pm_d: dict[str, Any] | None, pm_k: str) -> Any:
+        if cfx_d is not None and cfx_d.get(cfx_k) is not None:
+            return cfx_d.get(cfx_k)
+        if pm_d is not None and pm_d.get(pm_k) is not None:
+            return pm_d.get(pm_k)
+        return None
+
+    for rid in uniq_runs:
+        c_hw = cfx_hw_by_run.get(rid)
+        p_hw = pm_hw_by_run.get(rid)
+        if c_hw is not None or p_hw is not None:
+            hw_source_by_run[rid] = "CAPFRAMEX" if c_hw is not None else "PRESENTMON"
+            hw_by_run[rid] = {
+                "test_run_id": rid,
+                "avg_gpu_load_pct": _coal(c_hw, "avg_gpu_core_load_pct", p_hw, "avg_gpu_load_pct"),
+                "avg_gpu_power_w": _coal(c_hw, "avg_gpu_power_w", p_hw, "avg_gpu_power_w"),
+                "avg_gpu_temp_c": _coal(c_hw, "avg_gpu_temp_c", p_hw, "avg_gpu_temp_c"),
+                "avg_gpu_clock_mhz": _coal(c_hw, "avg_gpu_core_clock_mhz", p_hw, "avg_gpu_clock_mhz"),
+                "avg_gpu_power_limit_pct": c_hw.get("avg_gpu_power_limit_pct") if c_hw else None,
+                "avg_vram_used_mb": _coal(c_hw, "avg_vram_used_mb", p_hw, "avg_vram_used_mb"),
+                "avg_cpu_total_load_pct": _coal(c_hw, "avg_cpu_total_load_pct", p_hw, "avg_cpu_load_pct"),
+                "avg_cpu_core_max_load_pct": c_hw.get("avg_cpu_core_max_load_pct") if c_hw else None,
+                "avg_cpu_clock_mhz": _coal(c_hw, "avg_cpu_core_clock_mhz", p_hw, "avg_cpu_clock_mhz"),
+                "avg_cpu_power_w": _coal(c_hw, "avg_cpu_power_w", p_hw, "avg_cpu_power_w"),
+                "avg_cpu_temp_c": _coal(c_hw, "avg_cpu_temp_c", p_hw, "avg_cpu_temp_c"),
+            }
+
+        p_ft = pm_ft_by_run.get(rid)
+        c_ft = cfx_ft_by_run.get(rid)
+        if p_ft is not None:
+            gpu_b = p_ft.get("avg_ms_gpu_busy")
+            pres = p_ft.get("avg_ms_between_presents")
+            busy_pct = (float(gpu_b) / float(pres) * 100.0) if (gpu_b and float(gpu_b) > 0 and pres and float(pres) > 0) else None
+            ft_by_run[rid] = {
+                "test_run_id": rid,
+                "capture_id": p_ft["capture_id"],
+                "source_system": "PRESENTMON",
+                "source_priority": 1,
+                "avg_ms_between_presents": pres,
+                "p99_ms_between_presents": p_ft.get("p99_ms_between_presents"),
+                "avg_ms_between_display_change": p_ft.get("avg_ms_between_display_change"),
+                "p99_ms_between_display_change": p_ft.get("p99_ms_between_display_change"),
+                "avg_gpu_busy_ms": gpu_b,
+                "avg_gpu_busy_pct": busy_pct,
+                "avg_ms_cpu_busy": p_ft.get("avg_ms_cpu_busy"),
+                "avg_ms_until_displayed": p_ft.get("avg_ms_until_displayed"),
+                "avg_ms_in_present_api": None,
+                "avg_ms_until_render_complete": None,
+                "present_mode": p_ft.get("present_mode"),
+                "generated_frame_pct": p_ft.get("generated_frame_pct"),
+                "avg_abs_animation_error_ms": p_ft.get("avg_abs_animation_error_ms"),
+                "pso_compile_count": p_ft.get("pso_compile_count"),
+                "legacy_avg_pc_latency_ms": None,
+            }
+        elif c_ft is not None:
+            gpu_b = c_ft.get("avg_gpu_active_ms")
+            pres = c_ft.get("avg_ms_between_presents")
+            busy_pct = (float(gpu_b) / float(pres) * 100.0) if (gpu_b and float(gpu_b) > 0 and pres and float(pres) > 0) else None
+            ft_by_run[rid] = {
+                "test_run_id": rid,
+                "capture_id": c_ft["capture_id"],
+                "source_system": "CAPFRAMEX",
+                "source_priority": 2,
+                "avg_ms_between_presents": pres,
+                "p99_ms_between_presents": c_ft.get("p99_ms_between_presents"),
+                "avg_ms_between_display_change": c_ft.get("avg_ms_between_display_change"),
+                "p99_ms_between_display_change": c_ft.get("p99_ms_between_display_change"),
+                "avg_gpu_busy_ms": gpu_b,
+                "avg_gpu_busy_pct": busy_pct,
+                "avg_ms_cpu_busy": c_ft.get("avg_ms_cpu_busy"),
+                "avg_ms_until_displayed": c_ft.get("avg_ms_until_displayed"),
+                "avg_ms_in_present_api": c_ft.get("avg_ms_in_present_api"),
+                "avg_ms_until_render_complete": c_ft.get("avg_ms_until_render_complete"),
+                "present_mode": c_ft.get("present_mode"),
+                "generated_frame_pct": c_ft.get("generated_frame_pct"),
+                "avg_abs_animation_error_ms": c_ft.get("avg_abs_animation_error_ms"),
+                "pso_compile_count": None,
+                "legacy_avg_pc_latency_ms": c_ft.get("avg_pc_latency_ms"),
+            }
+
+    return hw_by_run, hw_source_by_run, ft_by_run, pm_ft_by_run
 
 
 def is_project_summary_cached(project_id: int) -> bool:
@@ -461,73 +1018,36 @@ def _load_project_latency_samples_fast(
     conn: sqlite3.Connection,
     project_id: int,
 ) -> dict[int, dict[str, dict[int, list[float]]]]:
-    """Direct indexed 3-table fetch replacing the 10-way vw_run_latency_samples UNION ALL scan."""
+    """Direct indexed capture-cached fetch replacing repeated full-table latency scans."""
+    cur = conn.cursor()
+    cur.row_factory = None
+    links = list(
+        cur.execute(
+            """
+            SELECT tr.test_case_id, tr.id, lrc.capture_id, hc.source_system
+            FROM test_case tc
+            JOIN test_run tr ON tr.test_case_id = tc.id
+            JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            WHERE tc.project_id = ?
+            ORDER BY tr.test_case_id ASC, tr.id ASC;
+            """,
+            (project_id,),
+        )
+    )
+    cap_cache = _ensure_captures_cached(conn, {(int(cap_id), str(src)) for _, _, cap_id, src in links})
+
     samples_map: dict[int, dict[str, dict[int, list[float]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(list))
     )
-    cur = conn.cursor()
-    cur.row_factory = None
-
-    # 1. OSLTT end-to-end shots
-    for cid, rid, total_ms in cur.execute(
-        """
-        SELECT tr.test_case_id, tr.id, s.total_system_input_lag_ms
-        FROM test_case tc
-        JOIN test_run tr ON tr.test_case_id = tc.id
-        JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
-        JOIN sat_osltt_latency s ON s.capture_id = lrc.capture_id
-        WHERE tc.project_id = ?
-          AND s.is_excluded = 0
-          AND s.total_system_input_lag_ms IS NOT NULL
-        ORDER BY tr.test_case_id ASC, tr.id ASC, s.shot_number ASC;
-        """,
-        (project_id,),
-    ):
-        samples_map[cid]["OSLTT_TOTAL"][rid].append(float(total_ms))
-
-    # 2. PresentMon PC / Click / All-Input / Instrumented latency in a single indexed pass
-    for cid, rid, pc_ms, ctp_ms, aip_ms, inst_ms in cur.execute(
-        """
-        SELECT tr.test_case_id, tr.id,
-               s.pc_latency_ms, s.click_to_photon_ms,
-               s.all_input_to_photon_ms, s.instrumented_latency_ms
-        FROM test_case tc
-        JOIN test_run tr ON tr.test_case_id = tc.id
-        JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
-        JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-        WHERE tc.project_id = ?
-          AND s.is_excluded = 0
-        ORDER BY tr.test_case_id ASC, tr.id ASC, s.frame_idx ASC;
-        """,
-        (project_id,),
-    ):
-        c_map = samples_map[cid]
-        if pc_ms is not None:
-            c_map["PM_PC_LATENCY"][rid].append(float(pc_ms))
-        if ctp_ms is not None:
-            c_map["PM_CLICK_TO_PHOTON"][rid].append(float(ctp_ms))
-        if aip_ms is not None:
-            c_map["PM_ALL_INPUT_TO_PHOTON"][rid].append(float(aip_ms))
-        if inst_ms is not None:
-            c_map["PM_INSTRUMENTED"][rid].append(float(inst_ms))
-
-    # 3. CapFrameX per-frame PC latency
-    for cid, rid, cfx_pc in cur.execute(
-        """
-        SELECT tr.test_case_id, tr.id, s.pc_latency_ms
-        FROM test_case tc
-        JOIN test_run tr ON tr.test_case_id = tc.id
-        JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
-        JOIN sat_cfx_latency s ON s.capture_id = lrc.capture_id
-        WHERE tc.project_id = ?
-          AND s.is_excluded = 0
-          AND s.pc_latency_ms IS NOT NULL
-        ORDER BY tr.test_case_id ASC, tr.id ASC, s.frame_idx ASC;
-        """,
-        (project_id,),
-    ):
-        samples_map[cid]["CFX_PC_LATENCY"][rid].append(float(cfx_pc))
-
+    for cid, rid, cap_id, src in links:
+        entry = cap_cache.get((int(cap_id), str(src).upper()))
+        if not entry:
+            continue
+        c_map = samples_map[int(cid)]
+        for metric_key, vals in entry["metrics"].items():
+            if vals:
+                c_map[metric_key][int(rid)].extend(vals)
     return samples_map
 
 
@@ -775,86 +1295,73 @@ def list_projects() -> list[dict[str, Any]]:
             """
         ).fetchall()
 
-        # Direct 3-table indexed scan for OSLTT counts, pooled outlier counts, and per-run CI convergence
+        # Fast capture-link scan: avoids scanning 543k+ sat_pm_latency rows for HW OSLTT cases or already-cached captures
+        cur = conn.cursor()
+        cur.row_factory = None
+        all_links = list(
+            cur.execute(
+                """
+                SELECT tc.project_id,
+                       tc.id,
+                       tr.id,
+                       tc.input_stimulus,
+                       tc.status,
+                       lrc.capture_id,
+                       hc.source_system,
+                       COALESCE(ft.total_frames, 0) AS pm_total_frames
+                FROM test_case tc
+                JOIN test_run tr ON tr.test_case_id = tc.id
+                JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
+                JOIN hub_capture hc ON hc.id = lrc.capture_id
+                LEFT JOIN sat_pm_frametime ft ON ft.capture_id = hc.id AND hc.source_system = 'PRESENTMON';
+                """
+            )
+        )
+
+        # Determine which cases already have an OSLTT capture (their primary metric is always OSLTT_TOTAL)
+        cases_with_osltt: set[tuple[int, int]] = set()
+        for pid_i, cid_i, _rid_i, _stim, _status_s, _cap_id, src, _pm_tf in all_links:
+            if src == "OSLTT":
+                cases_with_osltt.add((pid_i, cid_i))
+
+        needed_caps: set[tuple[int, str]] = set()
+        for pid_i, cid_i, _rid_i, _stim, _status_s, cap_id, src, pm_tf in all_links:
+            if src == "OSLTT":
+                needed_caps.add((int(cap_id), "OSLTT"))
+            elif (pid_i, cid_i) not in cases_with_osltt:
+                needed_caps.add((int(cap_id), str(src)))
+            elif src == "PRESENTMON" and int(pm_tf or 0) <= 0:
+                needed_caps.add((int(cap_id), "PRESENTMON"))
+
+        cap_cache = _ensure_captures_cached(conn, needed_caps)
+
         case_run_samples: dict[tuple[int, int, str], dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
         case_stimulus: dict[tuple[int, int], str] = {}
         case_status: dict[tuple[int, int], str] = {}
         osltt_samples_by_proj: dict[int, int] = defaultdict(int)
-        cur = conn.cursor()
-        cur.row_factory = None
-        for pid_i, cid_i, rid_i, stim, status_s, val in cur.execute(
-            """
-            SELECT tc.project_id, tc.id, tr.id, tc.input_stimulus, tc.status, s.total_system_input_lag_ms
-            FROM sat_osltt_latency s
-            JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
-            JOIN test_run tr ON tr.id = lrc.test_run_id
-            JOIN test_case tc ON tc.id = tr.test_case_id
-            WHERE s.is_excluded = 0 AND s.total_system_input_lag_ms IS NOT NULL;
-            """
-        ):
-            case_stimulus[(pid_i, cid_i)] = str(stim or "CLICK")
-            case_status[(pid_i, cid_i)] = str(status_s or "PLANNED").upper()
-            case_run_samples[(pid_i, cid_i, "OSLTT_TOTAL")][rid_i].append(float(val))
-            osltt_samples_by_proj[pid_i] += 1
-
-        for pid_i, cid_i, rid_i, stim, status_s, pc_ms, ctp_ms, aip_ms, inst_ms in cur.execute(
-            """
-            SELECT tc.project_id, tc.id, tr.id, tc.input_stimulus, tc.status,
-                   s.pc_latency_ms, s.click_to_photon_ms,
-                   s.all_input_to_photon_ms, s.instrumented_latency_ms
-            FROM sat_pm_latency s
-            JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
-            JOIN test_run tr ON tr.id = lrc.test_run_id
-            JOIN test_case tc ON tc.id = tr.test_case_id
-            WHERE s.is_excluded = 0;
-            """
-        ):
-            case_stimulus[(pid_i, cid_i)] = str(stim or "CLICK")
-            case_status[(pid_i, cid_i)] = str(status_s or "PLANNED").upper()
-            if pc_ms is not None:
-                case_run_samples[(pid_i, cid_i, "PM_PC_LATENCY")][rid_i].append(float(pc_ms))
-            if ctp_ms is not None:
-                case_run_samples[(pid_i, cid_i, "PM_CLICK_TO_PHOTON")][rid_i].append(float(ctp_ms))
-            if aip_ms is not None:
-                case_run_samples[(pid_i, cid_i, "PM_ALL_INPUT_TO_PHOTON")][rid_i].append(float(aip_ms))
-            if inst_ms is not None:
-                case_run_samples[(pid_i, cid_i, "PM_INSTRUMENTED")][rid_i].append(float(inst_ms))
-
-        for pid_i, cid_i, rid_i, stim, status_s, cfx_pc in cur.execute(
-            """
-            SELECT tc.project_id, tc.id, tr.id, tc.input_stimulus, tc.status, s.pc_latency_ms
-            FROM sat_cfx_latency s
-            JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
-            JOIN test_run tr ON tr.id = lrc.test_run_id
-            JOIN test_case tc ON tc.id = tr.test_case_id
-            WHERE s.is_excluded = 0 AND s.pc_latency_ms IS NOT NULL;
-            """
-        ):
-            case_stimulus[(pid_i, cid_i)] = str(stim or "CLICK")
-            case_status[(pid_i, cid_i)] = str(status_s or "PLANNED").upper()
-            case_run_samples[(pid_i, cid_i, "CFX_PC_LATENCY")][rid_i].append(float(cfx_pc))
-
         pm_samples_by_proj: dict[int, int] = defaultdict(int)
-        for pid_i, pm_cnt in cur.execute(
-            """
-            SELECT tc.project_id,
-                   SUM(COALESCE(NULLIF(ft.total_frames, 0), lat_cnt.cnt, 0)) AS pm_frames
-            FROM test_run tr
-            JOIN test_case tc ON tc.id = tr.test_case_id
-            JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
-            JOIN hub_capture hc ON hc.id = lrc.capture_id
-            LEFT JOIN sat_pm_frametime ft ON ft.capture_id = hc.id
-            LEFT JOIN (
-                SELECT capture_id, COUNT(*) AS cnt
-                FROM sat_pm_latency
-                WHERE is_excluded = 0
-                GROUP BY capture_id
-            ) lat_cnt ON lat_cnt.capture_id = hc.id
-            WHERE hc.source_system = 'PRESENTMON'
-            GROUP BY tc.project_id;
-            """
-        ):
-            pm_samples_by_proj[int(pid_i)] = int(pm_cnt or 0)
+
+        for pid_i, cid_i, rid_i, stim, status_s, cap_id, src, pm_tf in all_links:
+            case_stimulus[(pid_i, cid_i)] = str(stim or "CLICK")
+            case_status[(pid_i, cid_i)] = str(status_s or "PLANNED").upper()
+            src_u = str(src).upper()
+            entry = cap_cache.get((int(cap_id), src_u))
+            if src_u == "PRESENTMON":
+                if int(pm_tf or 0) > 0:
+                    pm_samples_by_proj[pid_i] += int(pm_tf)
+                elif entry is not None:
+                    pm_samples_by_proj[pid_i] += int(entry.get("valid_count") or 0)
+            if entry is None:
+                continue
+            if src_u == "OSLTT":
+                tots = entry["metrics"].get("OSLTT_TOTAL")
+                if tots:
+                    case_run_samples[(pid_i, cid_i, "OSLTT_TOTAL")][rid_i].extend(tots)
+                    osltt_samples_by_proj[pid_i] += len(tots)
+            elif (pid_i, cid_i) not in cases_with_osltt:
+                for m_key, vals in entry["metrics"].items():
+                    if vals:
+                        case_run_samples[(pid_i, cid_i, m_key)][rid_i].extend(vals)
 
     proj_target_ci: dict[int, float] = {}
     for r in rows:
@@ -927,7 +1434,9 @@ def create_project(
         "ts_last_modified": now,
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "project", fields)
+        pid = _upsert_row(conn, "project", fields)
+    _mark_services_mutation(affected_project_ids=[pid])
+    return pid
 
 
 def create_project_with_matrix(
@@ -960,6 +1469,7 @@ def create_project_with_matrix(
             if planned_rows
             else {"created_count": 0, "skipped_existing": 0, "created_ids": []}
         )
+    _mark_services_mutation(affected_project_ids=[int(pid)])
     return {
         "project_id": int(pid),
         "created_count": int(batch_res.get("created_count", 0)),
@@ -988,6 +1498,7 @@ def update_project(
         fields["target_ci_moe_ms"] = max(0.1, float(target_ci_moe_ms))
     with get_connection() as conn:
         _upsert_row(conn, "project", fields, item_id=int(project_id))
+    _mark_services_mutation(affected_project_ids=[int(project_id)])
 
 
 def set_project_published(project_id: int, is_published: bool) -> None:
@@ -996,12 +1507,28 @@ def set_project_published(project_id: int, is_published: bool) -> None:
             "UPDATE project SET is_published = ?, ts_last_modified = ? WHERE id = ?;",
             (1 if is_published else 0, _now_iso(), int(project_id)),
         )
+    _mark_services_mutation(affected_project_ids=[int(project_id)])
 
 
 def delete_project(project_id: int) -> None:
+    deleted_caps: list[int] = []
     with get_connection() as conn:
+        cand_caps = [
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT lrc.capture_id
+                FROM lnk_run_capture lrc
+                JOIN test_run tr ON tr.id = lrc.test_run_id
+                JOIN test_case tc ON tc.id = tr.test_case_id
+                WHERE tc.project_id = ?;
+                """,
+                (project_id,),
+            ).fetchall()
+        ]
         conn.execute("DELETE FROM project WHERE id = ?;", (project_id,))
-        _cleanup_orphan_captures(conn)
+        deleted_caps = _cleanup_orphan_captures(conn, cand_caps)
+    _mark_services_mutation(affected_project_ids=[int(project_id)], evicted_capture_ids=deleted_caps)
 
 
 # --- Test Cases & Project Stats ---
@@ -1013,183 +1540,50 @@ def _load_pipeline_breakdowns(
     project_id: int,
     stimulus_by_case: dict[int, str],
 ) -> dict[int, dict[str, Any]]:
-    """Compute run-aligned pipeline latency breakdowns (OSLTT + PresentMon) per test case."""
+    """Compute run-aligned pipeline latency breakdowns (OSLTT + PresentMon/CapFrameX) from cached captures."""
     cur = conn.cursor()
     cur.row_factory = None
-
-    # 1. Per-run OSLTT means
-    osltt_by_case: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
-    for cid, rid, n_shots, hid_ms, proc_ms, disp_ms, e2e_ms in cur.execute(
-        """
-        SELECT tr.test_case_id,
-               tr.id,
-               COUNT(*),
-               AVG(s.click_time_ms),
-               AVG(s.processing_latency_ms),
-               AVG(s.display_latency_ms),
-               AVG(s.total_system_input_lag_ms)
-        FROM test_case tc
-        JOIN test_run tr ON tr.test_case_id = tc.id
-        JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
-        JOIN sat_osltt_latency s ON s.capture_id = lrc.capture_id
-        WHERE tc.project_id = ? AND s.is_excluded = 0
-        GROUP BY tr.test_case_id, tr.id;
-        """,
-        (project_id,),
-    ):
-        osltt_by_case[cid][rid] = {
-            "n_shots": int(n_shots),
-            "hid_ms": float(hid_ms) if hid_ms is not None else 0.0,
-            "proc_ms": float(proc_ms) if proc_ms is not None else 0.0,
-            "disp_ms": float(disp_ms) if disp_ms is not None else 0.0,
-            "e2e_ms": float(e2e_ms),
-        }
-
-    # 2. Per-run PresentMon sparse latency rows (tuple cursor avoids 20k+ sqlite3.Row allocations)
-    # Tuple layout: (pc_latency_ms, click_to_photon_ms, all_input_to_photon_ms, instrumented_latency_ms, render_present_latency_ms, until_displayed_ms)
-    pm_rows_by_case_run: dict[int, dict[int, list[tuple[Any, ...]]]] = defaultdict(lambda: defaultdict(list))
-    for row in cur.execute(
-        """
-        SELECT tr.test_case_id,
-               tr.id,
-               s.pc_latency_ms,
-               s.click_to_photon_ms,
-               s.all_input_to_photon_ms,
-               s.instrumented_latency_ms,
-               s.render_present_latency_ms,
-               s.until_displayed_ms
-        FROM test_case tc
-        JOIN test_run tr ON tr.test_case_id = tc.id
-        JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
-        JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-        WHERE tc.project_id = ?
-          AND s.is_excluded = 0
-          AND s.until_displayed_ms IS NOT NULL
-          AND s.render_present_latency_ms IS NOT NULL;
-        """,
-        (project_id,),
-    ):
-        pm_rows_by_case_run[row[0]][row[1]].append(row[2:])
-
-    pm_by_case: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
-    for cid, runs_dict in pm_rows_by_case_run.items():
-        stim = str(stimulus_by_case.get(cid) or "CLICK").upper()
-        col_priority = (
-            [(0, "PM_PC_LATENCY"), (1, "PM_CLICK_TO_PHOTON"), (2, "PM_ALL_INPUT_TO_PHOTON")]
-            if stim in ("CLICK", "HOLD_CLICK")
-            else [(0, "PM_PC_LATENCY"), (2, "PM_ALL_INPUT_TO_PHOTON"), (1, "PM_CLICK_TO_PHOTON")]
+    links = list(
+        cur.execute(
+            """
+            SELECT tr.test_case_id, tr.id, lrc.capture_id, hc.source_system
+            FROM test_case tc
+            JOIN test_run tr ON tr.test_case_id = tc.id
+            JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            WHERE tc.project_id = ?;
+            """,
+            (project_id,),
         )
-        for rid, rows in runs_dict.items():
-            chosen = None
-            for col_idx, metric_code in col_priority:
-                valid = [r for r in rows if r[col_idx] is not None]
-                if valid:
-                    chosen = (col_idx, metric_code, valid)
-                    break
-            if not chosen:
-                continue
+    )
+    cap_cache = _ensure_captures_cached(conn, {(int(cap_id), str(src)) for _, _, cap_id, src in links})
 
-            col_idx, metric_code, valid = chosen
-            inst_valid = [r for r in valid if r[3] is not None]
-            os_sampling: float | None = None
-            game_cpu: float | None = None
-            use_rows = valid
+    osltt_by_case: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
+    pm_by_case: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
+    cfx_candidates: list[tuple[int, int, dict[str, Any]]] = []
 
-            if len(inst_valid) >= max(1, int(len(valid) * 0.5)):
-                n_inst = float(len(inst_valid))
-                inst_pc = sum(float(r[col_idx]) for r in inst_valid) / n_inst
-                inst_val = sum(float(r[3]) for r in inst_valid) / n_inst
-                inst_ud = sum(float(r[5]) for r in inst_valid) / n_inst
-                cand_os = inst_pc - inst_val
-                cand_game = inst_val - inst_ud
-                if cand_os >= 0.0 and cand_game >= 0.0:
-                    use_rows = inst_valid
-                    os_sampling = cand_os
-                    game_cpu = cand_game
+    for cid, rid, cap_id, src in links:
+        cid_i, rid_i, src_u = int(cid), int(rid), str(src).upper()
+        entry = cap_cache.get((int(cap_id), src_u))
+        if not entry:
+            continue
+        if src_u == "OSLTT":
+            bd = entry.get("breakdown")
+            if bd is not None:
+                osltt_by_case[cid_i][rid_i] = bd
+        elif src_u == "PRESENTMON":
+            stim = str(stimulus_by_case.get(cid_i) or "CLICK").upper()
+            bd = entry.get("breakdown_click") if stim in ("CLICK", "HOLD_CLICK") else entry.get("breakdown_nonclick")
+            if bd is not None:
+                pm_by_case[cid_i][rid_i] = bd
+        elif src_u == "CAPFRAMEX":
+            bd = entry.get("breakdown")
+            if bd is not None:
+                cfx_candidates.append((cid_i, rid_i, bd))
 
-            n_use = float(len(use_rows))
-            pm_pc = sum(float(r[col_idx]) for r in use_rows) / n_use
-            until_disp = sum(float(r[5]) for r in use_rows) / n_use
-            render = sum(float(r[4]) for r in use_rows) / n_use
-            flip_wait = until_disp - render
-            os_game = pm_pc - until_disp
-
-            pm_by_case[cid][rid] = {
-                "n_samples": len(use_rows),
-                "source_metric": metric_code,
-                "pm_pc_ms": pm_pc,
-                "os_sampling_ms": os_sampling,
-                "game_cpu_ms": game_cpu,
-                "os_game_cpu_ms": os_game,
-                "render_ms": render,
-                "flip_wait_ms": flip_wait,
-                "until_displayed_ms": until_disp,
-            }
-
-    # 2B. Per-run CapFrameX latency rows (fallback when a run has no PresentMon breakdown)
-    cfx_rows_by_case_run: dict[int, dict[int, list[tuple[Any, Any, Any]]]] = defaultdict(lambda: defaultdict(list))
-    for cid, rid, pc_ms, ud_ms, urc_ms in cur.execute(
-        """
-        SELECT tr.test_case_id,
-               tr.id,
-               s.pc_latency_ms,
-               s.until_displayed_ms,
-               s.until_render_complete_ms
-        FROM test_case tc
-        JOIN test_run tr ON tr.test_case_id = tc.id
-        JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
-        JOIN sat_cfx_latency s ON s.capture_id = lrc.capture_id
-        WHERE tc.project_id = ? AND s.is_excluded = 0 AND s.pc_latency_ms IS NOT NULL;
-        """,
-        (project_id,),
-    ):
-        cfx_rows_by_case_run[cid][rid].append((pc_ms, ud_ms, urc_ms))
-
-    for cid, runs_dict in cfx_rows_by_case_run.items():
-        for rid, rows in runs_dict.items():
-            if rid in pm_by_case[cid]:
-                continue  # Prefer PresentMon when both exist on the same run
-            valid_ud = [r for r in rows if r[1] is not None]
-            if valid_ud:
-                use_rows = valid_ud
-                valid_urc = [
-                    r for r in use_rows
-                    if r[2] is not None and 0.0 < float(r[2]) <= float(r[1])
-                ]
-                if len(valid_urc) >= max(1, int(len(use_rows) * 0.5)):
-                    use_rows = valid_urc
-                    n_u = float(len(use_rows))
-                    pm_pc = sum(float(r[0]) for r in use_rows) / n_u
-                    until_disp = sum(float(r[1]) for r in use_rows) / n_u
-                    render_ms: float | None = sum(float(r[2]) for r in use_rows) / n_u
-                    flip_wait_ms: float | None = until_disp - render_ms
-                else:
-                    n_u = float(len(use_rows))
-                    pm_pc = sum(float(r[0]) for r in use_rows) / n_u
-                    until_disp = sum(float(r[1]) for r in use_rows) / n_u
-                    render_ms = None
-                    flip_wait_ms = until_disp
-                os_game = pm_pc - until_disp
-            else:
-                use_rows = rows
-                pm_pc = sum(float(r[0]) for r in use_rows) / float(len(use_rows))
-                until_disp = None
-                render_ms = None
-                flip_wait_ms = None
-                os_game = pm_pc
-
-            pm_by_case[cid][rid] = {
-                "n_samples": len(use_rows),
-                "source_metric": "CFX_PC_LATENCY",
-                "source_system": "CAPFRAMEX",
-                "pm_pc_ms": pm_pc,
-                "os_sampling_ms": None,
-                "game_cpu_ms": None,
-                "os_game_cpu_ms": os_game,
-                "render_ms": render_ms,
-                "flip_wait_ms": flip_wait_ms,
-                "until_displayed_ms": until_disp,
-            }
+    for cid_i, rid_i, bd in cfx_candidates:
+        if rid_i not in pm_by_case[cid_i]:
+            pm_by_case[cid_i][rid_i] = bd
 
     def _aggregate_pm_runs(p_sel: list[dict[str, Any]]) -> dict[str, Any]:
         pm_pc_ms = float(np.mean([x["pm_pc_ms"] for x in p_sel]))
@@ -1329,59 +1723,12 @@ def list_test_cases_with_stats(
                    d.model AS display_model,
                    sp.gpu_ref_clock_mhz,
                    sp.gpu_idle_power_w,
-                   sp.gpu_tdp_w,
-                   COALESCE(rc.run_count, 0) AS run_count,
-                   hw_agg.avg_gpu_load_pct,
-                   hw_agg.avg_gpu_power_w,
-                   hw_agg.avg_gpu_temp_c,
-                   hw_agg.avg_gpu_clock_mhz,
-                   hw_agg.avg_vram_used_mb,
-                   ft_agg.avg_disp_ms,
-                   ft_agg.avg_present_ms,
-                   ft_agg.avg_gpu_busy_ms AS avg_gpu_active_ms,
-                   ft_agg.avg_gpu_busy_pct
+                   sp.gpu_tdp_w
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             JOIN display d ON d.id = tc.display_id
-            LEFT JOIN (
-                SELECT test_case_id, COUNT(*) AS run_count
-                FROM test_run
-                GROUP BY test_case_id
-            ) rc ON rc.test_case_id = tc.id
-            LEFT JOIN (
-                SELECT tr.test_case_id,
-                       AVG(hw.avg_gpu_load_pct) AS avg_gpu_load_pct,
-                       AVG(CASE WHEN hw.avg_gpu_power_w > 0 THEN hw.avg_gpu_power_w END) AS avg_gpu_power_w,
-                       AVG(CASE WHEN hw.avg_gpu_temp_c > 0 THEN hw.avg_gpu_temp_c END) AS avg_gpu_temp_c,
-                       AVG(CASE WHEN hw.avg_gpu_clock_mhz > 0 THEN hw.avg_gpu_clock_mhz END) AS avg_gpu_clock_mhz,
-                       AVG(CASE WHEN hw.avg_vram_used_mb > 0 THEN hw.avg_vram_used_mb END) AS avg_vram_used_mb
-                FROM test_run tr
-                JOIN vw_run_hw_telemetry_coalesced hw ON hw.test_run_id = tr.id
-                GROUP BY tr.test_case_id
-            ) hw_agg ON hw_agg.test_case_id = tc.id
-            LEFT JOIN (
-                SELECT tr.test_case_id,
-                       AVG(CASE WHEN ft.avg_ms_between_display_change > 0
-                                THEN ft.avg_ms_between_display_change END) AS avg_disp_ms,
-                       AVG(CASE WHEN ft.avg_ms_between_presents > 0
-                                THEN ft.avg_ms_between_presents END) AS avg_present_ms,
-                       AVG(CASE WHEN ft.avg_gpu_busy_ms > 0
-                                THEN ft.avg_gpu_busy_ms END) AS avg_gpu_busy_ms,
-                       AVG(ft.avg_gpu_busy_pct) AS avg_gpu_busy_pct
-                FROM test_run tr
-                JOIN (
-                    SELECT f.*
-                    FROM vw_run_frame_time f
-                    WHERE f.source_priority = (
-                        SELECT MIN(f2.source_priority)
-                        FROM vw_run_frame_time f2
-                        WHERE f2.test_run_id = f.test_run_id
-                    )
-                ) ft ON ft.test_run_id = tr.id
-                GROUP BY tr.test_case_id
-            ) ft_agg ON ft_agg.test_case_id = tc.id
             WHERE tc.project_id = ?
             ORDER BY tc.id ASC;
             """,
@@ -1396,6 +1743,7 @@ def list_test_cases_with_stats(
         breakdowns_by_case = _load_pipeline_breakdowns(conn, pid, stimulus_by_case)
 
         runs_meta_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        all_run_ids: list[int] = []
         for rr in conn.execute(
             """
             SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp
@@ -1406,55 +1754,87 @@ def list_test_cases_with_stats(
             """,
             (pid,),
         ):
-            runs_meta_by_case[int(rr["test_case_id"])].append(dict(rr))
+            r_dict = dict(rr)
+            runs_meta_by_case[int(rr["test_case_id"])].append(r_dict)
+            all_run_ids.append(int(rr["id"]))
+
+        hw_by_run, hw_src_by_run, ft_by_run, _pm_ft_by_run = _load_hw_and_ft_for_runs(conn, all_run_ids)
 
         run_telemetry_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
-        for rtr in conn.execute(
-            """
-            SELECT tr.id AS test_run_id,
-                   tr.test_case_id,
-                   MAX(hws.hw_source_system) AS hw_source_system,
-                   MIN(ft.source_system) AS ft_source_system,
-                   AVG(hw.avg_gpu_load_pct) AS avg_gpu_load_pct,
-                   AVG(CASE WHEN hw.avg_gpu_power_w > 0 THEN hw.avg_gpu_power_w END) AS avg_gpu_power_w,
-                   AVG(CASE WHEN hw.avg_gpu_temp_c > 0 THEN hw.avg_gpu_temp_c END) AS avg_gpu_temp_c,
-                   AVG(CASE WHEN hw.avg_gpu_clock_mhz > 0 THEN hw.avg_gpu_clock_mhz END) AS avg_gpu_clock_mhz,
-                   AVG(CASE WHEN hw.avg_vram_used_mb > 0 THEN hw.avg_vram_used_mb END) AS avg_vram_used_mb,
-                   AVG(CASE WHEN ft.avg_ms_between_display_change > 0
-                            THEN ft.avg_ms_between_display_change END) AS avg_disp_ms,
-                   AVG(CASE WHEN ft.avg_ms_between_presents > 0
-                            THEN ft.avg_ms_between_presents END) AS avg_present_ms,
-                   AVG(CASE WHEN ft.avg_gpu_busy_ms > 0
-                            THEN ft.avg_gpu_busy_ms END) AS avg_gpu_active_ms,
-                   AVG(ft.avg_gpu_busy_pct) AS avg_gpu_busy_pct
-            FROM test_run tr
-            JOIN test_case tc ON tc.id = tr.test_case_id
-            LEFT JOIN vw_run_hw_telemetry_coalesced hw ON hw.test_run_id = tr.id
-            LEFT JOIN (
-                SELECT test_run_id,
-                       CASE
-                           WHEN MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN 1 ELSE 0 END) = 1 THEN 'CAPFRAMEX'
-                           WHEN MAX(CASE WHEN source_system = 'PRESENTMON' THEN 1 ELSE 0 END) = 1 THEN 'PRESENTMON'
-                       END AS hw_source_system
-                FROM vw_run_hw_telemetry
-                GROUP BY test_run_id
-            ) hws ON hws.test_run_id = tr.id
-            LEFT JOIN (
-                SELECT f.*
-                FROM vw_run_frame_time f
-                WHERE f.source_priority = (
-                    SELECT MIN(f2.source_priority)
-                    FROM vw_run_frame_time f2
-                    WHERE f2.test_run_id = f.test_run_id
+        case_hw_ft_agg: dict[int, dict[str, float | None]] = {}
+        for cid in case_ids:
+            c_runs = runs_meta_by_case.get(cid, [])
+            load_vals: list[float] = []
+            pwr_vals: list[float] = []
+            temp_vals: list[float] = []
+            clk_vals: list[float] = []
+            vram_vals: list[float] = []
+            disp_vals: list[float] = []
+            pres_vals: list[float] = []
+            active_vals: list[float] = []
+            busy_pct_vals: list[float] = []
+            for rm in c_runs:
+                rid = int(rm["id"])
+                hw = hw_by_run.get(rid)
+                ft = ft_by_run.get(rid)
+                r_load = hw.get("avg_gpu_load_pct") if hw else None
+                r_pwr = hw.get("avg_gpu_power_w") if (hw and hw.get("avg_gpu_power_w") is not None and float(hw["avg_gpu_power_w"]) > 0) else None
+                r_temp = hw.get("avg_gpu_temp_c") if (hw and hw.get("avg_gpu_temp_c") is not None and float(hw["avg_gpu_temp_c"]) > 0) else None
+                r_clk = hw.get("avg_gpu_clock_mhz") if (hw and hw.get("avg_gpu_clock_mhz") is not None and float(hw["avg_gpu_clock_mhz"]) > 0) else None
+                r_vram = hw.get("avg_vram_used_mb") if (hw and hw.get("avg_vram_used_mb") is not None and float(hw["avg_vram_used_mb"]) > 0) else None
+                r_disp = ft.get("avg_ms_between_display_change") if (ft and ft.get("avg_ms_between_display_change") is not None and float(ft["avg_ms_between_display_change"]) > 0) else None
+                r_pres = ft.get("avg_ms_between_presents") if (ft and ft.get("avg_ms_between_presents") is not None and float(ft["avg_ms_between_presents"]) > 0) else None
+                r_act = ft.get("avg_gpu_busy_ms") if (ft and ft.get("avg_gpu_busy_ms") is not None and float(ft["avg_gpu_busy_ms"]) > 0) else None
+                r_bpct = ft.get("avg_gpu_busy_pct") if ft else None
+
+                if r_load is not None:
+                    load_vals.append(float(r_load))
+                if r_pwr is not None:
+                    pwr_vals.append(float(r_pwr))
+                if r_temp is not None:
+                    temp_vals.append(float(r_temp))
+                if r_clk is not None:
+                    clk_vals.append(float(r_clk))
+                if r_vram is not None:
+                    vram_vals.append(float(r_vram))
+                if r_disp is not None:
+                    disp_vals.append(float(r_disp))
+                if r_pres is not None:
+                    pres_vals.append(float(r_pres))
+                if r_act is not None:
+                    active_vals.append(float(r_act))
+                if r_bpct is not None:
+                    busy_pct_vals.append(float(r_bpct))
+
+                run_telemetry_by_case[cid].append(
+                    {
+                        "test_run_id": rid,
+                        "test_case_id": cid,
+                        "hw_source_system": hw_src_by_run.get(rid),
+                        "ft_source_system": ft.get("source_system") if ft else None,
+                        "avg_gpu_load_pct": r_load,
+                        "avg_gpu_power_w": r_pwr,
+                        "avg_gpu_temp_c": r_temp,
+                        "avg_gpu_clock_mhz": r_clk,
+                        "avg_vram_used_mb": r_vram,
+                        "avg_disp_ms": r_disp,
+                        "avg_present_ms": r_pres,
+                        "avg_gpu_active_ms": r_act,
+                        "avg_gpu_busy_pct": r_bpct,
+                    }
                 )
-            ) ft ON ft.test_run_id = tr.id
-            WHERE tc.project_id = ?
-            GROUP BY tr.id, tr.test_case_id
-            ORDER BY tr.test_case_id ASC, tr.id ASC;
-            """,
-            (pid,),
-        ):
-            run_telemetry_by_case[int(rtr["test_case_id"])].append(dict(rtr))
+            case_hw_ft_agg[cid] = {
+                "run_count": len(c_runs),
+                "avg_gpu_load_pct": (sum(load_vals) / len(load_vals)) if load_vals else None,
+                "avg_gpu_power_w": (sum(pwr_vals) / len(pwr_vals)) if pwr_vals else None,
+                "avg_gpu_temp_c": (sum(temp_vals) / len(temp_vals)) if temp_vals else None,
+                "avg_gpu_clock_mhz": (sum(clk_vals) / len(clk_vals)) if clk_vals else None,
+                "avg_vram_used_mb": (sum(vram_vals) / len(vram_vals)) if vram_vals else None,
+                "avg_disp_ms": (sum(disp_vals) / len(disp_vals)) if disp_vals else None,
+                "avg_present_ms": (sum(pres_vals) / len(pres_vals)) if pres_vals else None,
+                "avg_gpu_active_ms": (sum(active_vals) / len(active_vals)) if active_vals else None,
+                "avg_gpu_busy_pct": (sum(busy_pct_vals) / len(busy_pct_vals)) if busy_pct_vals else None,
+            }
 
     t_sql_done = time.perf_counter()
 
@@ -1464,6 +1844,7 @@ def list_test_cases_with_stats(
     for r in rows:
         tc = dict(r)
         cid = int(tc["id"])
+        tc.update(case_hw_ft_agg.get(cid, {}))
         _attach_stack_summary(tc, stacks_by_case.get(cid, []))
 
         case_metrics = samples_map.get(cid, {})
@@ -1707,6 +2088,12 @@ def list_test_cases_with_stats(
         with _SUMMARY_CACHE_LOCK:
             _prune_cache_for_db(_PROJECT_CASES_CACHE, token, tuple_key=True)
             _PROJECT_CASES_CACHE[(token, pid)] = (cases, omnibus)
+    total_ms = round((t_end - t_start) * 1000.0, 2)
+    log_slow_operation(
+        "list_test_cases_with_stats",
+        total_ms,
+        detail=f"project_id={pid} cases={len(cases)} sql={round((t_sql_done - t_start) * 1000.0, 1)}ms",
+    )
     _record_profile(
         "list_test_cases_with_stats",
         {
@@ -1715,7 +2102,7 @@ def list_test_cases_with_stats(
             "cases": len(cases),
             "sql_ms": round((t_sql_done - t_start) * 1000.0, 2),
             "stats_ms": round((t_end - t_sql_done) * 1000.0, 2),
-            "total_ms": round((t_end - t_start) * 1000.0, 2),
+            "total_ms": total_ms,
         },
     )
     return _clone_cases_and_omnibus(cases, omnibus)
@@ -1788,7 +2175,8 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
                 [(saved_id, cfg_id, idx) for idx, cfg_id in enumerate(tech_ids, start=1)],
             )
         _touch_project(conn, fields["project_id"])
-        return saved_id
+    _mark_services_mutation(affected_project_ids=[fields["project_id"]])
+    return saved_id
 
 
 def bulk_reassign_preset(case_ids: list[int] | tuple[int, ...], application_preset_id: int | None) -> int:
@@ -1799,6 +2187,7 @@ def bulk_reassign_preset(case_ids: list[int] | tuple[int, ...], application_pres
     preset_id = int(application_preset_id) if application_preset_id not in (None, "") else None
     placeholders = ", ".join("?" for _ in unique_ids)
 
+    touched_pids: set[int] = set()
     with get_connection() as conn:
         rows = conn.execute(
             f"SELECT id, project_id, application_id FROM test_case WHERE id IN ({placeholders});",
@@ -1824,15 +2213,33 @@ def bulk_reassign_preset(case_ids: list[int] | tuple[int, ...], application_pres
             f"UPDATE test_case SET application_preset_id = ? WHERE id IN ({placeholders});",
             [preset_id, *unique_ids],
         )
-        for pid in {int(r["project_id"]) for r in rows}:
+        touched_pids = {int(r["project_id"]) for r in rows}
+        for pid in touched_pids:
             _touch_project(conn, pid)
-        return max(0, int(cur.rowcount or 0))
+        updated = max(0, int(cur.rowcount or 0))
+    if touched_pids:
+        _mark_services_mutation(affected_project_ids=touched_pids)
+    return updated
 
 
 def apply_bulk_case_patch(case_ids: list[int] | tuple[int, ...], patch: dict[str, Any]) -> int:
     """Apply a multi-field bulk patch to test_case rows in a single atomic SQLite transaction."""
+    unique_ids = sorted({int(cid) for cid in case_ids})
+    touched_pids: set[int] = set()
     with get_connection() as conn:
-        return _apply_bulk_patch_conn(conn, case_ids, patch)
+        if unique_ids:
+            ph = ", ".join("?" for _ in unique_ids)
+            touched_pids = {
+                int(r[0])
+                for r in conn.execute(
+                    f"SELECT DISTINCT project_id FROM test_case WHERE id IN ({ph});",
+                    unique_ids,
+                ).fetchall()
+            }
+        updated = _apply_bulk_patch_conn(conn, case_ids, patch)
+    if updated > 0 and touched_pids:
+        _mark_services_mutation(affected_project_ids=touched_pids)
+    return updated
 
 
 def list_project_case_signatures(project_id: int) -> set[tuple[Any, ...]]:
@@ -1844,23 +2251,49 @@ def list_project_case_signatures(project_id: int) -> set[tuple[Any, ...]]:
 def create_planned_cases_batch(project_id: int, planned_rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Create multiple planned matrix test cases atomically, skipping exact duplicates."""
     with get_connection() as conn:
-        return _create_planned_cases_conn(conn, int(project_id), planned_rows)
+        res = _create_planned_cases_conn(conn, int(project_id), planned_rows)
+    if int(res.get("created_count", 0)) > 0:
+        _mark_services_mutation(affected_project_ids=[int(project_id)])
+    return res
 
 
 def update_test_case_status(test_case_id: int, status: str) -> None:
+    proj_id: int | None = None
     with get_connection() as conn:
         proj_id = _project_id_for_case(conn, test_case_id)
         if proj_id is not None:
             conn.execute("UPDATE test_case SET status = ? WHERE id = ?;", (status, test_case_id))
             _touch_project(conn, proj_id)
+    if proj_id is not None:
+        _mark_services_mutation(affected_project_ids=[proj_id])
 
 
 def delete_test_case(test_case_id: int) -> None:
+    t0 = time.perf_counter()
+    proj_id: int | None = None
+    deleted_caps: list[int] = []
     with get_connection() as conn:
         proj_id = _project_id_for_case(conn, test_case_id)
+        cand_caps = [
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT lrc.capture_id
+                FROM lnk_run_capture lrc
+                JOIN test_run tr ON tr.id = lrc.test_run_id
+                WHERE tr.test_case_id = ?;
+                """,
+                (test_case_id,),
+            ).fetchall()
+        ]
         conn.execute("DELETE FROM test_case WHERE id = ?;", (test_case_id,))
-        _cleanup_orphan_captures(conn)
+        deleted_caps = _cleanup_orphan_captures(conn, cand_caps)
         _touch_project(conn, proj_id)
+    _mark_services_mutation(
+        affected_project_ids=[proj_id] if proj_id is not None else [],
+        evicted_capture_ids=deleted_caps,
+    )
+    log_slow_operation("delete_test_case", (time.perf_counter() - t0) * 1000.0, detail=f"case_id={test_case_id}")
 
 
 # --- Cross-Project Matching & Zero-Copy Linking ---
@@ -2013,7 +2446,9 @@ def link_runs_from_case(source_case_id: int, target_case_id: int) -> dict[str, i
             _mark_case_in_progress(conn, target_case_id)
             _touch_project(conn, target_proj_id)
 
-        return {"copied": linked, "linked": linked, "skipped": skipped}
+    if linked > 0:
+        _mark_services_mutation(affected_project_ids=[target_proj_id])
+    return {"copied": linked, "linked": linked, "skipped": skipped}
 
 
 
@@ -2095,7 +2530,70 @@ def pool_run_telemetry(
     return pooled_hw, pooled_ft
 
 
+_SW_METRIC_COL_MAP: dict[str, tuple[str, str, str, str, int, str]] = {
+    "PM_PC_LATENCY": ("sat_pm_latency", "pc_latency_ms", "s.time_in_seconds", "PRESENTMON", 1, "PC_LATENCY"),
+    "CFX_PC_LATENCY": ("sat_cfx_latency", "pc_latency_ms", "NULL", "CAPFRAMEX", 2, "PC_LATENCY"),
+    "PM_CLICK_TO_PHOTON": ("sat_pm_latency", "click_to_photon_ms", "s.time_in_seconds", "PRESENTMON", 3, "PC_LATENCY"),
+    "PM_ALL_INPUT_TO_PHOTON": ("sat_pm_latency", "all_input_to_photon_ms", "s.time_in_seconds", "PRESENTMON", 4, "PC_LATENCY"),
+    "PM_INSTRUMENTED": ("sat_pm_latency", "instrumented_latency_ms", "s.time_in_seconds", "PRESENTMON", 1, "GAME_RENDER_LATENCY"),
+}
+
+
+def _load_sw_measurements_for_runs(
+    conn: sqlite3.Connection,
+    run_metric_pairs: list[tuple[int, str]],
+) -> dict[int, list[dict[str, Any]]]:
+    """Load per-frame measurement rows ONLY for runs whose primary display metric is software."""
+    if not run_metric_pairs:
+        return {}
+    by_metric: dict[str, list[int]] = defaultdict(list)
+    for rid, metric in run_metric_pairs:
+        if metric in _SW_METRIC_COL_MAP:
+            by_metric[metric].append(int(rid))
+
+    out: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for metric, rids in by_metric.items():
+        table, col, ts_sql, src_sys, prio, stage = _SW_METRIC_COL_MAP[metric]
+        for i in range(0, len(rids), 500):
+            chunk = rids[i : i + 500]
+            ph = ", ".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"""
+                SELECT lrc.test_run_id,
+                       s.capture_id,
+                       s.id AS sample_row_id,
+                       s.frame_idx AS sample_index,
+                       {ts_sql} AS timestamp_s,
+                       s.{col} AS latency_ms,
+                       s.is_excluded
+                FROM lnk_run_capture lrc
+                JOIN {table} s ON s.capture_id = lrc.capture_id
+                WHERE lrc.test_run_id IN ({ph}) AND s.{col} IS NOT NULL
+                ORDER BY lrc.test_run_id ASC, s.frame_idx ASC;
+                """,
+                chunk,
+            ):
+                out[int(r["test_run_id"])].append(
+                    {
+                        "test_run_id": int(r["test_run_id"]),
+                        "capture_id": int(r["capture_id"]),
+                        "sample_row_id": int(r["sample_row_id"]),
+                        "latency_stage": stage,
+                        "measurement_class": "SOFTWARE_ESTIMATE",
+                        "source_system": src_sys,
+                        "source_metric": metric,
+                        "stage_priority": prio,
+                        "sample_index": int(r["sample_index"]),
+                        "timestamp_s": r["timestamp_s"],
+                        "latency_ms": float(r["latency_ms"]),
+                        "is_excluded": int(r["is_excluded"]),
+                    }
+                )
+    return out
+
+
 def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> dict[str, Any]:
+    t_start = time.perf_counter()
     with get_connection() as conn:
         tc_row = conn.execute(
             """
@@ -2133,29 +2631,39 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
             stacks = _load_tech_stacks_for_cases(conn, [test_case_id])
             _attach_stack_summary(tc_dict, stacks.get(test_case_id, []))
             if tc_dict.get("gpu_ref_clock_mhz") is None or tc_dict.get("gpu_tdp_w") is None:
-                fb_row = conn.execute(
-                    """
-                    SELECT MAX(CASE WHEN hw.avg_gpu_clock_mhz > 0 THEN hw.avg_gpu_clock_mhz END) AS max_clk,
-                           MAX(CASE WHEN hw.avg_gpu_power_w > 0 THEN hw.avg_gpu_power_w END) AS max_pwr
-                    FROM test_case tc2
-                    JOIN test_run tr2 ON tr2.test_case_id = tc2.id
-                    JOIN vw_run_hw_telemetry_coalesced hw ON hw.test_run_id = tr2.id
-                    WHERE tc2.project_id = ?
-                      AND (tc2.system_profile_id IS ? OR ? IS NULL);
-                    """,
-                    (tc_dict["project_id"], tc_dict.get("system_profile_id"), tc_dict.get("system_profile_id")),
-                ).fetchone()
-                if fb_row:
-                    fb_max_clock = float(fb_row["max_clk"]) if fb_row["max_clk"] is not None else None
-                    fb_max_power = float(fb_row["max_pwr"]) if fb_row["max_pwr"] is not None else None
+                proj_run_ids = [
+                    int(r[0])
+                    for r in conn.execute(
+                        """
+                        SELECT tr2.id
+                        FROM test_case tc2
+                        JOIN test_run tr2 ON tr2.test_case_id = tc2.id
+                        WHERE tc2.project_id = ?
+                          AND (tc2.system_profile_id IS ? OR ? IS NULL);
+                        """,
+                        (tc_dict["project_id"], tc_dict.get("system_profile_id"), tc_dict.get("system_profile_id")),
+                    ).fetchall()
+                ]
+                fb_hw_by_run, _, _, _ = _load_hw_and_ft_for_runs(conn, proj_run_ids)
+                for hw_d in fb_hw_by_run.values():
+                    clk = hw_d.get("avg_gpu_clock_mhz")
+                    if clk is not None and float(clk) > 0.0:
+                        fc = float(clk)
+                        fb_max_clock = fc if fb_max_clock is None else max(fb_max_clock, fc)
+                    pwr = hw_d.get("avg_gpu_power_w")
+                    if pwr is not None and float(pwr) > 0.0:
+                        fp = float(pwr)
+                        fb_max_power = fp if fb_max_power is None else max(fb_max_power, fp)
 
         run_rows = conn.execute(
             "SELECT * FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
             (test_case_id,),
         ).fetchall()
+        run_ids = [int(rr["id"]) for rr in run_rows]
 
         # Batch-load linked captures + satellites for all runs in this case
         caps_by_run: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        all_cap_pairs: set[tuple[int, str]] = set()
         for c in conn.execute(
             """
             SELECT lrc.test_run_id, hc.*,
@@ -2168,7 +2676,9 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
             """,
             (test_case_id,),
         ):
-            caps_by_run[int(c["test_run_id"])].append(dict(c))
+            cd = dict(c)
+            caps_by_run[int(c["test_run_id"])].append(cd)
+            all_cap_pairs.add((int(cd["id"]), str(cd["source_system"]).upper()))
 
         # OSLTT detailed shots (for click/proc/disp breakdown in inspector)
         osltt_shots_by_run: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -2190,84 +2700,61 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
             row_d["source_system"] = "OSLTT"
             osltt_shots_by_run[int(s["test_run_id"])].append(row_d)
 
-        # Normalized latency samples (for PresentMon / CapFrameX PC latency & multi-stage analysis)
-        norm_samples_by_run: dict[int, dict[str, list[dict[str, Any]]]] = defaultdict(
-            lambda: defaultdict(list)
-        )
-        for s in conn.execute(
-            """
-            SELECT s.*
-            FROM vw_run_latency_samples s
-            JOIN test_run tr ON tr.id = s.test_run_id
-            WHERE tr.test_case_id = ?
-              AND s.latency_stage IN ('END_TO_END', 'PC_LATENCY', 'GAME_RENDER_LATENCY')
-            ORDER BY s.test_run_id ASC, s.sample_index ASC;
-            """,
-            (test_case_id,),
-        ):
-            norm_samples_by_run[int(s["test_run_id"])][str(s["source_metric"])].append(dict(s))
+        # Cached exact per-capture latency arrays & precomputed PC stats (zero full-view scan!)
+        cap_cache = _ensure_captures_cached(conn, all_cap_pairs)
+        stimulus = tc_dict["input_stimulus"] if tc_dict else "CLICK"
 
-        # Coalesced HW telemetry & preferred Frame Time per run
-        hw_by_run = {
-            int(r["test_run_id"]): dict(r)
-            for r in conn.execute(
-                """
-                SELECT hw.*
-                FROM vw_run_hw_telemetry_coalesced hw
-                JOIN test_run tr ON tr.id = hw.test_run_id
-                WHERE tr.test_case_id = ?;
-                """,
-                (test_case_id,),
-            )
-        }
+        metrics_by_run_valid: dict[int, dict[str, list[float]]] = {}
+        precomputed_pc_stats: dict[int, dict[str, dict[str, Any]]] = {}
+        for rid in run_ids:
+            per_metric: dict[str, list[float]] = defaultdict(list)
+            metric_cap_counts: dict[str, int] = defaultdict(int)
+            single_cap_pc: dict[str, dict[str, Any]] = {}
+            for cap in caps_by_run.get(rid, []):
+                entry = cap_cache.get((int(cap["id"]), str(cap["source_system"]).upper()))
+                if not entry:
+                    continue
+                for m_key, vals in entry["metrics"].items():
+                    if vals:
+                        per_metric[m_key].extend(vals)
+                        metric_cap_counts[m_key] += 1
+                for pc_k, st_d in entry.get("pc_stats", {}).items():
+                    single_cap_pc[pc_k] = st_d
+            metrics_by_run_valid[rid] = dict(per_metric)
+            precomputed_pc_stats[rid] = {
+                k: v for k, v in single_cap_pc.items() if metric_cap_counts.get(k, 0) == 1
+            }
 
-        ft_by_run: dict[int, dict[str, Any]] = {}
-        for r in conn.execute(
-            """
-            SELECT ft.*
-            FROM vw_run_frame_time ft
-            JOIN test_run tr ON tr.id = ft.test_run_id
-            WHERE tr.test_case_id = ?
-            ORDER BY ft.test_run_id ASC, ft.source_priority ASC;
-            """,
-            (test_case_id,),
-        ):
-            rid = int(r["test_run_id"])
-            if rid not in ft_by_run:
-                ft_by_run[rid] = dict(r)
+        # Determine canonical case-level primary metric first so HW (OSLTT_TOTAL) and SW-only runs never mix
+        case_agg = aggregate_case_run_metrics(metrics_by_run_valid, stimulus)
+        case_primary_metric = case_agg["case_primary_metric"]
 
-        pm_ft_by_run = {
-            int(r["test_run_id"]): dict(r)
-            for r in conn.execute(
-                """
-                SELECT lrc.test_run_id, s.*
-                FROM lnk_run_capture lrc
-                JOIN test_run tr ON tr.id = lrc.test_run_id
-                JOIN sat_pm_frametime s ON s.capture_id = lrc.capture_id
-                WHERE tr.test_case_id = ?;
-                """,
-                (test_case_id,),
-            )
-        }
+        # Only fetch per-frame SW measurement rows for runs whose primary metric is SW (not OSLTT_TOTAL)
+        sw_targets: list[tuple[int, str]] = []
+        run_primary_metric_map: dict[int, str | None] = {}
+        for rid in run_ids:
+            run_agg_entry = case_agg["runs"].get(rid, {})
+            avail_keys = set(metrics_by_run_valid.get(rid, {}).keys())
+            pm = run_agg_entry.get("metric_source") or _pick_metric_series(avail_keys, stimulus)
+            if pm is None and osltt_shots_by_run.get(rid):
+                pm = "OSLTT_TOTAL"
+            elif pm is None:
+                # Fallback for all-excluded SW runs so Level 3 still lists excluded frames
+                cap_srcs = {str(c["source_system"]).upper() for c in caps_by_run.get(rid, [])}
+                if "PRESENTMON" in cap_srcs:
+                    pm = "PM_PC_LATENCY"
+                elif "CAPFRAMEX" in cap_srcs:
+                    pm = "CFX_PC_LATENCY"
+            run_primary_metric_map[rid] = pm
+            if pm and pm != "OSLTT_TOTAL":
+                sw_targets.append((rid, pm))
+
+        sw_measurements_by_run = _load_sw_measurements_for_runs(conn, sw_targets)
+
+        # Direct indexed HW telemetry & Frame Time fetch (no vw_run_hw_telemetry_coalesced / vw_run_frame_time scan)
+        hw_by_run, _hw_src_by_run, ft_by_run, pm_ft_by_run = _load_hw_and_ft_for_runs(conn, run_ids)
 
         matching_sources = _find_matching_cases_with_runs(conn, tc_dict) if tc_dict else []
-
-    stimulus = tc_dict["input_stimulus"] if tc_dict else "CLICK"
-
-    # Determine canonical case-level primary metric first so HW (OSLTT_TOTAL) and SW-only runs never mix
-    metrics_by_run_valid: dict[int, dict[str, list[float]]] = {}
-    for rr in run_rows:
-        rid = int(rr["id"])
-        run_norm = norm_samples_by_run.get(rid, {})
-        per_metric: dict[str, list[float]] = {}
-        for m_key, m_rows in run_norm.items():
-            v_list = [float(m["latency_ms"]) for m in m_rows if not m.get("is_excluded")]
-            if v_list:
-                per_metric[m_key] = v_list
-        metrics_by_run_valid[rid] = per_metric
-
-    case_agg = aggregate_case_run_metrics(metrics_by_run_valid, stimulus)
-    case_primary_metric = case_agg["case_primary_metric"]
 
     runs: list[dict[str, Any]] = []
     agg_runs: list[dict[str, Any]] = []
@@ -2287,17 +2774,17 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         run["file_name"] = ", ".join(c["file_name"] for c in caps) if caps else ""
         run["is_shared"] = any(int(c.get("ref_count") or 1) > 1 for c in caps)
 
-        run_norm = norm_samples_by_run.get(rid, {})
+        run_valid_map = metrics_by_run_valid.get(rid, {})
         run_agg_entry = case_agg["runs"].get(rid, {})
-        primary_metric = run_agg_entry.get("metric_source") or _pick_metric_series(set(run_norm.keys()), stimulus)
+        primary_metric = run_primary_metric_map.get(rid)
         included_in_agg = bool(run_agg_entry.get("included_in_aggregate", False))
-        pc_metric = _pick_metric_series(set(run_norm.keys()), stimulus, stage_filter="PC_LATENCY")
+        pc_metric = _pick_metric_series(set(run_valid_map.keys()), stimulus, stage_filter="PC_LATENCY")
 
         if primary_metric == "OSLTT_TOTAL":
             measurements = osltt_shots_by_run.get(rid, [])
             is_hw = True
         elif primary_metric:
-            measurements = run_norm.get(primary_metric, [])
+            measurements = sw_measurements_by_run.get(rid, [])
             is_hw = False
         else:
             measurements = []
@@ -2321,12 +2808,15 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         )
 
         # Secondary software PC Latency & derived Peripheral + Display Overhead when both exist
-        pc_vals = [
-            float(m["latency_ms"])
-            for m in run_norm.get(pc_metric, [])
-            if not m.get("is_excluded")
-        ] if pc_metric else []
-        run["pc_latency_stats"] = compute_latency_stats(pc_vals) if pc_vals else None
+        if pc_metric:
+            cached_pc = precomputed_pc_stats.get(rid, {}).get(pc_metric)
+            if cached_pc is not None:
+                run["pc_latency_stats"] = dict(cached_pc)
+            else:
+                pc_vals = run_valid_map.get(pc_metric, [])
+                run["pc_latency_stats"] = compute_latency_stats(pc_vals) if pc_vals else None
+        else:
+            run["pc_latency_stats"] = None
         run["pc_latency_source"] = _METRIC_META[pc_metric]["label"] if pc_metric in _METRIC_META else None
 
         if (
@@ -2453,6 +2943,11 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         run["gpu_work_metrics"] = _work_for(run.get("hw_telemetry"), run.get("frame_time"))
     pooled_gpu_work = _work_for(pooled_hw_telemetry, pooled_frame_time)
 
+    log_slow_operation(
+        "list_test_runs",
+        (time.perf_counter() - t_start) * 1000.0,
+        detail=f"case_id={test_case_id} runs={len(runs)}",
+    )
     return {
         "runs": runs,
         "case_primary_metric": case_primary_metric,
@@ -2504,19 +2999,30 @@ def _replace_source_link(
     run_id: int,
     source_system: str,
     capture_id: int,
-) -> None:
-    conn.execute(
-        """
-        DELETE FROM lnk_run_capture
-        WHERE test_run_id = ?
-          AND capture_id IN (SELECT id FROM hub_capture WHERE source_system = ?);
-        """,
-        (run_id, source_system),
-    )
+) -> list[int]:
+    old_caps = [
+        int(r[0])
+        for r in conn.execute(
+            """
+            SELECT lrc.capture_id
+            FROM lnk_run_capture lrc
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            WHERE lrc.test_run_id = ? AND hc.source_system = ?;
+            """,
+            (run_id, source_system),
+        ).fetchall()
+    ]
+    if old_caps:
+        ph = ", ".join("?" for _ in old_caps)
+        conn.execute(
+            f"DELETE FROM lnk_run_capture WHERE test_run_id = ? AND capture_id IN ({ph});",
+            [run_id, *old_caps],
+        )
     conn.execute(
         "INSERT OR IGNORE INTO lnk_run_capture (test_run_id, capture_id, linked_at) VALUES (?, ?, ?);",
         (run_id, capture_id, _now_iso()),
     )
+    return [c for c in old_caps if c != capture_id]
 
 
 def _resolve_case_and_project(
@@ -2547,7 +3053,7 @@ def _finalize_run_capture(
     filename: str,
     title: str = "",
     note: str = "",
-) -> int:
+) -> tuple[int, list[int]]:
     if run_id is None:
         run_id = _upsert_row(
             conn,
@@ -2559,11 +3065,11 @@ def _finalize_run_capture(
                 "note": note.strip() or None,
             },
         )
-    _replace_source_link(conn, run_id, source_system, capture_id)
-    _cleanup_orphan_captures(conn)
+    unlinked_caps = _replace_source_link(conn, run_id, source_system, capture_id)
+    deleted_caps = _cleanup_orphan_captures(conn, unlinked_caps)
     _mark_case_in_progress(conn, test_case_id)
     _touch_project(conn, proj_id)
-    return run_id
+    return run_id, deleted_caps
 
 
 def _persist_osltt_capture(
@@ -2614,7 +3120,7 @@ def _persist_osltt_capture(
                 rows_to_insert,
             )
 
-        return _finalize_run_capture(
+        saved_run_id, deleted_caps = _finalize_run_capture(
             conn,
             test_case_id,
             proj_id,
@@ -2625,6 +3131,8 @@ def _persist_osltt_capture(
             title=title,
             note=note,
         )
+    _mark_services_mutation(affected_project_ids=[proj_id], evicted_capture_ids=deleted_caps)
+    return saved_run_id
 
 
 def import_osltt_bytes(
@@ -2737,7 +3245,7 @@ def import_presentmon_bytes(
                     ],
                 )
 
-        return _finalize_run_capture(
+        saved_run_id, deleted_caps = _finalize_run_capture(
             conn,
             test_case_id,
             proj_id,
@@ -2748,6 +3256,8 @@ def import_presentmon_bytes(
             title=title,
             note=note,
         )
+    _mark_services_mutation(affected_project_ids=[proj_id], evicted_capture_ids=deleted_caps)
+    return saved_run_id
 
 
 def import_capframex_bytes(
@@ -2795,9 +3305,14 @@ def import_capframex_bytes(
                     [(capture_id, idx, val) for idx, val in parsed["pc_latency_samples"]],
                 )
 
-        _replace_source_link(conn, run_id, "CAPFRAMEX", capture_id)
-        _cleanup_orphan_captures(conn)
-        _touch_project(conn, _project_id_for_case(conn, int(run_row["test_case_id"])))
+        unlinked_caps = _replace_source_link(conn, run_id, "CAPFRAMEX", capture_id)
+        deleted_caps = _cleanup_orphan_captures(conn, unlinked_caps)
+        proj_id = _project_id_for_case(conn, int(run_row["test_case_id"]))
+        _touch_project(conn, proj_id)
+    _mark_services_mutation(
+        affected_project_ids=[proj_id] if proj_id is not None else [],
+        evicted_capture_ids=deleted_caps,
+    )
 
 
 def set_sample_excluded(source_system: str, sample_row_id: int, is_excluded: bool) -> None:
@@ -2805,6 +3320,7 @@ def set_sample_excluded(source_system: str, sample_row_id: int, is_excluded: boo
 
 
 def set_samples_excluded_batch(source_system: str, sample_row_ids: list[int], is_excluded: bool) -> int:
+    t0 = time.perf_counter()
     table = _SOURCE_SAMPLE_TABLE.get(source_system.upper())
     if not table:
         raise ValueError(f"Unsupported sample source_system: {source_system}")
@@ -2814,6 +3330,7 @@ def set_samples_excluded_batch(source_system: str, sample_row_ids: list[int], is
     chunk_size = 500
     updated_total = 0
     touched_projects: set[int] = set()
+    touched_captures: set[int] = set()
     with get_connection() as conn:
         for i in range(0, len(ids), chunk_size):
             chunk = ids[i : i + chunk_size]
@@ -2823,6 +3340,11 @@ def set_samples_excluded_batch(source_system: str, sample_row_ids: list[int], is
                 (int(is_excluded), *chunk),
             )
             updated_total += int(cur.rowcount)
+            cap_rows = conn.execute(
+                f"SELECT DISTINCT capture_id FROM {table} WHERE id IN ({placeholders});",
+                chunk,
+            ).fetchall()
+            touched_captures.update(int(r[0]) for r in cap_rows)
             proj_rows = conn.execute(
                 f"""
                 SELECT DISTINCT tc.project_id
@@ -2837,7 +3359,16 @@ def set_samples_excluded_batch(source_system: str, sample_row_ids: list[int], is
             touched_projects.update(int(r["project_id"]) for r in proj_rows)
         for pid in touched_projects:
             _touch_project(conn, pid)
-        return updated_total
+    _mark_services_mutation(
+        affected_project_ids=touched_projects,
+        evicted_capture_ids=touched_captures,
+    )
+    log_slow_operation(
+        "set_samples_excluded_batch",
+        (time.perf_counter() - t0) * 1000.0,
+        detail=f"src={source_system} n={len(ids)} updated={updated_total}",
+    )
+    return updated_total
 
 
 def run_exists(run_id: int) -> bool:
@@ -2847,12 +3378,33 @@ def run_exists(run_id: int) -> bool:
 
 
 def delete_test_run(run_id: int) -> None:
+    t0 = time.perf_counter()
+    proj_id: int | None = None
+    deleted_caps: list[int] = []
     with get_connection() as conn:
         run_row = conn.execute("SELECT test_case_id FROM test_run WHERE id = ?;", (run_id,)).fetchone()
-        conn.execute("DELETE FROM test_run WHERE id = ?;", (run_id,))
-        _cleanup_orphan_captures(conn)
         if run_row:
-            _touch_project(conn, _project_id_for_case(conn, int(run_row["test_case_id"])))
+            proj_id = _project_id_for_case(conn, int(run_row["test_case_id"]))
+        cand_caps = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT capture_id FROM lnk_run_capture WHERE test_run_id = ?;",
+                (run_id,),
+            ).fetchall()
+        ]
+        conn.execute("DELETE FROM test_run WHERE id = ?;", (run_id,))
+        deleted_caps = _cleanup_orphan_captures(conn, cand_caps)
+        if proj_id is not None:
+            _touch_project(conn, proj_id)
+    _mark_services_mutation(
+        affected_project_ids=[proj_id] if proj_id is not None else [],
+        evicted_capture_ids=deleted_caps,
+    )
+    log_slow_operation(
+        "delete_test_run",
+        (time.perf_counter() - t0) * 1000.0,
+        detail=f"run_id={run_id} deleted_caps={len(deleted_caps)}",
+    )
 
 
 def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:

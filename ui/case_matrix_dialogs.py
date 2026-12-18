@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
-from nicegui import ui
+from nicegui import run, ui
 
 from analysis.case_matrix import (
     CASE_STATUS_LABELS,
@@ -1112,25 +1112,39 @@ def open_bulk_edit_group_dialog(
                         "text-xs ll-text-subtle"
                     )
 
-                def _apply() -> None:
-                    p, e_msg = _compute_patch()
-                    if e_msg or not p or not p["changed_keys"]:
-                        return
-                    try:
-                        n_upd = services.apply_bulk_case_patch(case_ids, p)
-                        ui.notify(f"Updated {n_upd} test case(s) ({len(p['summary_lines'])} field(s) patched)", type="positive")
-                        dlg.close()
-                        on_applied()
-                    except Exception as exc:
-                        ui.notify(f"Bulk update failed: {exc}", type="negative")
+                apply_busy = {"flag": False}
 
                 with ui.row().classes("w-full justify-end gap-2"):
-                    ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
-                    apply_btn = ui.button(f"Apply to {len(case_ids)} Case(s)", icon="done_all", on_click=_apply).props(
+                    cancel_btn = ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+                    apply_btn = ui.button(f"Apply to {len(case_ids)} Case(s)", icon="done_all").props(
                         "dense no-caps"
                     ).classes("ll-btn-primary px-3.5")
                     if err or not patch or not patch["changed_keys"]:
                         apply_btn.disable()
+
+                async def _apply() -> None:
+                    if apply_busy["flag"]:
+                        return
+                    p, e_msg = _compute_patch()
+                    if e_msg or not p or not p["changed_keys"]:
+                        return
+                    apply_busy["flag"] = True
+                    apply_btn.props("loading")
+                    apply_btn.disable()
+                    cancel_btn.disable()
+                    try:
+                        n_upd = await run.io_bound(services.apply_bulk_case_patch, case_ids, p)
+                        ui.notify(f"Updated {n_upd} test case(s) ({len(p['summary_lines'])} field(s) patched)", type="positive")
+                        dlg.close()
+                        on_applied()
+                    except Exception as exc:
+                        apply_busy["flag"] = False
+                        apply_btn.props(remove="loading")
+                        apply_btn.enable()
+                        cancel_btn.enable()
+                        ui.notify(f"Bulk update failed: {exc}", type="negative")
+
+                apply_btn.on_click(_apply)
 
         form_body()
         patch_footer()

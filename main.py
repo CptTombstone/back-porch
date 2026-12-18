@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Callable
 
 from nicegui import app, background_tasks, run, ui
@@ -117,6 +118,7 @@ def main_page() -> None:
 
     def _apply_scoped_refresh(batch: RefreshBatch) -> None:
         """Apply a coalesced data refresh without tearing down the static header or unrelated tabs."""
+        t0 = time.perf_counter()
         state["db_status"] = services.get_db_status_summary()
 
         # Focus newly-ingested case inside Workbench without resetting unrelated state
@@ -142,6 +144,12 @@ def main_page() -> None:
         elif tab == "workbench":
             _safe_main_view()
         # Note: tab == "library" intentionally untouched on run ingests so open forms stay intact.
+        services.log_slow_operation(
+            "ui_scoped_refresh",
+            (time.perf_counter() - t0) * 1000.0,
+            threshold_ms=100.0,
+            detail=f"tab={tab} structural={batch.structural} cases={len(batch.case_ids)}",
+        )
 
     post_run_coalescer = PostRunRefreshCoalescer(
         _apply_scoped_refresh,
@@ -257,8 +265,8 @@ def main_page() -> None:
         open_new_project_wizard(on_created=_after_create)
 
     def delete_project(proj: dict[str, Any]) -> None:
-        def _do_delete() -> None:
-            services.delete_project(proj["id"])
+        async def _do_delete() -> None:
+            await run.io_bound(services.delete_project, int(proj["id"]))
             refresh_all()
 
         confirm_dialog(f'Delete project "{proj["name"]}" and all its test cases?', _do_delete)

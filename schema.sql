@@ -142,6 +142,10 @@ CREATE TABLE IF NOT EXISTS test_case (
 CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);
+CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);
+CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);
+CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);
+CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);
 
 CREATE TABLE IF NOT EXISTS lnk_case_tech_config (

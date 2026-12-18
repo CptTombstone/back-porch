@@ -62,6 +62,8 @@ def get_db_cache_token(conn: sqlite3.Connection) -> tuple[str, int, tuple[int, i
     mut_ver = get_db_mutation_version(key)
     db_stat = _file_stat_sig(key)
     wal_stat = _file_stat_sig(f"{key}-wal")
+    if wal_stat[1] == 0:
+        wal_stat = (0, 0)
     return (key, mut_ver, db_stat, wal_stat)
 
 
@@ -70,7 +72,10 @@ def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA busy_timeout = 30000;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA cache_size = -64000;")
     try:
         yield conn
         mutated = conn.total_changes > 0
@@ -411,9 +416,16 @@ def ensure_gpu_clock_schema(conn: sqlite3.Connection) -> bool:
 
 
 def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
-    """Idempotently ensure foreign-key and latency-filter indexes exist on existing DBs."""
+    """Idempotently ensure all foreign-key and latency-filter indexes exist on existing DBs."""
     index_stmts = (
         "CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);",
         "CREATE INDEX IF NOT EXISTS idx_test_run_case ON test_run(test_case_id);",
         "CREATE INDEX IF NOT EXISTS idx_lnk_run_capture_cap ON lnk_run_capture(capture_id);",
         "CREATE INDEX IF NOT EXISTS idx_sat_osltt_lat_cap ON sat_osltt_latency(capture_id, is_excluded);",
@@ -422,6 +434,7 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
     )
     for stmt in index_stmts:
         conn.execute(stmt)
+    conn.execute("PRAGMA optimize;")
 
 
 _TEST_CASE_NEW_DDL = """
@@ -488,6 +501,10 @@ def ensure_test_case_status_schema(db_path: Path = DB_PATH) -> bool:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);")
             fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
             if fk_issues:
@@ -510,9 +527,10 @@ def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         ensure_capframex_v192_schema(conn)
         ensure_system_profile_gpu_ref_columns(conn)
         ensure_gpu_clock_schema(conn)
-        ensure_performance_indexes(conn)
     res = migrate_application_presets(db_path)
     ensure_test_case_status_schema(db_path)
+    with get_connection(db_path) as conn:
+        ensure_performance_indexes(conn)
     return res
 
 
@@ -541,9 +559,10 @@ def init_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         ensure_capframex_v192_schema(conn)
         ensure_system_profile_gpu_ref_columns(conn)
         ensure_gpu_clock_schema(conn)
-        ensure_performance_indexes(conn)
     res = migrate_application_presets(db_path)
     ensure_test_case_status_schema(db_path)
+    with get_connection(db_path) as conn:
+        ensure_performance_indexes(conn)
     return res
 
 

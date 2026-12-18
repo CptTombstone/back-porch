@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Any, Callable
 
@@ -314,21 +315,39 @@ def copy_to_clipboard(text: str) -> None:
 
 def confirm_dialog(
     message: str,
-    on_confirm: Callable[[], None],
+    on_confirm: Callable[[], Any],
     *,
     confirm_label: str = "Delete",
     confirm_cls: str = "ll-btn-danger",
 ) -> None:
     with ui.dialog() as dlg, ui.card().classes("ll-dialog p-5 gap-4 max-w-md"):
         ui.label(message).classes("text-sm ll-text")
-
-        def _confirm() -> None:
-            dlg.close()
-            on_confirm()
+        busy = {"flag": False}
 
         with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
-            ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
-            ui.button(confirm_label, color=None, on_click=_confirm).props("dense no-caps").classes(f"{confirm_cls} px-3")
+            cancel_btn = ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+            confirm_btn = ui.button(confirm_label, color=None).props("dense no-caps").classes(f"{confirm_cls} px-3")
+
+        async def _confirm() -> None:
+            if busy["flag"]:
+                return
+            busy["flag"] = True
+            confirm_btn.props("loading")
+            confirm_btn.disable()
+            cancel_btn.disable()
+            try:
+                res = on_confirm()
+                if inspect.isawaitable(res):
+                    await res
+                dlg.close()
+            except Exception as exc:
+                busy["flag"] = False
+                confirm_btn.props(remove="loading")
+                confirm_btn.enable()
+                cancel_btn.enable()
+                ui.notify(f"Action failed: {exc}", type="negative")
+
+        confirm_btn.on_click(_confirm)
     dlg.open()
 
 
