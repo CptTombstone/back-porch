@@ -58,6 +58,24 @@ PARETO_AXIS_METRICS: dict[str, dict[str, Any]] = {
         "fmt": "{:.0f}",
         "is_latency": False,
     },
+    "gpu_work_index_pct": {
+        "key": "gpu_work_index_pct",
+        "label": "GPU Work Index (%)",
+        "short_label": "GPU Work",
+        "unit": "%",
+        "direction": "lower",
+        "fmt": "{:.1f}",
+        "is_latency": False,
+    },
+    "mj_per_frame": {
+        "key": "mj_per_frame",
+        "label": "Energy / Frame (mJ)",
+        "short_label": "mJ/frame",
+        "unit": "mJ",
+        "direction": "lower",
+        "fmt": "{:.0f}",
+        "is_latency": False,
+    },
     "fps_per_watt": {
         "key": "fps_per_watt",
         "label": "Efficiency (FPS / Watt)",
@@ -89,8 +107,8 @@ def format_pareto_metric(val: float | None, metric_key: str, *, with_unit: bool 
     if not with_unit:
         return num_txt
     unit = spec["unit"]
-    if unit == "W":
-        return f"{num_txt}W"
+    if unit in ("W", "%"):
+        return f"{num_txt}{unit}"
     return f"{num_txt} {unit}"
 
 
@@ -159,6 +177,15 @@ def extract_case_pareto_metrics(
     if pwr is None:
         pwr = _pos_float(tc.get("gpu_power_w"))
     fps_per_w = (fps / pwr) if (fps is not None and pwr is not None and pwr > 0.0) else None
+    wm = tc.get("gpu_work_metrics") if isinstance(tc.get("gpu_work_metrics"), dict) else {}
+    gpu_work_idx = _nonneg_float(
+        tc.get("gpu_work_index_pct") if tc.get("gpu_work_index_pct") is not None else wm.get("gpu_work_index_pct")
+    )
+    mj_frame = _nonneg_float(
+        tc.get("mj_per_frame") if tc.get("mj_per_frame") is not None else wm.get("mj_per_frame")
+    )
+    if mj_frame is None and pwr is not None and fps is not None and fps > 0.0:
+        mj_frame = (1000.0 * pwr) / fps
 
     return {
         "latency_geomean_ms": lat_gm,
@@ -167,6 +194,8 @@ def extract_case_pareto_metrics(
         "latency_stddev_ms": lat_sd,
         "effective_fps": fps,
         "gpu_power_w": pwr,
+        "gpu_work_index_pct": gpu_work_idx,
+        "mj_per_frame": mj_frame,
         "fps_per_watt": fps_per_w,
     }
 

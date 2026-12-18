@@ -7,6 +7,7 @@ from nicegui import ui
 import numpy as np
 
 from analysis.invariants import analyze_case_invariants
+from analysis.pareto import extract_effective_fps
 from capture.watcher import CaptureManager
 import services
 from stats import compute_project_omnibus
@@ -56,8 +57,8 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
             "active_facets": {},
             "collapsed_groups": set(),
             "collapsed_cases": set(),
+            "seen_case_ids": set(),
             "group_chart_mode": "range",
-            "tradeoff_x_metric": "fps",
             "case_chart_mode": "timeline",
             "sel": {"level": 1, "group_key": None, "case_id": None, "run_id": None},
         },
@@ -68,8 +69,23 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
         wb["active_facets"] = {}
         wb["collapsed_groups"] = set()
         wb["collapsed_cases"] = set()
+        wb["seen_case_ids"] = set()
         wb["sel"] = {"level": 1, "group_key": None, "case_id": None, "run_id": None}
+    wb.setdefault("seen_case_ids", set())
     return wb
+
+
+def sync_default_case_collapse(wb: dict[str, Any], cases: list[dict[str, Any]]) -> None:
+    """Collapse COMPLETED cases the first time they are seen in this project session."""
+    seen: set[int] = wb.setdefault("seen_case_ids", set())
+    collapsed: set[int] = wb.setdefault("collapsed_cases", set())
+    for tc in cases:
+        cid = int(tc["id"])
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if str(tc.get("status") or "").upper() == "COMPLETED":
+            collapsed.add(cid)
 
 
 _PATTERN_FACET_LABEL = {
@@ -239,27 +255,110 @@ def _group_cases(cases: list[dict[str, Any]], group_by: str) -> list[dict[str, A
 
 
 def _fps_for_case(tc: dict[str, Any]) -> int | None:
-    ms = tc.get("avg_disp_ms") or tc.get("avg_present_ms")
-    if ms and float(ms) > 0:
-        return int(round(1000.0 / float(ms)))
-    return None
+    fps = extract_effective_fps(tc)
+    return int(round(fps)) if fps is not None else None
 
 
-def _render_telemetry_cells(cells: list[tuple[str, str, str]]) -> None:
+def _render_telemetry_cells(
+    cells: list[tuple[str, str, str]],
+    tooltips: dict[str, str] | None = None,
+) -> None:
+    tips = tooltips or {}
     with ui.element("div").classes("ll-tele-grid"):
         for lbl, val, extra_cls in cells:
             with ui.element("div").classes("ll-tele-cell"):
                 ui.label(lbl).classes("ll-tele-label truncate")
-                ui.label(val).classes(f"ll-tele-val truncate {extra_cls}").tooltip(val)
+                ui.label(val).classes(f"ll-tele-val truncate {extra_cls}").tooltip(tips.get(lbl) or val)
+
+
+def _gpu_clock_tooltip(hw: dict[str, Any] | None) -> str | None:
+    if not hw:
+        return None
+    raw_clk = hw.get("avg_gpu_clock_mhz")
+    if raw_clk is None or float(raw_clk) <= 0.0:
+        return "No GPU frequency telemetry recorded for this run"
+    clk_n = int(hw.get("gpu_clock_run_count") or 0)
+    clk_min = hw.get("gpu_clock_min_mhz")
+    clk_max = hw.get("gpu_clock_max_mhz")
+    if clk_n >= 2 and clk_min is not None and clk_max is not None:
+        spread = float(clk_max) - float(clk_min)
+        return (
+            f"Pooled across {clk_n} runs · "
+            f"Range: {round(float(clk_min))}–{round(float(clk_max))} MHz (Δ {round(spread)} MHz)"
+        )
+    return f"{round(float(raw_clk))} MHz"
+
+
+def _gpu_work_tooltip(wm: dict[str, Any] | None) -> str | None:
+    if not isinstance(wm, dict) or wm.get("gpu_work_index_pct") is None:
+        return "Requires GPU Load, GPU Clock, GPU Power, and a Clock/TDP reference (set in Library → System Profiles or inferred from group max)"
+    parts: list[str] = []
+    if wm.get("clock_norm_load_pct") is not None:
+        parts.append(f"Clock-Norm Load: {float(wm['clock_norm_load_pct']):.1f}%")
+    if wm.get("net_power_pct") is not None:
+        parts.append(f"Net Power: {float(wm['net_power_pct']):.1f}%")
+    ref_bits: list[str] = []
+    if wm.get("clock_ref_mhz") is not None:
+        c_tag = " (group max)" if wm.get("used_clock_fallback") else ""
+        ref_bits.append(f"{float(wm['clock_ref_mhz']):g} MHz{c_tag}")
+    if wm.get("tdp_w") is not None:
+        idle_v = float(wm.get("idle_power_w") or 0.0)
+        p_tag = " (group max)" if wm.get("used_power_fallback") else ""
+        ref_bits.append(f"{idle_v:g}–{float(wm['tdp_w']):g}W{p_tag}")
+    if ref_bits:
+        parts.append("Ref: " + " / ".join(ref_bits))
+    return " · ".join(parts)
+
+
+def _telemetry_tooltips_from_run(r: dict[str, Any]) -> dict[str, str]:
+    tips: dict[str, str] = {}
+    clk_tip = _gpu_clock_tooltip(r.get("hw_telemetry"))
+    if clk_tip:
+        tips["GPU Clock"] = clk_tip
+    work_tip = _gpu_work_tooltip(r.get("gpu_work_metrics"))
+    if work_tip:
+        tips["GPU Work Index"] = work_tip
+    wm = r.get("gpu_work_metrics")
+    if isinstance(wm, dict) and wm.get("mj_per_frame") is not None:
+        tips["Energy / Frame"] = (
+            f"{float(wm['mj_per_frame']):.1f} mJ/frame (1000 × GPU Power W ÷ Effective FPS)"
+        )
+    else:
+        tips["Energy / Frame"] = "Requires GPU Power (W) and Effective FPS telemetry"
+    return tips
 
 
 def _telemetry_cells_from_run(r: dict[str, Any]) -> list[tuple[str, str, str]]:
     hw, ft, pm_ft = r.get("hw_telemetry"), r.get("frame_time"), r.get("pm_frametime")
+    wm = r.get("gpu_work_metrics") if isinstance(r.get("gpu_work_metrics"), dict) else None
     cells: list[tuple[str, str, str]] = []
     if hw:
         gpu_busy = fmt(ft.get("avg_gpu_busy_ms")) if ft else "—"
         cells.append(("GPU Load / Busy", f"{fmt(hw.get('avg_gpu_load_pct'), 1)}% / {gpu_busy} ms", ""))
         cells.append(("GPU W / Temp", f"{fmt(hw.get('avg_gpu_power_w'), 0)}W / {fmt(hw.get('avg_gpu_temp_c'), 1)}°C", ""))
+        raw_clk = hw.get("avg_gpu_clock_mhz")
+        if raw_clk is not None and float(raw_clk) > 0.0:
+            clk_txt = f"{round(float(raw_clk))} MHz"
+            clk_cls = ""
+            clk_n = int(hw.get("gpu_clock_run_count") or 0)
+            clk_min = hw.get("gpu_clock_min_mhz")
+            clk_max = hw.get("gpu_clock_max_mhz")
+            if clk_n >= 2 and clk_min is not None and clk_max is not None and (float(clk_max) - float(clk_min)) >= 100.0:
+                clk_cls = "ll-text-warning"
+        else:
+            clk_txt = "—"
+            clk_cls = "ll-text-subtle"
+        cells.append(("GPU Clock", clk_txt, clk_cls))
+        work_val = wm.get("gpu_work_index_pct") if wm else None
+        if work_val is not None:
+            cells.append(("GPU Work Index", f"{float(work_val):.1f}%", ""))
+        else:
+            cells.append(("GPU Work Index", "—", "ll-text-subtle"))
+        mj_val = wm.get("mj_per_frame") if wm else None
+        if mj_val is not None:
+            cells.append(("Energy / Frame", f"{round(float(mj_val))} mJ/frame", ""))
+        else:
+            cells.append(("Energy / Frame", "—", "ll-text-subtle"))
         vram = f"{fmt(hw['avg_vram_used_mb'] / 1024.0, 2)} GB" if hw.get("avg_vram_used_mb") else "—"
         cells.append(("VRAM Used", vram, ""))
         cells.append(("CPU Total / Max", f"{fmt(hw.get('avg_cpu_total_load_pct'), 1)}% / {fmt(hw.get('avg_cpu_core_max_load_pct'), 1)}%", ""))
@@ -397,6 +496,7 @@ def render_workbench(
     wb = ensure_wb_state(ui_state, int(proj["id"]))
     ref_data = services.get_reference_data()
     cases, omnibus = services.list_test_cases_with_stats(proj["id"])
+    sync_default_case_collapse(wb, cases)
     if not ui_state.get("last_template") and cases:
         ui_state["last_template"] = dict(cases[-1])
 
@@ -1312,7 +1412,12 @@ def render_workbench(
                         )
 
                         def on_status_change(e: Any) -> None:
+                            new_status = str(e.value or "").upper()
                             services.update_test_case_status(cid, e.value)
+                            if new_status == "COMPLETED":
+                                wb["collapsed_cases"].add(cid)
+                            elif new_status == "IN-PROGRESS":
+                                wb["collapsed_cases"].discard(cid)
                             on_data_changed()
 
                         ui.select(
@@ -1335,7 +1440,7 @@ def render_workbench(
                             icon="upload_file",
                             color=None,
                             on_click=lambda: _open_import_csv_dialog(
-                                tc, on_imported=lambda new_rid: (wb["sel"].update({"level": 3, "case_id": cid, "run_id": new_rid}), on_data_changed())
+                                tc, on_imported=lambda _new_rid: (wb["sel"].update({"level": 2, "case_id": cid, "run_id": None}), on_data_changed())
                             ),
                         ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
 
@@ -1486,11 +1591,20 @@ def render_workbench(
                                     "Pooled case fences: Hard anomalies (<3 ms or >3× IQR) / Soft tails (1.5×–3× IQR)"
                                 )
                                 ui.label("Δ Run 1").classes("w-16 text-right shrink-0")
+                                ui.label("GPU Clock").classes("w-20 text-right shrink-0").tooltip(
+                                    "Per-run average GPU frequency (MHz); amber flags drops ≥100 MHz below peak run"
+                                )
                                 ui.label("Actions").classes("w-36 text-right shrink-0")
 
                             first_agg_run = next((x for x in runs if x.get("included_in_aggregate", True) and x["stats"]["geomean"] is not None), None)
                             first_gm = first_agg_run["stats"]["geomean"] if first_agg_run else None
                             first_agg_id = int(first_agg_run["id"]) if first_agg_run else None
+                            run_clocks = [
+                                float(x["gpu_clock_mhz"])
+                                for x in runs
+                                if x.get("gpu_clock_mhz") is not None and float(x["gpu_clock_mhz"]) > 0.0
+                            ]
+                            peak_gpu_clk = max(run_clocks) if run_clocks else None
                             for idx, r in enumerate(runs):
                                 rid = int(r["id"])
                                 in_agg = bool(r.get("included_in_aggregate", True))
@@ -1548,6 +1662,26 @@ def render_workbench(
                                                 "ll-text-warning font-semibold" if soft_cnt > 0 else "ll-text-subtle"
                                             )
                                     ui.label(d_txt).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
+                                    r_clk = r.get("gpu_clock_mhz")
+                                    if r_clk is not None and float(r_clk) > 0.0:
+                                        clk_i = round(float(r_clk))
+                                        drop_mhz = (peak_gpu_clk - float(r_clk)) if peak_gpu_clk is not None else 0.0
+                                        if drop_mhz >= 100.0:
+                                            clk_lbl_cls = "ll-text-warning font-semibold"
+                                            clk_row_tip = (
+                                                f"{clk_i} MHz (−{round(drop_mhz)} MHz vs peak {round(peak_gpu_clk)} MHz) "
+                                                "— possible thermal/power clock drop"
+                                            )
+                                        else:
+                                            clk_lbl_cls = "ll-text-muted"
+                                            clk_row_tip = f"Average GPU frequency: {clk_i} MHz"
+                                        ui.label(f"{clk_i} MHz").classes(
+                                            f"w-20 text-right shrink-0 ll-num {clk_lbl_cls}"
+                                        ).tooltip(clk_row_tip)
+                                    else:
+                                        ui.label("—").classes("w-20 text-right shrink-0 ll-num ll-text-subtle").tooltip(
+                                            "No GPU clock data recorded for this run"
+                                        )
 
                                     with ui.row().classes("w-36 justify-end items-center gap-1 shrink-0 flex-nowrap").on(
                                         "click.stop", lambda: None
@@ -1623,17 +1757,31 @@ def render_workbench(
                                         "ll-num text-[0.6875rem] ll-text-info font-semibold"
                                     )
 
-                        ref_run = max(
-                            (r for r in runs if r.get("hw_telemetry") or r.get("frame_time") or r.get("pm_frametime")),
-                            key=lambda r: (bool(r.get("hw_telemetry")), bool(r.get("frame_time")), bool(r.get("pm_frametime"))),
-                            default=None,
-                        )
-                        if ref_run:
-                            _render_telemetry_cells(_telemetry_cells_from_run(ref_run))
-                        else:
-                            ui.label("Attach PresentMon or CapFrameX captures to view hardware & frame-time telemetry.").classes(
-                                "text-xs ll-text-subtle p-3"
+                        pooled_hw = data.get("pooled_hw_telemetry")
+                        pooled_ft = data.get("pooled_frame_time")
+                        pooled_wm = data.get("pooled_gpu_work")
+                        if pooled_hw or pooled_ft:
+                            pooled_obj = {
+                                "hw_telemetry": pooled_hw,
+                                "frame_time": pooled_ft,
+                                "gpu_work_metrics": pooled_wm,
+                            }
+                            _render_telemetry_cells(
+                                _telemetry_cells_from_run(pooled_obj),
+                                tooltips=_telemetry_tooltips_from_run(pooled_obj),
                             )
+                        else:
+                            ref_run = max(
+                                (r for r in runs if r.get("hw_telemetry") or r.get("frame_time") or r.get("pm_frametime")),
+                                key=lambda r: (bool(r.get("hw_telemetry")), bool(r.get("frame_time")), bool(r.get("pm_frametime"))),
+                                default=None,
+                            )
+                            if ref_run:
+                                _render_telemetry_cells(_telemetry_cells_from_run(ref_run))
+                            else:
+                                ui.label("Attach PresentMon or CapFrameX captures to view hardware & frame-time telemetry.").classes(
+                                    "text-xs ll-text-subtle p-3"
+                                )
 
         # =====================================================================
         # LEVEL 3: INDIVIDUAL RUN VIEW (Shot Scatter + Overhead + 30-Sample Grid)
@@ -1818,7 +1966,7 @@ def render_workbench(
                             ui.label(f"Note: {r['note']}").classes("text-xs ll-text-muted px-3 py-2 ll-divider-b")
                         cells = _telemetry_cells_from_run(r)
                         if cells:
-                            _render_telemetry_cells(cells)
+                            _render_telemetry_cells(cells, tooltips=_telemetry_tooltips_from_run(r))
                         else:
                             ui.label("No companion PresentMon / CapFrameX telemetry attached to this run.").classes(
                                 "text-xs ll-text-subtle p-3"

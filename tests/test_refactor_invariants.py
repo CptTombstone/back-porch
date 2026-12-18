@@ -590,9 +590,10 @@ class RefactorInvariantTests(unittest.TestCase):
             if isinstance(p, tuple) and "DLSS-FG 310.9.16.0" in p[0] and "Reflex 2 310.7.0.0" in p[0]
         )
         self.assertEqual(nv_item[1]["ec"], "#76B900")  # Official NVIDIA green RGB(118, 185, 0)
+        src_item = next(p for p in pills if isinstance(p, tuple) and p[0].startswith("Source: Hardware E2E (OSLTT)"))
+        self.assertIn("n = 60", src_item[0])
         kw_item = next(p for p in pills if isinstance(p, tuple) and p[0].startswith("KW: Samples p"))
         self.assertIn("Run Medians", kw_item[0])
-        self.assertIn("n = 60", kw_item[0])
 
         # Disabling app_settings and stats removes only those pills while preserving common_set
         cfg_sub = ChartConfig(
@@ -802,7 +803,7 @@ class RefactorInvariantTests(unittest.TestCase):
             echart_palette,
         )
         from ui.helpers import contrast_vendor_color
-        from ui.workbench import ensure_wb_state
+        from ui.workbench import ensure_wb_state, sync_default_case_collapse
 
         # Light-mode yellow contrast guard (pure + shifted yellow)
         self.assertEqual(contrast_vendor_color("#FFFF00", dark_mode=True), "#FFFF00")
@@ -820,6 +821,18 @@ class RefactorInvariantTests(unittest.TestCase):
         self.assertEqual(wb2["project_id"], 2)
         self.assertEqual(wb2["search"], "")
         self.assertEqual(wb2["active_facets"], {})
+        self.assertEqual(wb2["collapsed_cases"], set())
+
+        # Completed cases default to collapsed on first sight; manual expand sticks across refreshes
+        sample_cases = [
+            {"id": 84, "status": "COMPLETED"},
+            {"id": 102, "status": "IN-PROGRESS"},
+            {"id": 103, "status": "PLANNED"},
+        ]
+        sync_default_case_collapse(wb2, sample_cases)
+        self.assertEqual(wb2["collapsed_cases"], {84})
+        wb2["collapsed_cases"].discard(84)
+        sync_default_case_collapse(wb2, sample_cases)
         self.assertEqual(wb2["collapsed_cases"], set())
 
         # All 4 extracted Workbench ECharts builders work cleanly in Dark and Light mode
@@ -938,6 +951,54 @@ class RefactorInvariantTests(unittest.TestCase):
         self.assertIn("App: Cyberpunk 2077 (RT Overdrive)", joined_tech_hdr)
         self.assertIn("165Hz", joined_tech_hdr)
         self.assertIn("Cap: 158 FPS (DRIVER)", joined_tech_hdr)
+
+    def test_latency_axis_labels_disclose_aggregation_mode(self) -> None:
+        from matplotlib.figure import Figure
+
+        cases = [
+            {
+                "id": 1,
+                "tested_app": "DemoApp",
+                "fg_technology": "LSFG",
+                "fg_mode": "FIXED",
+                "fg_multiplier": 2.0,
+                "fg_model_version": "4.0",
+                "stats": {
+                    "count": 30,
+                    "geomean": 24.5,
+                    "mean": 25.1,
+                    "median": 24.0,
+                    "stddev": 2.0,
+                    "min": 20.0,
+                    "max": 30.0,
+                },
+            },
+            {
+                "id": 2,
+                "tested_app": "DemoApp",
+                "fg_technology": "LSFG",
+                "fg_mode": "FIXED",
+                "fg_multiplier": 4.0,
+                "fg_model_version": "4.0",
+                "stats": {
+                    "count": 30,
+                    "geomean": 22.5,
+                    "mean": 23.0,
+                    "median": 22.1,
+                    "stddev": 1.8,
+                    "min": 18.0,
+                    "max": 28.0,
+                },
+            },
+        ]
+        for metric_key, expected_word in (("geomean", "Geomean"), ("mean", "Mean"), ("median", "Median")):
+            for chart_type in ("bars", "vbars", "range", "scaling"):
+                cfg = ChartConfig(chart_type=chart_type, metric=metric_key, title="Test")
+                fig = Figure(figsize=(10, 6), dpi=100)
+                draw_chart(fig, cases, set(), [], cfg)
+                axis_lbl = fig.axes[0].get_xlabel() if chart_type == "bars" else fig.axes[0].get_ylabel()
+                self.assertIn(expected_word, axis_lbl, f"{chart_type}/{metric_key}: {axis_lbl!r}")
+                self.assertIn("(ms)", axis_lbl, f"{chart_type}/{metric_key}: {axis_lbl!r}")
 
 
 if __name__ == "__main__":

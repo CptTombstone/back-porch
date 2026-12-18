@@ -343,6 +343,72 @@ class TestSummaryCacheAndFastQueries(unittest.TestCase):
         self.assertEqual(ui3["excluded_ids"], {11})
         self.assertEqual(ui3["filters"]["app"], set())
 
+    def test_auto_chart_title_updates_with_metrics_and_respects_custom_title(self) -> None:
+        from ui.chart_renderers import ChartConfig
+        from ui.chart_studio import build_default_chart_title, restore_or_init_studio_session
+
+        proj_name = "Lossless Scaling 3.3.0 Release"
+        self.assertEqual(
+            build_default_chart_title(proj_name, ChartConfig(chart_type="bars", metric="geomean")),
+            "Lossless Scaling 3.3.0 Release — Latency Comparison",
+        )
+        self.assertEqual(
+            build_default_chart_title(
+                proj_name, ChartConfig(chart_type="bars", metric="geomean", latency_stage="PC_LATENCY")
+            ),
+            "Lossless Scaling 3.3.0 Release — PC Latency Comparison",
+        )
+        self.assertEqual(
+            build_default_chart_title(
+                proj_name, ChartConfig(chart_type="vbars", metric="geomean", overlay_metric="gpu_clock_mhz")
+            ),
+            "Lossless Scaling 3.3.0 Release — Latency & GPU Clock",
+        )
+        self.assertEqual(
+            build_default_chart_title(proj_name, ChartConfig(chart_type="scaling", metric="gpu_work_index_pct")),
+            "Lossless Scaling 3.3.0 Release — GPU Work Index Scaling",
+        )
+        self.assertEqual(
+            build_default_chart_title(proj_name, ChartConfig(chart_type="range", metric="geomean")),
+            "Lossless Scaling 3.3.0 Release — Latency Distribution",
+        )
+        self.assertEqual(
+            build_default_chart_title(
+                proj_name, ChartConfig(chart_type="waterfall", waterfall_layout="stepped")
+            ),
+            "Lossless Scaling 3.3.0 Release — Pipeline Waterfall",
+        )
+        self.assertEqual(
+            build_default_chart_title(
+                proj_name,
+                ChartConfig(
+                    chart_type="pareto",
+                    pareto_x_metric="effective_fps",
+                    pareto_y_metric="gpu_work_index_pct",
+                ),
+            ),
+            "Lossless Scaling 3.3.0 Release — GPU Work Index vs. Effective FPS Pareto Frontier",
+        )
+
+        # Handoff to a different chart type updates the title when not customized,
+        # and preserves it when title_is_custom is True.
+        proj = {"id": 9, "name": proj_name}
+        measured = [
+            {"id": 1, "tested_app": "AppA", "stats": {"count": 10, "geomean": 15.0}},
+        ]
+        store: dict = {}
+        cfg, ui_st = restore_or_init_studio_session(store, proj, measured, {}, {})
+        self.assertFalse(ui_st["title_is_custom"])
+        self.assertEqual(cfg.title, "Lossless Scaling 3.3.0 Release — Latency Comparison")
+
+        cfg, ui_st = restore_or_init_studio_session(store, proj, measured, {}, {}, initial_chart_type="pareto")
+        self.assertEqual(cfg.title, "Lossless Scaling 3.3.0 Release — Latency vs. Effective FPS Pareto Frontier")
+
+        cfg.title = "My Custom Headline"
+        ui_st["title_is_custom"] = True
+        cfg, ui_st = restore_or_init_studio_session(store, proj, measured, {}, {}, initial_chart_type="scaling")
+        self.assertEqual(cfg.title, "My Custom Headline")
+
 
 if __name__ == "__main__":
     unittest.main()

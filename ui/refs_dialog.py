@@ -90,12 +90,25 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
             FieldSpec("cpu", "CPU *", required=True),
             FieldSpec("gpu", "GPU *", required=True),
             FieldSpec("gpu_driver", "GPU Driver *", required=True),
+            FieldSpec("gpu_ref_clock_mhz", "GPU Ref Clock (MHz)", kind="number", positive=True, min_val=1, step=10, placeholder="e.g. 2950", num_type=float),
+            FieldSpec("gpu_idle_power_w", "GPU Idle Power (W)", kind="number", min_val=0, step=1, placeholder="e.g. 40", num_type=float),
+            FieldSpec("gpu_tdp_w", "GPU TDP (W)", kind="number", positive=True, min_val=1, step=5, placeholder="e.g. 575", num_type=float),
         ),
         save_fn=services.save_system_profile,
         columns=(
             ("CPU", "flex-1", lambda s: s["cpu"], "ll-text"),
             ("GPU", "flex-1", lambda s: s["gpu"], "font-medium ll-text"),
-            ("Driver", "w-36", lambda s: s["gpu_driver"], "ll-num ll-text-muted"),
+            ("Driver", "w-28", lambda s: s["gpu_driver"], "ll-num ll-text-muted"),
+            ("Ref Clock", "w-24", lambda s: f"{s['gpu_ref_clock_mhz']:g} MHz" if s.get("gpu_ref_clock_mhz") is not None else "—", "ll-num ll-text-muted"),
+            ("Idle / TDP", "w-28", lambda s: (
+                f"{s['gpu_idle_power_w']:g}W / {s['gpu_tdp_w']:g}W"
+                if (s.get("gpu_idle_power_w") is not None and s.get("gpu_tdp_w") is not None)
+                else (
+                    f"{s['gpu_idle_power_w']:g}W / —"
+                    if s.get("gpu_idle_power_w") is not None
+                    else (f"— / {s['gpu_tdp_w']:g}W" if s.get("gpu_tdp_w") is not None else "—")
+                )
+            ), "ll-num ll-text-muted"),
         ),
     ),
     "os": RefTabSpec(
@@ -139,21 +152,25 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
 }
 
 
+_VALID_TABS = {tid for tid, _ in _TABS_CONFIG}
+
+
 def render_refs_workspace(
     on_changed: Callable[[], None],
     initial_tab: str = "app",
     *,
     height_css: str = "calc(100vh - 4.375rem)",
+    session_store: dict[str, Any] | None = None,
 ) -> None:
     """Render the tabbed Hardware, Applications & Pipeline Tech catalog inline (Tab 4 or modal)."""
-    state: dict[str, Any] = {
-        "tab": initial_tab,
-        "editing_id": None,
-        "cloning_item": None,
-        "selected_app_id": None,
-        "editing_preset_id": None,
-        "cloning_preset": None,
-    }
+    state: dict[str, Any] = session_store if session_store is not None else {}
+    if state.get("tab") not in _VALID_TABS:
+        state["tab"] = initial_tab if initial_tab in _VALID_TABS else "app"
+    state.setdefault("editing_id", None)
+    state.setdefault("cloning_item", None)
+    state.setdefault("selected_app_id", None)
+    state.setdefault("editing_preset_id", None)
+    state.setdefault("cloning_preset", None)
 
     @ui.refreshable
     def modal_content() -> None:

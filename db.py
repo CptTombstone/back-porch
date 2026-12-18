@@ -106,6 +106,24 @@ _CFX_V192_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _refresh_curated_views(conn: sqlite3.Connection) -> None:
+    """Drop and recreate the curated concept views from schema.sql."""
+    for view_name in (
+        "vw_run_hw_telemetry_coalesced",
+        "vw_run_hw_telemetry",
+        "vw_run_frame_time",
+        "vw_run_latency_samples",
+    ):
+        conn.execute(f"DROP VIEW IF EXISTS {view_name};")
+    schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    marker = "-- 5. CURATED CONCEPT VIEWS"
+    end_marker = "-- 6. SEED DATA"
+    start_idx = schema_sql.find(marker)
+    end_idx = schema_sql.find(end_marker)
+    if start_idx != -1 and end_idx != -1:
+        conn.executescript(schema_sql[start_idx:end_idx])
+
+
 def ensure_capframex_v192_schema(conn: sqlite3.Connection) -> None:
     """Idempotently add CapFrameX 1.9.2 telemetry columns and refresh curated views if outdated."""
     changed = False
@@ -120,20 +138,7 @@ def ensure_capframex_v192_schema(conn: sqlite3.Connection) -> None:
 
     ft_view_cols = {r["name"] for r in conn.execute("PRAGMA table_info(vw_run_frame_time);")}
     if changed or "avg_ms_until_displayed" not in ft_view_cols or "avg_ms_cpu_busy" not in ft_view_cols:
-        for view_name in (
-            "vw_run_hw_telemetry_coalesced",
-            "vw_run_hw_telemetry",
-            "vw_run_frame_time",
-            "vw_run_latency_samples",
-        ):
-            conn.execute(f"DROP VIEW IF EXISTS {view_name};")
-        schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-        marker = "-- 5. CURATED CONCEPT VIEWS"
-        end_marker = "-- 6. SEED DATA"
-        start_idx = schema_sql.find(marker)
-        end_idx = schema_sql.find(end_marker)
-        if start_idx != -1 and end_idx != -1:
-            conn.executescript(schema_sql[start_idx:end_idx])
+        _refresh_curated_views(conn)
 
 
 def _create_pre_presets_backup(db_path: Path) -> Path | None:
@@ -350,6 +355,44 @@ def migrate_application_presets(db_path: Path = DB_PATH) -> dict[str, Any]:
     }
 
 
+_SYSTEM_PROFILE_GPU_REF_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("gpu_ref_clock_mhz", "REAL"),
+    ("gpu_idle_power_w", "REAL"),
+    ("gpu_tdp_w", "REAL"),
+)
+
+
+def ensure_system_profile_gpu_ref_columns(conn: sqlite3.Connection) -> bool:
+    """Idempotently add optional GPU reference constants to system_profile."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(system_profile);")}
+    if not cols:
+        return False
+    changed = False
+    for col_name, col_type in _SYSTEM_PROFILE_GPU_REF_COLUMNS:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE system_profile ADD COLUMN {col_name} {col_type};")
+            cols.add(col_name)
+            changed = True
+    return changed
+
+
+def ensure_gpu_clock_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently ensure GPU clock columns exist on PM/CFX telemetry tables and coalesced views."""
+    changed = False
+    pm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sat_pm_hw_telemetry);")}
+    if pm_cols and "avg_gpu_clock_mhz" not in pm_cols:
+        conn.execute("ALTER TABLE sat_pm_hw_telemetry ADD COLUMN avg_gpu_clock_mhz INTEGER;")
+        changed = True
+    cfx_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sat_cfx_hw_telemetry);")}
+    if cfx_cols and "avg_gpu_core_clock_mhz" not in cfx_cols:
+        conn.execute("ALTER TABLE sat_cfx_hw_telemetry ADD COLUMN avg_gpu_core_clock_mhz INTEGER;")
+        changed = True
+    hw_view_cols = {r["name"] for r in conn.execute("PRAGMA table_info(vw_run_hw_telemetry_coalesced);")}
+    if changed or (hw_view_cols and "avg_gpu_clock_mhz" not in hw_view_cols):
+        _refresh_curated_views(conn)
+    return changed
+
+
 def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
     """Idempotently ensure foreign-key and latency-filter indexes exist on existing DBs."""
     index_stmts = (
@@ -369,6 +412,8 @@ def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
     with get_connection(db_path) as conn:
         ensure_project_published_column(conn)
         ensure_capframex_v192_schema(conn)
+        ensure_system_profile_gpu_ref_columns(conn)
+        ensure_gpu_clock_schema(conn)
         ensure_performance_indexes(conn)
     return migrate_application_presets(db_path)
 
@@ -395,6 +440,8 @@ def init_db(db_path: Path = DB_PATH) -> dict[str, Any]:
             conn.executescript(schema_sql)
         ensure_project_published_column(conn)
         ensure_capframex_v192_schema(conn)
+        ensure_system_profile_gpu_ref_columns(conn)
+        ensure_gpu_clock_schema(conn)
         ensure_performance_indexes(conn)
     return migrate_application_presets(db_path)
 

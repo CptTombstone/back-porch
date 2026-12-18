@@ -28,13 +28,13 @@ from analysis.pareto import (
     compute_pareto_frontier_3d,
     compute_weighted_scores,
     extract_case_pareto_metrics,
+    extract_effective_fps,
     format_pareto_metric,
 )
-from stats import compute_project_omnibus
+from stats import compute_metric_omnibus, compute_project_omnibus
 from ui.colors import (
     APP_BAND_TINTS,
     PIPELINE_STAGE_COLORS,
-    VENDOR_COLORS,
     bar_color_for_case,
     contrast_vendor_color,
     contrasting_ink,
@@ -50,11 +50,9 @@ from ui.helpers import (
     fg_title,
     fg_version_parts,
     fmt_p,
-    format_app_setting_entry,
     format_cap,
     format_fg_version_tag,
     format_quality_preset,
-    format_setting_key,
     has_reprojection_warp,
     parse_extra,
     stimulus_label,
@@ -91,24 +89,24 @@ _register_bundled_fonts()
 METRIC_SPECS: dict[str, dict[str, Any]] = {
     "geomean": {
         "label": "Latency · Geomean (ms)",
-        "axis": "milliseconds\nlower is better",
-        "v_axis": "Milliseconds — lower is better",
+        "axis": "Latency · Geomean (ms)\nlower is better",
+        "v_axis": "Latency · Geomean (ms) — lower is better",
         "fmt": "{:.2f}",
         "suffix": " ms",
         "is_latency": True,
     },
     "mean": {
         "label": "Latency · Mean (ms)",
-        "axis": "milliseconds\nlower is better",
-        "v_axis": "Milliseconds — lower is better",
+        "axis": "Latency · Mean (ms)\nlower is better",
+        "v_axis": "Latency · Mean (ms) — lower is better",
         "fmt": "{:.2f}",
         "suffix": " ms",
         "is_latency": True,
     },
     "median": {
         "label": "Latency · Median (ms)",
-        "axis": "milliseconds\nlower is better",
-        "v_axis": "Milliseconds — lower is better",
+        "axis": "Latency · Median (ms)\nlower is better",
+        "v_axis": "Latency · Median (ms) — lower is better",
         "fmt": "{:.2f}",
         "suffix": " ms",
         "is_latency": True,
@@ -139,6 +137,40 @@ METRIC_SPECS: dict[str, dict[str, Any]] = {
         "is_latency": False,
         "pct_scale": True,
     },
+    "gpu_clock_mhz": {
+        "label": "GPU Clock (MHz)",
+        "axis": "GPU Clock (MHz)",
+        "v_axis": "GPU Clock (MHz)",
+        "fmt": "{:.0f}",
+        "suffix": " MHz",
+        "is_latency": False,
+    },
+    "gpu_work_index_pct": {
+        "label": "GPU Work Index (%)",
+        "axis": "GPU Work Index (%)\nlower is better",
+        "v_axis": "GPU Work Index (%) — lower is better",
+        "fmt": "{:.1f}",
+        "suffix": "%",
+        "is_latency": False,
+        "pct_scale": True,
+    },
+    "clock_norm_load_pct": {
+        "label": "Clock-Normalized Load (%)",
+        "axis": "Clock-Normalized Load (%)\nlower is better",
+        "v_axis": "Clock-Normalized Load (%) — lower is better",
+        "fmt": "{:.1f}",
+        "suffix": "%",
+        "is_latency": False,
+        "pct_scale": True,
+    },
+    "mj_per_frame": {
+        "label": "Energy / Frame (mJ)",
+        "axis": "Energy / Frame (mJ)\nlower is better",
+        "v_axis": "Energy / Frame (mJ) — lower is better",
+        "fmt": "{:.0f}",
+        "suffix": " mJ",
+        "is_latency": False,
+    },
     "vram_used_mb": {
         "label": "VRAM Used (MB)",
         "axis": "VRAM Used (MB)\nlower is better",
@@ -154,6 +186,7 @@ METRIC_SPECS: dict[str, dict[str, Any]] = {
         "fmt": "{:.1f}",
         "suffix": " FPS",
         "is_latency": False,
+        "higher_is_better": True,
     },
     "displayed_fps": {
         "label": "Displayed FPS",
@@ -162,6 +195,7 @@ METRIC_SPECS: dict[str, dict[str, Any]] = {
         "fmt": "{:.1f}",
         "suffix": " FPS",
         "is_latency": False,
+        "higher_is_better": True,
     },
 }
 
@@ -169,6 +203,10 @@ TELEMETRY_KEYS = (
     "gpu_power_w",
     "gpu_load_pct",
     "gpu_busy_pct",
+    "gpu_clock_mhz",
+    "gpu_work_index_pct",
+    "clock_norm_load_pct",
+    "mj_per_frame",
     "vram_used_mb",
     "presented_fps",
     "displayed_fps",
@@ -238,6 +276,33 @@ def active_latency_stats(tc: dict[str, Any], latency_stage: str = "AUTO") -> dic
     return stage_stats if stage_stats and stage_stats.get("count") else None
 
 
+def active_metric_stats(
+    tc: dict[str, Any], metric: str, latency_stage: str = "AUTO"
+) -> dict[str, Any] | None:
+    """Return distribution stats (count, mean/geomean/median, min, max, stddev) for any primary metric."""
+    spec = METRIC_SPECS.get(metric)
+    if not spec or spec.get("is_latency"):
+        return active_latency_stats(tc, latency_stage)
+    t_stats = (tc.get("telemetry_stats") or {}).get(metric)
+    if isinstance(t_stats, dict) and t_stats.get("count"):
+        return t_stats
+    val = extract_metric(tc, metric, latency_stage)
+    if val is None:
+        return None
+    fv = float(val)
+    return {
+        "count": 1,
+        "geomean": fv,
+        "mean": fv,
+        "median": fv,
+        "min": fv,
+        "max": fv,
+        "stddev": 0.0,
+        "p5": fv,
+        "p95": fv,
+    }
+
+
 def extract_metric(tc: dict[str, Any], metric: str, latency_stage: str = "AUTO") -> float | None:
     if metric in ("geomean", "mean", "median"):
         st = active_latency_stats(tc, latency_stage)
@@ -258,6 +323,30 @@ def extract_metric(tc: dict[str, Any], metric: str, latency_stage: str = "AUTO")
             return float(tc["avg_gpu_busy_pct"])
         active, pres = tc.get("avg_gpu_active_ms"), tc.get("avg_present_ms")
         return (float(active) / float(pres)) * 100.0 if active and pres and float(pres) > 0 else None
+    if metric == "gpu_clock_mhz":
+        v = tc.get("avg_gpu_clock_mhz")
+        return float(v) if v is not None and float(v) > 0 else None
+    if metric == "gpu_work_index_pct":
+        v = tc.get("gpu_work_index_pct")
+        if v is None and isinstance(tc.get("gpu_work_metrics"), dict):
+            v = tc["gpu_work_metrics"].get("gpu_work_index_pct")
+        return float(v) if v is not None else None
+    if metric == "clock_norm_load_pct":
+        v = tc.get("clock_norm_load_pct")
+        if v is None and isinstance(tc.get("gpu_work_metrics"), dict):
+            v = tc["gpu_work_metrics"].get("clock_norm_load_pct")
+        return float(v) if v is not None else None
+    if metric == "mj_per_frame":
+        v = tc.get("mj_per_frame")
+        if v is None and isinstance(tc.get("gpu_work_metrics"), dict):
+            v = tc["gpu_work_metrics"].get("mj_per_frame")
+        if v is not None:
+            return float(v)
+        pwr = tc.get("avg_gpu_power_w")
+        fps = extract_effective_fps(tc)
+        if pwr is not None and float(pwr) > 0 and fps is not None and fps > 0:
+            return (float(pwr) / fps) * 1000.0
+        return None
     if metric == "vram_used_mb":
         v = tc.get("avg_vram_used_mb")
         return float(v) if v is not None and float(v) > 0 else None
@@ -538,7 +627,7 @@ def build_grouped_subtitle_pills(
                 }
             pills.append((pill_text, style))
 
-    # 6. stats: Combined Kruskal-Wallis stats pill (teal-accented when significant) + stage/source badge
+    # 6. stats: Combined Kruskal-Wallis stats pill (latency sample+run KW, or run-level KW for telemetry metrics)
     _pareto_has_latency = cfg.chart_type == "pareto" and (
         PARETO_AXIS_METRICS.get(cfg.pareto_x_metric, {}).get("is_latency", False)
         or PARETO_AXIS_METRICS.get(cfg.pareto_y_metric, {}).get("is_latency", False)
@@ -546,23 +635,124 @@ def build_grouped_subtitle_pills(
         or cfg.pareto_y_metric == "weighted_score"
         or cfg.pareto_third_dim in ("weighted_score", "pareto_3d")
     )
-    if "stats" in enabled and cfg.chart_type != "waterfall" and (
-        METRIC_SPECS[cfg.metric]["is_latency"] or _pareto_has_latency
-    ):
+    if "stats" in enabled and cfg.chart_type != "waterfall":
         om_cases = omnibus_cases if omnibus_cases is not None else cases
         tot_m = total_measured if total_measured is not None else len(om_cases)
-        pills.extend(
-            build_omnibus_pills(
-                om_cases,
-                total_measured=tot_m,
-                target_runs_per_case=target_runs_per_case,
-                latency_stage=cfg.latency_stage,
-                fallback_omnibus=fallback_omnibus,
-                dark_mode=cfg.dark_mode,
+        if cfg.chart_type == "pareto":
+            if _pareto_has_latency:
+                pills.extend(
+                    build_omnibus_pills(
+                        om_cases,
+                        total_measured=tot_m,
+                        target_runs_per_case=target_runs_per_case,
+                        latency_stage=cfg.latency_stage,
+                        fallback_omnibus=fallback_omnibus,
+                        dark_mode=cfg.dark_mode,
+                    )
+                )
+            else:
+                pills.extend(
+                    build_telemetry_omnibus_pills(
+                        om_cases,
+                        cfg.pareto_y_metric,
+                        total_measured=tot_m,
+                        dark_mode=cfg.dark_mode,
+                    )
+                )
+        elif METRIC_SPECS[cfg.metric]["is_latency"]:
+            pills.extend(
+                build_omnibus_pills(
+                    om_cases,
+                    total_measured=tot_m,
+                    target_runs_per_case=target_runs_per_case,
+                    latency_stage=cfg.latency_stage,
+                    fallback_omnibus=fallback_omnibus,
+                    dark_mode=cfg.dark_mode,
+                )
             )
-        )
+        else:
+            pills.extend(
+                build_telemetry_omnibus_pills(
+                    om_cases,
+                    cfg.metric,
+                    total_measured=tot_m,
+                    dark_mode=cfg.dark_mode,
+                )
+            )
 
     return common_set, pills
+
+
+def build_telemetry_omnibus_pills(
+    chosen: list[dict[str, Any]],
+    metric_key: str,
+    total_measured: int,
+    *,
+    dark_mode: bool = True,
+) -> list[PillItem]:
+    """Build telemetry source provenance + run-level Kruskal-Wallis significance pills for non-latency metrics."""
+    pal = get_chart_palette(dark_mode)
+    ok_style = {"fc": pal["ok_bg"], "ec": pal["ok_ec"], "color": pal["ok_text"]}
+    info_style = {"fc": pal["info_bg"], "ec": pal["info_ec"], "color": pal["info_text"]}
+    warn_style = {"fc": pal["warn_bg"], "ec": pal["warn_ec"], "color": pal["warn_text"]}
+    neutral_style = {"fc": pal["chip_bg"], "ec": pal["chip_ec"], "color": pal["chip_text"]}
+
+    series_list = [
+        vals
+        for c in chosen
+        if (vals := (c.get("telemetry_run_values") or {}).get(metric_key))
+    ]
+    om = compute_metric_omnibus(series_list)
+    total_runs = int(om["total_runs"])
+    if total_runs <= 0:
+        return []
+
+    n_clause = f"n = {total_runs:,} runs"
+    pills: list[PillItem] = []
+
+    raw_sources: set[str] = set()
+    for c in chosen:
+        for s in (c.get("telemetry_sources") or {}).get(metric_key) or ():
+            raw_sources.add(str(s).upper())
+
+    src_labels: list[str] = []
+    if "PRESENTMON" in raw_sources:
+        src_labels.append("PresentMon")
+    if "CAPFRAMEX" in raw_sources:
+        src_labels.append("CapFrameX")
+    for other in sorted(raw_sources - {"PRESENTMON", "CAPFRAMEX"}):
+        src_labels.append(other.title())
+
+    n_in_source = False
+    if src_labels:
+        src_txt = " + ".join(src_labels)
+        src_style = warn_style if len(src_labels) > 1 else info_style
+        pills.append((f"Source: {src_txt} · {n_clause}", src_style))
+        n_in_source = True
+
+    prefix = "Subset KW (Runs)" if len(chosen) < total_measured else "KW (Runs)"
+
+    if om["cases_with_data"] < 2:
+        if not n_in_source:
+            pills.append((f"Telemetry: {n_clause}", neutral_style))
+        return pills
+
+    if om["cases_with_multi_runs"] < 2:
+        kw_lbl = f"{prefix}: n/a (need ≥2 runs/case)" if n_in_source else f"{prefix}: n/a (need ≥2 runs/case) · {n_clause}"
+        pills.append((kw_lbl, neutral_style))
+        return pills
+
+    p_val = om["p_value"]
+    if p_val is None:
+        style = neutral_style
+    elif p_val < 0.05:
+        style = ok_style
+    else:
+        style = warn_style
+
+    kw_lbl = f"{prefix}: {_fmt_p_clause(p_val)}" if n_in_source else f"{prefix}: {_fmt_p_clause(p_val)} · {n_clause}"
+    pills.append((kw_lbl, style))
+    return pills
 
 
 def build_omnibus_pills(
@@ -589,12 +779,15 @@ def build_omnibus_pills(
     n_clause = f"n = {total_n:,}" if total_n > 0 else ""
 
     mixed_hw_sw = False
+    n_in_source = False
     if latency_stage == "END_TO_END":
-        lbl = f"Stage: Hardware E2E (OSLTT) · {n_clause}" if n_clause else "Stage: Hardware E2E (OSLTT)"
+        lbl = f"Source: Hardware E2E (OSLTT) · {n_clause}" if n_clause else "Source: Hardware E2E (OSLTT)"
         pills.append((lbl, ok_style))
+        n_in_source = bool(n_clause)
     elif latency_stage == "PC_LATENCY":
-        lbl = f"Stage: PC Latency (Software) · {n_clause}" if n_clause else "Stage: PC Latency (Software)"
+        lbl = f"Source: PC Latency (Software) · {n_clause}" if n_clause else "Source: PC Latency (Software)"
         pills.append((lbl, info_style))
+        n_in_source = bool(n_clause)
     else:
         classes = {
             (c.get("latency_source") or {}).get("measurement_class")
@@ -603,15 +796,21 @@ def build_omnibus_pills(
         }
         if len(classes) > 1:
             mixed_hw_sw = True
-            pills.append(("Mixed HW E2E + SW PC Latency", warn_style))
+            pills.append(("Source: Mixed HW E2E + SW PC Latency", warn_style))
             kw_na = f"KW: N/A (mixed HW/SW) · {n_clause}" if n_clause else "KW: N/A (mixed HW/SW)"
             pills.append((kw_na, warn_style))
             return pills
-        if classes == {"SOFTWARE_ESTIMATE"}:
-            pills.append(("Source: Software PC Latency", info_style))
+        if classes == {"HARDWARE_MEASUREMENT"}:
+            lbl = f"Source: Hardware E2E (OSLTT) · {n_clause}" if n_clause else "Source: Hardware E2E (OSLTT)"
+            pills.append((lbl, ok_style))
+            n_in_source = bool(n_clause)
+        elif classes == {"SOFTWARE_ESTIMATE"}:
+            lbl = f"Source: PC Latency (Software) · {n_clause}" if n_clause else "Source: PC Latency (Software)"
+            pills.append((lbl, info_style))
+            n_in_source = bool(n_clause)
 
     if len(chosen) < 2 or mixed_hw_sw:
-        if latency_stage == "AUTO" and n_clause:
+        if not n_in_source and n_clause:
             pills.append((f"Samples: {n_clause}", ok_style))
         return pills
 
@@ -638,12 +837,12 @@ def build_omnibus_pills(
         elif fallback_omnibus and len(chosen) == total_measured and not fallback_omnibus.get("mixed_measurement_classes"):
             om = fallback_omnibus
         else:
-            if n_clause:
+            if not n_in_source and n_clause:
                 pills.append((f"Samples: {n_clause}", ok_style))
             return pills
 
     if om.get("cases_with_data", 0) < 2:
-        if latency_stage == "AUTO" and n_clause:
+        if not n_in_source and n_clause:
             pills.append((f"Samples: {n_clause}", ok_style))
         return pills
 
@@ -653,7 +852,7 @@ def build_omnibus_pills(
     clauses = [f"Samples {_fmt_p_clause(shot_p)}"]
     if run_p is not None:
         clauses.append(f"Run Medians {_fmt_p_clause(run_p)}")
-    if n_clause and latency_stage == "AUTO":
+    if n_clause and not n_in_source:
         clauses.append(n_clause)
 
     if shot_p is None:
@@ -998,7 +1197,8 @@ def _prepare_bar_series(
             st = active_latency_stats(tc, latency_stage) or {}
             sds.append(float(st.get("stddev") or 0.0))
         else:
-            sds.append(0.0)
+            st = (tc.get("telemetry_stats") or {}).get(metric) or {}
+            sds.append(float(st.get("stddev") or 0.0) if int(st.get("count") or 0) >= 2 else 0.0)
     return plot_cases, vals, sds
 
 
@@ -1317,10 +1517,18 @@ def _draw_range_plot(
     cfg: ChartConfig,
 ) -> None:
     pal = get_chart_palette(cfg.dark_mode)
+    spec = METRIC_SPECS[cfg.metric]
+    is_lat = bool(spec.get("is_latency"))
     lat_metric = cfg.metric if cfg.metric in ("geomean", "mean", "median") else "geomean"
-    plot_pairs = [(tc, st) for tc in cases if (st := active_latency_stats(tc, cfg.latency_stage))]
+
+    plot_pairs = [(tc, st) for tc in cases if (st := active_metric_stats(tc, cfg.metric, cfg.latency_stage))]
     if not plot_pairs:
-        _draw_empty_message(fig, cfg.title, "No selected cases have latency data for this stage.", pal)
+        empty_msg = (
+            "No selected cases have latency data for this stage."
+            if is_lat
+            else f"No selected cases have {spec['label']} telemetry data."
+        )
+        _draw_empty_message(fig, cfg.title, empty_msg, pal)
         return
 
     raw_cases = [tc for tc, _ in plot_pairs]
@@ -1331,7 +1539,10 @@ def _draw_range_plot(
     ax = _setup_canvas(fig, pal)
 
     x_pos = np.arange(len(plot_cases))
-    avgs = [float(st.get(lat_metric) or st.get("geomean") or 0.0) for st in stats_list]
+    if is_lat:
+        avgs = [float(st.get(lat_metric) or st.get("geomean") or 0.0) for st in stats_list]
+    else:
+        avgs = [float(st.get("mean") if st.get("mean") is not None else 0.0) for st in stats_list]
     sds = [float(st.get("stddev") or 0.0) for st in stats_list]
     mins = [
         float(st["min"]) if st.get("min") is not None else max(0.0, a - s)
@@ -1343,6 +1554,10 @@ def _draw_range_plot(
     ]
     plus_sd = [a + s for a, s in zip(avgs, sds)]
     minus_sd = [max(0.0, a - s) for a, s in zip(avgs, sds)]
+
+    higher_better = bool(spec.get("higher_is_better"))
+    max_clr = pal["positive"] if higher_better else pal["danger"]
+    min_clr = pal["danger"] if higher_better else pal["positive"]
 
     vendor_colors = resolve_vendor_colors(plot_cases, cfg)
     vendor_edges = [contrast_vendor_color(vc, dark_mode=cfg.dark_mode) for vc in vendor_colors]
@@ -1356,8 +1571,9 @@ def _draw_range_plot(
             ax.plot([x, x], [msd, psd], color=ve, linewidth=3.4, alpha=0.85, solid_capstyle="butt", zorder=3)
             ax.scatter([x, x], [msd, psd], color=ve, marker="_", s=105, linewidths=2.2, zorder=4)
 
-        ax.scatter([x], [mn], color=pal["positive"], edgecolors=pal["ax_bg"], linewidths=0.8, s=42, zorder=5)
-        ax.scatter([x], [mx], color=pal["danger"], edgecolors=pal["ax_bg"], linewidths=0.8, s=42, zorder=5)
+        if mx - mn > 1e-6:
+            ax.scatter([x], [mn], color=min_clr, edgecolors=pal["ax_bg"], linewidths=0.8, s=42, zorder=5)
+            ax.scatter([x], [mx], color=max_clr, edgecolors=pal["ax_bg"], linewidths=0.8, s=42, zorder=5)
         ax.scatter([x], [avg], color=vc, edgecolors=pal["ax_bg"], linewidths=1.0, marker="D", s=62, zorder=6)
 
     auto_y_hi = max(1.0, max(maxs + plus_sd, default=10.0) * 1.15)
@@ -1370,25 +1586,31 @@ def _draw_range_plot(
         x_pos, mins, maxs, avgs, plus_sd, minus_sd, vendor_colors, vendor_edges
     ):
         avg_txt_clr = contrasting_ink(vc)
+        has_span = (mx - mn) > 1e-6
+        if has_span:
+            ax.annotate(
+                format_metric(mx, cfg.metric, with_suffix=False),
+                (x, mx), xytext=(0, 8), textcoords="offset points",
+                ha="center", va="bottom", color=pal["text"], fontsize=8.5, fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=pal["surface"], ec=max_clr, lw=1.0),
+            )
+            ax.annotate(
+                format_metric(mn, cfg.metric, with_suffix=False),
+                (x, mn), xytext=(0, -10), textcoords="offset points",
+                ha="center", va="top", color=pal["text"], fontsize=8.5, fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=pal["surface"], ec=min_clr, lw=1.0),
+            )
         ax.annotate(
-            f"{mx:.2f}", (x, mx), xytext=(0, 8), textcoords="offset points",
-            ha="center", va="bottom", color=pal["text"], fontsize=8.5, fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=pal["surface"], ec=pal["danger"], lw=1.0),
-        )
-        ax.annotate(
-            f"{mn:.2f}", (x, mn), xytext=(0, -10), textcoords="offset points",
-            ha="center", va="top", color=pal["text"], fontsize=8.5, fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=pal["surface"], ec=pal["positive"], lw=1.0),
-        )
-        ax.annotate(
-            f"{avg:.2f}", (x, avg), xytext=(11, 0), textcoords="offset points",
+            format_metric(avg, cfg.metric, with_suffix=False),
+            (x, avg), xytext=(11, 0), textcoords="offset points",
             ha="left", va="center", color=avg_txt_clr, fontsize=8.5, fontweight="bold",
             bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=vc, ec=ve, lw=1.0),
         )
         if psd - avg > 0.01:
             for y_sd in (psd, msd):
                 ax.annotate(
-                    f"{y_sd:.2f}", (x, y_sd), xytext=(-10, 0), textcoords="offset points",
+                    format_metric(y_sd, cfg.metric, with_suffix=False),
+                    (x, y_sd), xytext=(-10, 0), textcoords="offset points",
                     ha="right", va="center", color=pal["text_muted"], fontsize=8,
                 )
 
@@ -1407,23 +1629,35 @@ def _draw_range_plot(
     ax.spines["left"].set_color(pal["spine"])
     ax.spines["bottom"].set_color(pal["spine"])
 
-    total_n = sum(st.get("count") or 0 for st in stats_list)
-    stage_lbl = "PC Latency (ms)" if cfg.latency_stage == "PC_LATENCY" else "System Latency (ms)"
-    ax.set_ylabel(f"{stage_lbl} · Total n = {total_n}", color=pal["text_muted"], fontsize=9.5)
+    total_n = sum(int(st.get("count") or 0) for st in stats_list)
+    if is_lat:
+        stage_prefix = "PC Latency" if cfg.latency_stage == "PC_LATENCY" else "System Latency"
+        y_label = f"{stage_prefix} · {lat_metric.capitalize()} (ms) · Total n = {total_n}"
+    else:
+        y_label = f"{spec['v_axis']} · n = {total_n} runs" if total_n > 0 else spec["v_axis"]
+    ax.set_ylabel(y_label, color=pal["text_muted"], fontsize=9.5)
 
     fg_vendor_edges = [ve for tc, ve in zip(plot_cases, vendor_edges) if tc.get("fg_technology")]
     uniq_fg_clrs = list(dict.fromkeys(fg_vendor_edges))
     legend_v_clr = uniq_fg_clrs[0] if len(uniq_fg_clrs) == 1 else pal["accent"]
+    max_lbl = "Longest" if is_lat else "Max (Run)"
+    min_lbl = "Shortest" if is_lat else "Min (Run)"
+    center_lbl = lat_metric.capitalize() if is_lat else "Mean"
     legend_handles = [
-        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=pal["danger"], markersize=6, label="Longest"),
+        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=max_clr, markersize=6, label=max_lbl),
         plt.Line2D([0], [0], color=legend_v_clr, lw=3.0, label="±1 SD"),
-        plt.Line2D([0], [0], marker="D", color="none", markerfacecolor=legend_v_clr, markeredgecolor=pal["ax_bg"], markersize=6.5, label=lat_metric.capitalize()),
-        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=pal["positive"], markersize=6, label="Shortest"),
+        plt.Line2D([0], [0], marker="D", color="none", markerfacecolor=legend_v_clr, markeredgecolor=pal["ax_bg"], markersize=6.5, label=center_lbl),
+        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=min_clr, markersize=6, label=min_lbl),
     ]
+    has_overlay = cfg.overlay_metric != "none" and any(
+        extract_metric(tc, cfg.overlay_metric, cfg.latency_stage) is not None for tc in plot_cases
+    )
+    if has_overlay:
+        _draw_overlay_axis(ax, plot_cases, cfg.overlay_metric, cfg.connect_overlay, pal)
     ax.legend(
         handles=legend_handles,
         loc="center left",
-        bbox_to_anchor=(1.015, 0.5),
+        bbox_to_anchor=(1.135 if has_overlay else 1.015, 0.5),
         ncol=1,
         frameon=True,
         facecolor=pal["surface"],
@@ -2105,11 +2339,15 @@ def compute_auto_y_limits(
         return 0.0, round(hi, 1)
 
     if cfg.chart_type == "range":
+        is_lat = bool(spec.get("is_latency"))
         lat_metric = cfg.metric if cfg.metric in ("geomean", "mean", "median") else "geomean"
-        stats_list = [st for tc in cases if (st := active_latency_stats(tc, cfg.latency_stage))]
+        stats_list = [st for tc in cases if (st := active_metric_stats(tc, cfg.metric, cfg.latency_stage))]
         if not stats_list:
             return None
-        avgs = [float(st.get(lat_metric) or st.get("geomean") or 0.0) for st in stats_list]
+        if is_lat:
+            avgs = [float(st.get(lat_metric) or st.get("geomean") or 0.0) for st in stats_list]
+        else:
+            avgs = [float(st.get("mean") if st.get("mean") is not None else 0.0) for st in stats_list]
         sds = [float(st.get("stddev") or 0.0) for st in stats_list]
         maxs = [float(st["max"]) if st.get("max") is not None else a + s for st, a, s in zip(stats_list, avgs, sds)]
         plus_sd = [a + s for a, s in zip(avgs, sds)]
@@ -2262,8 +2500,9 @@ def _draw_scaling_curves(
     x_min_val, x_max_val = sorted_x[0], sorted_x[-1]
     x_span = max(1.0, x_max_val - x_min_val)
     max_lbl_len = max((len(s["label"]) for s in plotted_series), default=8)
-    right_pad = x_span * min(0.42, max(0.18, 0.017 * max_lbl_len + 0.08))
     left_pad = x_span * 0.08
+    # Initial conservative right padding before exact glyph measurement below
+    right_pad = x_span * min(0.60, max(0.18, 0.017 * max_lbl_len + 0.08))
     ax.set_xlim(x_min_val - left_pad, x_max_val + right_pad)
 
     # Draw baseline reference line(s)
@@ -2363,9 +2602,10 @@ def _draw_scaling_curves(
         overflow = placed_ys[-1] - (y_hi - final_y_span * 0.04)
         placed_ys = [py - overflow for py in placed_ys]
 
-    lbl_dx = x_span * 0.032
+    lbl_dx = x_span * 0.028
+    end_label_artists: list[tuple[Any, float]] = []
     for item, py in zip(end_labels, placed_ys):
-        ax.text(
+        t_art = ax.text(
             item["x"] + lbl_dx,
             py,
             item["label"],
@@ -2376,6 +2616,7 @@ def _draw_scaling_curves(
             ha="left",
             zorder=7,
         )
+        end_label_artists.append((t_art, float(item["x"]) + lbl_dx))
 
     # Axes styling (clean desktop frame matching Chart Studio + sketch clarity)
     tick_labels = [
@@ -2396,7 +2637,38 @@ def _draw_scaling_curves(
     ax.set_xlabel("Frame Gen Multiplier", color=pal["text_muted"], fontsize=9.8, labelpad=8)
     ax.set_ylabel(spec["v_axis"], color=pal["text_muted"], fontsize=9.8, labelpad=8)
 
+    # Measure exact rendered label widths, widen figure if needed, and expand xlim so all
+    # end-of-line series titles fit strictly inside the chart axes area.
+    if end_label_artists:
+        if not hasattr(fig.canvas, "get_renderer"):
+            FigureCanvasAgg(fig)
+        renderer = fig.canvas.get_renderer()
+        max_lbl_w_in = max(
+            (art.get_window_extent(renderer=renderer).width / fig.dpi for art, _ in end_label_artists),
+            default=0.0,
+        )
+        fig_w, fig_h = fig.get_size_inches()
+        target_w = min(16.5, max(fig_w, 1.35 + 8.6 + max_lbl_w_in + 0.35))
+        if target_w > fig_w + 0.05:
+            fig.set_size_inches(target_w, fig_h, forward=False)
+
     _finalize_figure(fig, ax, cfg, auto_pills, pal)
+
+    if end_label_artists:
+        renderer = fig.canvas.get_renderer()
+        ax_bb = ax.get_window_extent(renderer=renderer)
+        ax_w_px = max(1.0, float(ax_bb.width))
+        x_lo_cur = x_min_val - left_pad
+        pad_px = 18.0
+        needed_x_hi = x_max_val + x_span * 0.14
+        for art, start_x in end_label_artists:
+            lbl_w_px = float(art.get_window_extent(renderer=renderer).width) + pad_px
+            frac_lbl = min(0.62, lbl_w_px / ax_w_px)
+            # Ensure (start_x - x_lo_cur) / (x_hi - x_lo_cur) <= 1.0 - frac_lbl
+            req_hi = x_lo_cur + (start_x - x_lo_cur) / max(0.38, 1.0 - frac_lbl)
+            if req_hi > needed_x_hi:
+                needed_x_hi = req_hi
+        ax.set_xlim(x_lo_cur, needed_x_hi)
 
 
 _PARETO_MARKERS: tuple[str, ...] = ("o", "D", "^", "s", "P", "v", "X", "h")

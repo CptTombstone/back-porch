@@ -28,10 +28,13 @@ CREATE TABLE IF NOT EXISTS operating_system (
 );
 
 CREATE TABLE IF NOT EXISTS system_profile (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    cpu         TEXT NOT NULL,
-    gpu         TEXT NOT NULL,
-    gpu_driver  TEXT NOT NULL
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    cpu               TEXT NOT NULL,
+    gpu               TEXT NOT NULL,
+    gpu_driver        TEXT NOT NULL,
+    gpu_ref_clock_mhz REAL CHECK (gpu_ref_clock_mhz IS NULL OR gpu_ref_clock_mhz > 0),
+    gpu_idle_power_w  REAL CHECK (gpu_idle_power_w IS NULL OR gpu_idle_power_w >= 0),
+    gpu_tdp_w         REAL CHECK (gpu_tdp_w IS NULL OR gpu_tdp_w > 0)
 );
 
 CREATE TABLE IF NOT EXISTS display (

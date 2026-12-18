@@ -219,9 +219,14 @@ class TestHwSwLatencySeparation(unittest.TestCase):
 
             pm_pills = build_omnibus_pills(cases, total_measured=2, target_runs_per_case=2, latency_stage="PC_LATENCY")
             pm_texts = [t for t, _ in pm_pills]
-            self.assertTrue(any("Stage: PC Latency (Software)" in t for t in pm_texts), pm_texts)
+            self.assertTrue(any("Source: PC Latency (Software)" in t for t in pm_texts), pm_texts)
             self.assertTrue(any("KW:" in t and "Samples p" in t for t in pm_texts), pm_texts)
             self.assertFalse(any("N/A (mixed HW/SW)" in t for t in pm_texts), pm_texts)
+
+            # Pure HW E2E under AUTO also emits Source: Hardware E2E (OSLTT) pill
+            hw_auto_pills = build_omnibus_pills([tc_hw], total_measured=1, target_runs_per_case=2, latency_stage="AUTO")
+            hw_auto_texts = [t for t, _ in hw_auto_pills]
+            self.assertTrue(any("Source: Hardware E2E (OSLTT)" in t for t in hw_auto_texts), hw_auto_texts)
 
             # 4. publish_release CSV export uses the same canonical aggregation & flags excluded SW run
             out_zip = root / "release.zip"

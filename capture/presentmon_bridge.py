@@ -192,6 +192,7 @@ class BridgeSnapshot:
     gpu_power_w: float | None = None
     gpu_load_pct: float | None = None
     gpu_temp_c: float | None = None
+    gpu_clock_mhz: float | None = None
     vram_used_mb: float | None = None
     cpu_load_pct: float | None = None
     api_version: str | None = None
@@ -505,7 +506,7 @@ class PresentMonBridgeController:
             elif ev == "recording":
                 self._snap.state = "RECORDING"
                 self._snap.frames = int(obj.get("frames") or self._snap.frames)
-                for key in ("gpu_power_w", "gpu_load_pct", "gpu_temp_c", "vram_used_mb", "cpu_load_pct"):
+                for key in ("gpu_power_w", "gpu_load_pct", "gpu_temp_c", "gpu_clock_mhz", "vram_used_mb", "cpu_load_pct"):
                     if obj.get(key) is not None:
                         setattr(self._snap, key, float(obj[key]))
                 emit_kind = "recording"
@@ -515,6 +516,8 @@ class PresentMonBridgeController:
                 self._snap.stop_reason = str(obj.get("stop_reason") or "stdin")
                 if isinstance(obj.get("telemetry_summary"), dict):
                     self._snap.telemetry_summary = dict(obj["telemetry_summary"])
+                    if obj["telemetry_summary"].get("avg_gpu_clock_mhz") is not None:
+                        self._snap.gpu_clock_mhz = float(obj["telemetry_summary"]["avg_gpu_clock_mhz"])
                 if obj.get("output"):
                     self._snap.output_csv = str(obj["output"])
                 emit_kind = "stopped_event"

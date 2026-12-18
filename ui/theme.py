@@ -724,55 +724,23 @@ body {
     font-weight: 500;
 }
 
-/* Dark mode tag tones */
-body.body--dark .ll-tag-baseline  { background: rgba(144, 164, 174, 0.14); border-color: rgba(144, 164, 174, 0.36); color: #CFD8DC; }
-body.body--dark .ll-tag-warp      { background: rgba(0, 188, 212, 0.16);   border-color: rgba(0, 188, 212, 0.44);   color: #4DD0E1; }
-body.body--dark .ll-tag-dlss      { background: rgba(124, 179, 66, 0.16);  border-color: rgba(124, 179, 66, 0.44);  color: #AED581; }
-body.body--dark .ll-tag-amd       { background: rgba(229, 57, 53, 0.16);   border-color: rgba(229, 57, 53, 0.44);   color: #EF9A9A; }
-body.body--dark .ll-tag-intel     { background: rgba(33, 150, 243, 0.16);  border-color: rgba(33, 150, 243, 0.44);  color: #64B5F6; }
-body.body--dark .ll-tag-lsfg-x2   { background: rgba(245, 166, 35, 0.16);  border-color: rgba(245, 166, 35, 0.45);  color: #FFD54F; }
-body.body--dark .ll-tag-lsfg-high { background: rgba(255, 112, 67, 0.18);  border-color: rgba(255, 112, 67, 0.48);  color: #FFAB91; }
-body.body--dark .ll-tag-other     { background: rgba(32, 201, 151, 0.15);  border-color: rgba(32, 201, 151, 0.42);  color: #63E6BE; }
-
+/* Dark mode tag tones (parameter & stimulus badges; vendor tech pills use ui/colors.py) */
 body.body--dark .ll-tag-dxgi      { background: rgba(32, 201, 151, 0.13);  border-color: rgba(32, 201, 151, 0.38);  color: #63E6BE; }
 body.body--dark .ll-tag-wgc       { background: rgba(186, 104, 200, 0.15); border-color: rgba(186, 104, 200, 0.42); color: #CE93D8; }
 body.body--dark .ll-tag-qt0       { background: rgba(41, 182, 246, 0.13);  border-color: rgba(41, 182, 246, 0.38);  color: #81D4FA; }
 body.body--dark .ll-tag-qt1       { background: rgba(245, 166, 35, 0.13);  border-color: rgba(245, 166, 35, 0.38);  color: #FFD54F; }
 body.body--dark .ll-tag-qt2       { background: rgba(239, 83, 80, 0.15);   border-color: rgba(239, 83, 80, 0.42);   color: #EF9A9A; }
-body.body--dark .ll-tag-perf      { background: rgba(38, 166, 154, 0.13);  border-color: rgba(38, 166, 154, 0.38);  color: #80CBC4; }
 body.body--dark .ll-tag-stim      { background: rgba(121, 134, 203, 0.16); border-color: rgba(121, 134, 203, 0.44); color: #9FA8DA; }
 body.body--dark .ll-tag-neutral   { background: var(--ll-surface-alt);     border-color: var(--ll-border);         color: var(--ll-text-muted); }
 
-body.body--dark .ll-tag-v0        { background: rgba(66, 165, 245, 0.12);  border-color: rgba(66, 165, 245, 0.35);  color: #90CAF9; }
-body.body--dark .ll-tag-v1        { background: rgba(171, 71, 188, 0.13);  border-color: rgba(171, 71, 188, 0.36);  color: #CE93D8; }
-body.body--dark .ll-tag-v2        { background: rgba(38, 198, 218, 0.12);  border-color: rgba(38, 198, 218, 0.35);  color: #80DEEA; }
-body.body--dark .ll-tag-v3        { background: rgba(156, 204, 101, 0.12); border-color: rgba(156, 204, 101, 0.35); color: #C5E1A5; }
-body.body--dark .ll-tag-v4        { background: rgba(255, 167, 38, 0.12);  border-color: rgba(255, 167, 38, 0.35);  color: #FFCC80; }
-
 /* Light mode tag tones (high-contrast text on subtle tinted fills) */
-body.body--light .ll-tag-baseline  { background: #ECEFF1; border-color: #B0BEC5; color: #37474F; }
-body.body--light .ll-tag-warp      { background: #E0F7FA; border-color: #4DD0E1; color: #006064; }
-body.body--light .ll-tag-dlss      { background: #F1F8E9; border-color: #9CCC65; color: #33691E; }
-body.body--light .ll-tag-amd       { background: #FFEBEE; border-color: #EF9A9A; color: #B71C1C; }
-body.body--light .ll-tag-intel     { background: #E3F2FD; border-color: #64B5F6; color: #0D47A1; }
-body.body--light .ll-tag-lsfg-x2   { background: #FFF8E1; border-color: #FFD54F; color: #8D5500; }
-body.body--light .ll-tag-lsfg-high { background: #FBE9E7; border-color: #FFAB91; color: #BF360C; }
-body.body--light .ll-tag-other     { background: #E0F2F1; border-color: #80CBC4; color: #00695C; }
-
 body.body--light .ll-tag-dxgi      { background: #E0F2F1; border-color: #80CBC4; color: #00695C; }
 body.body--light .ll-tag-wgc       { background: #F3E5F5; border-color: #CE93D8; color: #6A1B9A; }
 body.body--light .ll-tag-qt0       { background: #E1F5FE; border-color: #81D4FA; color: #01579B; }
 body.body--light .ll-tag-qt1       { background: #FFF8E1; border-color: #FFE082; color: #8D5500; }
 body.body--light .ll-tag-qt2       { background: #FFEBEE; border-color: #EF9A9A; color: #B71C1C; }
-body.body--light .ll-tag-perf      { background: #E0F2F1; border-color: #80CBC4; color: #004D40; }
 body.body--light .ll-tag-stim      { background: #E8EAF6; border-color: #9FA8DA; color: #283593; }
 body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-color: var(--ll-border); color: var(--ll-text-muted); }
-
-body.body--light .ll-tag-v0        { background: #E3F2FD; border-color: #90CAF9; color: #1565C0; }
-body.body--light .ll-tag-v1        { background: #F3E5F5; border-color: #CE93D8; color: #6A1B9A; }
-body.body--light .ll-tag-v2        { background: #E0F7FA; border-color: #80DEEA; color: #006064; }
-body.body--light .ll-tag-v3        { background: #F1F8E9; border-color: #C5E1A5; color: #33691E; }
-body.body--light .ll-tag-v4        { background: #FFF3E0; border-color: #FFCC80; color: #E65100; }
 
 /* Callouts (left-bordered flat strips instead of nested cards) */
 .ll-callout {

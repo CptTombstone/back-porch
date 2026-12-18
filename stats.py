@@ -11,6 +11,9 @@ from scipy.stats import gmean, kruskal, mannwhitneyu, spearmanr, t as student_t
 def _safe_kruskal(arrays: list[np.ndarray]) -> tuple[float | None, float | None]:
     if len(arrays) < 2:
         return None, None
+    combined = np.concatenate(arrays)
+    if combined.size < 2 or float(np.ptp(combined)) == 0.0:
+        return None, None
     try:
         h_stat, p_val = kruskal(*arrays)
         if np.isfinite(p_val):
@@ -716,6 +719,34 @@ def compute_project_omnibus(
     }
 
 
+def compute_metric_omnibus(
+    groups_values: Sequence[Sequence[float]],
+) -> dict[str, Any]:
+    """Run an omnibus Kruskal-Wallis test across 2+ per-case run-level value series for any numeric metric."""
+    nonempty: list[np.ndarray] = []
+    multi_run: list[np.ndarray] = []
+    for seq in groups_values:
+        if not seq:
+            continue
+        arr = np.asarray(seq, dtype=float)
+        arr = arr[np.isfinite(arr)]
+        if arr.size >= 1:
+            nonempty.append(arr)
+        if arr.size >= 2:
+            multi_run.append(arr)
+
+    total_runs = int(sum(a.size for a in nonempty))
+    h_stat, p_val = _safe_kruskal(multi_run)
+    return {
+        "cases_with_data": len(nonempty),
+        "cases_with_multi_runs": len(multi_run),
+        "total_runs": total_runs,
+        "h_stat": h_stat,
+        "p_value": p_val,
+        "significant": bool(p_val is not None and p_val < 0.05),
+    }
+
+
 DEFAULT_TARGET_MOE_MS: float = 2.0
 _MAX_ADDITIONAL_RUNS_CAP: int = 25
 
@@ -1126,4 +1157,86 @@ def compute_run_consistency(
         "pairwise": raw_pairs,
         "pattern": banner,
         "sufficiency": sufficiency,
+    }
+
+
+def compute_gpu_work_metrics(
+    gpu_load_pct: float | None,
+    gpu_clock_mhz: float | None,
+    gpu_power_w: float | None,
+    effective_fps: float | None,
+    *,
+    ref_clock_mhz: float | None = None,
+    idle_power_w: float | None = None,
+    tdp_w: float | None = None,
+    fallback_max_clock: float | None = None,
+    fallback_max_power: float | None = None,
+) -> dict[str, Any]:
+    """
+    Compute normalized GPU workload & energy efficiency metrics:
+      - clock_norm_load_pct: gpu_load_pct * (gpu_clock_mhz / clock_ref)
+      - net_power_frac:      clamp((gpu_power_w - p_idle) / (p_tdp - p_idle), 0, 1)
+      - gpu_work_index_pct:  100 * sqrt(max(0, clock_norm_load_pct / 100) * net_power_frac)
+      - mj_per_frame:        (1000 * gpu_power_w) / effective_fps
+    """
+
+    def _finite(val: float | None, *, positive: bool = False, nonneg: bool = False) -> float | None:
+        if val is None:
+            return None
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(fv):
+            return None
+        if positive and fv <= 0.0:
+            return None
+        if nonneg and fv < 0.0:
+            return None
+        return fv
+
+    load_v = _finite(gpu_load_pct, nonneg=True)
+    clk_v = _finite(gpu_clock_mhz, positive=True)
+    pwr_v = _finite(gpu_power_w, nonneg=True)
+    fps_v = _finite(effective_fps, positive=True)
+
+    prof_clk = _finite(ref_clock_mhz, positive=True)
+    fb_clk = _finite(fallback_max_clock, positive=True)
+    clock_ref = prof_clk if prof_clk is not None else fb_clk
+
+    p_idle_raw = _finite(idle_power_w, nonneg=True)
+    p_idle = p_idle_raw if p_idle_raw is not None else 0.0
+
+    prof_tdp = _finite(tdp_w, positive=True)
+    fb_pwr = _finite(fallback_max_power, positive=True)
+    p_tdp = prof_tdp if prof_tdp is not None else fb_pwr
+
+    clock_norm_load_pct: float | None = None
+    if load_v is not None and clk_v is not None and clock_ref is not None and clock_ref > 0.0:
+        clock_norm_load_pct = load_v * (clk_v / clock_ref)
+
+    net_power_frac: float | None = None
+    if pwr_v is not None and p_tdp is not None and p_tdp > p_idle:
+        net_power_frac = min(1.0, max(0.0, (pwr_v - p_idle) / (p_tdp - p_idle)))
+
+    gpu_work_index_pct: float | None = None
+    if clock_norm_load_pct is not None and net_power_frac is not None:
+        clock_norm_frac = max(0.0, clock_norm_load_pct / 100.0)
+        gpu_work_index_pct = 100.0 * math.sqrt(clock_norm_frac * net_power_frac)
+
+    mj_per_frame: float | None = None
+    if pwr_v is not None and fps_v is not None and fps_v > 0.0:
+        mj_per_frame = (1000.0 * pwr_v) / fps_v
+
+    return {
+        "clock_norm_load_pct": clock_norm_load_pct,
+        "net_power_frac": net_power_frac,
+        "net_power_pct": (net_power_frac * 100.0) if net_power_frac is not None else None,
+        "gpu_work_index_pct": gpu_work_index_pct,
+        "mj_per_frame": mj_per_frame,
+        "clock_ref_mhz": clock_ref,
+        "idle_power_w": p_idle if p_tdp is not None else None,
+        "tdp_w": p_tdp,
+        "used_clock_fallback": (prof_clk is None and clock_ref is not None),
+        "used_power_fallback": (prof_tdp is None and p_tdp is not None),
     }

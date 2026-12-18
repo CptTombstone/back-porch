@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import fields as dc_fields, replace as dc_replace
 import io
 import math
@@ -64,6 +65,54 @@ def _snapshot_cfg(cfg: ChartConfig) -> ChartConfig:
     )
 
 
+def _render_chart_locked(
+    cfg_snap: ChartConfig,
+    chosen: list[dict[str, Any]],
+    props_cases: list[dict[str, Any]],
+    ref_data: dict[str, list[dict[str, Any]]],
+    total_measured: int,
+    target_runs_per_case: int,
+    omnibus: dict[str, Any] | None,
+    *,
+    fmt: str,
+    dpi: int | None = None,
+    include_facecolor: bool = False,
+) -> str | bytes:
+    """Thread-safe shared Matplotlib render helper for both live SVG preview and export downloads."""
+    with _MPL_RENDER_LOCK:
+        fig_kwargs: dict[str, Any] = {
+            "figsize": figure_size(cfg_snap.chart_type, len(chosen), cfg_snap.waterfall_layout),
+        }
+        if dpi is not None:
+            fig_kwargs["dpi"] = dpi
+        fig = Figure(**fig_kwargs)
+        c_set, auto_pills = build_grouped_subtitle_pills(
+            props_cases,
+            ref_data,
+            cfg_snap,
+            total_measured=total_measured,
+            target_runs_per_case=target_runs_per_case,
+            fallback_omnibus=omnibus,
+            omnibus_cases=chosen,
+        )
+        draw_chart(fig, chosen, c_set, auto_pills, cfg_snap)
+        save_kwargs: dict[str, Any] = {"format": fmt}
+        if include_facecolor:
+            save_kwargs["facecolor"] = fig.get_facecolor()
+        if dpi is not None and fmt == "png":
+            save_kwargs["dpi"] = dpi
+        if fmt == "svg" and not include_facecolor:
+            buf_txt = io.StringIO()
+            fig.savefig(buf_txt, **save_kwargs)
+            result: str | bytes = buf_txt.getvalue()
+        else:
+            buf_bin = io.BytesIO()
+            fig.savefig(buf_bin, **save_kwargs)
+            result = buf_bin.getvalue()
+        fig.clear()
+    return result
+
+
 def _render_chart_svg_sync(
     cfg_snap: ChartConfig,
     chosen: list[dict[str, Any]],
@@ -75,22 +124,18 @@ def _render_chart_svg_sync(
 ) -> tuple[str, float]:
     """Render Chart Studio figure to an SVG string off the asyncio event loop (thread-safe)."""
     t0 = time.perf_counter()
-    with _MPL_RENDER_LOCK:
-        fig = Figure(figsize=figure_size(cfg_snap.chart_type, len(chosen), cfg_snap.waterfall_layout))
-        c_set, auto_pills = build_grouped_subtitle_pills(
+    svg_str = str(
+        _render_chart_locked(
+            cfg_snap,
+            chosen,
             props_cases,
             ref_data,
-            cfg_snap,
-            total_measured=total_measured,
-            target_runs_per_case=target_runs_per_case,
-            fallback_omnibus=omnibus,
-            omnibus_cases=chosen,
+            total_measured,
+            target_runs_per_case,
+            omnibus,
+            fmt="svg",
         )
-        draw_chart(fig, chosen, c_set, auto_pills, cfg_snap)
-        buf = io.StringIO()
-        fig.savefig(buf, format="svg")
-        svg_str = buf.getvalue()
-        fig.clear()
+    )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return svg_str, elapsed_ms
 
@@ -106,29 +151,19 @@ def _export_chart_bytes_sync(
     omnibus: dict[str, Any] | None,
 ) -> bytes:
     """Render Chart Studio figure to PNG (300 DPI) or SVG bytes off the event loop."""
-    with _MPL_RENDER_LOCK:
-        fig = Figure(
-            figsize=figure_size(cfg_snap.chart_type, len(chosen), cfg_snap.waterfall_layout),
-            dpi=300,
-        )
-        c_set, auto_pills = build_grouped_subtitle_pills(
-            props_cases,
-            ref_data,
-            cfg_snap,
-            total_measured=total_measured,
-            target_runs_per_case=target_runs_per_case,
-            fallback_omnibus=omnibus,
-            omnibus_cases=chosen,
-        )
-        draw_chart(fig, chosen, c_set, auto_pills, cfg_snap)
-        buf = io.BytesIO()
-        save_kwargs: dict[str, Any] = {"format": fmt, "facecolor": fig.get_facecolor()}
-        if fmt == "png":
-            save_kwargs["dpi"] = 300
-        fig.savefig(buf, **save_kwargs)
-        data = buf.getvalue()
-        fig.clear()
-    return data
+    data = _render_chart_locked(
+        cfg_snap,
+        chosen,
+        props_cases,
+        ref_data,
+        total_measured,
+        target_runs_per_case,
+        omnibus,
+        fmt=fmt,
+        dpi=300,
+        include_facecolor=True,
+    )
+    return data if isinstance(data, bytes) else data.encode("utf-8")
 
 
 def _preview_cache_key(cfg_snap: ChartConfig, chosen: list[dict[str, Any]]) -> tuple[Any, ...]:
@@ -154,6 +189,82 @@ def _preview_cache_key(cfg_snap: ChartConfig, chosen: list[dict[str, Any]]) -> t
         for c in chosen
     )
     return (tuple(cfg_parts), case_parts)
+
+
+_METRIC_TITLE_NAMES: dict[str, str] = {
+    "gpu_power_w": "GPU Power",
+    "gpu_load_pct": "GPU Load",
+    "gpu_busy_pct": "GPU Busy",
+    "gpu_clock_mhz": "GPU Clock",
+    "gpu_work_index_pct": "GPU Work Index",
+    "clock_norm_load_pct": "Clock-Normalized GPU Load",
+    "mj_per_frame": "Energy per Frame",
+    "vram_used_mb": "VRAM Usage",
+    "presented_fps": "Presented FPS",
+    "displayed_fps": "Displayed FPS",
+}
+
+_PARETO_TITLE_NAMES: dict[str, str] = {
+    "effective_fps": "Effective FPS",
+    "gpu_power_w": "GPU Power",
+    "gpu_work_index_pct": "GPU Work Index",
+    "mj_per_frame": "Energy per Frame",
+    "fps_per_watt": "FPS / Watt",
+    "weighted_score": "Weighted Score",
+}
+
+
+def _metric_title_name(metric_key: str, latency_stage: str = "AUTO") -> str:
+    spec = METRIC_SPECS.get(metric_key)
+    if spec and spec.get("is_latency"):
+        return "PC Latency" if latency_stage == "PC_LATENCY" else "Latency"
+    if metric_key in _METRIC_TITLE_NAMES:
+        return _METRIC_TITLE_NAMES[metric_key]
+    return str((spec or {}).get("label") or metric_key)
+
+
+def _pareto_metric_title_name(metric_key: str, latency_stage: str = "AUTO") -> str:
+    if metric_key in ("latency_geomean_ms", "latency_median_ms"):
+        return "PC Latency" if latency_stage == "PC_LATENCY" else "Latency"
+    if metric_key == "latency_p95_ms":
+        return "P95 PC Latency" if latency_stage == "PC_LATENCY" else "P95 Latency"
+    if metric_key in _PARETO_TITLE_NAMES:
+        return _PARETO_TITLE_NAMES[metric_key]
+    spec = PARETO_AXIS_METRICS.get(metric_key) or {}
+    return str(spec.get("label") or metric_key)
+
+
+def build_default_chart_title(proj_name: str, cfg: ChartConfig) -> str:
+    """Build an automatic, metric-aware default chart title for the active Chart Studio config."""
+    prefix = (proj_name or "").strip()
+    ct = cfg.chart_type
+    stage = cfg.latency_stage
+
+    if ct == "waterfall":
+        suffix = "Pipeline Waterfall" if cfg.waterfall_layout == "stepped" else "Pipeline Breakdown"
+    elif ct == "pareto":
+        y_name = _pareto_metric_title_name(cfg.pareto_y_metric, stage)
+        x_name = _pareto_metric_title_name(cfg.pareto_x_metric, stage)
+        suffix = f"{y_name} vs. {x_name} Pareto Frontier"
+    elif ct == "scaling":
+        primary_name = _metric_title_name(cfg.metric, stage)
+        suffix = f"{primary_name} Scaling"
+    elif ct == "range":
+        primary_name = _metric_title_name(cfg.metric, stage)
+        if cfg.overlay_metric and cfg.overlay_metric != "none":
+            ov_name = _metric_title_name(cfg.overlay_metric, stage)
+            suffix = f"{primary_name} Distribution & {ov_name}"
+        else:
+            suffix = f"{primary_name} Distribution"
+    else:
+        primary_name = _metric_title_name(cfg.metric, stage)
+        if cfg.overlay_metric and cfg.overlay_metric != "none":
+            ov_name = _metric_title_name(cfg.overlay_metric, stage)
+            suffix = f"{primary_name} & {ov_name}"
+        else:
+            suffix = f"{primary_name} Comparison"
+
+    return f"{prefix} — {suffix}" if prefix else suffix
 
 
 def restore_or_init_studio_session(
@@ -197,29 +308,34 @@ def restore_or_init_studio_session(
             for s in ui_state["filters"].values():
                 s.clear()
             ui_state["include_baseline"] = True
+        ui_state.setdefault("title_is_custom", False)
         if initial_chart_type in valid_chart_types and cfg.chart_type != initial_chart_type:
             cfg.chart_type = initial_chart_type
             cfg.y_min = None
             cfg.y_max = None
+            if not ui_state["title_is_custom"]:
+                cfg.title = build_default_chart_title(proj["name"], cfg)
         return cfg, ui_state
 
     _, header_labels = get_combined_common_props(measured, ref_data)
     init_type = initial_chart_type if initial_chart_type in valid_chart_types else "bars"
     cfg = ChartConfig(
         chart_type=init_type,
-        title=f"{proj['name']} — {'Pareto Frontier' if init_type == 'pareto' else 'Latency Comparison'}",
+        title="",
         subtitle=" · ".join(header_labels),
         waterfall_case_id=default_wf_case["id"] if default_wf_case else None,
         dark_mode=dark_mode,
         ui_density=ui_density,
         custom_colors={int(c["id"]): bar_color_for_case(c) for c in measured},
     )
+    cfg.title = build_default_chart_title(proj["name"], cfg)
     ui_state = {
         "sort_order": "asc",
         "filters": {key: set() for key, _ in _FACET_SPECS},
         "include_baseline": True,
         "excluded_ids": set(initial_excluded_ids or ()) & measured_ids,
         "suppress_update": False,
+        "title_is_custom": False,
     }
     if session_store is not None:
         session_store["cfg"] = cfg
@@ -326,7 +442,7 @@ def render_chart_studio_workspace(
     target_runs_per_case = int(proj.get("target_runs_per_case") or 3)
     preview_state: dict[str, Any] = {
         "seq": 0,
-        "debounce_timer": None,
+        "debounce_task": None,
         "host": None,
         "empty_lbl": None,
         "spinner": None,
@@ -402,23 +518,30 @@ def render_chart_studio_workspace(
         )
 
     def schedule_preview(*, debounce: bool = False) -> None:
-        """Schedule a non-blocking in-place preview update (optionally debounced by 120 ms)."""
-        timer = preview_state["debounce_timer"]
-        if timer is not None:
-            timer.cancel()
-            preview_state["debounce_timer"] = None
+        """Schedule a non-blocking in-place preview update (optionally debounced by 120 ms).
+
+        Uses an asyncio task rather than ui.timer so calling schedule_preview() after a
+        @ui.refreshable section refreshes (and deletes the triggering button's slot) never
+        orphans or cancels the pending render.
+        """
+        prev_task = preview_state["debounce_task"]
+        if prev_task is not None and not prev_task.done():
+            prev_task.cancel()
         preview_state["seq"] += 1
         seq = preview_state["seq"]
+        delay_s = _DEBOUNCE_S if debounce else 0.0
 
-        def _kick() -> None:
-            preview_state["debounce_timer"] = None
-            if seq == preview_state["seq"]:
-                background_tasks.create(_run_preview_render(seq))
+        async def _debounced_kick() -> None:
+            try:
+                if delay_s > 0.0:
+                    await asyncio.sleep(delay_s)
+                if seq != preview_state["seq"]:
+                    return
+                await _run_preview_render(seq)
+            except asyncio.CancelledError:
+                return
 
-        if debounce:
-            preview_state["debounce_timer"] = ui.timer(_DEBOUNCE_S, _kick, once=True)
-        else:
-            _kick()
+        preview_state["debounce_task"] = background_tasks.create(_debounced_kick())
 
     def _nice_range_bounds(auto_lo: float, auto_hi: float, cur_lo: float, cur_hi: float, is_pct: bool) -> tuple[float, float, float]:
         raw_top = max(auto_hi * (1.15 if is_pct else 1.5), cur_hi, 10.0)
@@ -534,7 +657,7 @@ def render_chart_studio_workspace(
                     stage_sel = ui.select(
                         stage_opts,
                         value=cfg.latency_stage,
-                        label="Latency Stage / Source",
+                        label="Latency Source",
                         on_change=lambda e: _update("latency_stage", e.value),
                     ).props("dense outlined").classes("col-span-2")
 
@@ -899,9 +1022,30 @@ def render_chart_studio_workspace(
 
                 y_axis_range_section()
 
-                ui.input("Chart Title", value=cfg.title, on_change=lambda e: _update("title", e.value)).props(
-                    "dense outlined"
-                ).classes("w-full")
+                title_in = ui.input(
+                    "Chart Title", value=cfg.title, on_change=lambda e: _update("title", e.value)
+                ).props("dense outlined").classes("w-full")
+
+                def _reset_title_auto() -> None:
+                    state["title_is_custom"] = False
+                    auto_title = build_default_chart_title(proj["name"], cfg)
+                    cfg.title = auto_title
+                    state["suppress_update"] = True
+                    try:
+                        title_in.value = auto_title
+                    finally:
+                        state["suppress_update"] = False
+                    reset_title_btn.set_visibility(False)
+                    schedule_preview(debounce=False)
+
+                with title_in.add_slot("append"):
+                    reset_title_btn = (
+                        ui.button("Auto", on_click=_reset_title_auto)
+                        .props("flat dense no-caps")
+                        .classes("ll-btn-ghost text-[0.6875rem] px-1")
+                    )
+                    reset_title_btn.tooltip("Reset to automatic metric-based title")
+                    reset_title_btn.set_visibility(bool(state.get("title_is_custom", False)))
 
                 ui.select(
                     {"auto": "Auto (Pill Badges)", "custom": "Custom Text"},
@@ -1205,15 +1349,17 @@ def render_chart_studio_workspace(
                 not is_scaling and not is_pareto and not (is_waterfall and cfg.waterfall_layout == "stepped")
             )
             primary_sel.set_visibility(not is_waterfall and not is_pareto)
-            primary_sel.props(f'label="{"Y-Axis Metric" if is_scaling else "Primary Metric (Bars)"}"')
+            primary_sel.props(
+                f'label="{"Y-Axis Metric" if (is_scaling or cfg.chart_type == "range") else "Primary Metric (Bars)"}"'
+            )
             primary_sel.update()
             bar_style_sel.set_visibility(is_bar_mode)
-            overlay_sel.set_visibility(is_bar_mode)
+            overlay_sel.set_visibility(is_bar_mode or cfg.chart_type == "range")
             stage_sel.set_visibility(
                 (is_pareto and pareto_uses_latency)
                 or (not is_waterfall and not is_pareto and METRIC_SPECS[cfg.metric]["is_latency"])
             )
-            connect_chk.set_visibility(cfg.chart_type == "vbars" and cfg.overlay_metric != "none")
+            connect_chk.set_visibility(cfg.chart_type in ("vbars", "range") and cfg.overlay_metric != "none")
             subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
 
         def _update(key: str, value: Any) -> None:
@@ -1223,6 +1369,12 @@ def render_chart_studio_workspace(
                 state["sort_order"] = value
             else:
                 setattr(cfg, key, value)
+
+            if key == "title":
+                auto_title = build_default_chart_title(proj["name"], cfg)
+                is_custom = str(value or "") != auto_title
+                state["title_is_custom"] = is_custom
+                reset_title_btn.set_visibility(is_custom)
 
             if key in {"chart_type", "metric", "latency_stage", "pareto_x_metric", "pareto_y_metric"}:
                 cfg.y_min = None
@@ -1237,15 +1389,26 @@ def render_chart_studio_workspace(
                     state["suppress_update"] = False
                 cfg.y_min = None
                 cfg.y_max = None
-            if key == "chart_type" and value == "range" and not METRIC_SPECS[cfg.metric]["is_latency"]:
-                cfg.metric = "geomean"
-                state["suppress_update"] = True
-                try:
-                    primary_sel.value = "geomean"
-                finally:
-                    state["suppress_update"] = False
             if key == "chart_type" and value == "waterfall":
                 _sync_waterfall_selector(get_ordered_cases())
+
+            if not state.get("title_is_custom", False) and key in {
+                "chart_type",
+                "metric",
+                "latency_stage",
+                "overlay_metric",
+                "waterfall_layout",
+                "pareto_x_metric",
+                "pareto_y_metric",
+            }:
+                auto_title = build_default_chart_title(proj["name"], cfg)
+                if cfg.title != auto_title:
+                    cfg.title = auto_title
+                    state["suppress_update"] = True
+                    try:
+                        title_in.value = auto_title
+                    finally:
+                        state["suppress_update"] = False
 
             _apply_control_visibility()
 

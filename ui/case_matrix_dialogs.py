@@ -6,7 +6,6 @@ from typing import Any, Callable
 from nicegui import ui
 
 from analysis.case_matrix import (
-    CAP_PROVIDERS,
     CASE_FIELD_BY_KEY,
     CASE_STATUSES,
     DEFAULT_ACTION_BY_STIMULUS,

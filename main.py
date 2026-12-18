@@ -42,6 +42,7 @@ def main_page() -> None:
         "last_template": None,
         "studio_focus_case_ids": None,
         "studio_sessions": {},
+        "library_state": {},
         "last_event_seq": capture_mgr.latest_event_seq(),
     }
     if state["projects"]:
@@ -465,20 +466,16 @@ def main_page() -> None:
 
         status_bar()
 
-    # --- EventBus Polling Timer (Multi-Tab Safe Sequence Ring Buffer + Level 3 Auto-Select) ---
-    def _auto_select_latest_run(case_id: int | None) -> None:
+    # --- EventBus Polling Timer (Multi-Tab Safe Sequence Ring Buffer + Level 2 Case Focus) ---
+    def _focus_ingested_case(case_id: int | None) -> None:
         if case_id is None:
             return
         tc_brief = services.get_test_case_brief(case_id)
         if not tc_brief or int(tc_brief["project_id"]) != state["project_id"]:
             return
-        run_data = services.list_test_runs(case_id)
-        if not run_data["runs"]:
-            return
-        newest_rid = int(run_data["runs"][-1]["id"])
         wb = ensure_wb_state(state, state["project_id"])
         wb["collapsed_cases"].discard(int(case_id))
-        wb["sel"] = {"level": 3, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": newest_rid}
+        wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": None}
 
     def drain_capture_events() -> None:
         new_seq, events = capture_mgr.events_since(state["last_event_seq"])
@@ -548,7 +545,7 @@ def main_page() -> None:
                     need_progress_refresh = True
 
         if ingested_case_id is not None:
-            _auto_select_latest_run(ingested_case_id)
+            _focus_ingested_case(ingested_case_id)
 
         if need_workspace_refresh:
             refresh_all()
@@ -775,7 +772,11 @@ def main_page() -> None:
 
     # --- Tab 4: Library & DB ---
     def _render_library_tab() -> None:
-        render_refs_workspace(on_changed=refresh_all, height_css="calc(100vh - 70px)")
+        render_refs_workspace(
+            on_changed=refresh_all,
+            height_css="calc(100vh - 70px)",
+            session_store=state["library_state"],
+        )
 
     # --- Main Content Switcher ---
     @ui.refreshable

@@ -103,10 +103,6 @@ def app_option(app: dict[str, Any]) -> str:
     return " · ".join(bits)
 
 
-def app_preset_option(preset: dict[str, Any]) -> str:
-    return f"#{preset['id']} · {preset['name']}"
-
-
 def tech_stage_short(stage: dict[str, Any]) -> str:
     name = str(stage.get("technology_name") or "")
     factor = fg_factor_label(stage.get("mode"), stage.get("multiplier"), stage.get("target_fps"))

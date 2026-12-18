@@ -8,7 +8,6 @@ from nicegui import ui
 
 from capture.hotkey import parse_hotkey
 from capture.presentmon_bridge import (
-    BridgeSnapshot,
     check_bridge_availability,
     infer_target_process_from_case,
     inspect_bridge,

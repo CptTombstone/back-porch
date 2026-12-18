@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,6 +19,7 @@ from analysis.case_matrix import (
     create_planned_cases as _create_planned_cases_conn,
     load_project_case_signatures as _load_project_case_signatures_conn,
 )
+from analysis.pareto import extract_effective_fps
 from analysis.patterns import PatternResult, aggregate_case_patterns, classify_run_pattern
 from db import get_connection, get_db_cache_token
 from parsers.capframex import parse_capframex_json
@@ -28,6 +29,7 @@ from stats import (
     HARD_MIN_LATENCY_MS,
     analyze_run_shots,
     classify_run_pooled_anomalies,
+    compute_gpu_work_metrics,
     compute_latency_stats,
     compute_project_omnibus,
     compute_run_consistency,
@@ -622,10 +624,24 @@ def save_operating_system(data: dict[str, Any], item_id: int | None = None) -> i
 
 
 def save_system_profile(data: dict[str, Any], item_id: int | None = None) -> int:
+    ref_clk = _opt_num(data.get("gpu_ref_clock_mhz"), float)
+    idle_w = _opt_num(data.get("gpu_idle_power_w"), float)
+    tdp_w = _opt_num(data.get("gpu_tdp_w"), float)
+    if ref_clk is not None and ref_clk <= 0:
+        raise ValueError("GPU Ref Clock (MHz) must be positive.")
+    if idle_w is not None and idle_w < 0:
+        raise ValueError("GPU Idle Power (W) cannot be negative.")
+    if tdp_w is not None and tdp_w <= 0:
+        raise ValueError("GPU TDP (W) must be positive.")
+    if idle_w is not None and tdp_w is not None and tdp_w <= idle_w:
+        raise ValueError("GPU TDP (W) must be greater than GPU Idle Power (W).")
     fields = {
         "cpu": data["cpu"],
         "gpu": data["gpu"],
         "gpu_driver": data["gpu_driver"],
+        "gpu_ref_clock_mhz": ref_clk,
+        "gpu_idle_power_w": idle_w,
+        "gpu_tdp_w": tdp_w,
     }
     with get_connection() as conn:
         return _upsert_row(conn, "system_profile", fields, item_id)
@@ -1203,9 +1219,14 @@ def list_test_cases_with_stats(
                    ap.name AS app_preset_name,
                    ap.settings_json AS app_settings_json,
                    d.model AS display_model,
+                   sp.gpu_ref_clock_mhz,
+                   sp.gpu_idle_power_w,
+                   sp.gpu_tdp_w,
                    COALESCE(rc.run_count, 0) AS run_count,
                    hw_agg.avg_gpu_load_pct,
                    hw_agg.avg_gpu_power_w,
+                   hw_agg.avg_gpu_temp_c,
+                   hw_agg.avg_gpu_clock_mhz,
                    hw_agg.avg_vram_used_mb,
                    ft_agg.avg_disp_ms,
                    ft_agg.avg_present_ms,
@@ -1214,6 +1235,7 @@ def list_test_cases_with_stats(
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
+            LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             JOIN display d ON d.id = tc.display_id
             LEFT JOIN (
                 SELECT test_case_id, COUNT(*) AS run_count
@@ -1224,6 +1246,8 @@ def list_test_cases_with_stats(
                 SELECT tr.test_case_id,
                        AVG(hw.avg_gpu_load_pct) AS avg_gpu_load_pct,
                        AVG(CASE WHEN hw.avg_gpu_power_w > 0 THEN hw.avg_gpu_power_w END) AS avg_gpu_power_w,
+                       AVG(CASE WHEN hw.avg_gpu_temp_c > 0 THEN hw.avg_gpu_temp_c END) AS avg_gpu_temp_c,
+                       AVG(CASE WHEN hw.avg_gpu_clock_mhz > 0 THEN hw.avg_gpu_clock_mhz END) AS avg_gpu_clock_mhz,
                        AVG(CASE WHEN hw.avg_vram_used_mb > 0 THEN hw.avg_vram_used_mb END) AS avg_vram_used_mb
                 FROM test_run tr
                 JOIN vw_run_hw_telemetry_coalesced hw ON hw.test_run_id = tr.id
@@ -1275,6 +1299,54 @@ def list_test_cases_with_stats(
             (pid,),
         ):
             runs_meta_by_case[int(rr["test_case_id"])].append(dict(rr))
+
+        run_telemetry_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for rtr in conn.execute(
+            """
+            SELECT tr.id AS test_run_id,
+                   tr.test_case_id,
+                   MAX(hws.hw_source_system) AS hw_source_system,
+                   MIN(ft.source_system) AS ft_source_system,
+                   AVG(hw.avg_gpu_load_pct) AS avg_gpu_load_pct,
+                   AVG(CASE WHEN hw.avg_gpu_power_w > 0 THEN hw.avg_gpu_power_w END) AS avg_gpu_power_w,
+                   AVG(CASE WHEN hw.avg_gpu_temp_c > 0 THEN hw.avg_gpu_temp_c END) AS avg_gpu_temp_c,
+                   AVG(CASE WHEN hw.avg_gpu_clock_mhz > 0 THEN hw.avg_gpu_clock_mhz END) AS avg_gpu_clock_mhz,
+                   AVG(CASE WHEN hw.avg_vram_used_mb > 0 THEN hw.avg_vram_used_mb END) AS avg_vram_used_mb,
+                   AVG(CASE WHEN ft.avg_ms_between_display_change > 0
+                            THEN ft.avg_ms_between_display_change END) AS avg_disp_ms,
+                   AVG(CASE WHEN ft.avg_ms_between_presents > 0
+                            THEN ft.avg_ms_between_presents END) AS avg_present_ms,
+                   AVG(CASE WHEN ft.avg_gpu_busy_ms > 0
+                            THEN ft.avg_gpu_busy_ms END) AS avg_gpu_active_ms,
+                   AVG(ft.avg_gpu_busy_pct) AS avg_gpu_busy_pct
+            FROM test_run tr
+            JOIN test_case tc ON tc.id = tr.test_case_id
+            LEFT JOIN vw_run_hw_telemetry_coalesced hw ON hw.test_run_id = tr.id
+            LEFT JOIN (
+                SELECT test_run_id,
+                       CASE
+                           WHEN MAX(CASE WHEN source_system = 'CAPFRAMEX' THEN 1 ELSE 0 END) = 1 THEN 'CAPFRAMEX'
+                           WHEN MAX(CASE WHEN source_system = 'PRESENTMON' THEN 1 ELSE 0 END) = 1 THEN 'PRESENTMON'
+                       END AS hw_source_system
+                FROM vw_run_hw_telemetry
+                GROUP BY test_run_id
+            ) hws ON hws.test_run_id = tr.id
+            LEFT JOIN (
+                SELECT f.*
+                FROM vw_run_frame_time f
+                WHERE f.source_priority = (
+                    SELECT MIN(f2.source_priority)
+                    FROM vw_run_frame_time f2
+                    WHERE f2.test_run_id = f.test_run_id
+                )
+            ) ft ON ft.test_run_id = tr.id
+            WHERE tc.project_id = ?
+            GROUP BY tr.id, tr.test_case_id
+            ORDER BY tr.test_case_id ASC, tr.id ASC;
+            """,
+            (pid,),
+        ):
+            run_telemetry_by_case[int(rtr["test_case_id"])].append(dict(rtr))
 
     t_sql_done = time.perf_counter()
 
@@ -1398,6 +1470,121 @@ def list_test_cases_with_stats(
         else:
             tc["_omnibus_group"] = None
         cases.append(tc)
+
+    # Compute per-profile (and project-wide fallback) max GPU clock & power for normalized work metrics
+    max_clk_by_prof: dict[Any, float] = {}
+    max_pwr_by_prof: dict[Any, float] = {}
+    proj_max_clk: float | None = None
+    proj_max_pwr: float | None = None
+    for tc in cases:
+        sp_key = tc.get("system_profile_id")
+        c_val = tc.get("avg_gpu_clock_mhz")
+        if c_val is not None and float(c_val) > 0.0:
+            fc = float(c_val)
+            max_clk_by_prof[sp_key] = max(fc, max_clk_by_prof.get(sp_key, 0.0))
+            proj_max_clk = fc if proj_max_clk is None else max(proj_max_clk, fc)
+        p_val = tc.get("avg_gpu_power_w")
+        if p_val is not None and float(p_val) > 0.0:
+            fp = float(p_val)
+            max_pwr_by_prof[sp_key] = max(fp, max_pwr_by_prof.get(sp_key, 0.0))
+            proj_max_pwr = fp if proj_max_pwr is None else max(proj_max_pwr, fp)
+
+    for tc in cases:
+        sp_key = tc.get("system_profile_id")
+        fb_clk = max_clk_by_prof.get(sp_key) or proj_max_clk
+        fb_pwr = max_pwr_by_prof.get(sp_key) or proj_max_pwr
+        eff_fps = extract_effective_fps(tc)
+        wm = compute_gpu_work_metrics(
+            tc.get("avg_gpu_load_pct"),
+            tc.get("avg_gpu_clock_mhz"),
+            tc.get("avg_gpu_power_w"),
+            eff_fps,
+            ref_clock_mhz=tc.get("gpu_ref_clock_mhz"),
+            idle_power_w=tc.get("gpu_idle_power_w"),
+            tdp_w=tc.get("gpu_tdp_w"),
+            fallback_max_clock=fb_clk,
+            fallback_max_power=fb_pwr,
+        )
+        tc["gpu_work_metrics"] = wm
+        tc["clock_norm_load_pct"] = wm["clock_norm_load_pct"]
+        tc["net_power_frac"] = wm["net_power_frac"]
+        tc["gpu_work_index_pct"] = wm["gpu_work_index_pct"]
+        tc["mj_per_frame"] = wm["mj_per_frame"]
+
+        # Build per-run telemetry series, source provenance & distribution summaries
+        run_series: dict[str, list[float]] = defaultdict(list)
+        run_sources: dict[str, set[str]] = defaultdict(set)
+
+        def _rec_src(metric_k: str, *srcs: str | None) -> None:
+            for s in srcs:
+                if s:
+                    run_sources[metric_k].add(str(s).upper())
+
+        for rt in run_telemetry_by_case.get(int(tc["id"]), []):
+            hw_src = rt.get("hw_source_system")
+            ft_src = rt.get("ft_source_system")
+            r_load = rt.get("avg_gpu_load_pct")
+            r_pwr = rt.get("avg_gpu_power_w")
+            r_clk = rt.get("avg_gpu_clock_mhz")
+            r_vram = rt.get("avg_vram_used_mb")
+            r_disp = rt.get("avg_disp_ms")
+            r_pres = rt.get("avg_present_ms")
+            r_busy_pct = rt.get("avg_gpu_busy_pct")
+            if r_busy_pct is None and rt.get("avg_gpu_active_ms") and r_pres and float(r_pres) > 0:
+                r_busy_pct = (float(rt["avg_gpu_active_ms"]) / float(r_pres)) * 100.0
+
+            if r_pwr is not None and float(r_pwr) > 0.0:
+                run_series["gpu_power_w"].append(float(r_pwr))
+                _rec_src("gpu_power_w", hw_src)
+            if r_load is not None:
+                run_series["gpu_load_pct"].append(float(r_load))
+                _rec_src("gpu_load_pct", hw_src)
+            if r_busy_pct is not None:
+                run_series["gpu_busy_pct"].append(float(r_busy_pct))
+                _rec_src("gpu_busy_pct", ft_src)
+            if r_clk is not None and float(r_clk) > 0.0:
+                run_series["gpu_clock_mhz"].append(float(r_clk))
+                _rec_src("gpu_clock_mhz", hw_src)
+            if r_vram is not None and float(r_vram) > 0.0:
+                run_series["vram_used_mb"].append(float(r_vram))
+                _rec_src("vram_used_mb", hw_src)
+            if r_pres is not None and float(r_pres) > 0.0:
+                run_series["presented_fps"].append(1000.0 / float(r_pres))
+                _rec_src("presented_fps", ft_src)
+            if r_disp is not None and float(r_disp) > 0.0:
+                run_series["displayed_fps"].append(1000.0 / float(r_disp))
+                _rec_src("displayed_fps", ft_src)
+
+            r_eff_fps = extract_effective_fps(rt)
+            if r_eff_fps is not None and r_eff_fps > 0.0:
+                run_series["effective_fps"].append(float(r_eff_fps))
+                _rec_src("effective_fps", ft_src)
+                if r_pwr is not None and float(r_pwr) > 0.0:
+                    run_series["fps_per_watt"].append(float(r_eff_fps) / float(r_pwr))
+                    _rec_src("fps_per_watt", hw_src, ft_src)
+
+            r_wm = compute_gpu_work_metrics(
+                r_load,
+                r_clk,
+                r_pwr,
+                r_eff_fps,
+                ref_clock_mhz=tc.get("gpu_ref_clock_mhz"),
+                idle_power_w=tc.get("gpu_idle_power_w"),
+                tdp_w=tc.get("gpu_tdp_w"),
+                fallback_max_clock=fb_clk,
+                fallback_max_power=fb_pwr,
+            )
+            for k in ("clock_norm_load_pct", "gpu_work_index_pct"):
+                if r_wm.get(k) is not None:
+                    run_series[k].append(float(r_wm[k]))
+                    _rec_src(k, hw_src)
+            if r_wm.get("mj_per_frame") is not None:
+                run_series["mj_per_frame"].append(float(r_wm["mj_per_frame"]))
+                _rec_src("mj_per_frame", hw_src, ft_src)
+
+        tc["telemetry_run_values"] = {k: vals for k, vals in run_series.items() if vals}
+        tc["telemetry_stats"] = {k: compute_latency_stats(vals) for k, vals in run_series.items() if vals}
+        tc["telemetry_sources"] = {k: sorted(srcs) for k, srcs in run_sources.items() if srcs}
 
     classes = {g["measurement_class"] for g in omnibus_groups if g.get("measurement_class")}
     if len(classes) > 1:
@@ -1725,6 +1912,81 @@ def link_runs_from_case(source_case_id: int, target_case_id: int) -> dict[str, i
 # --- Runs, Captures & Ingestion ---
 
 
+def pool_run_telemetry(
+    runs: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Pool hardware and frame-time telemetry across runs, ignoring NULL/non-positive gaps cleanly."""
+    hw_list = [r["hw_telemetry"] for r in runs if isinstance(r.get("hw_telemetry"), dict)]
+    ft_list = [r["frame_time"] for r in runs if isinstance(r.get("frame_time"), dict)]
+    pm_ft_list = [r["pm_frametime"] for r in runs if isinstance(r.get("pm_frametime"), dict)]
+
+    def _mean_pos(dicts: list[dict[str, Any]], key: str, *, allow_zero: bool = False) -> float | None:
+        vals: list[float] = []
+        for d in dicts:
+            v = d.get(key)
+            if v is None:
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(fv):
+                continue
+            if allow_zero and fv >= 0.0:
+                vals.append(fv)
+            elif not allow_zero and fv > 0.0:
+                vals.append(fv)
+        return float(np.mean(vals)) if vals else None
+
+    pooled_hw: dict[str, Any] | None = None
+    if hw_list:
+        clk_vals = [
+            float(d["avg_gpu_clock_mhz"])
+            for d in hw_list
+            if d.get("avg_gpu_clock_mhz") is not None and float(d["avg_gpu_clock_mhz"]) > 0.0
+        ]
+        pooled_hw = {
+            "avg_gpu_load_pct": _mean_pos(hw_list, "avg_gpu_load_pct", allow_zero=True),
+            "avg_gpu_power_w": _mean_pos(hw_list, "avg_gpu_power_w"),
+            "avg_gpu_temp_c": _mean_pos(hw_list, "avg_gpu_temp_c"),
+            "avg_gpu_clock_mhz": float(np.mean(clk_vals)) if clk_vals else None,
+            "gpu_clock_min_mhz": float(min(clk_vals)) if clk_vals else None,
+            "gpu_clock_max_mhz": float(max(clk_vals)) if clk_vals else None,
+            "gpu_clock_run_count": len(clk_vals),
+            "avg_vram_used_mb": _mean_pos(hw_list, "avg_vram_used_mb"),
+            "avg_cpu_total_load_pct": _mean_pos(hw_list, "avg_cpu_total_load_pct", allow_zero=True),
+            "avg_cpu_core_max_load_pct": _mean_pos(hw_list, "avg_cpu_core_max_load_pct", allow_zero=True),
+            "avg_cpu_clock_mhz": _mean_pos(hw_list, "avg_cpu_clock_mhz"),
+            "avg_cpu_power_w": _mean_pos(hw_list, "avg_cpu_power_w"),
+            "avg_cpu_temp_c": _mean_pos(hw_list, "avg_cpu_temp_c"),
+            "run_count": len(hw_list),
+        }
+
+    pooled_ft: dict[str, Any] | None = None
+    ft_sources = ft_list or pm_ft_list
+    if ft_sources:
+        all_ft = ft_list if ft_list else pm_ft_list
+        extra_ft = ft_list + [d for d in pm_ft_list if d not in ft_list]
+        modes = Counter(
+            str(d["present_mode"]).strip()
+            for d in extra_ft
+            if d.get("present_mode") and str(d["present_mode"]).strip()
+        )
+        pooled_ft = {
+            "avg_gpu_busy_ms": _mean_pos(all_ft, "avg_gpu_busy_ms"),
+            "avg_ms_between_presents": _mean_pos(all_ft, "avg_ms_between_presents"),
+            "p99_ms_between_presents": _mean_pos(all_ft, "p99_ms_between_presents"),
+            "avg_ms_between_display_change": _mean_pos(all_ft, "avg_ms_between_display_change"),
+            "p99_ms_between_display_change": _mean_pos(all_ft, "p99_ms_between_display_change"),
+            "avg_ms_until_displayed": _mean_pos(extra_ft, "avg_ms_until_displayed"),
+            "avg_abs_animation_error_ms": _mean_pos(extra_ft, "avg_abs_animation_error_ms", allow_zero=True),
+            "present_mode": modes.most_common(1)[0][0] if modes else None,
+            "run_count": len(all_ft),
+        }
+
+    return pooled_hw, pooled_ft
+
+
 def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str, Any]:
     with get_connection() as conn:
         tc_row = conn.execute(
@@ -1733,18 +1995,40 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str
                    a.title AS app_title,
                    a.executable_name AS app_executable,
                    ap.name AS app_preset_name,
-                   ap.settings_json AS app_settings_json
+                   ap.settings_json AS app_settings_json,
+                   sp.gpu_ref_clock_mhz,
+                   sp.gpu_idle_power_w,
+                   sp.gpu_tdp_w
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
+            LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             WHERE tc.id = ?;
             """,
             (test_case_id,),
         ).fetchone()
         tc_dict = dict(tc_row) if tc_row else None
+        fb_max_clock: float | None = None
+        fb_max_power: float | None = None
         if tc_dict:
             stacks = _load_tech_stacks_for_cases(conn, [test_case_id])
             _attach_stack_summary(tc_dict, stacks.get(test_case_id, []))
+            if tc_dict.get("gpu_ref_clock_mhz") is None or tc_dict.get("gpu_tdp_w") is None:
+                fb_row = conn.execute(
+                    """
+                    SELECT MAX(CASE WHEN hw.avg_gpu_clock_mhz > 0 THEN hw.avg_gpu_clock_mhz END) AS max_clk,
+                           MAX(CASE WHEN hw.avg_gpu_power_w > 0 THEN hw.avg_gpu_power_w END) AS max_pwr
+                    FROM test_case tc2
+                    JOIN test_run tr2 ON tr2.test_case_id = tc2.id
+                    JOIN vw_run_hw_telemetry_coalesced hw ON hw.test_run_id = tr2.id
+                    WHERE tc2.project_id = ?
+                      AND (tc2.system_profile_id IS ? OR ? IS NULL);
+                    """,
+                    (tc_dict["project_id"], tc_dict.get("system_profile_id"), tc_dict.get("system_profile_id")),
+                ).fetchone()
+                if fb_row:
+                    fb_max_clock = float(fb_row["max_clk"]) if fb_row["max_clk"] is not None else None
+                    fb_max_power = float(fb_row["max_pwr"]) if fb_row["max_pwr"] is not None else None
 
         run_rows = conn.execute(
             "SELECT * FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
@@ -1941,7 +2225,10 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str
         if included_in_agg and run["stats"]["median"] is not None:
             run_medians.append((rid, float(run["stats"]["median"])))
 
-        run["hw_telemetry"] = hw_by_run.get(rid)
+        hw_row = hw_by_run.get(rid)
+        run["hw_telemetry"] = hw_row
+        raw_clk = hw_row.get("avg_gpu_clock_mhz") if hw_row else None
+        run["gpu_clock_mhz"] = float(raw_clk) if (raw_clk is not None and float(raw_clk) > 0.0) else None
         run["frame_time"] = ft_by_run.get(rid)
         run["pm_frametime"] = pm_ft_by_run.get(rid)
         run["_is_hw_primary"] = is_hw
@@ -2018,12 +2305,44 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str
         else None
     )
 
+    pooled_hw_telemetry, pooled_frame_time = pool_run_telemetry(agg_runs or runs)
+
+    ref_clk = tc_dict.get("gpu_ref_clock_mhz") if tc_dict else None
+    idle_w = tc_dict.get("gpu_idle_power_w") if tc_dict else None
+    tdp_w = tc_dict.get("gpu_tdp_w") if tc_dict else None
+
+    def _work_for(hw_d: dict[str, Any] | None, ft_d: dict[str, Any] | None) -> dict[str, Any]:
+        ms_fps = (
+            (ft_d.get("avg_ms_between_display_change") or ft_d.get("avg_ms_between_presents"))
+            if isinstance(ft_d, dict)
+            else None
+        )
+        eff_fps = (1000.0 / float(ms_fps)) if (ms_fps is not None and float(ms_fps) > 0.0) else None
+        return compute_gpu_work_metrics(
+            hw_d.get("avg_gpu_load_pct") if isinstance(hw_d, dict) else None,
+            hw_d.get("avg_gpu_clock_mhz") if isinstance(hw_d, dict) else None,
+            hw_d.get("avg_gpu_power_w") if isinstance(hw_d, dict) else None,
+            eff_fps,
+            ref_clock_mhz=ref_clk,
+            idle_power_w=idle_w,
+            tdp_w=tdp_w,
+            fallback_max_clock=fb_max_clock,
+            fallback_max_power=fb_max_power,
+        )
+
+    for run in runs:
+        run["gpu_work_metrics"] = _work_for(run.get("hw_telemetry"), run.get("frame_time"))
+    pooled_gpu_work = _work_for(pooled_hw_telemetry, pooled_frame_time)
+
     return {
         "runs": runs,
         "case_primary_metric": case_primary_metric,
         "excluded_sw_run_count": excluded_sw_runs,
         "aggregate_stats": compute_latency_stats(all_valid_totals),
         "pooled_fences": pooled_fences_summary,
+        "pooled_hw_telemetry": pooled_hw_telemetry,
+        "pooled_frame_time": pooled_frame_time,
+        "pooled_gpu_work": pooled_gpu_work,
         "run_consistency": compute_run_consistency(
             agg_runs,
             case_pattern=case_pattern_dict,
