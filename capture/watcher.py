@@ -437,9 +437,19 @@ class CaptureManager:
         with self._lock:
             self._activity_log.appendleft(entry)
 
-    def _emit_ui(self, kind: str, message: str, *, refresh: bool = False, level: str = "info") -> None:
+    def _emit_ui(
+        self,
+        kind: str,
+        message: str,
+        *,
+        refresh: bool = False,
+        level: str = "info",
+        **extra: Any,
+    ) -> None:
         self._log(level.upper(), message)
-        self.events.put({"source": "WATCHER", "kind": kind, "message": message, "refresh": refresh, "level": level})
+        self.events.put(
+            {"source": "WATCHER", "kind": kind, "message": message, "refresh": refresh, "level": level, **extra}
+        )
 
     # --- Companion Capture Hotkey (PresentMon 2.6 / CapFrameX) ---
 
@@ -622,6 +632,10 @@ class CaptureManager:
                     f"Check if scaling dropped mid-run.",
                     refresh=True,
                     level="warning",
+                    case_id=case_id,
+                    run_id=run_id,
+                    ingest_source="PRESENTMON_BRIDGE",
+                    paired=bool(pair_run_id),
                 )
             else:
                 self._emit_ui(
@@ -629,6 +643,10 @@ class CaptureManager:
                     f"PresentMon Bridge saved {frames} frames ({proc_name}) → Case #{case_id} ({tag})",
                     refresh=True,
                     level="positive",
+                    case_id=case_id,
+                    run_id=run_id,
+                    ingest_source="PRESENTMON_BRIDGE",
+                    paired=bool(pair_run_id),
                 )
         except Exception as exc:
             self._emit_ui("error", f"PresentMon Bridge CSV ingest failed: {exc}", level="negative")
@@ -684,17 +702,23 @@ class CaptureManager:
             )
             self._record_run_activity(case_id, run_id, "OSLTT")
 
+        # Synchronized stop: once OSLTT run is saved & recorded, cleanly stop active PresentMon Bridge so it flushes & pairs!
+        bridge_snap = self.bridge.snapshot()
+        bridge_will_pair = self.bridge.is_active() and bridge_snap.case_id == case_id
+
         paired_txt = f" (paired with Run #{run_id})" if pair_run_id else f" (Run #{run_id})"
         self._emit_ui(
             "ingested",
             f"OSLTT Direct saved {len(payload['measurements'])} shots → Case #{case_id}{paired_txt}",
             refresh=True,
             level="positive",
+            case_id=case_id,
+            run_id=run_id,
+            ingest_source="OSLTT_DIRECT",
+            awaiting_bridge=bridge_will_pair,
         )
 
-        # Synchronized stop: once OSLTT run is saved & recorded, cleanly stop active PresentMon Bridge so it flushes & pairs!
-        bridge_snap = self.bridge.snapshot()
-        if self.bridge.is_active() and bridge_snap.case_id == case_id:
+        if bridge_will_pair:
             threading.Thread(
                 target=lambda: self.bridge.stop(ingest=True),
                 name=f"pm-bridge-sync-stop-{case_id}",
@@ -868,6 +892,10 @@ class CaptureManager:
                         f"Auto-imported {label} '{path.name}' → Case #{case_id} ({tag})",
                         refresh=True,
                         level="positive",
+                        case_id=case_id,
+                        run_id=run_id,
+                        ingest_source=source,
+                        paired=bool(pair_run_id),
                     )
                 elif source == "CAPFRAMEX":
                     if pair_run_id is None:
@@ -885,6 +913,10 @@ class CaptureManager:
                         f"Auto-attached CapFrameX '{path.name}' → Run #{pair_run_id} (Case #{case_id})",
                         refresh=True,
                         level="positive",
+                        case_id=case_id,
+                        run_id=pair_run_id,
+                        ingest_source="CAPFRAMEX",
+                        paired=True,
                     )
         except Exception as exc:
             self._emit_ui("error", f"Auto-ingest failed for '{path.name}': {exc}", level="negative")

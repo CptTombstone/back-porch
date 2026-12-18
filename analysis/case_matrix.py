@@ -843,6 +843,76 @@ def compose_tech_stacks(
     return out
 
 
+def axis_option_lists_from_vary_axes(
+    vary_axes: Sequence[dict[str, Any]] | None,
+) -> list[list[list[int]]]:
+    """Build per-axis option lists from ``vary_axes`` specs (skipping completely empty axes)."""
+    if not vary_axes:
+        return []
+    option_lists: list[list[list[int]]] = []
+    for axis in vary_axes:
+        include_none = bool(axis.get("include_none", False))
+        raw_ids = axis.get("config_ids") or ()
+        extra_stacks = axis.get("extra_stacks") or ()
+
+        opts: list[list[int]] = []
+        seen_opt: set[tuple[int, ...]] = set()
+        if include_none:
+            opts.append([])
+            seen_opt.add(())
+        for raw_cid in raw_ids:
+            if raw_cid is None:
+                continue
+            cid = int(raw_cid)
+            key = (cid,)
+            if key not in seen_opt:
+                seen_opt.add(key)
+                opts.append([cid])
+        for raw_st in extra_stacks:
+            norm_st = normalize_tech_stack(raw_st)
+            if norm_st and norm_st not in seen_opt:
+                seen_opt.add(norm_st)
+                opts.append(list(norm_st))
+        if opts:
+            option_lists.append(opts)
+    return option_lists
+
+
+def compose_tech_stack_axes(
+    pinned_tech_ids: Sequence[int] | None,
+    vary_axes: Sequence[dict[str, Any]] | None,
+) -> list[list[int]]:
+    """
+    Cross-multiply orthogonal variable tech axes and union with global ``pinned_tech_ids``.
+
+    Each entry in ``vary_axes`` is a dict with:
+      - ``config_ids: Sequence[int]`` — tech config options swept on this axis
+      - ``include_none: bool`` — whether ``[]`` (no layer from this axis) is included
+      - optional ``extra_stacks: Sequence[Sequence[int]]`` — preserved multi-layer stacks
+
+    Empty axes (no ``config_ids`` and ``include_none=False``) are skipped so an incomplete
+    newly-added axis does not collapse the rest of the matrix. Final stacks are sorted and
+    deduplicated in order-preserving fashion.
+    """
+    pinned = set(normalize_tech_stack(pinned_tech_ids))
+    axis_option_lists = axis_option_lists_from_vary_axes(vary_axes)
+    if not axis_option_lists:
+        return [sorted(pinned)] if pinned else []
+
+    out: list[list[int]] = []
+    seen: set[tuple[int, ...]] = set()
+    for combo in product(*axis_option_lists):
+        union_ids = set(pinned)
+        for layer in combo:
+            union_ids.update(layer)
+        stack = sorted(union_ids)
+        key = tuple(stack)
+        if key not in seen:
+            seen.add(key)
+            out.append(stack)
+    return out
+
+
 def decompose_tech_stacks(
     stacks: Sequence[Sequence[int]],
 ) -> tuple[list[int], list[list[int]]]:
@@ -1350,14 +1420,16 @@ def generate_matrix_permutations(
     *,
     pinned_tech_ids: Sequence[int] | None = None,
     varied_tech_stacks: Sequence[Sequence[int]] | None = None,
+    tech_vary_axes: Sequence[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Generate relationally valid test-case permutations from Constants and Variation Axes.
 
     Supports composable Pipeline Tech Stacks via ``pinned_tech_ids`` (constant layers
-    applied to every permutation) and ``varied_tech_stacks`` (variable options swept across
-    permutations, where ``[]`` represents Baseline / Pinned-only). Each final stack is
-    computed as ``sorted(set(pinned_tech_ids) | set(var_stack))``.
+    applied to every permutation) combined with either ``tech_vary_axes`` (multi-axis
+    orthogonal cross-sweep ``Pinned ∪ Axis 1 × Axis 2 [× ...]``) or legacy flat
+    ``varied_tech_stacks`` (where ``[]`` represents Baseline / Pinned-only). Each final
+    stack is sorted and deduplicated in order-preserving fashion.
 
     Enforces relational coupling:
       - `application_preset_id` is paired ONLY with its owning `application_id` (falling back
@@ -1394,7 +1466,11 @@ def generate_matrix_permutations(
                 app_preset_pairs.append(pair)
 
     # 2. Collect all other axes (excluding coupled app/preset keys)
-    use_composable_tech = pinned_tech_ids is not None or varied_tech_stacks is not None
+    use_composable_tech = (
+        pinned_tech_ids is not None
+        or varied_tech_stacks is not None
+        or tech_vary_axes is not None
+    )
     other_keys = [
         spec.key
         for spec in CASE_FIELD_REGISTRY
@@ -1406,7 +1482,10 @@ def generate_matrix_permutations(
 
     for k in other_keys:
         if k == "tech_config_ids" and use_composable_tech:
-            composed_stacks = compose_tech_stacks(pinned_tech_ids, varied_tech_stacks)
+            if tech_vary_axes is not None:
+                composed_stacks = [tuple(s) for s in compose_tech_stack_axes(pinned_tech_ids, tech_vary_axes)]
+            else:
+                composed_stacks = compose_tech_stacks(pinned_tech_ids, varied_tech_stacks)
             if not composed_stacks:
                 return []
             if len(composed_stacks) == 1:

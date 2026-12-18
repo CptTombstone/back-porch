@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from nicegui import ui
@@ -43,6 +44,19 @@ from ui.helpers import (
     segmented_toggle,
     short_run_label,
 )
+from ui.refresh_coalescer import guard_refreshable
+
+
+@dataclass
+class WorkbenchHandles:
+    """Scoped refresh handles for an already-mounted Workbench tab."""
+
+    project_id: int
+    refresh_case_data: Callable[[set[int] | frozenset[int] | None, bool], None]
+    refresh_arm_state: Callable[[int | None, int | None], None]
+    focus_case: Callable[[int], None]
+    refresh_detail: Callable[[], None]
+    refresh_tree: Callable[[], None]
 
 
 _MAX_INLINE_SAMPLES = 250
@@ -493,26 +507,63 @@ def render_workbench(
     on_data_changed: Callable[[], None],
     on_smart_arm: Callable[[int | None], None],
     on_send_to_studio: Callable[[list[int]], None],
-) -> None:
+    on_case_mutated: Callable[[set[int], bool], None] | None = None,
+) -> WorkbenchHandles:
     """Render Tab 2: Master-Detail Workbench (355px Hierarchical Outliner + 3-Level ECharts Detail Pane)."""
-    wb = ensure_wb_state(ui_state, int(proj["id"]))
-    ref_data = services.get_reference_data()
-    cases, omnibus = services.list_test_cases_with_stats(proj["id"])
-    sync_default_case_collapse(wb, cases)
-    if not ui_state.get("last_template") and cases:
-        ui_state["last_template"] = dict(cases[-1])
+    pid_int = int(proj["id"])
+    wb = ensure_wb_state(ui_state, pid_int)
+    init_ref_data = services.get_reference_data()
+    init_cases, init_omnibus = services.list_test_cases_with_stats(pid_int)
+    sync_default_case_collapse(wb, init_cases)
+    if not ui_state.get("last_template") and init_cases:
+        ui_state["last_template"] = dict(init_cases[-1])
 
-    cases_by_id = {int(c["id"]): c for c in cases}
-    facet_catalog = _build_facet_catalog(cases)
+    wb_data: dict[str, Any] = {
+        "proj": dict(proj),
+        "ref_data": init_ref_data,
+        "cases": init_cases,
+        "omnibus": init_omnibus,
+        "cases_by_id": {int(c["id"]): c for c in init_cases},
+        "facet_catalog": _build_facet_catalog(init_cases),
+        "group_invariants": {},
+        "tree_layout_sig": None,
+    }
     dark_mode = bool(ui_state.get("dark_mode", True))
     pal = echart_palette(
         dark_mode,
         density=str(ui_state.get("ui_density") or getattr(capture_mgr.settings, "ui_density", "comfortable")),
     )
 
+    def _notify_case_mutated(case_ids: set[int], *, structural: bool = False) -> None:
+        if on_case_mutated is not None:
+            on_case_mutated(case_ids, structural)
+        else:
+            on_data_changed()
+
+    def _reload_wb_data(*, reload_refs: bool = False) -> None:
+        fresh_proj = next((p for p in (ui_state.get("projects") or []) if int(p["id"]) == pid_int), None)
+        if fresh_proj is not None:
+            wb_data["proj"] = dict(fresh_proj)
+        if reload_refs:
+            wb_data["ref_data"] = services.get_reference_data()
+        fresh_cases, fresh_omnibus = services.list_test_cases_with_stats(pid_int)
+        sync_default_case_collapse(wb, fresh_cases)
+        wb_data["cases"] = fresh_cases
+        wb_data["omnibus"] = fresh_omnibus
+        wb_data["cases_by_id"] = {int(c["id"]): c for c in fresh_cases}
+        wb_data["facet_catalog"] = _build_facet_catalog(fresh_cases)
+        if not ui_state.get("last_template") and fresh_cases:
+            ui_state["last_template"] = dict(fresh_cases[-1])
+
     def get_visible_groups() -> list[dict[str, Any]]:
-        filtered = [c for c in cases if _case_matches_filters(c, wb["active_facets"], wb["search"])]
+        filtered = [c for c in wb_data["cases"] if _case_matches_filters(c, wb["active_facets"], wb["search"])]
         return _group_cases(filtered, wb["group_by"])
+
+    def _layout_sig(groups: list[dict[str, Any]]) -> tuple[tuple[str, tuple[int, ...], bool], ...]:
+        return tuple(
+            (g["key"], tuple(int(c["id"]) for c in g["cases"]), g["key"] in wb["collapsed_groups"])
+            for g in groups
+        )
 
     def active_facet_count() -> int:
         return sum(len(s) for s in wb["active_facets"].values())
@@ -521,6 +572,7 @@ def render_workbench(
     def normalize_selection() -> None:
         sel = wb["sel"]
         lvl = sel.get("level", 1)
+        cases_by_id = wb_data["cases_by_id"]
         if lvl == 3:
             tc = cases_by_id.get(sel.get("case_id"))
             if not tc:
@@ -543,25 +595,70 @@ def render_workbench(
 
     normalize_selection()
 
+    group_header_refreshers: dict[str, Callable[[], None]] = {}
+    case_row_refreshers: dict[int, Callable[[], None]] = {}
+    safe_tree_ref: dict[str, Callable[[], None]] = {}
+    safe_detail_ref: dict[str, Callable[[], None]] = {}
+    safe_facets_refs: dict[str, Callable[[], None]] = {}
+    active_l2_ref: dict[str, Any] = {"cid": None, "update": None}
+
+    def _restore_tree_scroll() -> None:
+        ui.run_javascript(f"window.__llRestoreOlScroll && window.__llRestoreOlScroll({pid_int});")
+
+    def _refresh_outliner_full() -> None:
+        fn = safe_tree_ref.get("fn")
+        if fn is not None:
+            fn()
+            _restore_tree_scroll()
+
+    def _refresh_detail_safe() -> None:
+        fn = safe_detail_ref.get("fn")
+        if fn is not None:
+            fn()
+
+    def _refresh_selection_visuals(prev_sel: dict[str, Any], new_sel: dict[str, Any]) -> None:
+        """Update ONLY the previously-selected and newly-selected outliner rows instead of rebuilding all cases."""
+        touched_groups: set[str] = set()
+        touched_cases: set[int] = set()
+        for s in (prev_sel, new_sel):
+            if s.get("level") == 1 and s.get("group_key"):
+                touched_groups.add(str(s["group_key"]))
+            if s.get("case_id") is not None:
+                touched_cases.add(int(s["case_id"]))
+
+        missing = any(gk not in group_header_refreshers for gk in touched_groups) or any(
+            cid not in case_row_refreshers for cid in touched_cases
+        )
+        if missing:
+            _refresh_outliner_full()
+            return
+        for gk in touched_groups:
+            group_header_refreshers[gk]()
+        for cid in touched_cases:
+            case_row_refreshers[cid]()
+
     def on_case_saved(payload: dict[str, Any]) -> None:
         ui_state["last_template"] = dict(payload)
         on_data_changed()
 
     def select_level1(group_key: str) -> None:
+        prev_sel = dict(wb["sel"])
         wb["sel"] = {"level": 1, "group_key": group_key, "case_id": None, "run_id": None}
-        outliner_tree.refresh()
-        detail_pane.refresh()
+        _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_detail_safe()
 
     def select_level2(case_id: int) -> None:
+        prev_sel = dict(wb["sel"])
         wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": None}
-        outliner_tree.refresh()
-        detail_pane.refresh()
+        _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_detail_safe()
 
     def select_level3(case_id: int, run_id: int) -> None:
+        prev_sel = dict(wb["sel"])
         wb["collapsed_cases"].discard(int(case_id))
         wb["sel"] = {"level": 3, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": int(run_id)}
-        outliner_tree.refresh()
-        detail_pane.refresh()
+        _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_detail_safe()
 
     def discard_run(case_id: int, run_id: int, *, rearm: bool) -> None:
         services.delete_test_run(run_id)
@@ -572,7 +669,7 @@ def render_workbench(
             ui.notify(f"Discarded run & kept Case #{case_id} armed", type="info")
         else:
             ui.notify(f"Discarded run from Case #{case_id}", type="info")
-        on_data_changed()
+        _notify_case_mutated({int(case_id)}, structural=False)
 
     def delete_case(tc: dict[str, Any]) -> None:
         def _do_delete() -> None:
@@ -608,9 +705,9 @@ def render_workbench(
                         if wb["sel"]["level"] == 1:
                             wb["sel"]["group_key"] = None
                             normalize_selection()
-                        outliner_tree.refresh()
+                        _refresh_outliner_full()
                         if wb["sel"]["level"] == 1:
-                            detail_pane.refresh()
+                            _refresh_detail_safe()
 
                     ui.select(
                         {
@@ -625,13 +722,13 @@ def render_workbench(
                     ui.button(
                         "+ Case",
                         on_click=lambda: open_case_dialog(
-                            proj["id"], ref_data, on_saved=on_case_saved, template_case=ui_state.get("last_template")
+                            pid_int, wb_data["ref_data"], on_saved=on_case_saved, template_case=ui_state.get("last_template")
                         ),
                     ).props("dense no-caps").classes("ll-btn-primary text-[0.6875rem] px-2 shrink-0")
                     ui.button(
                         "+ Plan Matrix",
                         color=None,
-                        on_click=lambda: open_matrix_planner_dialog(proj["id"], on_created=on_data_changed),
+                        on_click=lambda: open_matrix_planner_dialog(pid_int, on_created=on_data_changed),
                     ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0").tooltip(
                         "Plan an experiment matrix of test case permutations"
                     )
@@ -639,10 +736,10 @@ def render_workbench(
                 with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
                     def on_search_change(e: Any) -> None:
                         wb["search"] = e.value or ""
-                        facets_bar.refresh()
-                        outliner_tree.refresh()
+                        safe_facets_refs["bar"]()
+                        _refresh_outliner_full()
                         if wb["sel"]["level"] == 1:
-                            detail_pane.refresh()
+                            _refresh_detail_safe()
 
                     search_in = ui.input(
                         value=wb["search"],
@@ -670,12 +767,12 @@ def render_workbench(
                     def expand_all() -> None:
                         wb["collapsed_groups"].clear()
                         wb["collapsed_cases"].clear()
-                        outliner_tree.refresh()
+                        _refresh_outliner_full()
 
                     def collapse_all() -> None:
-                        for tc in cases:
+                        for tc in wb_data["cases"]:
                             wb["collapsed_cases"].add(int(tc["id"]))
-                        outliner_tree.refresh()
+                        _refresh_outliner_full()
 
                     ui.button(icon="unfold_more", on_click=expand_all, color=None).props("flat dense size=xs").classes(
                         "ll-btn-secondary px-1 shrink-0"
@@ -689,13 +786,13 @@ def render_workbench(
                     wb["search"] = ""
                     if search_in.value:
                         search_in.value = ""
-                    facets_toggle_btn.refresh()
-                    facets_bar.refresh()
-                    facets_panel.refresh()
+                    safe_facets_refs["toggle"]()
+                    safe_facets_refs["bar"]()
+                    safe_facets_refs["panel"]()
                     normalize_selection()
-                    outliner_tree.refresh()
+                    _refresh_outliner_full()
                     if wb["sel"]["level"] == 1:
-                        detail_pane.refresh()
+                        _refresh_detail_safe()
 
                 @ui.refreshable
                 def facets_bar() -> None:
@@ -704,7 +801,7 @@ def render_workbench(
                         return
                     vis_count = sum(len(g["cases"]) for g in get_visible_groups())
                     with ui.row().classes("w-full items-center justify-between text-[0.6875rem]"):
-                        ui.label(f"Filtered: {vis_count} / {len(cases)} cases").classes("ll-num ll-text-accent")
+                        ui.label(f"Filtered: {vis_count} / {len(wb_data['cases'])} cases").classes("ll-num ll-text-accent")
                         ui.button("Clear", on_click=reset_filters).props("flat dense no-caps").classes(
                             "text-[0.6875rem] ll-text-accent px-1"
                         )
@@ -714,10 +811,11 @@ def render_workbench(
             # Collapsible Atomic Facets Panel
             @ui.refreshable
             def facets_panel() -> None:
-                if not wb["facets_open"] or not facet_catalog:
+                cur_catalog = wb_data["facet_catalog"]
+                if not wb["facets_open"] or not cur_catalog:
                     return
                 with ui.element("div").classes("ll-facets-panel"):
-                    for fid, label, vals in facet_catalog:
+                    for fid, label, vals in cur_catalog:
                         sel_set: set[str] = wb["active_facets"].get(fid, set())
                         with ui.column().classes("w-full gap-0.5"):
                             ui.label(label).classes("ll-facet-label")
@@ -731,27 +829,64 @@ def render_workbench(
                                             s.remove(val)
                                         else:
                                             s.add(val)
-                                        facets_toggle_btn.refresh()
-                                        facets_bar.refresh()
-                                        facets_panel.refresh()
+                                        safe_facets_refs["toggle"]()
+                                        safe_facets_refs["bar"]()
+                                        safe_facets_refs["panel"]()
                                         normalize_selection()
-                                        outliner_tree.refresh()
+                                        _refresh_outliner_full()
                                         if wb["sel"]["level"] == 1:
-                                            detail_pane.refresh()
+                                            _refresh_detail_safe()
 
                                     ui.button(v, color=None, on_click=toggle_chip).props("flat dense no-caps").classes(
                                         "ll-chip-on" if is_on else "ll-chip-off"
                                     )
 
             facets_panel()
+            safe_facets_refs["toggle"] = guard_refreshable(facets_toggle_btn)
+            safe_facets_refs["bar"] = guard_refreshable(facets_bar)
+            safe_facets_refs["panel"] = guard_refreshable(facets_panel)
 
             # Recessed Outliner Tree Well (persistent scroll container outside @ui.refreshable)
-            pid_int = int(proj["id"])
             with ui.element("div").classes("ll-ol-tree").props('id="ll-ol-tree-scroll"'):
+                # Bind passive scroll tracking ONCE on mount (never re-injected per case/tree refresh)
+                ui.run_javascript(
+                    f"""
+                    (() => {{
+                        const pid = {pid_int};
+                        window.__llOlScrollByProj = window.__llOlScrollByProj || {{}};
+                        window.__llRestoreOlScroll = (targetPid) => {{
+                            const saved = window.__llOlScrollByProj[targetPid];
+                            if (typeof saved !== 'number' || saved <= 0) return;
+                            const apply = () => {{
+                                const cur = document.getElementById('ll-ol-tree-scroll');
+                                if (cur && cur.scrollHeight > cur.clientHeight) cur.scrollTop = saved;
+                            }};
+                            requestAnimationFrame(() => {{ apply(); requestAnimationFrame(apply); }});
+                        }};
+                        const el = document.getElementById('ll-ol-tree-scroll');
+                        if (!el) return;
+                        el.dataset.llScrollPid = String(pid);
+                        if (!el.dataset.llScrollBound) {{
+                            el.dataset.llScrollBound = '1';
+                            el.addEventListener('scroll', () => {{
+                                const curPid = Number(el.dataset.llScrollPid);
+                                if (!Number.isNaN(curPid) && el.scrollHeight > el.clientHeight + 2) {{
+                                    window.__llOlScrollByProj[curPid] = el.scrollTop;
+                                }}
+                            }}, {{ passive: true }});
+                        }}
+                        window.__llRestoreOlScroll(pid);
+                    }})();
+                    """
+                )
+
                 @ui.refreshable
                 def outliner_tree() -> None:
+                    group_header_refreshers.clear()
+                    case_row_refreshers.clear()
                     groups = get_visible_groups()
-                    sel = wb["sel"]
+                    wb_data["tree_layout_sig"] = _layout_sig(groups)
+                    wb_data["group_invariants"] = {}
                     with ui.element("div").classes("flex flex-col gap-1.5 w-full"):
                         if not groups:
                             with ui.column().classes("w-full items-center py-8 gap-2"):
@@ -764,10 +899,12 @@ def render_workbench(
 
                         for grp in groups:
                             g_key = grp["key"]
+                            g_label = grp["label"]
+                            g_cases_count = len(grp["cases"])
                             g_collapsed = g_key in wb["collapsed_groups"]
-                            g_selected = sel["level"] == 1 and sel.get("group_key") == g_key
                             grp_inv = analyze_case_invariants(grp["cases"])
-                            grp_tip_parts = [grp["label"]]
+                            wb_data["group_invariants"][g_key] = grp_inv
+                            grp_tip_parts = [g_label]
                             if grp_inv["summary_items"]:
                                 grp_tip_parts.append(" · ".join(it["label"] for it in grp_inv["summary_items"]))
                             if grp_inv["common_stimulus"] and grp_inv["common_stimulus_code"] != "CLICK":
@@ -775,247 +912,258 @@ def render_workbench(
                             grp_tip = "\n".join(grp_tip_parts)
 
                             with ui.element("div").classes("ll-ol-group-block"):
-                                g_cls = "ll-ol-group ll-ol-group--selected" if g_selected else "ll-ol-group"
-                                with ui.element("div").classes(g_cls).on("click", lambda _e, gk=g_key: select_level1(gk)):
-                                    with ui.row().classes("items-center gap-1 min-w-0 flex-1 flex-nowrap"):
-                                        def _toggle_grp(gk: str = g_key) -> None:
-                                            (wb["collapsed_groups"].discard if gk in wb["collapsed_groups"] else wb["collapsed_groups"].add)(gk)
-                                            outliner_tree.refresh()
+                                def _mount_group_header(
+                                    gk: str = g_key,
+                                    gl: str = g_label,
+                                    gtip: str = grp_tip,
+                                    gcnt: int = g_cases_count,
+                                    gcol: bool = g_collapsed,
+                                    gc_ids: tuple[int, ...] = tuple(int(c["id"]) for c in grp["cases"]),
+                                ) -> None:
+                                    @ui.refreshable
+                                    def _grp_hdr() -> None:
+                                        sel_now = wb["sel"]
+                                        g_selected = sel_now["level"] == 1 and sel_now.get("group_key") == gk
+                                        g_cls = "ll-ol-group ll-ol-group--selected" if g_selected else "ll-ol-group"
+                                        cur_cases = [wb_data["cases_by_id"][i] for i in gc_ids if i in wb_data["cases_by_id"]]
+                                        with ui.element("div").classes(g_cls).on("click", lambda _e, xgk=gk: select_level1(xgk)):
+                                            with ui.row().classes("items-center gap-1 min-w-0 flex-1 flex-nowrap"):
+                                                def _toggle_grp(xgk: str = gk) -> None:
+                                                    (wb["collapsed_groups"].discard if xgk in wb["collapsed_groups"] else wb["collapsed_groups"].add)(xgk)
+                                                    _refresh_outliner_full()
 
-                                        with ui.element("span").classes("ll-chevron-btn").on(
-                                            "click.stop", lambda _e, fn=_toggle_grp: fn()
-                                        ):
-                                            ui.icon("chevron_right" if g_collapsed else "expand_more", size="16px")
-                                        ui.label(grp["label"]).classes("truncate text-[0.72rem] font-semibold").tooltip(grp_tip)
-                                    with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
-                                        "click.stop", lambda: None
-                                    ):
-                                        ui.label(str(len(grp["cases"]))).classes("ll-badge ll-badge-neutral ll-num shrink-0")
-                                        with ui.button(icon="more_vert").props(
-                                            "flat round dense size=xs"
-                                        ).classes("ll-btn-ghost").tooltip("Group actions"):
-                                            with ui.menu():
-                                                with ui.menu_item(
-                                                    on_click=lambda gl=grp["label"], gc=list(grp["cases"]): open_bulk_edit_group_dialog(
-                                                        gl, gc, on_applied=on_data_changed
-                                                    )
+                                                with ui.element("span").classes("ll-chevron-btn").on(
+                                                    "click.stop", lambda _e, fn=_toggle_grp: fn()
                                                 ):
-                                                    with ui.row().classes("items-center gap-2 text-xs"):
-                                                        ui.icon("edit_note", size="15px").classes("ll-text-muted")
-                                                        ui.label("Bulk Edit Group…")
-                                                with ui.menu_item(
-                                                    on_click=lambda gl=grp["label"], gc=list(grp["cases"]): open_matrix_planner_dialog(
-                                                        proj["id"],
-                                                        on_created=on_data_changed,
-                                                        seed_cases=gc,
-                                                        seed_title=gl,
-                                                    )
-                                                ):
-                                                    with ui.row().classes("items-center gap-2 text-xs"):
-                                                        ui.icon("grid_on", size="14px").classes("ll-text-accent")
-                                                        ui.label("Clone into Matrix…")
+                                                    ui.icon("chevron_right" if gcol else "expand_more", size="16px")
+                                                ui.label(gl).classes("truncate text-[0.72rem] font-semibold").tooltip(gtip)
+                                            with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
+                                                "click.stop", lambda: None
+                                            ):
+                                                ui.label(str(gcnt)).classes("ll-badge ll-badge-neutral ll-num shrink-0")
+                                                with ui.button(icon="more_vert").props(
+                                                    "flat round dense size=xs"
+                                                ).classes("ll-btn-ghost").tooltip("Group actions"):
+                                                    with ui.menu():
+                                                        with ui.menu_item(
+                                                            on_click=lambda xgl=gl, xgc=cur_cases: open_bulk_edit_group_dialog(
+                                                                xgl, xgc, on_applied=on_data_changed
+                                                            )
+                                                        ):
+                                                            with ui.row().classes("items-center gap-2 text-xs"):
+                                                                ui.icon("edit_note", size="15px").classes("ll-text-muted")
+                                                                ui.label("Bulk Edit Group…")
+                                                        with ui.menu_item(
+                                                            on_click=lambda xgl=gl, xgc=cur_cases: open_matrix_planner_dialog(
+                                                                pid_int,
+                                                                on_created=on_data_changed,
+                                                                seed_cases=xgc,
+                                                                seed_title=xgl,
+                                                            )
+                                                        ):
+                                                            with ui.row().classes("items-center gap-2 text-xs"):
+                                                                ui.icon("grid_on", size="14px").classes("ll-text-accent")
+                                                                ui.label("Clone into Matrix…")
+
+                                    _grp_hdr()
+                                    group_header_refreshers[gk] = guard_refreshable(_grp_hdr)
+
+                                _mount_group_header()
 
                                 if not g_collapsed:
                                     with ui.element("div").classes("ll-ol-children"):
-                                        for tc in grp["cases"]:
-                                            cid = int(tc["id"])
-                                            c_collapsed = cid in wb["collapsed_cases"]
-                                            c_selected = sel["level"] == 2 and sel.get("case_id") == cid
-                                            is_armed = capture_mgr.armed_case_id == cid
-                                            runs_list = tc.get("run_summaries") or []
-                                            fps = _fps_for_case(tc)
-                                            osltt_lbl = build_osltt_label(tc)
+                                        for tc_init in grp["cases"]:
+                                            cid_init = int(tc_init["id"])
 
-                                            c_cls = "ll-ol-case"
-                                            if is_armed:
-                                                c_cls += " ll-ol-case--armed"
-                                            if c_selected:
-                                                c_cls += " ll-ol-case--selected"
+                                            def _mount_case_row(cid: int = cid_init, gk: str = g_key) -> None:
+                                                @ui.refreshable
+                                                def _case_row() -> None:
+                                                    tc = wb_data["cases_by_id"].get(cid)
+                                                    if not tc:
+                                                        return
+                                                    sel_now = wb["sel"]
+                                                    cur_inv = wb_data["group_invariants"].get(gk)
+                                                    cur_proj = wb_data["proj"]
+                                                    c_collapsed = cid in wb["collapsed_cases"]
+                                                    c_selected = sel_now["level"] == 2 and sel_now.get("case_id") == cid
+                                                    is_armed = capture_mgr.armed_case_id == cid
+                                                    runs_list = tc.get("run_summaries") or []
+                                                    fps = _fps_for_case(tc)
+                                                    osltt_lbl = build_osltt_label(tc)
 
-                                            with ui.element("div").classes("ll-ol-case-block"):
-                                                with ui.element("div").classes(c_cls).on(
-                                                    "click", lambda _e, xid=cid: select_level2(xid)
-                                                ):
-                                                    # Line 1: Chevron + #ID + flat color-coded tech tags
-                                                    with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
-                                                        def _toggle_case(xid: int = cid) -> None:
-                                                            (wb["collapsed_cases"].discard if xid in wb["collapsed_cases"] else wb["collapsed_cases"].add)(xid)
-                                                            outliner_tree.refresh()
+                                                    c_cls = "ll-ol-case"
+                                                    if is_armed:
+                                                        c_cls += " ll-ol-case--armed"
+                                                    if c_selected:
+                                                        c_cls += " ll-ol-case--selected"
 
-                                                        with ui.element("span").classes("ll-chevron-btn").on(
-                                                            "click.stop", lambda _e, fn=_toggle_case: fn()
+                                                    with ui.element("div").classes("ll-ol-case-block"):
+                                                        with ui.element("div").classes(c_cls).on(
+                                                            "click", lambda _e, xid=cid: select_level2(xid)
                                                         ):
-                                                            if runs_list:
-                                                                ui.icon("chevron_right" if c_collapsed else "expand_more", size="16px")
-                                                            else:
-                                                                ui.icon("fiber_manual_record", size="6px").classes("opacity-40")
+                                                            # Line 1: Chevron + #ID + flat color-coded tech tags
+                                                            with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
+                                                                def _toggle_case(xid: int = cid) -> None:
+                                                                    (wb["collapsed_cases"].discard if xid in wb["collapsed_cases"] else wb["collapsed_cases"].add)(xid)
+                                                                    ref_fn = case_row_refreshers.get(xid)
+                                                                    if ref_fn is not None:
+                                                                        ref_fn()
+                                                                    else:
+                                                                        _refresh_outliner_full()
 
-                                                        ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
-                                                        with ui.element("div").classes("flex-1 min-w-0"):
-                                                            render_pipeline_tech_tags(
-                                                                tc,
-                                                                invariants=grp_inv,
-                                                                dark_mode=dark_mode,
-                                                            )
-                                                        c_status = str(tc.get("status") or "").upper()
-                                                        if c_status == "COMPLETED":
-                                                            ui.icon("check_circle", size="14px").classes(
-                                                                "ll-text-positive shrink-0"
-                                                            ).tooltip("Completed")
-                                                        elif c_status == "COMPLETED-PRIVATE":
-                                                            with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").tooltip(
-                                                                "Completed (excluded from publishing)"
-                                                            ):
-                                                                ui.icon("check_circle", size="14px").classes("ll-text-muted")
-                                                                ui.icon("visibility_off", size="13px").classes("ll-text-warning")
+                                                                with ui.element("span").classes("ll-chevron-btn").on(
+                                                                    "click.stop", lambda _e, fn=_toggle_case: fn()
+                                                                ):
+                                                                    if runs_list:
+                                                                        ui.icon("chevron_right" if c_collapsed else "expand_more", size="16px")
+                                                                    else:
+                                                                        ui.icon("fiber_manual_record", size="6px").classes("opacity-40")
 
-                                                    # Line 2: runs/target · Geomean · ±SD · FPS + Arm + overflow
-                                                    with ui.row().classes(
-                                                        "w-full items-center justify-between gap-1 pl-5 flex-nowrap"
-                                                    ):
-                                                        run_cnt = int(tc["run_count"])
-                                                        target_cnt = int(proj["target_runs_per_case"])
-                                                        with ui.row().classes("items-baseline gap-1 ll-num text-[0.6875rem] min-w-0 truncate flex-nowrap"):
-                                                            ui.label(f"{run_cnt}/{target_cnt}").classes(
-                                                                "ll-text-positive font-semibold" if run_cnt >= target_cnt else "ll-text-muted"
-                                                            )
-                                                            if tc["stats"]["geomean"] is not None:
-                                                                ui.label("·").classes("ll-text-subtle")
-                                                                ui.label(f"{fmt(tc['stats']['geomean'])} ms").classes("ll-text font-semibold")
-                                                                ui.label(f"±{fmt(tc['stats']['stddev'], 1)}").classes("ll-text-muted")
-                                                                if fps:
-                                                                    ui.label(f"· {fps} FPS").classes("ll-text-subtle")
-                                                            else:
-                                                                ui.label("· PLANNED").classes("ll-text-subtle")
-
-                                                        with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
-                                                            "click.stop", lambda: None
-                                                        ):
-                                                            arm_cls = (
-                                                                "ll-btn-positive text-[0.66rem] px-1.5 py-0 min-h-0"
-                                                                if is_armed
-                                                                else "ll-btn-secondary ll-ol-case-arm text-[0.66rem] px-1.5 py-0 min-h-0"
-                                                            )
-                                                            ui.button(
-                                                                "Armed" if is_armed else "Arm",
-                                                                icon="bolt" if is_armed else None,
-                                                                color=None,
-                                                                on_click=lambda xid=cid, armed=is_armed: on_smart_arm(None if armed else xid),
-                                                            ).props("dense no-caps").classes(arm_cls)
-
-                                                            with ui.button(icon="more_vert").props(
-                                                                "flat round dense size=xs"
-                                                            ).classes("ll-btn-ghost ll-ol-case-arm").tooltip("Case actions"):
-                                                                with ui.menu():
-                                                                    with ui.menu_item(on_click=lambda lbl=osltt_lbl: copy_to_clipboard(lbl)):
-                                                                        with ui.row().classes("items-center gap-2 text-xs"):
-                                                                            ui.icon("content_copy", size="14px").classes("ll-text-muted")
-                                                                            ui.label("Copy OSLTT Label")
-                                                                    with ui.menu_item(
-                                                                        on_click=lambda cur=tc: open_case_dialog(
-                                                                            proj["id"], ref_data, on_saved=on_case_saved, editing_case=cur
-                                                                        )
+                                                                ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
+                                                                with ui.element("div").classes("flex-1 min-w-0"):
+                                                                    render_pipeline_tech_tags(
+                                                                        tc,
+                                                                        invariants=cur_inv,
+                                                                        dark_mode=dark_mode,
+                                                                    )
+                                                                c_status = str(tc.get("status") or "").upper()
+                                                                if c_status == "COMPLETED":
+                                                                    ui.icon("check_circle", size="14px").classes(
+                                                                        "ll-text-positive shrink-0"
+                                                                    ).tooltip("Completed")
+                                                                elif c_status == "COMPLETED-PRIVATE":
+                                                                    with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").tooltip(
+                                                                        "Completed (excluded from publishing)"
                                                                     ):
-                                                                        with ui.row().classes("items-center gap-2 text-xs"):
-                                                                            ui.icon("edit", size="14px").classes("ll-text-muted")
-                                                                            ui.label("Edit Test Case")
-                                                                    ui.separator()
-                                                                    with ui.menu_item(
-                                                                        on_click=lambda cur=tc: delete_case(cur)
-                                                                    ).classes("ll-text-danger"):
-                                                                        with ui.row().classes("items-center gap-2 text-xs"):
-                                                                            ui.icon("delete_outline", size="14px")
-                                                                            ui.label("Delete Test Case")
+                                                                        ui.icon("check_circle", size="14px").classes("ll-text-muted")
+                                                                        ui.icon("visibility_off", size="13px").classes("ll-text-warning")
 
-                                                # Level 3: Individual Runs
-                                                if not c_collapsed and runs_list:
-                                                    with ui.element("div").classes("ll-ol-runs"):
-                                                        for rs in runs_list:
-                                                            rid = int(rs["id"])
-                                                            r_selected = sel["level"] == 3 and sel.get("run_id") == rid
-                                                            hard_cnt = int(rs.get("hard_outlier_count") or 0)
-                                                            soft_cnt = int(rs.get("soft_tail_count") or 0)
-                                                            out_cnt = int(rs["outlier_count"])
-                                                            r_cls = "ll-ol-run"
-                                                            if hard_cnt > 0:
-                                                                r_cls += " ll-ol-run--hard-outlier"
-                                                            elif out_cnt > 0:
-                                                                r_cls += " ll-ol-run--outlier"
-                                                            if r_selected:
-                                                                r_cls += " ll-ol-run--selected"
-
-                                                            with ui.element("div").classes(r_cls).on(
-                                                                "click", lambda _e, xid=cid, xrid=rid: select_level3(xid, xrid)
+                                                            # Line 2: runs/target · Geomean · ±SD · FPS + Arm + overflow
+                                                            with ui.row().classes(
+                                                                "w-full items-center justify-between gap-1 pl-5 flex-nowrap"
                                                             ):
-                                                                with ui.row().classes("items-center gap-1 ll-num min-w-0 truncate flex-nowrap"):
-                                                                    ui.label(f"Run {rs['index']} · {rs['time_str']} ·").classes("ll-text-muted")
-                                                                    ui.label(f"{fmt(rs['geomean'], 1)} ms").classes("ll-text font-semibold")
+                                                                run_cnt = int(tc["run_count"])
+                                                                target_cnt = int(cur_proj["target_runs_per_case"])
+                                                                with ui.row().classes("items-baseline gap-1 ll-num text-[0.6875rem] min-w-0 truncate flex-nowrap"):
+                                                                    ui.label(f"{run_cnt}/{target_cnt}").classes(
+                                                                        "ll-text-positive font-semibold" if run_cnt >= target_cnt else "ll-text-muted"
+                                                                    )
+                                                                    if tc["stats"]["geomean"] is not None:
+                                                                        ui.label("·").classes("ll-text-subtle")
+                                                                        ui.label(f"{fmt(tc['stats']['geomean'])} ms").classes("ll-text font-semibold")
+                                                                        ui.label(f"±{fmt(tc['stats']['stddev'], 1)}").classes("ll-text-muted")
+                                                                        if fps:
+                                                                            ui.label(f"· {fps} FPS").classes("ll-text-subtle")
+                                                                    else:
+                                                                        ui.label("· PLANNED").classes("ll-text-subtle")
 
-                                                                with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
-                                                                    if out_cnt > 0:
-                                                                        o_cls = "ll-text-danger" if hard_cnt > 0 else "ll-text-warning"
-                                                                        o_lbl = f"{hard_cnt}/{soft_cnt}" if (hard_cnt > 0 and soft_cnt > 0) else str(out_cnt)
-                                                                        o_tip = (
-                                                                            f"Pooled case fences: {hard_cnt} hard anomal"
-                                                                            f"{'y' if hard_cnt == 1 else 'ies'}, {soft_cnt} soft tail(s)"
-                                                                        )
-                                                                        with ui.row().classes(f"items-center gap-0.5 ll-num font-semibold {o_cls}").tooltip(o_tip):
-                                                                            ui.icon("flag", size="12px")
-                                                                            ui.label(o_lbl)
+                                                                with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
+                                                                    "click.stop", lambda: None
+                                                                ):
+                                                                    arm_cls = (
+                                                                        "ll-btn-positive text-[0.66rem] px-1.5 py-0 min-h-0"
+                                                                        if is_armed
+                                                                        else "ll-btn-secondary ll-ol-case-arm text-[0.66rem] px-1.5 py-0 min-h-0"
+                                                                    )
                                                                     ui.button(
-                                                                        icon="close",
-                                                                        on_click=lambda xid=cid, xrid=rid: discard_run(xid, xrid, rearm=False),
-                                                                    ).props("flat round dense size=xs").classes(
-                                                                        "ll-btn-danger-ghost ll-ol-run-trash"
-                                                                    ).on("click.stop", lambda: None).tooltip("Discard run")
+                                                                        "Armed" if is_armed else "Arm",
+                                                                        icon="bolt" if is_armed else None,
+                                                                        color=None,
+                                                                        on_click=lambda xid=cid, armed=is_armed: on_smart_arm(None if armed else xid),
+                                                                    ).props("dense no-caps").classes(arm_cls)
 
-                    # Bind passive scroll tracking and restore saved scrollTop after refresh/re-render
-                    ui.run_javascript(
-                        f"""
-                        (() => {{
-                            const pid = {pid_int};
-                            window.__llOlScrollByProj = window.__llOlScrollByProj || {{}};
-                            const el = document.getElementById('ll-ol-tree-scroll');
-                            if (!el) return;
-                            if (!el.dataset.llScrollBound || el.dataset.llScrollPid !== String(pid)) {{
-                                el.dataset.llScrollBound = '1';
-                                el.dataset.llScrollPid = String(pid);
-                                el.addEventListener('scroll', () => {{
-                                    if (el.dataset.llScrollPid === String(pid) && el.scrollHeight > el.clientHeight + 2) {{
-                                        window.__llOlScrollByProj[pid] = el.scrollTop;
-                                    }}
-                                }}, {{ passive: true }});
-                            }}
-                            const saved = window.__llOlScrollByProj[pid];
-                            if (typeof saved === 'number' && saved > 0) {{
-                                const apply = () => {{
-                                    const cur = document.getElementById('ll-ol-tree-scroll');
-                                    if (cur && cur.scrollHeight > cur.clientHeight) {{
-                                        cur.scrollTop = saved;
-                                    }}
-                                }};
-                                requestAnimationFrame(() => {{ apply(); requestAnimationFrame(apply); }});
-                            }}
-                        }})();
-                        """
-                    )
+                                                                    with ui.button(icon="more_vert").props(
+                                                                        "flat round dense size=xs"
+                                                                    ).classes("ll-btn-ghost ll-ol-case-arm").tooltip("Case actions"):
+                                                                        with ui.menu():
+                                                                            with ui.menu_item(on_click=lambda lbl=osltt_lbl: copy_to_clipboard(lbl)):
+                                                                                with ui.row().classes("items-center gap-2 text-xs"):
+                                                                                    ui.icon("content_copy", size="14px").classes("ll-text-muted")
+                                                                                    ui.label("Copy OSLTT Label")
+                                                                            with ui.menu_item(
+                                                                                on_click=lambda cur=tc: open_case_dialog(
+                                                                                    pid_int, wb_data["ref_data"], on_saved=on_case_saved, editing_case=cur
+                                                                                )
+                                                                            ):
+                                                                                with ui.row().classes("items-center gap-2 text-xs"):
+                                                                                    ui.icon("edit", size="14px").classes("ll-text-muted")
+                                                                                    ui.label("Edit Test Case")
+                                                                            ui.separator()
+                                                                            with ui.menu_item(
+                                                                                on_click=lambda cur=tc: delete_case(cur)
+                                                                            ).classes("ll-text-danger"):
+                                                                                with ui.row().classes("items-center gap-2 text-xs"):
+                                                                                    ui.icon("delete_outline", size="14px")
+                                                                                    ui.label("Delete Test Case")
+
+                                                        # Level 3: Individual Runs
+                                                        if not c_collapsed and runs_list:
+                                                            with ui.element("div").classes("ll-ol-runs"):
+                                                                for rs in runs_list:
+                                                                    rid = int(rs["id"])
+                                                                    r_selected = sel_now["level"] == 3 and sel_now.get("run_id") == rid
+                                                                    hard_cnt = int(rs.get("hard_outlier_count") or 0)
+                                                                    soft_cnt = int(rs.get("soft_tail_count") or 0)
+                                                                    out_cnt = int(rs["outlier_count"])
+                                                                    r_cls = "ll-ol-run"
+                                                                    if hard_cnt > 0:
+                                                                        r_cls += " ll-ol-run--hard-outlier"
+                                                                    elif out_cnt > 0:
+                                                                        r_cls += " ll-ol-run--outlier"
+                                                                    if r_selected:
+                                                                        r_cls += " ll-ol-run--selected"
+
+                                                                    with ui.element("div").classes(r_cls).on(
+                                                                        "click", lambda _e, xid=cid, xrid=rid: select_level3(xid, xrid)
+                                                                    ):
+                                                                        with ui.row().classes("items-center gap-1 ll-num min-w-0 truncate flex-nowrap"):
+                                                                            ui.label(f"Run {rs['index']} · {rs['time_str']} ·").classes("ll-text-muted")
+                                                                            ui.label(f"{fmt(rs['geomean'], 1)} ms").classes("ll-text font-semibold")
+
+                                                                        with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
+                                                                            if out_cnt > 0:
+                                                                                o_cls = "ll-text-danger" if hard_cnt > 0 else "ll-text-warning"
+                                                                                o_lbl = f"{hard_cnt}/{soft_cnt}" if (hard_cnt > 0 and soft_cnt > 0) else str(out_cnt)
+                                                                                o_tip = (
+                                                                                    f"Pooled case fences: {hard_cnt} hard anomal"
+                                                                                    f"{'y' if hard_cnt == 1 else 'ies'}, {soft_cnt} soft tail(s)"
+                                                                                )
+                                                                                with ui.row().classes(f"items-center gap-0.5 ll-num font-semibold {o_cls}").tooltip(o_tip):
+                                                                                    ui.icon("flag", size="12px")
+                                                                                    ui.label(o_lbl)
+                                                                            ui.button(
+                                                                                icon="close",
+                                                                                on_click=lambda xid=cid, xrid=rid: discard_run(xid, xrid, rearm=False),
+                                                                            ).props("flat round dense size=xs").classes(
+                                                                                "ll-btn-danger-ghost ll-ol-run-trash"
+                                                                            ).on("click.stop", lambda: None).tooltip("Discard run")
+
+                                                _case_row()
+                                                case_row_refreshers[cid] = guard_refreshable(_case_row)
+
+                                            _mount_case_row()
 
                 outliner_tree()
+                safe_tree_ref["fn"] = guard_refreshable(outliner_tree)
 
         # ---------------------------------------------------------------------
         # RIGHT PANE: CONTEXT-SENSITIVE ANALYTICS DETAIL (LEVELS 1, 2, 3)
         # ---------------------------------------------------------------------
         @ui.refreshable
         def detail_pane() -> None:
+            active_l2_ref["cid"] = None
+            active_l2_ref["update"] = None
+            cases_now = wb_data["cases"]
+            cases_by_id = wb_data["cases_by_id"]
             with ui.element("div").classes("ll-detail-pane"):
-                if not cases:
+                if not cases_now:
                     with ui.column().classes("w-full h-full items-center justify-center gap-3"):
                         ui.icon("analytics", size="40px").classes("ll-text-subtle")
                         ui.label("No test cases in this project yet.").classes("text-sm ll-text-muted")
                         ui.button(
                             "Add Test Case",
                             icon="add",
-                            on_click=lambda: open_case_dialog(proj["id"], ref_data, on_saved=on_case_saved),
+                            on_click=lambda: open_case_dialog(pid_int, wb_data["ref_data"], on_saved=on_case_saved),
                         ).props("dense no-caps").classes("ll-btn-primary text-xs px-3.5")
                     return
 
@@ -1042,6 +1190,9 @@ def render_workbench(
         # LEVEL 1: CONDITION GROUP COMPARISON (ECharts Horizontal Bars + Table)
         # =====================================================================
         def _render_level1_group() -> None:
+            cur_proj = wb_data["proj"]
+            cases_now = wb_data["cases"]
+            omnibus_now = wb_data["omnibus"]
             groups = get_visible_groups()
             grp = next((g for g in groups if g["key"] == wb["sel"].get("group_key")), None) or (groups[0] if groups else None)
             visible_cases = grp["cases"] if grp else []
@@ -1058,20 +1209,20 @@ def render_workbench(
             ) > 1
             grp_omnibus_items = [c["_omnibus_group"] for c in measured if c.get("_omnibus_group")]
             if mixed_cls:
-                grp_om = compute_project_omnibus([], target_runs_per_case=int(proj["target_runs_per_case"]))
+                grp_om = compute_project_omnibus([], target_runs_per_case=int(cur_proj["target_runs_per_case"]))
                 shot_p = None
             else:
                 grp_om = (
-                    compute_project_omnibus(grp_omnibus_items, target_runs_per_case=int(proj["target_runs_per_case"]))
+                    compute_project_omnibus(grp_omnibus_items, target_runs_per_case=int(cur_proj["target_runs_per_case"]))
                     if len(grp_omnibus_items) >= 2
-                    else (omnibus if not omnibus.get("mixed_measurement_classes") else compute_project_omnibus([]))
+                    else (omnibus_now if not omnibus_now.get("mixed_measurement_classes") else compute_project_omnibus([]))
                 )
                 shot_p = (grp_om.get("shot_level") or {}).get("p_value")
 
             grp_cases_for_meta = measured or visible_cases
             grp_invariants = analyze_case_invariants(
                 grp_cases_for_meta,
-                ref_data,
+                wb_data["ref_data"],
                 group_by=wb["group_by"],
             )
             common_set = grp_invariants["project_common_set"]
@@ -1083,11 +1234,11 @@ def render_workbench(
                 with ui.row().classes("w-full items-start justify-between gap-2 flex-wrap"):
                     with ui.column().classes("gap-1 min-w-0 flex-1 max-w-full"):
                         with ui.row().classes("w-full items-center gap-2 flex-wrap min-w-0"):
-                            ui.label(grp["label"] if grp else proj["name"]).classes(
+                            ui.label(grp["label"] if grp else cur_proj["name"]).classes(
                                 "text-[0.845rem] font-semibold ll-text break-words min-w-0"
                             )
                             if is_filtered:
-                                ui.label(f"Filtered ({len(visible_cases)} / {len(cases)} cases)").classes(
+                                ui.label(f"Filtered ({len(visible_cases)} / {len(cases_now)} cases)").classes(
                                     "ll-badge ll-badge-info ll-num"
                                 )
                             if mixed_cls:
@@ -1176,7 +1327,7 @@ def render_workbench(
                         def set_group_chart_mode(mode: str) -> None:
                             if wb.get("group_chart_mode") != mode:
                                 wb["group_chart_mode"] = mode
-                                detail_pane.refresh()
+                                _refresh_detail_safe()
 
                         if measured:
                             segmented_toggle(
@@ -1373,22 +1524,82 @@ def render_workbench(
         # =====================================================================
         def _render_level2_case(tc: dict[str, Any]) -> None:
             cid = int(tc["id"])
-            raw_proj_ci = proj.get("target_ci_moe_ms")
-            target_prec_ms = (
-                max(0.1, float(raw_proj_ci))
-                if raw_proj_ci is not None and float(raw_proj_ci) > 0
-                else float(getattr(capture_mgr.settings, "target_precision_ms", 2.0) or 2.0)
-            )
+
+            def _resolve_target_prec() -> float:
+                raw_proj_ci = wb_data["proj"].get("target_ci_moe_ms")
+                return (
+                    max(0.1, float(raw_proj_ci))
+                    if raw_proj_ci is not None and float(raw_proj_ci) > 0
+                    else float(getattr(capture_mgr.settings, "target_precision_ms", 2.0) or 2.0)
+                )
+
+            def _extract_runs_with_vals(runs_in: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any], list[float], set[int]]]:
+                out: list[tuple[int, dict[str, Any], list[float], set[int]]] = []
+                for idx, r in enumerate(runs_in):
+                    if not r.get("included_in_aggregate", True):
+                        continue
+                    vals = [
+                        float(m["latency_ms"])
+                        for m in r["measurements"]
+                        if not m.get("is_excluded")
+                    ]
+                    if vals:
+                        pa = r.get("pooled_anomalies") or {}
+                        pooled_outs = {int(x) for x in (pa.get("outlier_shot_ids") or [])}
+                        out.append((idx, r, vals, pooled_outs))
+                return out
+
+            def _format_agg_summary(agg_in: dict[str, Any]) -> tuple[str, str]:
+                if agg_in["count"] > 0:
+                    return (
+                        f"Combined ({agg_in['count']} valid samples): Geomean {fmt(agg_in['geomean'])} ms · "
+                        f"Median {fmt(agg_in['median'])} ms · SD ±{fmt(agg_in['stddev'])} · P95 {fmt(agg_in['p95'])} ms",
+                        "text-[0.72rem] ll-text-muted ll-num",
+                    )
+                return (
+                    "PLANNED — 0 runs captured yet. Arm this case or import a CSV.",
+                    "text-[0.72rem] ll-text-subtle",
+                )
+
+            target_prec_ms = _resolve_target_prec()
             data = services.list_test_runs(cid, target_moe_ms=target_prec_ms)
-            runs = data["runs"]
-            agg = data["aggregate_stats"]
-            consistency = data["run_consistency"]
-            matching_sources = [s for s in (data.get("matching_sources") or []) if s.get("new_runs", 0) > 0]
+            l2_ctx: dict[str, Any] = {"tc": tc, "data": data, "target_prec_ms": target_prec_ms}
             is_armed = capture_mgr.armed_case_id == cid
             groups = get_visible_groups()
             back_group_key = wb["sel"].get("group_key") or (groups[0]["key"] if groups else "")
 
-            # Header
+            # Single shared set of hidden uploaders for all run rows (avoids 3*N hidden upload elements!)
+            attach_target: dict[str, int | None] = {"run_id": None}
+
+            def _shared_att_osltt(b: bytes, fn: str) -> None:
+                rid_t = attach_target.get("run_id")
+                if rid_t is None:
+                    return
+                services.import_osltt_bytes(cid, b, fn, run_id=rid_t)
+                ui.notify(f"Attached OSLTT {fn}", type="positive")
+                _notify_case_mutated({cid}, structural=False)
+
+            def _shared_att_pm(b: bytes, fn: str) -> None:
+                rid_t = attach_target.get("run_id")
+                if rid_t is None:
+                    return
+                services.import_presentmon_bytes(cid, b, fn, run_id=rid_t)
+                ui.notify(f"Attached PresentMon {fn}", type="positive")
+                _notify_case_mutated({cid}, structural=False)
+
+            def _shared_att_cfx(b: bytes, fn: str) -> None:
+                rid_t = attach_target.get("run_id")
+                if rid_t is None:
+                    return
+                services.import_capframex_bytes(rid_t, b, fn)
+                ui.notify(f"Attached CapFrameX {fn}", type="positive")
+                _notify_case_mutated({cid}, structural=False)
+
+            shared_pick_osltt = create_hidden_uploader(accept=".csv", on_bytes=_shared_att_osltt, error_prefix="OSLTT import failed")
+            shared_pick_pm = create_hidden_uploader(accept=".csv", on_bytes=_shared_att_pm, error_prefix="PresentMon import failed")
+            shared_pick_cfx = create_hidden_uploader(accept=".json", on_bytes=_shared_att_cfx, error_prefix="CapFrameX import failed")
+
+            # Header (toolbar stays mounted on single-case data refreshes; only pattern badge & summary update)
             with ui.element("div").classes("ll-detail-header"):
                 with ui.row().classes("w-full items-start justify-between gap-2 flex-wrap"):
                     with ui.column().classes("gap-1 min-w-0 flex-1"):
@@ -1396,17 +1607,15 @@ def render_workbench(
                             ui.label(f"#{cid}").classes("ll-num text-xs ll-text-muted")
                             ui.label(f"{tc['tested_app']} — {fg_title(tc)}").classes("text-[0.845rem] font-semibold ll-text")
                             render_pipeline_tech_tags(tc, dark_mode=dark_mode)
-                            _render_pattern_badge(data.get("case_pattern"))
 
-                        if agg["count"] > 0:
-                            ui.label(
-                                f"Combined ({agg['count']} valid samples): Geomean {fmt(agg['geomean'])} ms · "
-                                f"Median {fmt(agg['median'])} ms · SD ±{fmt(agg['stddev'])} · P95 {fmt(agg['p95'])} ms"
-                            ).classes("text-[0.72rem] ll-text-muted ll-num")
-                        else:
-                            ui.label("PLANNED — 0 runs captured yet. Arm this case or import a CSV.").classes(
-                                "text-[0.72rem] ll-text-subtle"
-                            )
+                            @ui.refreshable
+                            def l2_header_pattern() -> None:
+                                _render_pattern_badge(l2_ctx["data"].get("case_pattern"))
+
+                            l2_header_pattern()
+
+                        sum_txt, sum_cls = _format_agg_summary(data["aggregate_stats"])
+                        l2_summary_lbl = ui.label(sum_txt).classes(sum_cls)
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
                         chart_mode = wb.get("case_chart_mode", "timeline")
@@ -1414,7 +1623,7 @@ def render_workbench(
                         def set_case_chart_mode(mode: str) -> None:
                             if wb.get("case_chart_mode") != mode:
                                 wb["case_chart_mode"] = mode
-                                detail_pane.refresh()
+                                _refresh_detail_safe()
 
                         segmented_toggle(
                             [
@@ -1432,9 +1641,9 @@ def render_workbench(
                                 wb["collapsed_cases"].add(cid)
                             elif new_status == "IN-PROGRESS":
                                 wb["collapsed_cases"].discard(cid)
-                            on_data_changed()
+                            _notify_case_mutated({cid}, structural=(wb["group_by"] == "status"))
 
-                        ui.select(
+                        status_sel = ui.select(
                             CASE_STATUS_LABELS,
                             value=tc["status"],
                             on_change=on_status_change,
@@ -1454,7 +1663,11 @@ def render_workbench(
                             icon="upload_file",
                             color=None,
                             on_click=lambda: _open_import_csv_dialog(
-                                tc, on_imported=lambda _new_rid: (wb["sel"].update({"level": 2, "case_id": cid, "run_id": None}), on_data_changed())
+                                l2_ctx["tc"],
+                                on_imported=lambda _new_rid: (
+                                    wb["sel"].update({"level": 2, "case_id": cid, "run_id": None}),
+                                    _notify_case_mutated({cid}, structural=False),
+                                ),
                             ),
                         ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
 
@@ -1466,336 +1679,403 @@ def render_workbench(
                         ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2")
 
             # Upper ECharts Pane (~47%): Run-to-Run Boxplot OR Multi-Run Shots Over Time
-            pooled_fences = data.get("pooled_fences")
+            l2_chart_state: dict[str, Any] = {
+                "chart": None,
+                "mode": wb.get("case_chart_mode", "timeline"),
+                "renderer": None,
+                "run_ids_by_idx": [],
+            }
             with ui.element("div").classes("ll-upper-chart"):
-                runs_with_vals: list[tuple[int, dict[str, Any], list[float], set[int]]] = []
-                for idx, r in enumerate(runs):
-                    if not r.get("included_in_aggregate", True):
-                        continue
-                    vals = [
-                        float(m["latency_ms"])
-                        for m in r["measurements"]
-                        if not m.get("is_excluded")
-                    ]
-                    if vals:
-                        pa = r.get("pooled_anomalies") or {}
-                        pooled_outs = {int(x) for x in (pa.get("outlier_shot_ids") or [])}
-                        runs_with_vals.append((idx, r, vals, pooled_outs))
-
+                runs_with_vals = _extract_runs_with_vals(data["runs"])
+                pooled_fences = data.get("pooled_fences")
                 if not runs_with_vals:
                     with ui.column().classes("w-full h-full items-center justify-center gap-2"):
                         ui.label(f"No runs recorded for Case #{cid} yet.").classes("text-xs ll-text-muted")
-                elif wb.get("case_chart_mode", "timeline") == "timeline":
-                    tl_opt = build_case_timeline_option(runs_with_vals, agg, pal, pooled_fences=pooled_fences)
+                elif l2_chart_state["mode"] == "timeline":
+                    tl_opt = build_case_timeline_option(
+                        runs_with_vals, data["aggregate_stats"], pal, pooled_fences=pooled_fences
+                    )
 
                     def on_timeline_click(e: Any) -> None:
                         if isinstance(e.data, dict) and e.data.get("runId"):
                             select_level3(cid, int(e.data["runId"]))
 
                     tl_pts = sum(len(v) for _, _, v, _ in runs_with_vals)
-                    ui.echart(
+                    l2_chart_state["renderer"] = echart_renderer_for_points(tl_pts)
+                    l2_chart_state["chart"] = ui.echart(
                         tl_opt,
                         on_point_click=on_timeline_click,
-                        renderer=echart_renderer_for_points(tl_pts),
+                        renderer=l2_chart_state["renderer"],
                     ).classes("ll-echart-box")
                 else:
                     box_opt, run_ids_by_idx = build_case_boxplot_option(
                         runs_with_vals, pal, pooled_fences=pooled_fences
                     )
+                    l2_chart_state["run_ids_by_idx"] = list(run_ids_by_idx)
 
                     def on_box_click(e: Any) -> None:
+                        rids_now = l2_chart_state["run_ids_by_idx"]
                         if isinstance(e.data, dict) and e.data.get("runId"):
                             select_level3(cid, int(e.data["runId"]))
-                        elif isinstance(e.data_index, int) and 0 <= e.data_index < len(run_ids_by_idx):
-                            select_level3(cid, run_ids_by_idx[e.data_index])
+                        elif isinstance(e.data_index, int) and 0 <= e.data_index < len(rids_now):
+                            select_level3(cid, rids_now[e.data_index])
 
-                    ui.echart(box_opt, on_point_click=on_box_click, renderer="svg").classes("ll-echart-box")
+                    l2_chart_state["renderer"] = "svg"
+                    l2_chart_state["chart"] = ui.echart(
+                        box_opt, on_point_click=on_box_click, renderer="svg"
+                    ).classes("ll-echart-box")
 
-            # Lower 2-Column Split (~53%): Left Consistency & Runs Table (60%) + Right Pooled Pipeline/Telemetry (40%)
-            with ui.element("div").classes("ll-lower-split"):
-                # Left 60%: Run-to-Run Consistency & Runs Table
-                with ui.element("div").classes("ll-lower-col ll-lower-col-left").style("flex: 0 0 60%;"):
-                    with ui.row().classes("w-full items-center justify-between ll-col-head gap-2 flex-wrap"):
-                        with ui.row().classes("items-center gap-2 flex-wrap"):
-                            ui.label("Run-to-Run Consistency").classes("ll-section-label")
-                            if consistency["run_count"] >= 2:
-                                if consistency["is_consistent"]:
-                                    with ui.row().classes("ll-badge ll-badge-ok ll-num items-center gap-1"):
-                                        ui.icon("check_circle", size="12px")
-                                        ui.label(f"Consistent · KW p = {fmt_p(consistency['omnibus_p'])}")
-                                else:
-                                    with ui.row().classes("ll-badge ll-badge-warn ll-num items-center gap-1"):
-                                        ui.icon("warning_amber", size="12px")
-                                        ui.label(f"Variance · KW p = {fmt_p(consistency['omnibus_p'])}")
-                            else:
-                                ui.label("Need ≥ 2 runs").classes("ll-badge ll-badge-neutral")
-                            _render_pattern_badge(data.get("case_pattern"))
-                        ui.label("Click a run to inspect samples").classes("text-[0.6875rem] ll-text-subtle")
+            # Lower 2-Column Split (~53%): scoped refreshable so post-ingest updates never rebuild header or EChart
+            @ui.refreshable
+            def l2_lower_split() -> None:
+                cur_tc = l2_ctx["tc"]
+                cur_data = l2_ctx["data"]
+                cur_target_prec = l2_ctx["target_prec_ms"]
+                runs = cur_data["runs"]
+                agg = cur_data["aggregate_stats"]
+                consistency = cur_data["run_consistency"]
+                matching_sources = [s for s in (cur_data.get("matching_sources") or []) if s.get("new_runs", 0) > 0]
 
-                    suff = consistency.get("sufficiency")
-                    if suff and int(suff.get("run_count") or 0) > 0:
-                        sev = str(suff.get("severity") or "info")
-                        callout_map = {
-                            "ok": ("ll-callout-ok", "ll-badge-ok", "verified", "ll-text-positive"),
-                            "warn": ("ll-callout-warn", "ll-badge-warn", "add_chart", "ll-text-warning"),
-                            "danger": ("ll-callout-err", "ll-badge-danger", "trending_up", "ll-text-danger"),
-                            "info": ("ll-callout-info", "ll-badge-info", "hourglass_empty", "ll-text-info"),
-                        }
-                        c_cls, b_cls, icon_name, accent_cls = callout_map.get(sev, callout_map["info"])
-                        moe_val = suff.get("moe_95_ms")
-                        tgt_val = float(suff.get("target_moe_ms") or target_prec_ms)
-                        icc_val = suff.get("icc")
-                        share_val = suff.get("between_error_share")
-                        n_eff_val = suff.get("n_eff")
-                        tot_n_val = int(suff.get("total_samples") or 0)
-                        gm_lo = suff.get("geomean_ci_low_ms")
-                        gm_hi = suff.get("geomean_ci_high_ms")
-                        gm_pct = suff.get("geomean_moe_pct")
-
-                        with ui.column().classes(
-                            f"w-full ll-callout {c_cls} ll-border-b gap-1 text-xs shrink-0"
-                        ):
-                            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                                with ui.row().classes(f"ll-badge {b_cls} items-center gap-1 shrink-0"):
-                                    ui.icon(icon_name, size="12px")
-                                    ui.label(str(suff.get("verdict_label") or "Precision"))
-
-                                with ui.row().classes("items-center gap-2.5 flex-wrap ll-num text-[0.72rem]"):
-                                    if moe_val is not None:
-                                        ci_tip = f"Cluster-aware 95% MoE across {suff['run_count']} runs (target ±{tgt_val:.1f} ms)"
-                                        if gm_lo is not None and gm_hi is not None and gm_pct is not None:
-                                            ci_tip += f" · Geomean 95% CI: {gm_lo:.2f}–{gm_hi:.2f} ms (±{gm_pct:.1f}%)"
-                                        ui.label(f"95% CI: ±{float(moe_val):.2f} ms").classes(
-                                            f"font-semibold {accent_cls}"
-                                        ).tooltip(ci_tip)
-                                        ui.label(f"(target ±{tgt_val:.1f})").classes("ll-text-subtle")
-                                    if icc_val is not None and int(suff.get("run_count") or 0) >= 2:
-                                        ui.label(f"ICC {float(icc_val):.2f}").classes("ll-text-muted").tooltip(
-                                            "Intraclass Correlation: fraction of total variance that is between runs"
-                                        )
-                                    if share_val is not None and int(suff.get("run_count") or 0) >= 2:
-                                        ui.label(f"Between-Run {float(share_val) * 100.0:.0f}%").classes(
-                                            "ll-text-muted"
-                                        ).tooltip(
-                                            "Share of case-mean uncertainty coming from between-run variance vs. within-run shots"
-                                        )
-                                    if n_eff_val is not None:
-                                        ui.label(f"N_eff {float(n_eff_val):.0f}/{tot_n_val}").classes(
-                                            "ll-text-muted"
-                                        ).tooltip(
-                                            "Effective independent sample size after adjusting for within-run clustering"
-                                        )
-
-                            if suff.get("guidance"):
-                                ui.label(str(suff["guidance"])).classes("text-[0.72rem] ll-text")
-
-                    with ui.element("div").classes("ll-col-scroll"):
-                        if matching_sources:
-                            with ui.element("div").classes("p-2 ll-border-b"):
-                                render_matching_sources_banner(tc, matching_sources, on_data_changed)
-
-                        if runs:
-                            with ui.row().classes("w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"):
-                                ui.label("Run").classes("w-14 shrink-0")
-                                ui.label("Capture").classes("flex-1 min-w-0")
-                                ui.label("Valid").classes("w-14 text-right shrink-0")
-                                ui.label("Geomean").classes("w-20 text-right shrink-0")
-                                ui.label("SD").classes("w-14 text-right shrink-0")
-                                ui.label("Outliers").classes("w-16 text-right shrink-0").tooltip(
-                                    "Pooled case fences: Hard anomalies (<3 ms or >3× IQR) / Soft tails (1.5×–3× IQR)"
-                                )
-                                ui.label("Δ Run 1").classes("w-16 text-right shrink-0")
-                                ui.label("GPU Clock").classes("w-20 text-right shrink-0").tooltip(
-                                    "Per-run average GPU frequency (MHz); amber flags drops ≥100 MHz below peak run"
-                                )
-                                ui.label("Actions").classes("w-36 text-right shrink-0")
-
-                            first_agg_run = next((x for x in runs if x.get("included_in_aggregate", True) and x["stats"]["geomean"] is not None), None)
-                            first_gm = first_agg_run["stats"]["geomean"] if first_agg_run else None
-                            first_agg_id = int(first_agg_run["id"]) if first_agg_run else None
-                            run_clocks = [
-                                float(x["gpu_clock_mhz"])
-                                for x in runs
-                                if x.get("gpu_clock_mhz") is not None and float(x["gpu_clock_mhz"]) > 0.0
-                            ]
-                            peak_gpu_clk = max(run_clocks) if run_clocks else None
-                            for idx, r in enumerate(runs):
-                                rid = int(r["id"])
-                                in_agg = bool(r.get("included_in_aggregate", True))
-                                pa = r.get("pooled_anomalies") or {}
-                                hard_cnt = int(pa.get("hard_count") or 0)
-                                soft_cnt = int(pa.get("soft_count") or 0)
-                                gm = r["stats"]["geomean"]
-                                d_txt = "—"
-                                if in_agg and rid != first_agg_id and gm is not None and first_gm is not None:
-                                    d_txt = f"{(float(gm) - float(first_gm)):+.2f}"
-
-                                # Hidden upload pickers mounted outside menu
-                                run_pickers = _create_run_attach_pickers(cid, rid, r, on_data_changed)
-
-                                row_opacity = "" if in_agg else "opacity: 0.72;"
-                                with ui.row().classes(
-                                    "w-full ll-flat-row items-center px-2.5 py-1.5 flex-nowrap gap-2 text-xs cursor-pointer"
-                                ).style(row_opacity).on("click", lambda _e, xrid=rid: select_level3(cid, xrid)):
-                                    ui.label(f"Run {idx + 1}").classes("w-14 shrink-0 font-semibold ll-text")
-                                    with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-nowrap"):
-                                        ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
-                                            "truncate ll-num text-[0.6875rem] ll-text-muted min-w-0"
-                                        ).tooltip(r["file_name"] or r["title"])
-                                        if not in_agg:
-                                            ui.label("SW-only (excluded from HW aggregate)").classes(
-                                                "ll-badge ll-badge-neutral shrink-0 text-[0.625rem]"
-                                            ).tooltip(
-                                                "Unpaired PresentMon/CapFrameX run kept separate from OSLTT HW E2E aggregate"
-                                            )
-                                    ui.label(f"{r['stats']['count']}/{len(r['measurements'])}").classes(
-                                        "w-14 text-right shrink-0 ll-num"
-                                    )
-                                    ui.label(f"{fmt(gm)} ms").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
-                                    ui.label(f"±{fmt(r['stats']['stddev'])}").classes("w-14 text-right shrink-0 ll-num ll-text-muted")
-                                    anom_tip = (
-                                        f"Pooled case fences: {hard_cnt} hard anomal"
-                                        f"{'y' if hard_cnt == 1 else 'ies'} (<3.0 ms or >3× IQR), "
-                                        f"{soft_cnt} soft tail{'s' if soft_cnt != 1 else ''} (1.5×–3× IQR)"
-                                    )
-                                    with ui.row().classes(
-                                        "w-16 justify-end items-center gap-0.5 shrink-0 ll-num"
-                                    ).tooltip(anom_tip):
-                                        if hard_cnt == 0 and soft_cnt == 0:
-                                            ui.label("0").classes("ll-text-subtle")
-                                        else:
-                                            if hard_cnt > 0:
-                                                ui.icon("flag", size="12px").classes("ll-text-danger")
-                                            else:
-                                                ui.icon("flag", size="12px").classes("ll-text-warning")
-                                            ui.label(str(hard_cnt)).classes(
-                                                "ll-text-danger font-semibold" if hard_cnt > 0 else "ll-text-subtle"
-                                            )
-                                            ui.label("/").classes("ll-text-subtle")
-                                            ui.label(str(soft_cnt)).classes(
-                                                "ll-text-warning font-semibold" if soft_cnt > 0 else "ll-text-subtle"
-                                            )
-                                    ui.label(d_txt).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
-                                    r_clk = r.get("gpu_clock_mhz")
-                                    if r_clk is not None and float(r_clk) > 0.0:
-                                        clk_i = round(float(r_clk))
-                                        drop_mhz = (peak_gpu_clk - float(r_clk)) if peak_gpu_clk is not None else 0.0
-                                        if drop_mhz >= 100.0:
-                                            clk_lbl_cls = "ll-text-warning font-semibold"
-                                            clk_row_tip = (
-                                                f"{clk_i} MHz (−{round(drop_mhz)} MHz vs peak {round(peak_gpu_clk)} MHz) "
-                                                "— possible thermal/power clock drop"
-                                            )
-                                        else:
-                                            clk_lbl_cls = "ll-text-muted"
-                                            clk_row_tip = f"Average GPU frequency: {clk_i} MHz"
-                                        ui.label(f"{clk_i} MHz").classes(
-                                            f"w-20 text-right shrink-0 ll-num {clk_lbl_cls}"
-                                        ).tooltip(clk_row_tip)
+                with ui.element("div").classes("ll-lower-split"):
+                    # Left 60%: Run-to-Run Consistency & Runs Table
+                    with ui.element("div").classes("ll-lower-col ll-lower-col-left").style("flex: 0 0 60%;"):
+                        with ui.row().classes("w-full items-center justify-between ll-col-head gap-2 flex-wrap"):
+                            with ui.row().classes("items-center gap-2 flex-wrap"):
+                                ui.label("Run-to-Run Consistency").classes("ll-section-label")
+                                if consistency["run_count"] >= 2:
+                                    if consistency["is_consistent"]:
+                                        with ui.row().classes("ll-badge ll-badge-ok ll-num items-center gap-1"):
+                                            ui.icon("check_circle", size="12px")
+                                            ui.label(f"Consistent · KW p = {fmt_p(consistency['omnibus_p'])}")
                                     else:
-                                        ui.label("—").classes("w-20 text-right shrink-0 ll-num ll-text-subtle").tooltip(
-                                            "No GPU clock data recorded for this run"
-                                        )
+                                        with ui.row().classes("ll-badge ll-badge-warn ll-num items-center gap-1"):
+                                            ui.icon("warning_amber", size="12px")
+                                            ui.label(f"Variance · KW p = {fmt_p(consistency['omnibus_p'])}")
+                                else:
+                                    ui.label("Need ≥ 2 runs").classes("ll-badge ll-badge-neutral")
+                                _render_pattern_badge(cur_data.get("case_pattern"))
+                            ui.label("Click a run to inspect samples").classes("text-[0.6875rem] ll-text-subtle")
 
-                                    with ui.row().classes("w-36 justify-end items-center gap-1 shrink-0 flex-nowrap").on(
-                                        "click.stop", lambda: None
-                                    ):
-                                        ui.button(
-                                            "Discard & Re-arm",
-                                            color=None,
-                                            on_click=lambda xrid=rid: discard_run(cid, xrid, rearm=True),
-                                        ).props("dense no-caps").classes(
-                                            "ll-btn-danger-soft text-[0.6875rem] px-2 whitespace-nowrap"
-                                        )
-                                        with ui.button(icon="more_vert", color=None).props(
-                                            "flat round dense size=xs"
-                                        ).classes("ll-btn-ghost"):
-                                            with ui.menu():
-                                                _render_run_attach_menu_items(run_pickers, r, short_labels=True)
+                        suff = consistency.get("sufficiency")
+                        if suff and int(suff.get("run_count") or 0) > 0:
+                            sev = str(suff.get("severity") or "info")
+                            callout_map = {
+                                "ok": ("ll-callout-ok", "ll-badge-ok", "verified", "ll-text-positive"),
+                                "warn": ("ll-callout-warn", "ll-badge-warn", "add_chart", "ll-text-warning"),
+                                "danger": ("ll-callout-err", "ll-badge-danger", "trending_up", "ll-text-danger"),
+                                "info": ("ll-callout-info", "ll-badge-info", "hourglass_empty", "ll-text-info"),
+                            }
+                            c_cls, b_cls, icon_name, accent_cls = callout_map.get(sev, callout_map["info"])
+                            moe_val = suff.get("moe_95_ms")
+                            tgt_val = float(suff.get("target_moe_ms") or cur_target_prec)
+                            icc_val = suff.get("icc")
+                            share_val = suff.get("between_error_share")
+                            n_eff_val = suff.get("n_eff")
+                            tot_n_val = int(suff.get("total_samples") or 0)
+                            gm_lo = suff.get("geomean_ci_low_ms")
+                            gm_hi = suff.get("geomean_ci_high_ms")
+                            gm_pct = suff.get("geomean_moe_pct")
 
-                        # Pairwise Mann-Whitney U (Holm-adjusted) compact grid
-                        if consistency.get("pairwise"):
-                            label_by_id = {r["id"]: short_run_label(r, i) for i, r in enumerate(runs)}
-                            with ui.column().classes("w-full p-2.5 gap-1.5 ll-divider-t"):
-                                ui.label("Pairwise Mann-Whitney U (Holm-adjusted)").classes("ll-facet-label")
-                                with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 gap-1"):
-                                    for p in consistency["pairwise"]:
-                                        a = label_by_id.get(p["run_a_id"], p["run_a_title"])
-                                        b = label_by_id.get(p["run_b_id"], p["run_b_title"])
-                                        bg = "background-color: var(--ll-warning-bg);" if p["significant"] else ""
-                                        with ui.row().classes(
-                                            "items-center justify-between gap-2 px-2 py-1 ll-border text-[0.6875rem]"
-                                        ).style(f"border-radius: 2px; {bg}").tooltip(
-                                            f"Raw p = {fmt_p(p['p_raw'])} | Holm p = {fmt_p(p['p_adj'])}"
-                                        ):
-                                            ui.label(f"{a} vs {b}").classes("truncate ll-text")
-                                            with ui.row().classes("gap-2 shrink-0 ll-num"):
-                                                ui.label(f"Δ {p['median_diff_ms']:+.2f}").classes("ll-text-muted")
-                                                ui.label(f"p={fmt_p(p['p_adj'])}").classes(
-                                                    "ll-text-warning font-semibold" if p["significant"] else "ll-text-positive"
-                                                )
+                            with ui.column().classes(
+                                f"w-full ll-callout {c_cls} ll-border-b gap-1 text-xs shrink-0"
+                            ):
+                                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                                    with ui.row().classes(f"ll-badge {b_cls} items-center gap-1 shrink-0"):
+                                        ui.icon(icon_name, size="12px")
+                                        ui.label(str(suff.get("verdict_label") or "Precision"))
 
-                # Right 40%: Pooled Pipeline Decomposition & Telemetry
-                with ui.element("div").classes("ll-lower-col").style("flex: 1;"):
-                    with ui.row().classes("w-full items-center justify-between ll-col-head"):
-                        ui.label("Pooled Pipeline & Telemetry").classes("ll-section-label")
-                        ui.label("OSLTT + PM / CFX").classes("ll-num text-[0.6875rem] ll-text-subtle")
+                                    with ui.row().classes("items-center gap-2.5 flex-wrap ll-num text-[0.72rem]"):
+                                        if moe_val is not None:
+                                            ci_tip = f"Cluster-aware 95% MoE across {suff['run_count']} runs (target ±{tgt_val:.1f} ms)"
+                                            if gm_lo is not None and gm_hi is not None and gm_pct is not None:
+                                                ci_tip += f" · Geomean 95% CI: {gm_lo:.2f}–{gm_hi:.2f} ms (±{gm_pct:.1f}%)"
+                                            ui.label(f"95% CI: ±{float(moe_val):.2f} ms").classes(
+                                                f"font-semibold {accent_cls}"
+                                            ).tooltip(ci_tip)
+                                            ui.label(f"(target ±{tgt_val:.1f})").classes("ll-text-subtle")
+                                        if icc_val is not None and int(suff.get("run_count") or 0) >= 2:
+                                            ui.label(f"ICC {float(icc_val):.2f}").classes("ll-text-muted").tooltip(
+                                                "Intraclass Correlation: fraction of total variance that is between runs"
+                                            )
+                                        if share_val is not None and int(suff.get("run_count") or 0) >= 2:
+                                            ui.label(f"Between-Run {float(share_val) * 100.0:.0f}%").classes(
+                                                "ll-text-muted"
+                                            ).tooltip(
+                                                "Share of case-mean uncertainty coming from between-run variance vs. within-run shots"
+                                            )
+                                        if n_eff_val is not None:
+                                            ui.label(f"N_eff {float(n_eff_val):.0f}/{tot_n_val}").classes(
+                                                "ll-text-muted"
+                                            ).tooltip(
+                                                "Effective independent sample size after adjusting for within-run clustering"
+                                            )
 
-                    with ui.element("div").classes("ll-col-scroll"):
-                        pc_meds = [
-                            float(r["pc_latency_stats"]["median"])
-                            for r in runs
-                            if r.get("pc_latency_stats") and r["pc_latency_stats"].get("median") is not None
-                        ]
-                        if agg["median"] is not None and pc_meds:
-                            pooled_sw = float(np.mean(pc_meds))
-                            total_med = float(agg["median"])
-                            pooled_hw = total_med - pooled_sw
-                            sw_pct = min(90.0, max(15.0, (pooled_sw / max(total_med, 0.1)) * 100.0)) if pooled_hw >= 0 else 100.0
-                            with ui.column().classes("w-full p-3 ll-border-b gap-1.5"):
-                                with ui.row().classes("w-full items-center justify-between text-[0.6875rem]"):
-                                    ui.label("E2E Pipeline Decomposition (Median)").classes("ll-text-muted")
-                                    ui.label(f"{fmt(total_med)} ms Total E2E").classes("ll-num font-semibold ll-text")
-                                with ui.element("div").classes("ll-pipe-bar"):
-                                    with ui.element("div").classes("flex items-center justify-center px-1 truncate").style(
-                                        f"width: {sw_pct:.1f}%; background: var(--ll-accent); color: {INK_ON_DARK};"
-                                    ):
-                                        ui.label(f"SW PC: {fmt(pooled_sw, 1)} ms")
-                                    if pooled_hw > 0.05:
-                                        with ui.element("div").classes("flex items-center justify-center px-1 truncate").style(
-                                            f"width: {100.0 - sw_pct:.1f}%; background: var(--ll-warning); color: {INK_ON_WARN};"
-                                        ):
-                                            ui.label(f"HW: {fmt(pooled_hw, 1)} ms")
-                                if pooled_hw < 0.0 and has_reprojection_warp(tc):
-                                    ui.label(f"Frame Warp Savings vs SW PC: {pooled_hw:+.2f} ms").classes(
-                                        "ll-num text-[0.6875rem] ll-text-info font-semibold"
+                                if suff.get("guidance"):
+                                    ui.label(str(suff["guidance"])).classes("text-[0.72rem] ll-text")
+
+                        with ui.element("div").classes("ll-col-scroll"):
+                            if matching_sources:
+                                with ui.element("div").classes("p-2 ll-border-b"):
+                                    render_matching_sources_banner(
+                                        cur_tc, matching_sources, lambda xid=cid: _notify_case_mutated({xid}, structural=False)
                                     )
 
-                        pooled_hw = data.get("pooled_hw_telemetry")
-                        pooled_ft = data.get("pooled_frame_time")
-                        pooled_wm = data.get("pooled_gpu_work")
-                        if pooled_hw or pooled_ft:
-                            pooled_obj = {
-                                "hw_telemetry": pooled_hw,
-                                "frame_time": pooled_ft,
-                                "gpu_work_metrics": pooled_wm,
-                            }
-                            _render_telemetry_cells(
-                                _telemetry_cells_from_run(pooled_obj),
-                                tooltips=_telemetry_tooltips_from_run(pooled_obj),
-                            )
-                        else:
-                            ref_run = max(
-                                (r for r in runs if r.get("hw_telemetry") or r.get("frame_time") or r.get("pm_frametime")),
-                                key=lambda r: (bool(r.get("hw_telemetry")), bool(r.get("frame_time")), bool(r.get("pm_frametime"))),
-                                default=None,
-                            )
-                            if ref_run:
-                                _render_telemetry_cells(_telemetry_cells_from_run(ref_run))
-                            else:
-                                ui.label("Attach PresentMon or CapFrameX captures to view hardware & frame-time telemetry.").classes(
-                                    "text-xs ll-text-subtle p-3"
+                            if runs:
+                                with ui.row().classes("w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"):
+                                    ui.label("Run").classes("w-14 shrink-0")
+                                    ui.label("Capture").classes("flex-1 min-w-0")
+                                    ui.label("Valid").classes("w-14 text-right shrink-0")
+                                    ui.label("Geomean").classes("w-20 text-right shrink-0")
+                                    ui.label("SD").classes("w-14 text-right shrink-0")
+                                    ui.label("Outliers").classes("w-16 text-right shrink-0").tooltip(
+                                        "Pooled case fences: Hard anomalies (<3 ms or >3× IQR) / Soft tails (1.5×–3× IQR)"
+                                    )
+                                    ui.label("Δ Run 1").classes("w-16 text-right shrink-0")
+                                    ui.label("GPU Clock").classes("w-20 text-right shrink-0").tooltip(
+                                        "Per-run average GPU frequency (MHz); amber flags drops ≥100 MHz below peak run"
+                                    )
+                                    ui.label("Actions").classes("w-36 text-right shrink-0")
+
+                                first_agg_run = next((x for x in runs if x.get("included_in_aggregate", True) and x["stats"]["geomean"] is not None), None)
+                                first_gm = first_agg_run["stats"]["geomean"] if first_agg_run else None
+                                first_agg_id = int(first_agg_run["id"]) if first_agg_run else None
+                                run_clocks = [
+                                    float(x["gpu_clock_mhz"])
+                                    for x in runs
+                                    if x.get("gpu_clock_mhz") is not None and float(x["gpu_clock_mhz"]) > 0.0
+                                ]
+                                peak_gpu_clk = max(run_clocks) if run_clocks else None
+                                for idx, r in enumerate(runs):
+                                    rid = int(r["id"])
+                                    in_agg = bool(r.get("included_in_aggregate", True))
+                                    pa = r.get("pooled_anomalies") or {}
+                                    hard_cnt = int(pa.get("hard_count") or 0)
+                                    soft_cnt = int(pa.get("soft_count") or 0)
+                                    gm = r["stats"]["geomean"]
+                                    d_txt = "—"
+                                    if in_agg and rid != first_agg_id and gm is not None and first_gm is not None:
+                                        d_txt = f"{(float(gm) - float(first_gm)):+.2f}"
+
+                                    run_pickers = (
+                                        (lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_osltt()))
+                                        if not r.get("has_osltt")
+                                        else None,
+                                        lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_pm()),
+                                        lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_cfx()),
+                                    )
+
+                                    row_opacity = "" if in_agg else "opacity: 0.72;"
+                                    with ui.row().classes(
+                                        "w-full ll-flat-row items-center px-2.5 py-1.5 flex-nowrap gap-2 text-xs cursor-pointer"
+                                    ).style(row_opacity).on("click", lambda _e, xrid=rid: select_level3(cid, xrid)):
+                                        ui.label(f"Run {idx + 1}").classes("w-14 shrink-0 font-semibold ll-text")
+                                        with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-nowrap"):
+                                            ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
+                                                "truncate ll-num text-[0.6875rem] ll-text-muted min-w-0"
+                                            ).tooltip(r["file_name"] or r["title"])
+                                            if not in_agg:
+                                                ui.label("SW-only (excluded from HW aggregate)").classes(
+                                                    "ll-badge ll-badge-neutral shrink-0 text-[0.625rem]"
+                                                ).tooltip(
+                                                    "Unpaired PresentMon/CapFrameX run kept separate from OSLTT HW E2E aggregate"
+                                                )
+                                        ui.label(f"{r['stats']['count']}/{len(r['measurements'])}").classes(
+                                            "w-14 text-right shrink-0 ll-num"
+                                        )
+                                        ui.label(f"{fmt(gm)} ms").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
+                                        ui.label(f"±{fmt(r['stats']['stddev'])}").classes("w-14 text-right shrink-0 ll-num ll-text-muted")
+                                        anom_tip = (
+                                            f"Pooled case fences: {hard_cnt} hard anomal"
+                                            f"{'y' if hard_cnt == 1 else 'ies'} (<3.0 ms or >3× IQR), "
+                                            f"{soft_cnt} soft tail{'s' if soft_cnt != 1 else ''} (1.5×–3× IQR)"
+                                        )
+                                        with ui.row().classes(
+                                            "w-16 justify-end items-center gap-0.5 shrink-0 ll-num"
+                                        ).tooltip(anom_tip):
+                                            if hard_cnt == 0 and soft_cnt == 0:
+                                                ui.label("0").classes("ll-text-subtle")
+                                            else:
+                                                if hard_cnt > 0:
+                                                    ui.icon("flag", size="12px").classes("ll-text-danger")
+                                                else:
+                                                    ui.icon("flag", size="12px").classes("ll-text-warning")
+                                                ui.label(str(hard_cnt)).classes(
+                                                    "ll-text-danger font-semibold" if hard_cnt > 0 else "ll-text-subtle"
+                                                )
+                                                ui.label("/").classes("ll-text-subtle")
+                                                ui.label(str(soft_cnt)).classes(
+                                                    "ll-text-warning font-semibold" if soft_cnt > 0 else "ll-text-subtle"
+                                                )
+                                        ui.label(d_txt).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
+                                        r_clk = r.get("gpu_clock_mhz")
+                                        if r_clk is not None and float(r_clk) > 0.0:
+                                            clk_i = round(float(r_clk))
+                                            drop_mhz = (peak_gpu_clk - float(r_clk)) if peak_gpu_clk is not None else 0.0
+                                            if drop_mhz >= 100.0:
+                                                clk_lbl_cls = "ll-text-warning font-semibold"
+                                                clk_row_tip = (
+                                                    f"{clk_i} MHz (−{round(drop_mhz)} MHz vs peak {round(peak_gpu_clk)} MHz) "
+                                                    "— possible thermal/power clock drop"
+                                                )
+                                            else:
+                                                clk_lbl_cls = "ll-text-muted"
+                                                clk_row_tip = f"Average GPU frequency: {clk_i} MHz"
+                                            ui.label(f"{clk_i} MHz").classes(
+                                                f"w-20 text-right shrink-0 ll-num {clk_lbl_cls}"
+                                            ).tooltip(clk_row_tip)
+                                        else:
+                                            ui.label("—").classes("w-20 text-right shrink-0 ll-num ll-text-subtle").tooltip(
+                                                "No GPU clock data recorded for this run"
+                                            )
+
+                                        with ui.row().classes("w-36 justify-end items-center gap-1 shrink-0 flex-nowrap").on(
+                                            "click.stop", lambda: None
+                                        ):
+                                            ui.button(
+                                                "Discard & Re-arm",
+                                                color=None,
+                                                on_click=lambda xrid=rid: discard_run(cid, xrid, rearm=True),
+                                            ).props("dense no-caps").classes(
+                                                "ll-btn-danger-soft text-[0.6875rem] px-2 whitespace-nowrap"
+                                            )
+                                            with ui.button(icon="more_vert", color=None).props(
+                                                "flat round dense size=xs"
+                                            ).classes("ll-btn-ghost"):
+                                                with ui.menu():
+                                                    _render_run_attach_menu_items(run_pickers, r, short_labels=True)
+
+                            # Pairwise Mann-Whitney U (Holm-adjusted) compact grid
+                            if consistency.get("pairwise"):
+                                label_by_id = {r["id"]: short_run_label(r, i) for i, r in enumerate(runs)}
+                                with ui.column().classes("w-full p-2.5 gap-1.5 ll-divider-t"):
+                                    ui.label("Pairwise Mann-Whitney U (Holm-adjusted)").classes("ll-facet-label")
+                                    with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 gap-1"):
+                                        for p in consistency["pairwise"]:
+                                            a = label_by_id.get(p["run_a_id"], p["run_a_title"])
+                                            b = label_by_id.get(p["run_b_id"], p["run_b_title"])
+                                            bg = "background-color: var(--ll-warning-bg);" if p["significant"] else ""
+                                            with ui.row().classes(
+                                                "items-center justify-between gap-2 px-2 py-1 ll-border text-[0.6875rem]"
+                                            ).style(f"border-radius: 2px; {bg}").tooltip(
+                                                f"Raw p = {fmt_p(p['p_raw'])} | Holm p = {fmt_p(p['p_adj'])}"
+                                            ):
+                                                ui.label(f"{a} vs {b}").classes("truncate ll-text")
+                                                with ui.row().classes("gap-2 shrink-0 ll-num"):
+                                                    ui.label(f"Δ {p['median_diff_ms']:+.2f}").classes("ll-text-muted")
+                                                    ui.label(f"p={fmt_p(p['p_adj'])}").classes(
+                                                        "ll-text-warning font-semibold" if p["significant"] else "ll-text-positive"
+                                                    )
+
+                    # Right 40%: Pooled Pipeline Decomposition & Telemetry
+                    with ui.element("div").classes("ll-lower-col").style("flex: 1;"):
+                        with ui.row().classes("w-full items-center justify-between ll-col-head"):
+                            ui.label("Pooled Pipeline & Telemetry").classes("ll-section-label")
+                            ui.label("OSLTT + PM / CFX").classes("ll-num text-[0.6875rem] ll-text-subtle")
+
+                        with ui.element("div").classes("ll-col-scroll"):
+                            pc_meds = [
+                                float(r["pc_latency_stats"]["median"])
+                                for r in runs
+                                if r.get("pc_latency_stats") and r["pc_latency_stats"].get("median") is not None
+                            ]
+                            if agg["median"] is not None and pc_meds:
+                                pooled_sw = float(np.mean(pc_meds))
+                                total_med = float(agg["median"])
+                                pooled_hw = total_med - pooled_sw
+                                sw_pct = min(90.0, max(15.0, (pooled_sw / max(total_med, 0.1)) * 100.0)) if pooled_hw >= 0 else 100.0
+                                with ui.column().classes("w-full p-3 ll-border-b gap-1.5"):
+                                    with ui.row().classes("w-full items-center justify-between text-[0.6875rem]"):
+                                        ui.label("E2E Pipeline Decomposition (Median)").classes("ll-text-muted")
+                                        ui.label(f"{fmt(total_med)} ms Total E2E").classes("ll-num font-semibold ll-text")
+                                    with ui.element("div").classes("ll-pipe-bar"):
+                                        with ui.element("div").classes("flex items-center justify-center px-1 truncate").style(
+                                            f"width: {sw_pct:.1f}%; background: var(--ll-accent); color: {INK_ON_DARK};"
+                                        ):
+                                            ui.label(f"SW PC: {fmt(pooled_sw, 1)} ms")
+                                        if pooled_hw > 0.05:
+                                            with ui.element("div").classes("flex items-center justify-center px-1 truncate").style(
+                                                f"width: {100.0 - sw_pct:.1f}%; background: var(--ll-warning); color: {INK_ON_WARN};"
+                                            ):
+                                                ui.label(f"HW: {fmt(pooled_hw, 1)} ms")
+                                    if pooled_hw < 0.0 and has_reprojection_warp(cur_tc):
+                                        ui.label(f"Frame Warp Savings vs SW PC: {pooled_hw:+.2f} ms").classes(
+                                            "ll-num text-[0.6875rem] ll-text-info font-semibold"
+                                        )
+
+                            pooled_hw = cur_data.get("pooled_hw_telemetry")
+                            pooled_ft = cur_data.get("pooled_frame_time")
+                            pooled_wm = cur_data.get("pooled_gpu_work")
+                            if pooled_hw or pooled_ft:
+                                pooled_obj = {
+                                    "hw_telemetry": pooled_hw,
+                                    "frame_time": pooled_ft,
+                                    "gpu_work_metrics": pooled_wm,
+                                }
+                                _render_telemetry_cells(
+                                    _telemetry_cells_from_run(pooled_obj),
+                                    tooltips=_telemetry_tooltips_from_run(pooled_obj),
                                 )
+                            else:
+                                ref_run = max(
+                                    (r for r in runs if r.get("hw_telemetry") or r.get("frame_time") or r.get("pm_frametime")),
+                                    key=lambda r: (bool(r.get("hw_telemetry")), bool(r.get("frame_time")), bool(r.get("pm_frametime"))),
+                                    default=None,
+                                )
+                                if ref_run:
+                                    _render_telemetry_cells(_telemetry_cells_from_run(ref_run))
+                                else:
+                                    ui.label("Attach PresentMon or CapFrameX captures to view hardware & frame-time telemetry.").classes(
+                                        "text-xs ll-text-subtle p-3"
+                                    )
+
+            l2_lower_split()
+            safe_l2_pattern = guard_refreshable(l2_header_pattern)
+            safe_l2_lower = guard_refreshable(l2_lower_split)
+
+            def _update_l2_in_place() -> bool:
+                fresh_tc = wb_data["cases_by_id"].get(cid)
+                if not fresh_tc:
+                    return False
+                if l2_chart_state["mode"] != wb.get("case_chart_mode", "timeline"):
+                    return False
+                fresh_prec = _resolve_target_prec()
+                fresh_data = services.list_test_runs(cid, target_moe_ms=fresh_prec)
+                fresh_rwv = _extract_runs_with_vals(fresh_data["runs"])
+                chart_el = l2_chart_state["chart"]
+                if (chart_el is None) != (not fresh_rwv):
+                    return False
+                if chart_el is not None and fresh_rwv:
+                    if l2_chart_state["mode"] == "timeline":
+                        tl_pts = sum(len(v) for _, _, v, _ in fresh_rwv)
+                        if echart_renderer_for_points(tl_pts) != l2_chart_state["renderer"]:
+                            return False
+                        new_opt = build_case_timeline_option(
+                            fresh_rwv, fresh_data["aggregate_stats"], pal, pooled_fences=fresh_data.get("pooled_fences")
+                        )
+                    else:
+                        new_opt, new_rids = build_case_boxplot_option(
+                            fresh_rwv, pal, pooled_fences=fresh_data.get("pooled_fences")
+                        )
+                        l2_chart_state["run_ids_by_idx"] = list(new_rids)
+                    chart_el.options.clear()
+                    chart_el.options.update(new_opt)
+                    chart_el.update()
+
+                l2_ctx["tc"] = fresh_tc
+                l2_ctx["data"] = fresh_data
+                l2_ctx["target_prec_ms"] = fresh_prec
+
+                new_txt, new_cls = _format_agg_summary(fresh_data["aggregate_stats"])
+                l2_summary_lbl.set_text(new_txt)
+                l2_summary_lbl.classes(replace=new_cls)
+                if status_sel.value != fresh_tc["status"]:
+                    status_sel.set_value(fresh_tc["status"])
+                safe_l2_pattern()
+                safe_l2_lower()
+                return True
+
+            active_l2_ref["cid"] = cid
+            active_l2_ref["update"] = _update_l2_in_place
 
         # =====================================================================
         # LEVEL 3: INDIVIDUAL RUN VIEW (Shot Scatter + Overhead + 30-Sample Grid)
@@ -1848,17 +2128,19 @@ def render_workbench(
                     f"Sample #{label_num} {'excluded' if new_excluded else 're-included'} — stats recalculated",
                     type="info",
                 )
-                on_data_changed()
+                _notify_case_mutated({cid}, structural=False)
 
             def exclude_hard_anomalies() -> None:
                 if not active_hard_ids:
                     return
                 n = services.set_samples_excluded_batch(src_sys, active_hard_ids, True)
                 ui.notify(f"Excluded {n} hard anomaly sample(s) — stats recalculated", type="positive")
-                on_data_changed()
+                _notify_case_mutated({cid}, structural=False)
 
             # Hidden uploaders for quick attach from Level 3
-            run_pickers = _create_run_attach_pickers(cid, run_id, r, on_data_changed)
+            run_pickers = _create_run_attach_pickers(
+                cid, run_id, r, lambda xid=cid: _notify_case_mutated({xid}, structural=False)
+            )
 
             # Header
             with ui.element("div").classes("ll-detail-header"):
@@ -2082,3 +2364,77 @@ def render_workbench(
                                         ).props("dense")
 
         detail_pane()
+        safe_detail_ref["fn"] = guard_refreshable(detail_pane)
+
+    def _refresh_case_data(affected_case_ids: set[int] | frozenset[int] | None, structural: bool) -> None:
+        prev_sel = dict(wb["sel"])
+        _reload_wb_data(reload_refs=structural)
+        normalize_selection()
+        new_groups = get_visible_groups()
+        new_sig = _layout_sig(new_groups)
+        for grp in new_groups:
+            wb_data["group_invariants"][grp["key"]] = analyze_case_invariants(grp["cases"])
+
+        target_ids = {int(x) for x in (affected_case_ids or ())}
+        if prev_sel.get("case_id") != wb["sel"].get("case_id"):
+            if prev_sel.get("case_id") is not None:
+                target_ids.add(int(prev_sel["case_id"]))
+            if wb["sel"].get("case_id") is not None:
+                target_ids.add(int(wb["sel"]["case_id"]))
+
+        can_patch_rows = (
+            not structural
+            and bool(target_ids)
+            and new_sig == wb_data["tree_layout_sig"]
+            and all(cid in case_row_refreshers for cid in target_ids)
+        )
+        if can_patch_rows:
+            if prev_sel.get("level") == 1 and prev_sel.get("group_key") in group_header_refreshers and wb["sel"].get("level") != 1:
+                group_header_refreshers[str(prev_sel["group_key"])]()
+            for cid in sorted(target_ids):
+                case_row_refreshers[cid]()
+        else:
+            safe_facets_refs["toggle"]()
+            safe_facets_refs["bar"]()
+            if wb["facets_open"]:
+                safe_facets_refs["panel"]()
+            _refresh_outliner_full()
+
+        in_place_ok = False
+        if (
+            not structural
+            and wb["sel"].get("level") == 2
+            and wb["sel"].get("case_id") == active_l2_ref.get("cid")
+            and callable(active_l2_ref.get("update"))
+        ):
+            in_place_ok = bool(active_l2_ref["update"]())
+        if not in_place_ok:
+            _refresh_detail_safe()
+
+    def _refresh_arm_state(prev_armed: int | None, new_armed: int | None) -> None:
+        touched = {int(x) for x in (prev_armed, new_armed) if x is not None}
+        if touched and all(cid in case_row_refreshers for cid in touched):
+            for cid in sorted(touched):
+                case_row_refreshers[cid]()
+        elif touched:
+            _refresh_outliner_full()
+        sel = wb["sel"]
+        if sel.get("level") == 2 and sel.get("case_id") in touched:
+            _refresh_detail_safe()
+
+    def _focus_case(case_id: int) -> None:
+        cid = int(case_id)
+        prev_sel = dict(wb["sel"])
+        wb["collapsed_cases"].discard(cid)
+        wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": cid, "run_id": None}
+        _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_detail_safe()
+
+    return WorkbenchHandles(
+        project_id=pid_int,
+        refresh_case_data=_refresh_case_data,
+        refresh_arm_state=_refresh_arm_state,
+        focus_case=_focus_case,
+        refresh_detail=_refresh_detail_safe,
+        refresh_tree=_refresh_outliner_full,
+    )

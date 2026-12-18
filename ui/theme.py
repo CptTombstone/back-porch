@@ -1332,6 +1332,33 @@ body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-c
 ::-webkit-scrollbar-track {
     background: transparent;
 }
+/* Multi-Axis Cross-Sweep Cards & Accent Badges (Blue Ax1, Purple Ax2, Teal Ax3) */
+.ll-axis-card {
+    border: 1px solid var(--ll-border);
+    border-left: 3px solid var(--ll-border-strong);
+    border-radius: 2px;
+    background-color: var(--ll-surface);
+    padding: 5px 7px;
+    cursor: pointer;
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+.ll-axis-card:hover {
+    background-color: var(--ll-surface-hover);
+}
+body.body--dark .ll-axis-card-active-0  { border-color: rgba(41, 182, 246, 0.55); border-left-color: #29B6F6; background-color: rgba(41, 182, 246, 0.08); }
+body.body--dark .ll-axis-card-active-1  { border-color: rgba(186, 104, 200, 0.58); border-left-color: #BA68C8; background-color: rgba(186, 104, 200, 0.09); }
+body.body--dark .ll-axis-card-active-2  { border-color: rgba(32, 201, 151, 0.55); border-left-color: #20C997; background-color: rgba(32, 201, 151, 0.08); }
+body.body--light .ll-axis-card-active-0 { border-color: #64B5F6; border-left-color: #1565C0; background-color: #EBF5FE; }
+body.body--light .ll-axis-card-active-1 { border-color: #CE93D8; border-left-color: #7B1FA2; background-color: #F7ECF9; }
+body.body--light .ll-axis-card-active-2 { border-color: #80CBC4; border-left-color: #00796B; background-color: #E6F6F4; }
+
+body.body--dark .ll-axis-badge-0  { background: rgba(41, 182, 246, 0.16); border-color: rgba(41, 182, 246, 0.45); color: #81D4FA; }
+body.body--dark .ll-axis-badge-1  { background: rgba(186, 104, 200, 0.18); border-color: rgba(186, 104, 200, 0.48); color: #CE93D8; }
+body.body--dark .ll-axis-badge-2  { background: rgba(32, 201, 151, 0.16); border-color: rgba(32, 201, 151, 0.45); color: #63E6BE; }
+body.body--light .ll-axis-badge-0 { background: #E1F5FE; border-color: #81D4FA; color: #01579B; }
+body.body--light .ll-axis-badge-1 { background: #F3E5F5; border-color: #CE93D8; color: #6A1B9A; }
+body.body--light .ll-axis-badge-2 { background: #E0F2F1; border-color: #80CBC4; color: #00695C; }
+
 ::-webkit-scrollbar-thumb {
     background: var(--ll-border);
     border-radius: 2px;

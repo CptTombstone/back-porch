@@ -10,10 +10,12 @@ from analysis.case_matrix import (
     FACET_NONE_TOKEN,
     MIXED_SENTINEL,
     apply_bulk_patch,
+    axis_option_lists_from_vary_axes,
     build_bulk_patch,
     build_tech_config_tree,
     case_condition_signature,
     collect_branch_leaf_ids,
+    compose_tech_stack_axes,
     compose_tech_stacks,
     create_planned_cases,
     decompose_tech_stacks,
@@ -32,6 +34,11 @@ from analysis.case_matrix import (
 )
 import db
 import services
+from ui.matrix_planner import (
+    build_matrix_planner_state,
+    compute_matrix_plan,
+    make_vary_axis,
+)
 
 
 class TestCaseMatrixEngine(unittest.TestCase):
@@ -966,6 +973,256 @@ class TestCaseMatrixEngine(unittest.TestCase):
         # 4. When scoped to Reflex alone, quality_preset is NOT injected at all
         reflex_facets = extract_scoped_facets(combined, [201])
         self.assertNotIn("quality_preset", reflex_facets)
+
+    def test_multi_axis_cross_sweep_dlss_fg_x_reflex2(self) -> None:
+        """Pinned Reflex + Axis 1 (6 DLSS-FG + Baseline) x Axis 2 (Reflex 2 + None) -> 14 unique stacks."""
+        reflex_id = 10
+        dlss_ids = [21, 22, 23, 24, 25, 26]
+        reflex2_mod_id = 30
+
+        axes_14 = [
+            {"name": "Axis 1", "config_ids": dlss_ids, "include_none": True},
+            {"name": "Axis 2", "config_ids": [reflex2_mod_id], "include_none": True},
+        ]
+        stacks = compose_tech_stack_axes([reflex_id], axes_14)
+        self.assertEqual(len(stacks), 14)
+        # Every stack must be sorted and unique
+        self.assertEqual(len({tuple(s) for s in stacks}), 14)
+        for s in stacks:
+            self.assertEqual(s, sorted(s))
+            self.assertIn(reflex_id, s)
+
+        expected = (
+            [[reflex_id], [reflex_id, reflex2_mod_id]]
+            + [[reflex_id, d] for d in dlss_ids]
+            + [[reflex_id, d, reflex2_mod_id] for d in dlss_ids]
+        )
+        self.assertEqual({tuple(s) for s in stacks}, {tuple(e) for e in expected})
+
+        # Also verify via generate_matrix_permutations(tech_vary_axes=...)
+        constants = {
+            "application_id": 1,
+            "application_preset_id": None,
+            "display_id": 10,
+            "tested_refresh_rate_hz": 240.0,
+            "resolution": (2560, 1440),
+            "tested_v_sync_condition": "OFF",
+            "tested_v_sync_provider": None,
+            "tested_vrr_condition": True,
+            "framerate_cap_pair": (None, None),
+            "input_stimulus": "MOUSE_MOVE",
+            "input_action": "(L) Small Move",
+            "status": "PLANNED",
+        }
+        rows = generate_matrix_permutations(
+            constants,
+            variables={},
+            presets_by_app={1: []},
+            pinned_tech_ids=[reflex_id],
+            tech_vary_axes=axes_14,
+        )
+        self.assertEqual(len(rows), 14)
+        self.assertEqual({tuple(r["tech_config_ids"]) for r in rows}, {tuple(e) for e in expected})
+
+        # Same setup with Axis 2 include_none=False -> 7 stacks, every one containing reflex2_mod_id
+        axes_7 = [
+            {"name": "Axis 1", "config_ids": dlss_ids, "include_none": True},
+            {"name": "Axis 2", "config_ids": [reflex2_mod_id], "include_none": False},
+        ]
+        stacks_7 = compose_tech_stack_axes([reflex_id], axes_7)
+        self.assertEqual(len(stacks_7), 7)
+        for s in stacks_7:
+            self.assertIn(reflex_id, s)
+            self.assertIn(reflex2_mod_id, s)
+        self.assertIn([reflex_id, reflex2_mod_id], stacks_7)
+        for d in dlss_ids:
+            self.assertIn([reflex_id, d, reflex2_mod_id], stacks_7)
+
+    def test_multi_axis_empty_newly_added_axis_preserves_axis1(self) -> None:
+        """An empty newly-added Axis 2 (with include_none=True or False) must not collapse Axis 1's 7 stacks."""
+        reflex_id = 10
+        dlss_ids = [21, 22, 23, 24, 25, 26]
+
+        # Default newly-added Axis 2 has config_ids=[] and include_none=True -> option list [[]]
+        axes_empty_none = [
+            {"name": "Axis 1", "config_ids": dlss_ids, "include_none": True},
+            {"name": "Axis 2", "config_ids": [], "include_none": True},
+        ]
+        opt_lists = axis_option_lists_from_vary_axes(axes_empty_none)
+        self.assertEqual(len(opt_lists), 2)
+        self.assertEqual(opt_lists[1], [[]])
+
+        stacks_a = compose_tech_stack_axes([reflex_id], axes_empty_none)
+        self.assertEqual(len(stacks_a), 7)
+        self.assertEqual(stacks_a[0], [reflex_id])
+        self.assertEqual(stacks_a[1:], [[reflex_id, d] for d in dlss_ids])
+
+        # Completely empty Axis 2 (config_ids=[], include_none=False) is skipped so preview never collapses to 0
+        axes_empty_strict = [
+            {"name": "Axis 1", "config_ids": dlss_ids, "include_none": True},
+            {"name": "Axis 2", "config_ids": [], "include_none": False},
+        ]
+        stacks_b = compose_tech_stack_axes([reflex_id], axes_empty_strict)
+        self.assertEqual(stacks_b, stacks_a)
+
+        # If ALL axes are empty and pinned is non-empty, returns [sorted(pinned)]
+        self.assertEqual(
+            compose_tech_stack_axes([reflex_id], [{"config_ids": [], "include_none": False}]),
+            [[reflex_id]],
+        )
+        # If ALL axes have include_none=False and pinned is empty, returns [] (matching compose_tech_stacks)
+        self.assertEqual(
+            compose_tech_stack_axes([], [{"config_ids": [], "include_none": False}]),
+            [],
+        )
+        # With include_none=True and no pinned/varied configs, returns [[]] (Pure Baseline)
+        self.assertEqual(
+            compose_tech_stack_axes([], [{"config_ids": [], "include_none": True}]),
+            [[]],
+        )
+
+    def test_multi_axis_deduplication_and_db_three_layer_duplicate_detection(self) -> None:
+        """Overlapping IDs across Pinned & Axes deduplicate cleanly; 3-layer DB cases flag exists=True."""
+        reflex_id = 10
+        dlss_ids = [21, 22]
+        reflex2_id = 30
+
+        # Reflex placed in BOTH pinned_tech_ids and Axis 2 -> must NOT duplicate [10] or [10, 21] or [10, 22]
+        overlap_axes = [
+            {"name": "Axis 1", "config_ids": dlss_ids, "include_none": True},
+            {"name": "Axis 2", "config_ids": [reflex_id, reflex2_id], "include_none": True},
+        ]
+        deduped = compose_tech_stack_axes([reflex_id], overlap_axes)
+        # Unique stacks: [10], [10, 30], [10, 21], [10, 21, 30], [10, 22], [10, 22, 30] -> 6 (not 9!)
+        self.assertEqual(len(deduped), 6)
+        self.assertEqual(len({tuple(s) for s in deduped}), 6)
+        self.assertEqual(
+            deduped,
+            [
+                [10],
+                [10, 30],
+                [10, 21],
+                [10, 21, 30],
+                [10, 22],
+                [10, 22, 30],
+            ],
+        )
+
+        # Full DB integration: insert 1 existing 3-layer [DLSS-FG, Reflex, Reflex 2] case and verify
+        # generate_matrix_permutations + compute_matrix_plan flag only that exact row as exists=True.
+        with tempfile.TemporaryDirectory(prefix="llab_multi_axis_") as tmpdir:
+            db_path = Path(tmpdir) / "multi_axis_dup.db"
+            db.init_db(db_path)
+            with patch.object(services, "get_connection", side_effect=lambda: db.get_connection(db_path)):
+                pid = services.create_project("Cyberpunk Multi-Axis")
+                app_id = services.save_application(
+                    {"title": "Cyberpunk 2077", "executable_name": "Cyberpunk2077.exe"}
+                )
+                disp_id = services.save_display(
+                    {
+                        "model": "LG 27GX790B",
+                        "display_panel_type": "OLED",
+                        "max_refresh_rate": 480,
+                        "max_resolution_w": 2560,
+                        "max_resolution_h": 1440,
+                        "vrr_type": "G-sync-compatible/Freesync",
+                    }
+                )
+                sys_id = services.save_system_profile(
+                    {"gpu": "RTX 5090", "cpu": "9800X3D", "gpu_driver": "572.16"}
+                )
+                os_id = services.save_operating_system(
+                    {"type": "Windows", "distro": "11 Pro", "version": "26300"}
+                )
+
+                ref0 = services.get_reference_data()
+                techs = {t["name"]: int(t["id"]) for t in ref0["pipeline_technologies"]}
+                tech_reflex = techs["Reflex"]
+                tech_dlss = techs["DLSS-FG"]
+                tech_r2 = techs.get("Reflex 2 Frame Warp (Mod)") or services.save_pipeline_technology(
+                    {
+                        "name": "Reflex 2 Frame Warp (Mod)",
+                        "vendor": "NVIDIA/Community",
+                        "integration_layer": "INJECTOR_MOD",
+                        "mechanism": "REPROJECTION_WARP",
+                        "reduces_latency": True,
+                        "generates_frames": False,
+                    }
+                )
+
+                cfg_reflex = services.save_tech_config({"technology_id": tech_reflex, "mode": "ON"})
+                cfg_r2 = services.save_tech_config(
+                    {"technology_id": tech_r2, "mode": "ON", "app_version": "310.7.0.0"}
+                )
+                cfg_dlss_list = [
+                    services.save_tech_config(
+                        {
+                            "technology_id": tech_dlss,
+                            "mode": "FIXED",
+                            "multiplier": mult,
+                            "app_version": "310.9.16.0",
+                            "quality_preset": preset,
+                        }
+                    )
+                    for mult in (2.0, 3.0, 4.0)
+                    for preset in ("Preset B", "Preset C")
+                ]
+                self.assertEqual(len(cfg_dlss_list), 6)
+
+                # Pre-insert ONE 3-layer case: [DLSS-FG X2 Preset B, Reflex, Reflex 2]
+                preexisting_stack = sorted([cfg_dlss_list[0], cfg_reflex, cfg_r2])
+                base_constants = {
+                    "application_id": app_id,
+                    "application_preset_id": None,
+                    "display_id": disp_id,
+                    "tested_refresh_rate_hz": 480.0,
+                    "resolution": (2560, 1440),
+                    "tested_v_sync_condition": "OFF",
+                    "tested_v_sync_provider": None,
+                    "tested_vrr_condition": True,
+                    "framerate_cap_pair": (None, None),
+                    "input_stimulus": "MOUSE_MOVE",
+                    "input_action": "(L) Small Move",
+                    "system_profile_id": sys_id,
+                    "operating_system_id": os_id,
+                    "peripheral_id": None,
+                    "status": "PLANNED",
+                }
+                seed_row = generate_matrix_permutations(
+                    base_constants,
+                    variables={},
+                    presets_by_app={app_id: []},
+                    pinned_tech_ids=preexisting_stack,
+                    varied_tech_stacks=[[]],
+                )
+                self.assertEqual(len(seed_row), 1)
+                with db.get_connection(db_path) as conn:
+                    res = create_planned_cases(conn, pid, seed_row)
+                    self.assertEqual(res["created_count"], 1)
+                    existing_sigs = load_project_case_signatures(conn, pid)
+
+                # Now run the shared UI planner state engine with 2 cross-axes -> 14 rows, 1 existing, 13 new
+                ref_data = services.get_reference_data()
+                m_state = build_matrix_planner_state(ref_data, project_id=pid)
+                self.assertEqual(m_state["existing_sigs"], existing_sigs)
+                for k, v in base_constants.items():
+                    m_state["const_vals"][k] = v
+                m_state["pinned_tech_ids"] = [cfg_reflex]
+                m_state["vary_axes"] = [
+                    make_vary_axis(0, config_ids=cfg_dlss_list, include_none=True),
+                    make_vary_axis(1, config_ids=[cfg_r2], include_none=True),
+                ]
+                plan = compute_matrix_plan(m_state)
+                plan_rows = plan["rows"]
+                self.assertEqual(len(plan_rows), 14)
+
+                existing_flagged = [r for r in plan_rows if r["exists"]]
+                new_flagged = [r for r in plan_rows if not r["exists"]]
+                self.assertEqual(len(existing_flagged), 1)
+                self.assertEqual(len(new_flagged), 13)
+                self.assertEqual(existing_flagged[0]["tech_config_ids"], preexisting_stack)
+                self.assertFalse(existing_flagged[0]["selected"])
+                self.assertTrue(all(r["selected"] for r in new_flagged))
 
 
 if __name__ == "__main__":

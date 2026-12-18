@@ -899,6 +899,7 @@ def build_case_timeline_option(
             )
 
         active_ms = [m for m in r["measurements"] if not m.get("is_excluded")][::step]
+        normal_sym = 5 if total_active <= 300 else 3.5
         for m in active_ms:
             val = round(float(m["latency_ms"]), 3)
             s_rid = int(m.get("sample_row_id", m["id"]))
@@ -906,26 +907,22 @@ def build_case_timeline_option(
             is_soft = (not is_hard) and (s_rid in soft_ids)
             tier = "hard_outlier" if is_hard else ("soft_tail" if is_soft else "ok")
             pt_clr = pal["danger"] if is_hard else (pal["warning"] if is_soft else base_clr)
-            sym_size = 9 if is_hard else (7.5 if is_soft else (5 if total_active <= 300 else 3.5))
             line_pts.append([cursor, val])
             all_y_vals.append(val)
-            scatter_pts_all.append(
-                {
-                    "value": [cursor, val],
-                    "runId": rid,
-                    "runLabel": run_lbl,
-                    "sampleIndex": int(m["sample_index"]),
-                    "tier": tier,
-                    "isOutlier": is_hard or is_soft,
-                    "reason": reasons_map.get(s_rid, ""),
-                    "symbolSize": sym_size,
-                    "itemStyle": {
-                        "color": pt_clr,
-                        "borderColor": pt_clr,
-                        "borderWidth": 1,
-                    },
-                }
-            )
+            pt: dict[str, Any] = {
+                "value": [cursor, val],
+                "runId": rid,
+                "runLabel": run_lbl,
+                "sampleIndex": int(m["sample_index"]),
+                "tier": tier,
+                "itemStyle": {"color": pt_clr},
+            }
+            if is_hard or is_soft:
+                pt["symbolSize"] = 9 if is_hard else 7.5
+                reason_txt = reasons_map.get(s_rid, "")
+                if reason_txt:
+                    pt["reason"] = reason_txt
+            scatter_pts_all.append(pt)
             cursor += 1
 
     horiz_marks, mark_areas_all, ref_y_vals = build_sd_reference_overlays(
@@ -994,6 +991,8 @@ def build_case_timeline_option(
             {
                 "name": "Samples",
                 "type": "scatter",
+                "symbolSize": 5 if total_active <= 300 else 3.5,
+                "itemStyle": {"color": base_clr},
                 "data": scatter_pts_all,
                 "z": 6,
             },

@@ -34,6 +34,7 @@ import services
 from stats import compute_latency_stats
 from ui.colors import HEADER_STATUS_DOT_COLORS
 from ui.helpers import build_osltt_label, fg_title, fmt, stimulus_label
+from ui.refresh_coalescer import guard_refreshable
 
 
 def _round_shots_10(n: int) -> int:
@@ -81,7 +82,8 @@ def resolve_capture_header_status(
 class CaptureDrawerHandles:
     render_header_button: Callable[[], None]
     render_drawer_body: Callable[[], None]
-    refresh_deck: Callable[[], None]
+    refresh_header_button: Callable[[], None]
+    refresh_deck: Callable[..., None]
     refresh_live_progress: Callable[[], None]
     smart_arm_case: Callable[[int | None], None]
 
@@ -472,15 +474,14 @@ def _render_hw_controls_section(
     else:
         def do_stop_save() -> None:
             manager.osltt.stop_run(save=True)
-            refresh_deck()
-            on_workspace_refresh()
+            refresh_deck(force_body=True)
 
         def do_abort() -> None:
             manager.osltt.stop_run(save=False)
             if manager.bridge.is_active():
                 manager.stop_bridge(ingest=False)
             ui.notify("OSLTT run aborted", type="info")
-            refresh_deck()
+            refresh_deck(force_body=True)
 
         with ui.row().classes("w-full gap-1.5 flex-nowrap"):
             ui.button("Stop & Save", icon="stop", color=None, on_click=do_stop_save).props("dense no-caps").classes(
@@ -516,6 +517,7 @@ def create_capture_drawer(
     on_toggle_drawer: Callable[[], None],
     on_set_drawer: Callable[[bool], None],
     on_jump_to_case: Callable[[int], None] | None = None,
+    on_arm_changed: Callable[[int | None, int | None], None] | None = None,
 ) -> CaptureDrawerHandles:
     """
     Create the global slide-out Live Capture Drawer (340px right drawer) + top header button.
@@ -564,12 +566,46 @@ def create_capture_drawer(
             )
         return tc
 
-    def _refresh_all_capture() -> None:
-        header_button.refresh()
-        drawer_body.refresh()
+    last_body_sig: dict[str, Any] = {"sig": None}
+
+    def _current_drawer_body_sig() -> tuple[Any, ...]:
+        snap = manager.osltt.snapshot()
+        b_snap = manager.bridge.snapshot()
+        ac_snap = manager.auto_converge.snapshot()
+        s = manager.settings
+        return (
+            bool(snap.connected),
+            snap.state,
+            manager.armed_case_id,
+            s.capture_source,
+            manager.is_watching(),
+            manager.bridge.is_active(),
+            b_snap.stop_reason if b_snap.state == "IDLE" else None,
+            bool(ac_snap.running),
+            deck_state.get("bridge_process") or "",
+            bool(deck_state.get("bridge_require_fullscreen")),
+            deck_state.get("bridge_inspect_text") or "",
+            s.hotkey_enabled,
+            s.hotkey_combo,
+            s.hotkey_mode,
+            s.pair_window_s,
+            s.osltt_dir,
+            s.presentmon_dir,
+            s.capframex_dir,
+        )
+
+    def _refresh_all_capture(*, force_body: bool = False) -> None:
+        cur_sig = _current_drawer_body_sig()
+        safe_header_button()
+        if force_body or last_body_sig["sig"] != cur_sig:
+            safe_drawer_body()
+        else:
+            safe_live_progress()
+            safe_activity_log()
         on_status_refresh()
 
     def smart_arm_case(tc_id: int | None) -> None:
+        prev_armed = manager.armed_case_id
         if tc_id is None:
             manager.arm_case(None)
             deck_state["last_synced_case_id"] = None
@@ -582,8 +618,11 @@ def create_capture_drawer(
                 ui.notify(f"Armed Case #{tc_id} — connect OSLTT in the Live Capture drawer", type="positive")
             else:
                 ui.notify(f"Armed Case #{tc_id} for Live Capture", type="positive")
-        _refresh_all_capture()
-        on_workspace_refresh()
+        _refresh_all_capture(force_body=True)
+        if on_arm_changed is not None:
+            on_arm_changed(prev_armed, manager.armed_case_id)
+        else:
+            on_workspace_refresh()
 
     @ui.refreshable
     def header_button() -> None:
@@ -735,8 +774,16 @@ def create_capture_drawer(
                         ui.label(" · ".join(tele_bits)).classes("ll-num text-[0.6875rem] ll-text")
 
     @ui.refreshable
+    def activity_log_section() -> None:
+        log_entries = manager.activity_log()
+        with ui.column().classes("w-full pt-2.5 ll-divider-t gap-1.5"):
+            ui.label(f"Recent Ingest Log ({len(log_entries)})").classes("ll-section-label")
+            _render_activity_log(log_entries)
+
+    @ui.refreshable
     def drawer_body() -> None:
         armed_tc = _sync_defaults_from_armed_case()
+        last_body_sig["sig"] = _current_drawer_body_sig()
         snap = manager.osltt.snapshot()
         watching = manager.is_watching()
         s = manager.settings
@@ -996,9 +1043,7 @@ def create_capture_drawer(
                     else:
                         def _do_stop_bridge(ingest: bool) -> None:
                             manager.stop_bridge(ingest=ingest)
-                            _refresh_all_capture()
-                            if ingest:
-                                on_workspace_refresh()
+                            _refresh_all_capture(force_body=True)
 
                         with ui.row().classes("w-full gap-1.5 flex-nowrap"):
                             ui.button(
@@ -1178,20 +1223,23 @@ def create_capture_drawer(
                     if manager.armed_case_id is None or not snap.connected:
                         start_ac_btn.disable()
 
-            # 5. Recent Ingest Log
-            log_entries = manager.activity_log()
-            with ui.column().classes("w-full pt-2.5 ll-divider-t gap-1.5"):
-                ui.label(f"Recent Ingest Log ({len(log_entries)})").classes("ll-section-label")
-                _render_activity_log(log_entries)
+            # 5. Recent Ingest Log (scoped refreshable so log updates don't rebuild drawer inputs)
+            activity_log_section()
+
+    safe_header_button = guard_refreshable(header_button)
+    safe_live_progress = guard_refreshable(live_progress_strip)
+    safe_activity_log = guard_refreshable(activity_log_section)
+    safe_drawer_body = guard_refreshable(drawer_body)
 
     def refresh_progress() -> None:
-        header_button.refresh()
-        live_progress_strip.refresh()
+        safe_header_button()
+        safe_live_progress()
         on_status_refresh()
 
     return CaptureDrawerHandles(
         render_header_button=header_button,
         render_drawer_body=drawer_body,
+        refresh_header_button=safe_header_button,
         refresh_deck=_refresh_all_capture,
         refresh_live_progress=refresh_progress,
         smart_arm_case=smart_arm_case,

@@ -10,7 +10,9 @@ from analysis.case_matrix import (
     QUICK_FPS_CAPS,
     QUICK_REFRESH_RATES,
     QUICK_RESOLUTIONS,
+    axis_option_lists_from_vary_axes,
     build_tech_config_tree,
+    compose_tech_stack_axes,
     compose_tech_stacks,
     decompose_tech_stacks,
     extract_scoped_facets,
@@ -56,6 +58,40 @@ MATRIX_DIM_ORDER: tuple[str, ...] = (
     "operating_system_id",
     "peripheral_id",
 )
+
+
+_MAX_VARY_AXES = 3
+
+
+def make_vary_axis(
+    index: int,
+    *,
+    config_ids: list[int] | None = None,
+    include_none: bool = True,
+    extra_stacks: list[tuple[int, ...]] | None = None,
+) -> dict[str, Any]:
+    """Create a per-axis state dictionary for multi-axis Pipeline Tech Stack cross-sweeps."""
+    idx = int(index)
+    return {
+        "id": f"axis_{idx + 1}",
+        "index": idx,
+        "name": f"Axis {idx + 1}",
+        "short_tag": f"Ax{idx + 1}",
+        "include_none": bool(include_none),
+        "config_ids": list(config_ids or []),
+        "extra_stacks": [tuple(int(x) for x in st) for st in (extra_stacks or []) if st],
+        "scoped_branches": set(),
+        "scoped_contributed_ids": set(),
+        "active_facets": {},
+    }
+
+
+def _reindex_vary_axes(axes: list[dict[str, Any]]) -> None:
+    for i, ax in enumerate(axes):
+        ax["id"] = f"axis_{i + 1}"
+        ax["index"] = i
+        ax["name"] = f"Axis {i + 1}"
+        ax["short_tag"] = f"Ax{i + 1}"
 
 
 def build_matrix_planner_state(
@@ -142,16 +178,26 @@ def build_matrix_planner_state(
             for c in seed_cases
         ]
         init_pinned, init_varied_lists = decompose_tech_stacks(seed_stacks)
-        init_varied: list[tuple[int, ...]] = [tuple(v) for v in init_varied_lists]
+        init_inc_none = any(len(v) == 0 for v in init_varied_lists)
+        init_single_ids = [int(v[0]) for v in init_varied_lists if len(v) == 1]
+        init_multi_stacks = [tuple(int(x) for x in v) for v in init_varied_lists if len(v) > 1]
+        init_axis_0 = make_vary_axis(
+            0,
+            config_ids=init_single_ids,
+            include_none=init_inc_none,
+            extra_stacks=init_multi_stacks,
+        )
     else:
         init_pinned = []
-        init_varied = [()]
+        init_axis_0 = make_vary_axis(0, config_ids=[], include_none=True)
 
     init_tree = build_tech_config_tree(ref_data.get("pipeline_tech_configs") or [])
     init_expanded = _collect_branch_keys(init_tree, kinds={"vendor"})
     for cid in init_pinned:
         init_expanded.update(_ancestors_for_config(init_tree, cid))
-    for st in init_varied:
+    for cid in init_axis_0["config_ids"]:
+        init_expanded.update(_ancestors_for_config(init_tree, cid))
+    for st in init_axis_0["extra_stacks"]:
         for cid in st:
             init_expanded.update(_ancestors_for_config(init_tree, cid))
 
@@ -178,12 +224,10 @@ def build_matrix_planner_state(
         "const_vals": const_vals,
         "var_vals": var_vals,
         "pinned_tech_ids": list(init_pinned),
-        "varied_tech_stacks": list(init_varied),
+        "vary_axes": [init_axis_0],
+        "active_axis_index": 0,
         "tech_tree_expanded": init_expanded,
         "tech_tree_search": {"q": ""},
-        "tech_extra_filters": {},
-        "configured_branch_keys": set(),
-        "scoped_contributed_ids": set(),
         "custom_caps": custom_caps,
         "custom_hzs": custom_hzs,
         "custom_resolutions": custom_resolutions,
@@ -203,15 +247,29 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
         else:
             consts[k] = m_state["const_vals"].get(k)
 
-    rows = generate_matrix_permutations(
-        consts,
-        vars_dict,
-        _presets_by_app_map(m_state["ref_data"]),
-        m_state["existing_sigs"],
-        pinned_tech_ids=m_state["pinned_tech_ids"],
-        varied_tech_stacks=m_state["varied_tech_stacks"],
-    )
-    composed_stacks = compose_tech_stacks(m_state["pinned_tech_ids"], m_state["varied_tech_stacks"])
+    # Support legacy callers/tests that explicitly assign m_state["varied_tech_stacks"]
+    if "varied_tech_stacks" in m_state and m_state["varied_tech_stacks"] is not None:
+        rows = generate_matrix_permutations(
+            consts,
+            vars_dict,
+            _presets_by_app_map(m_state["ref_data"]),
+            m_state["existing_sigs"],
+            pinned_tech_ids=m_state["pinned_tech_ids"],
+            varied_tech_stacks=m_state["varied_tech_stacks"],
+        )
+        composed_stacks = compose_tech_stacks(m_state["pinned_tech_ids"], m_state["varied_tech_stacks"])
+    else:
+        vary_axes = m_state.get("vary_axes") or []
+        rows = generate_matrix_permutations(
+            consts,
+            vars_dict,
+            _presets_by_app_map(m_state["ref_data"]),
+            m_state["existing_sigs"],
+            pinned_tech_ids=m_state["pinned_tech_ids"],
+            tech_vary_axes=vary_axes,
+        )
+        composed_stacks = [tuple(s) for s in compose_tech_stack_axes(m_state["pinned_tech_ids"], vary_axes)]
+
     tech_is_varying = len(composed_stacks) > 1
     other_dims = [k for k in MATRIX_DIM_ORDER if k != "tech_config_ids"]
     active_var_keys = [
@@ -296,33 +354,49 @@ def render_matrix_planner_workspace(
         with ui.column().classes("h-full min-h-0 ll-panel p-2.5 gap-2 flex-nowrap overflow-hidden").style("flex: 0 0 34%;"):
             tree_refresh_ref: dict[str, Callable[[], None] | None] = {"fn": None}
 
+            def _get_axes() -> list[dict[str, Any]]:
+                axes = m_state.get("vary_axes")
+                if not axes:
+                    axes = [make_vary_axis(0, config_ids=[], include_none=True)]
+                    m_state["vary_axes"] = axes
+                return axes
+
+            def _active_axis() -> dict[str, Any]:
+                axes = _get_axes()
+                idx = int(m_state.get("active_axis_index", 0))
+                if idx < 0 or idx >= len(axes):
+                    idx = 0
+                    m_state["active_axis_index"] = 0
+                return axes[idx]
+
             def _sync_tech_views() -> None:
                 tech_header_and_summary.refresh()
                 if tree_refresh_ref["fn"] is not None:
                     tree_refresh_ref["fn"]()
                 right_pane.refresh()
 
-            def _sync_configured_scope() -> None:
-                """Recompute scoped matching configs from configured branches + active facets into varied_tech_stacks."""
+            def _sync_configured_scope_for(axis: dict[str, Any]) -> None:
+                """Recompute scoped matching configs from an axis's configured branches + active facets."""
                 all_cfgs = m_state["ref_data"].get("pipeline_tech_configs") or []
                 cfg_by_id = {int(c["id"]): c for c in all_cfgs}
                 raw_tree = build_tech_config_tree(all_cfgs)
-                scoped_keys = m_state["configured_branch_keys"]
+                scoped_keys: set[str] = axis["scoped_branches"]
+                facets: dict[str, set[str]] = axis["active_facets"]
                 scoped_ids = _collect_scoped_leaf_ids(raw_tree, scoped_keys)
 
                 if scoped_ids:
                     avail_facets = extract_scoped_facets(all_cfgs, scoped_ids)
-                    for fk in list(m_state["tech_extra_filters"].keys()):
+                    for fk in list(facets.keys()):
                         valid_vals = set(avail_facets.get(fk) or ())
-                        kept = m_state["tech_extra_filters"][fk] & valid_vals
+                        kept = facets[fk] & valid_vals
                         if kept:
-                            m_state["tech_extra_filters"][fk] = kept
+                            facets[fk] = kept
                         else:
-                            m_state["tech_extra_filters"].pop(fk, None)
+                            facets.pop(fk, None)
                     scoped_cfgs = [cfg_by_id[cid] for cid in scoped_ids if cid in cfg_by_id]
                     matched_ids = [
                         int(c["id"])
-                        for c in filter_configs_by_facets(scoped_cfgs, m_state["tech_extra_filters"])
+                        for c in filter_configs_by_facets(scoped_cfgs, facets)
                     ]
                 else:
                     matched_ids = []
@@ -330,42 +404,69 @@ def render_matrix_planner_workspace(
                 pinned_set = set(m_state["pinned_tech_ids"])
                 new_contrib = [cid for cid in matched_ids if cid not in pinned_set]
                 new_contrib_set = set(new_contrib)
-                prev_contrib_set: set[int] = m_state["scoped_contributed_ids"]
+                prev_contrib_set: set[int] = axis["scoped_contributed_ids"]
 
                 removed_set = prev_contrib_set - new_contrib_set
                 if removed_set:
-                    rm_tuples = {(cid,) for cid in removed_set}
-                    m_state["varied_tech_stacks"] = [
-                        st for st in m_state["varied_tech_stacks"] if st not in rm_tuples
-                    ]
+                    axis["config_ids"] = [cid for cid in axis["config_ids"] if cid not in removed_set]
 
-                existing_v = set(m_state["varied_tech_stacks"])
+                existing_ids = set(axis["config_ids"])
                 for cid in new_contrib:
-                    tup = (cid,)
-                    if tup not in existing_v:
-                        m_state["varied_tech_stacks"].append(tup)
-                        existing_v.add(tup)
+                    if cid not in existing_ids:
+                        axis["config_ids"].append(cid)
+                        existing_ids.add(cid)
 
-                m_state["scoped_contributed_ids"] = new_contrib_set
+                axis["scoped_contributed_ids"] = new_contrib_set
+
+            def _select_axis(idx: int) -> None:
+                axes = _get_axes()
+                if 0 <= idx < len(axes) and m_state.get("active_axis_index") != idx:
+                    m_state["active_axis_index"] = idx
+                    _sync_tech_views()
+
+            def _add_cross_axis() -> None:
+                axes = _get_axes()
+                if len(axes) >= _MAX_VARY_AXES:
+                    return
+                new_idx = len(axes)
+                axes.append(make_vary_axis(new_idx, config_ids=[], include_none=True))
+                m_state["active_axis_index"] = new_idx
+                _sync_tech_views()
+
+            def _remove_cross_axis(idx: int) -> None:
+                axes = _get_axes()
+                if len(axes) <= 1 or idx <= 0 or idx >= len(axes):
+                    return
+                axes.pop(idx)
+                _reindex_vary_axes(axes)
+                cur = int(m_state.get("active_axis_index", 0))
+                if cur >= len(axes):
+                    m_state["active_axis_index"] = len(axes) - 1
+                elif cur == idx:
+                    m_state["active_axis_index"] = max(0, idx - 1)
+                _sync_tech_views()
 
             def _toggle_configure(branch_key: str) -> None:
-                sk = m_state["configured_branch_keys"]
+                ax = _active_axis()
+                sk: set[str] = ax["scoped_branches"]
                 if branch_key in sk:
                     sk.discard(branch_key)
                 else:
                     sk.add(branch_key)
-                _sync_configured_scope()
+                _sync_configured_scope_for(ax)
                 _sync_tech_views()
 
             def _clear_scope() -> None:
-                m_state["configured_branch_keys"].clear()
-                m_state["tech_extra_filters"].clear()
-                _sync_configured_scope()
+                ax = _active_axis()
+                ax["scoped_branches"].clear()
+                ax["active_facets"].clear()
+                _sync_configured_scope_for(ax)
                 _sync_tech_views()
 
             def _on_facets_changed() -> None:
-                if m_state["configured_branch_keys"]:
-                    _sync_configured_scope()
+                ax = _active_axis()
+                if ax["scoped_branches"]:
+                    _sync_configured_scope_for(ax)
                 _sync_tech_views()
 
             def _toggle_pin(cid: int) -> None:
@@ -375,81 +476,122 @@ def render_matrix_planner_workspace(
                 else:
                     pinned.append(cid)
                     pinned.sort()
-                    if (cid,) in m_state["varied_tech_stacks"]:
-                        m_state["varied_tech_stacks"].remove((cid,))
-                    m_state["scoped_contributed_ids"].discard(cid)
-                if m_state["configured_branch_keys"]:
-                    _sync_configured_scope()
+                    for ax in _get_axes():
+                        if cid in ax["config_ids"]:
+                            ax["config_ids"].remove(cid)
+                        ax["scoped_contributed_ids"].discard(cid)
+                for ax in _get_axes():
+                    if ax["scoped_branches"]:
+                        _sync_configured_scope_for(ax)
                 _sync_tech_views()
 
             def _toggle_vary(cid: int) -> None:
-                varied = m_state["varied_tech_stacks"]
-                tup = (cid,)
-                if tup in varied:
-                    varied.remove(tup)
-                    m_state["scoped_contributed_ids"].discard(cid)
+                ax = _active_axis()
+                cids_list: list[int] = ax["config_ids"]
+                if cid in cids_list:
+                    cids_list.remove(cid)
+                    ax["scoped_contributed_ids"].discard(cid)
                 else:
-                    varied.append(tup)
+                    cids_list.append(cid)
                     if cid in m_state["pinned_tech_ids"]:
                         m_state["pinned_tech_ids"].remove(cid)
                 _sync_tech_views()
 
             def _toggle_branch_vary(cids: list[int], remove_all: bool) -> None:
-                varied = m_state["varied_tech_stacks"]
+                ax = _active_axis()
+                cids_list: list[int] = ax["config_ids"]
                 pinned = m_state["pinned_tech_ids"]
                 if remove_all:
-                    rm_set = {(int(c),) for c in cids}
-                    m_state["varied_tech_stacks"] = [st for st in varied if st not in rm_set]
-                    m_state["scoped_contributed_ids"].difference_update(int(c) for c in cids)
+                    rm_set = {int(c) for c in cids}
+                    ax["config_ids"] = [c for c in cids_list if c not in rm_set]
+                    ax["scoped_contributed_ids"].difference_update(rm_set)
                 else:
-                    existing_v = set(varied)
+                    existing_ids = set(cids_list)
                     for c in cids:
                         ci = int(c)
-                        tup = (ci,)
-                        if tup not in existing_v:
-                            varied.append(tup)
-                            existing_v.add(tup)
+                        if ci not in existing_ids:
+                            cids_list.append(ci)
+                            existing_ids.add(ci)
                         if ci in pinned:
                             pinned.remove(ci)
                 _sync_tech_views()
 
-            def _toggle_baseline(include: bool) -> None:
-                varied = m_state["varied_tech_stacks"]
-                if include and () not in varied:
-                    varied.insert(0, ())
-                elif not include and () in varied:
-                    varied.remove(())
-                _sync_tech_views()
+            def _toggle_axis_none(axis_idx: int, include: bool) -> None:
+                axes = _get_axes()
+                if 0 <= axis_idx < len(axes):
+                    axes[axis_idx]["include_none"] = bool(include)
+                    _sync_tech_views()
 
-            def _remove_varied(st: tuple[int, ...]) -> None:
-                if st in m_state["varied_tech_stacks"]:
-                    m_state["varied_tech_stacks"].remove(st)
-                if len(st) == 1:
-                    m_state["scoped_contributed_ids"].discard(int(st[0]))
-                _sync_tech_views()
+            def _remove_axis_config(axis_idx: int, cid: int) -> None:
+                axes = _get_axes()
+                if 0 <= axis_idx < len(axes):
+                    ax = axes[axis_idx]
+                    if cid in ax["config_ids"]:
+                        ax["config_ids"].remove(cid)
+                    ax["scoped_contributed_ids"].discard(cid)
+                    _sync_tech_views()
+
+            def _remove_axis_extra_stack(axis_idx: int, st: tuple[int, ...]) -> None:
+                axes = _get_axes()
+                if 0 <= axis_idx < len(axes):
+                    ax = axes[axis_idx]
+                    if st in ax["extra_stacks"]:
+                        ax["extra_stacks"].remove(st)
+                    _sync_tech_views()
 
             def _on_new_tech(new_cid: int) -> None:
                 m_state["ref_data"] = services.get_reference_data()
-                tup = (int(new_cid),)
-                if tup not in m_state["varied_tech_stacks"]:
-                    m_state["varied_tech_stacks"].append(tup)
+                ax = _active_axis()
+                ci = int(new_cid)
+                if ci not in ax["config_ids"]:
+                    ax["config_ids"].append(ci)
                 new_tree = build_tech_config_tree(m_state["ref_data"].get("pipeline_tech_configs") or [])
-                m_state["tech_tree_expanded"].update(_ancestors_for_config(new_tree, int(new_cid)))
+                m_state["tech_tree_expanded"].update(_ancestors_for_config(new_tree, ci))
                 _sync_tech_views()
+
+            def _other_axis_badges_for_leaf(cid: int) -> list[tuple[str, int]]:
+                axes = _get_axes()
+                if len(axes) <= 1:
+                    return []
+                act_idx = int(m_state.get("active_axis_index", 0))
+                return [
+                    (ax["short_tag"], i)
+                    for i, ax in enumerate(axes)
+                    if i != act_idx and cid in ax["config_ids"]
+                ]
+
+            def _other_axis_badges_for_branch(branch_ids: list[int]) -> list[tuple[str, int]]:
+                axes = _get_axes()
+                if len(axes) <= 1 or not branch_ids:
+                    return []
+                act_idx = int(m_state.get("active_axis_index", 0))
+                b_set = set(branch_ids)
+                return [
+                    (ax["short_tag"], i)
+                    for i, ax in enumerate(axes)
+                    if i != act_idx and (b_set & set(ax["config_ids"]))
+                ]
 
             @ui.refreshable
             def tech_header_and_summary() -> None:
                 rd_now = m_state["ref_data"]
                 cfgs_by_id = {int(c["id"]): c for c in (rd_now.get("pipeline_tech_configs") or [])}
                 pinned = m_state["pinned_tech_ids"]
-                varied = m_state["varied_tech_stacks"]
-                composed = compose_tech_stacks(pinned, varied)
+                axes = _get_axes()
+                act_idx = int(m_state.get("active_axis_index", 0))
+                composed = compose_tech_stack_axes(pinned, axes)
+                opt_lists = axis_option_lists_from_vary_axes(axes)
+                multi_axes = len(axes) > 1
+                populated_counts = [len(ol) for ol in opt_lists if len(ol) > 1 or (multi_axes and len(ol) >= 1)]
 
                 with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap shrink-0"):
                     with ui.row().classes("items-center gap-1.5 min-w-0 flex-wrap"):
                         ui.label("Pipeline Tech Stack").classes("text-xs font-semibold ll-text")
                         if len(composed) > 1:
-                            lbl_st = f"Sweeping {len(composed)}" + (f" · {len(pinned)} Pinned" if pinned else "")
+                            cross_part = ""
+                            if multi_axes and len(populated_counts) >= 2 and sum(1 for a in axes if a["config_ids"]) >= 2:
+                                cross_part = f" ({' × '.join(str(n) for n in populated_counts)})"
+                            lbl_st = f"Sweeping {len(composed)}{cross_part}" + (f" · {len(pinned)} Pinned" if pinned else "")
                             ui.label(lbl_st).classes("ll-badge ll-badge-info ll-num")
                         elif len(composed) == 1 and pinned:
                             ui.label(f"Const · {len(pinned)} Pinned").classes("ll-badge ll-badge-warn ll-num")
@@ -468,6 +610,7 @@ def render_matrix_planner_workspace(
                     ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5 shrink-0")
 
                 with ui.column().classes("w-full ll-surface-inset ll-border p-2 gap-1.5 shrink-0").style("border-radius: 2px;"):
+                    # Global Pinned (Constant) Row
                     with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
                         ui.label("Pinned (Constant in all cases):").classes("ll-facet-label shrink-0")
                         if not pinned:
@@ -483,34 +626,135 @@ def render_matrix_planner_workspace(
                                         on_click=lambda x=pid_t: _toggle_pin(x),
                                     ).props("flat round dense size=xs").classes("ll-btn-ghost")
 
-                    with ui.row().classes("w-full items-center justify-between gap-1.5 flex-wrap pt-1 ll-divider-t"):
-                        ui.label("Varying (Swept across cases):").classes("ll-facet-label shrink-0")
-                        ui.checkbox(
-                            "Include Baseline (no variable layer)",
-                            value=() in varied,
-                            on_change=lambda e: _toggle_baseline(bool(e.value)),
-                        ).props("dense").classes("text-[0.6875rem] ll-text-muted")
+                    # Single-Axis Mode (Zero Clutter Default) vs Multi-Axis Cross-Sweep Cards
+                    if not multi_axes:
+                        ax0 = axes[0]
+                        with ui.row().classes("w-full items-center justify-between gap-1.5 flex-wrap pt-1 ll-divider-t"):
+                            ui.label("Varying (Swept across cases):").classes("ll-facet-label shrink-0")
+                            with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                                ui.checkbox(
+                                    "Include Baseline (no variable layer)",
+                                    value=bool(ax0["include_none"]),
+                                    on_change=lambda e: _toggle_axis_none(0, bool(e.value)),
+                                ).props("dense").classes("text-[0.6875rem] ll-text-muted")
+                                ui.button(
+                                    "+ Cross Axis",
+                                    color=None,
+                                    on_click=_add_cross_axis,
+                                ).props("dense no-caps").classes(
+                                    "ll-btn-secondary text-[0.6875rem] px-1.5 shrink-0"
+                                ).tooltip("Add an orthogonal cross-sweep axis (e.g. DLSS-FG × with/without Reflex 2)")
 
-                    with ui.row().classes("w-full items-center gap-1 flex-wrap overflow-y-auto").style("max-height: 7.5rem;"):
-                        if not varied:
-                            empty_msg = (
-                                "Pinned only (Constant across all cases)"
-                                if pinned
-                                else "Select Baseline above or click Vary on any config below"
-                            )
-                            ui.label(empty_msg).classes("text-[0.6875rem] ll-text-subtle")
-                        else:
-                            for st in list(varied):
-                                if st == ():
+                        has_items = bool(ax0["include_none"] or ax0["config_ids"] or ax0["extra_stacks"])
+                        with ui.row().classes("w-full items-center gap-1 flex-wrap overflow-y-auto").style("max-height: 7.5rem;"):
+                            if not has_items:
+                                empty_msg = (
+                                    "Pinned only (Constant across all cases)"
+                                    if pinned
+                                    else "Select Baseline above or click Vary on any config below"
+                                )
+                                ui.label(empty_msg).classes("text-[0.6875rem] ll-text-subtle")
+                            else:
+                                if ax0["include_none"]:
                                     v_lbl = "Baseline (Pinned only)" if pinned else "Pure Baseline"
-                                else:
-                                    v_lbl = format_tech_stack_label(st, rd_now)
-                                with ui.row().classes("ll-badge ll-badge-info items-center gap-0.5"):
-                                    ui.label(v_lbl)
-                                    ui.button(
-                                        icon="close",
-                                        on_click=lambda s=st: _remove_varied(s),
-                                    ).props("flat round dense size=xs").classes("ll-btn-ghost")
+                                    with ui.row().classes("ll-badge ll-axis-badge-0 items-center gap-0.5"):
+                                        ui.label(v_lbl)
+                                        ui.button(
+                                            icon="close",
+                                            on_click=lambda: _toggle_axis_none(0, False),
+                                        ).props("flat round dense size=xs").classes("ll-btn-ghost")
+                                for cid_v in list(ax0["config_ids"]):
+                                    v_lbl = format_tech_stack_label((cid_v,), rd_now)
+                                    with ui.row().classes("ll-badge ll-axis-badge-0 items-center gap-0.5"):
+                                        ui.label(v_lbl)
+                                        ui.button(
+                                            icon="close",
+                                            on_click=lambda x=cid_v: _remove_axis_config(0, x),
+                                        ).props("flat round dense size=xs").classes("ll-btn-ghost")
+                                for st_v in list(ax0["extra_stacks"]):
+                                    v_lbl = format_tech_stack_label(st_v, rd_now)
+                                    with ui.row().classes("ll-badge ll-axis-badge-0 items-center gap-0.5"):
+                                        ui.label(v_lbl)
+                                        ui.button(
+                                            icon="close",
+                                            on_click=lambda s=st_v: _remove_axis_extra_stack(0, s),
+                                        ).props("flat round dense size=xs").classes("ll-btn-ghost")
+                    else:
+                        with ui.row().classes("w-full items-center justify-between gap-1.5 flex-wrap pt-1 ll-divider-t"):
+                            ui.label("Varying Axes (Cross-Sweep):").classes("ll-facet-label shrink-0")
+                            if len(axes) < _MAX_VARY_AXES:
+                                ui.button(
+                                    "+ Cross Axis",
+                                    color=None,
+                                    on_click=_add_cross_axis,
+                                ).props("dense no-caps").classes(
+                                    "ll-btn-secondary text-[0.6875rem] px-1.5 shrink-0"
+                                ).tooltip("Add another orthogonal cross-sweep axis (up to 3)")
+
+                        with ui.column().classes("w-full gap-1.5 overflow-y-auto").style("max-height: 11.5rem;"):
+                            for i, ax in enumerate(axes):
+                                is_act = i == act_idx
+                                badge_cls = f"ll-axis-badge-{i % 3}"
+                                card_cls = f"w-full ll-axis-card ll-axis-card-active-{i % 3}" if is_act else "w-full ll-axis-card"
+                                opt_cnt = (1 if ax["include_none"] else 0) + len(ax["config_ids"]) + len(ax["extra_stacks"])
+                                title_lbl = ax["name"] if i == 0 else f"{ax['name']} (× Cross)"
+                                none_lbl = "Include Baseline" if i == 0 else "Include None (without)"
+
+                                with ui.column().classes(f"{card_cls} gap-1").on(
+                                    "click", lambda idx=i: _select_axis(idx)
+                                ):
+                                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap"):
+                                        with ui.row().classes("items-center gap-1 min-w-0 flex-nowrap"):
+                                            ui.label(ax["short_tag"]).classes(f"ll-badge {badge_cls} ll-num shrink-0")
+                                            ui.label(title_lbl).classes("text-[0.72rem] font-semibold ll-text truncate")
+                                            ui.label(f"({opt_cnt})").classes("text-[0.6875rem] ll-text-subtle ll-num shrink-0")
+                                            if is_act:
+                                                ui.label("Active Target").classes(f"ll-badge {badge_cls} shrink-0")
+                                        with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap").on(
+                                            "click.stop", lambda: None
+                                        ):
+                                            ui.checkbox(
+                                                none_lbl,
+                                                value=bool(ax["include_none"]),
+                                                on_change=lambda e, idx=i: _toggle_axis_none(idx, bool(e.value)),
+                                            ).props("dense").classes("text-[0.6875rem] ll-text-muted")
+                                            if i > 0:
+                                                ui.button(
+                                                    icon="close",
+                                                    on_click=lambda idx=i: _remove_cross_axis(idx),
+                                                ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip(
+                                                    f"Remove {ax['name']}"
+                                                )
+
+                                    with ui.row().classes("w-full items-center gap-1 flex-wrap"):
+                                        if not ax["config_ids"] and not ax["extra_stacks"]:
+                                            hint = (
+                                                f"Click Vary / Configure below to add to {ax['name']}"
+                                                if is_act
+                                                else f"None only (click card to target {ax['name']})"
+                                            )
+                                            ui.label(hint).classes("text-[0.6875rem] ll-text-subtle")
+                                        else:
+                                            for cid_v in list(ax["config_ids"]):
+                                                v_lbl = format_tech_stack_label((cid_v,), rd_now)
+                                                with ui.row().classes(f"ll-badge {badge_cls} items-center gap-0.5").on(
+                                                    "click.stop", lambda: None
+                                                ):
+                                                    ui.label(v_lbl)
+                                                    ui.button(
+                                                        icon="close",
+                                                        on_click=lambda idx=i, x=cid_v: _remove_axis_config(idx, x),
+                                                    ).props("flat round dense size=xs").classes("ll-btn-ghost")
+                                            for st_v in list(ax["extra_stacks"]):
+                                                v_lbl = format_tech_stack_label(st_v, rd_now)
+                                                with ui.row().classes(f"ll-badge {badge_cls} items-center gap-0.5").on(
+                                                    "click.stop", lambda: None
+                                                ):
+                                                    ui.label(v_lbl)
+                                                    ui.button(
+                                                        icon="close",
+                                                        on_click=lambda idx=i, s=st_v: _remove_axis_extra_stack(idx, s),
+                                                    ).props("flat round dense size=xs").classes("ll-btn-ghost")
 
             tech_header_and_summary()
 
@@ -518,12 +762,15 @@ def render_matrix_planner_workspace(
                 lambda: m_state["ref_data"].get("pipeline_tech_configs") or [],
                 m_state["tech_tree_expanded"],
                 m_state["tech_tree_search"],
-                extra_filters=m_state["tech_extra_filters"],
-                configured_branch_keys=m_state["configured_branch_keys"],
+                get_extra_filters=lambda: _active_axis()["active_facets"],
+                get_configured_branch_keys=lambda: _active_axis()["scoped_branches"],
+                get_active_axis_label=lambda: _active_axis()["name"] if len(_get_axes()) > 1 else None,
+                get_other_axis_badges=_other_axis_badges_for_leaf,
+                get_branch_other_axis_badges=_other_axis_badges_for_branch,
                 fill_height=True,
                 mode="composable",
                 get_pinned_ids=lambda: set(m_state["pinned_tech_ids"]),
-                get_varied_single_ids=lambda: {st[0] for st in m_state["varied_tech_stacks"] if len(st) == 1},
+                get_varied_single_ids=lambda: set(_active_axis()["config_ids"]),
                 on_toggle_pin=_toggle_pin,
                 on_toggle_vary=_toggle_vary,
                 on_toggle_branch_vary=_toggle_branch_vary,

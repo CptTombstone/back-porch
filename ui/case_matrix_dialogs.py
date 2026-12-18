@@ -123,6 +123,11 @@ def _render_tech_tree_browser(
     *,
     extra_filters: dict[str, set[str]] | None = None,
     configured_branch_keys: set[str] | None = None,
+    get_extra_filters: Callable[[], dict[str, set[str]]] | None = None,
+    get_configured_branch_keys: Callable[[], set[str]] | None = None,
+    get_active_axis_label: Callable[[], str | None] | None = None,
+    get_other_axis_badges: Callable[[int], list[tuple[str, int]]] | None = None,
+    get_branch_other_axis_badges: Callable[[list[int]], list[tuple[str, int]]] | None = None,
     fill_height: bool = False,
     mode: str = "composable",  # 'composable' (Pin + Vary + Configure) | 'stack' (Single Select toggle)
     get_pinned_ids: Callable[[], set[int]] | None = None,
@@ -143,8 +148,14 @@ def _render_tech_tree_browser(
     branch-level 'Configure' + '+ Vary (N)' controls.
     Returns a refresh callable that updates facet chips and tree rows without losing search input focus.
     """
-    active_filters: dict[str, set[str]] = extra_filters if extra_filters is not None else {}
-    scoped_keys: set[str] = configured_branch_keys if configured_branch_keys is not None else set()
+    fallback_filters: dict[str, set[str]] = extra_filters if extra_filters is not None else {}
+    fallback_scoped: set[str] = configured_branch_keys if configured_branch_keys is not None else set()
+
+    def _cur_filters() -> dict[str, set[str]]:
+        return get_extra_filters() if get_extra_filters is not None else fallback_filters
+
+    def _cur_scoped() -> set[str]:
+        return get_configured_branch_keys() if get_configured_branch_keys is not None else fallback_scoped
 
     with ui.row().classes("w-full items-center gap-1 flex-nowrap shrink-0"):
         search_in = ui.input(
@@ -172,6 +183,9 @@ def _render_tech_tree_browser(
 
     @ui.refreshable
     def facet_bar() -> None:
+        active_filters = _cur_filters()
+        scoped_keys = _cur_scoped()
+        axis_lbl = get_active_axis_label() if get_active_axis_label is not None else None
         all_cfgs = get_tech_configs()
         raw_tree = build_tech_config_tree(all_cfgs)
         scoped_ids = _collect_scoped_leaf_ids(raw_tree, scoped_keys)
@@ -184,11 +198,12 @@ def _render_tech_tree_browser(
             return
 
         def _toggle_facet(fkey: str, fval: str) -> None:
-            bucket = active_filters.setdefault(fkey, set())
+            cur_f = _cur_filters()
+            bucket = cur_f.setdefault(fkey, set())
             if fval in bucket:
                 bucket.discard(fval)
                 if not bucket:
-                    active_filters.pop(fkey, None)
+                    cur_f.pop(fkey, None)
             else:
                 bucket.add(fval)
             if on_facets_changed is not None:
@@ -198,7 +213,7 @@ def _render_tech_tree_browser(
                 tree_list.refresh()
 
         def _clear_facets() -> None:
-            active_filters.clear()
+            _cur_filters().clear()
             if on_facets_changed is not None:
                 on_facets_changed()
             else:
@@ -211,11 +226,12 @@ def _render_tech_tree_browser(
                 scoped_cfgs = [cfg_by_id[cid] for cid in scoped_ids if cid in cfg_by_id]
                 matched_cnt = len(filter_configs_by_facets(scoped_cfgs, active_filters))
                 n_br = len(scoped_keys)
+                scope_prefix = f"Configured ({axis_lbl})" if axis_lbl else "Configured"
                 with ui.row().classes(
                     "w-full items-center justify-between gap-1.5 ll-callout ll-callout-ok py-1 px-2 flex-wrap"
                 ):
                     ui.label(
-                        f"Configured: {n_br} branch{'es' if n_br != 1 else ''} · {matched_cnt} matching"
+                        f"{scope_prefix}: {n_br} branch{'es' if n_br != 1 else ''} · {matched_cnt} matching"
                     ).classes("text-[0.6875rem] font-semibold ll-text-positive ll-num")
                     with ui.row().classes("items-center gap-1 shrink-0"):
                         if has_any_active:
@@ -256,6 +272,9 @@ def _render_tech_tree_browser(
 
     @ui.refreshable
     def tree_list() -> None:
+        active_filters = _cur_filters()
+        scoped_keys = _cur_scoped()
+        axis_lbl = get_active_axis_label() if get_active_axis_label is not None else None
         raw_tree = build_tech_config_tree(get_tech_configs())
         q = (search_holder.get("q") or "").strip()
         is_scoped = bool(scoped_keys)
@@ -288,6 +307,7 @@ def _render_tech_tree_browser(
                 kind = node["kind"]
                 if kind == "leaf":
                     cid = int(node["config_id"])
+                    other_badges = get_other_axis_badges(cid) if get_other_axis_badges is not None else []
                     with ui.element("div").classes("ll-tech-leaf"):
                         with ui.row().classes("items-center gap-1.5 min-w-0 flex-1 flex-wrap"):
                             ui.label(node["short_label"]).classes("text-xs font-semibold ll-text ll-num shrink-0")
@@ -295,8 +315,15 @@ def _render_tech_tree_browser(
                                 ui.label(node["extra_summary"]).classes("ll-tag ll-tag-neutral ll-tag-mono")
                         with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
                             if mode == "composable":
+                                for ax_tag, ax_idx in other_badges:
+                                    ui.label(ax_tag).classes(
+                                        f"ll-badge ll-axis-badge-{ax_idx % 3} ll-num"
+                                    ).tooltip(f"Selected in Axis {ax_idx + 1}")
                                 is_pin = cid in pinned_set
                                 is_var = cid in varied_set
+                                vary_tip = (
+                                    f"Sweep in {axis_lbl}" if axis_lbl else "Sweep as a variable option across generated cases"
+                                )
                                 ui.button(
                                     "Pin",
                                     color=None,
@@ -310,7 +337,7 @@ def _render_tech_tree_browser(
                                     on_click=lambda x=cid: on_toggle_vary(x) if on_toggle_vary else None,
                                 ).props("flat dense no-caps").classes(
                                     "ll-btn-vary-on" if is_var else "ll-btn-vary-off"
-                                ).tooltip("Sweep as a variable option across generated cases")
+                                ).tooltip(vary_tip)
                             else:
                                 is_sel = cid in selected_set
                                 ui.button(
@@ -362,7 +389,17 @@ def _render_tech_tree_browser(
                                 ui.label(f"{n_pin} pin").classes("ll-badge ll-badge-warn ll-num")
                             if n_var and (kind == "vendor" or not all_branch_varied):
                                 ui.label(f"{n_var} vary").classes("ll-badge ll-badge-info ll-num")
+                            branch_other_badges = (
+                                get_branch_other_axis_badges(branch_ids)
+                                if get_branch_other_axis_badges is not None
+                                else []
+                            )
+                            for ax_tag, ax_idx in branch_other_badges:
+                                ui.label(ax_tag).classes(
+                                    f"ll-badge ll-axis-badge-{ax_idx % 3} ll-num"
+                                ).tooltip(f"Contains configs selected in Axis {ax_idx + 1}")
                             if kind in ("tech", "app_version", "model_version") and branch_ids:
+                                target_name = axis_lbl or "Varying"
                                 with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap").on("click.stop", lambda: None):
                                     if on_toggle_configure is not None:
                                         ui.button(
@@ -372,17 +409,17 @@ def _render_tech_tree_browser(
                                         ).props("flat dense no-caps").classes(
                                             "ll-btn-scope-on" if is_configured else "ll-btn-scope-off"
                                         ).tooltip(
-                                            "Remove this branch from scoped facet configuration"
+                                            f"Remove this branch from {target_name} scoped facet configuration"
                                             if is_configured
-                                            else "Add this branch to scoped facet configuration (live-filters matching leaves into Varying)"
+                                            else f"Add this branch to {target_name} scoped facet configuration (live-filters matching leaves)"
                                         )
                                     if on_toggle_branch_vary is not None:
                                         btn_lbl = f"− Remove ({len(branch_ids)})" if all_branch_varied else f"+ Vary ({len(branch_ids)})"
                                         btn_cls = "ll-btn-vary-on" if all_branch_varied else "ll-btn-vary-off"
                                         tip_txt = (
-                                            f"Remove all {len(branch_ids)} visible config(s) under this branch from Varying"
+                                            f"Remove all {len(branch_ids)} visible config(s) under this branch from {target_name}"
                                             if all_branch_varied
-                                            else f"Add all {len(branch_ids)} visible config(s) under this branch to Varying"
+                                            else f"Add all {len(branch_ids)} visible config(s) under this branch to {target_name}"
                                         )
                                         ui.button(
                                             btn_lbl,

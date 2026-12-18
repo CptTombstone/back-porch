@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Callable
 
 from nicegui import app, background_tasks, run, ui
 
@@ -13,8 +13,9 @@ from ui.chart_studio import render_chart_studio_workspace
 from ui.helpers import confirm_dialog, fg_title
 from ui.projects import open_new_project_wizard, render_projects_tab
 from ui.refs_dialog import render_refs_workspace
+from ui.refresh_coalescer import PostRunRefreshCoalescer, RefreshBatch, guard_refreshable
 from ui.theme import apply_density_js, install_theme, normalize_ui_density, register_static_fonts
-from ui.workbench import ensure_wb_state, render_workbench
+from ui.workbench import WorkbenchHandles, ensure_wb_state, render_workbench
 
 
 _NAV_TABS: tuple[tuple[str, str], ...] = (
@@ -49,12 +50,43 @@ def main_page() -> None:
         state["project_id"] = state["projects"][0]["id"]
 
     right_drawer: Any = None
+    active_wb_handles: dict[str, WorkbenchHandles | None] = {"handles": None}
+    header_proj_sig: dict[str, Any] = {"opts": None, "pid": None}
+    refresh_refs: dict[str, Callable[[], None]] = {}
+
+    def _projects_header_sig() -> tuple[tuple[tuple[int, str], ...], int | None]:
+        opts = tuple((int(p["id"]), str(p["name"])) for p in (state["projects"] or []))
+        return opts, state["project_id"]
+
+    def _sync_header_project_select(*, force: bool = False) -> None:
+        opts, pid = _projects_header_sig()
+        if force or header_proj_sig["opts"] != opts or header_proj_sig["pid"] != pid:
+            header_proj_sig["opts"] = opts
+            header_proj_sig["pid"] = pid
+            fn = refresh_refs.get("header_project_select")
+            if fn is not None:
+                fn()
+
+    def _safe_status_bar() -> None:
+        fn = refresh_refs.get("status_bar")
+        if fn is not None:
+            fn()
+
+    def _safe_main_view() -> None:
+        fn = refresh_refs.get("main_view")
+        if fn is not None:
+            fn()
+
+    def _safe_nav_tabs() -> None:
+        fn = refresh_refs.get("nav_tabs")
+        if fn is not None:
+            fn()
 
     def set_capture_drawer(open_flag: bool) -> None:
         state["capture_drawer_open"] = bool(open_flag)
         if right_drawer is not None:
             right_drawer.set_value(state["capture_drawer_open"])
-        capture_ui.render_header_button.refresh()
+        capture_ui.refresh_header_button()
 
     def toggle_capture_drawer() -> None:
         set_capture_drawer(not state["capture_drawer_open"])
@@ -64,9 +96,11 @@ def main_page() -> None:
             return
         if tab_id != "chart_studio":
             state["studio_focus_case_ids"] = None
+        if tab_id != "workbench":
+            active_wb_handles["handles"] = None
         state["active_tab"] = tab_id
-        nav_tabs.refresh()
-        main_view.refresh()
+        _safe_nav_tabs()
+        _safe_main_view()
 
     def select_project(pid: int | None, *, open_workbench: bool = False) -> None:
         if pid is None:
@@ -74,13 +108,59 @@ def main_page() -> None:
         state["project_id"] = int(pid)
         state["last_template"] = None
         state["studio_focus_case_ids"] = None
+        active_wb_handles["handles"] = None
         if open_workbench:
             state["active_tab"] = "workbench"
-            nav_tabs.refresh()
-        header_project_select.refresh()
-        main_view.refresh()
+            _safe_nav_tabs()
+        _sync_header_project_select()
+        _safe_main_view()
+
+    def _apply_scoped_refresh(batch: RefreshBatch) -> None:
+        """Apply a coalesced data refresh without tearing down the static header or unrelated tabs."""
+        state["db_status"] = services.get_db_status_summary()
+
+        # Focus newly-ingested case inside Workbench without resetting unrelated state
+        focus_cid: int | None = next(iter(batch.case_ids)) if len(batch.case_ids) == 1 and not batch.structural else None
+        if focus_cid is not None:
+            _focus_ingested_case(focus_cid)
+
+        if batch.deck_refresh:
+            capture_ui.refresh_deck()
+        else:
+            _safe_status_bar()
+
+        tab = state["active_tab"]
+        wb_h = active_wb_handles["handles"]
+        if tab == "workbench" and wb_h is not None and wb_h.project_id == state["project_id"]:
+            wb_h.refresh_case_data(batch.case_ids or None, batch.structural)
+        elif tab == "projects":
+            state["projects"] = services.list_projects()
+            _sync_header_project_select()
+            _safe_main_view()
+        elif tab == "chart_studio":
+            _safe_main_view()
+        elif tab == "workbench":
+            _safe_main_view()
+        # Note: tab == "library" intentionally untouched on run ingests so open forms stay intact.
+
+    post_run_coalescer = PostRunRefreshCoalescer(
+        _apply_scoped_refresh,
+        default_delay_s=0.28,
+        pair_wait_s=0.65,
+        paired_settle_s=0.06,
+    )
+
+    def refresh_case_scoped(case_ids: set[int], structural: bool = False) -> None:
+        post_run_coalescer.request(
+            case_ids=case_ids,
+            structural=structural,
+            deck_refresh=False,
+            immediate=True,
+        )
 
     def refresh_all() -> None:
+        """Structural refresh (project create/edit/delete, library edits, bulk edits, matrix creation)."""
+        post_run_coalescer.clear()
         state["projects"] = services.list_projects()
         state["db_status"] = services.get_db_status_summary()
         valid_pids = {int(p["id"]) for p in state["projects"]}
@@ -90,16 +170,36 @@ def main_page() -> None:
             state["project_id"] = state["projects"][0]["id"] if state["projects"] else None
         elif state["project_id"] is None and state["projects"]:
             state["project_id"] = state["projects"][0]["id"]
-        header_project_select.refresh()
+        _sync_header_project_select()
         capture_ui.refresh_deck()
-        status_bar.refresh()
-        main_view.refresh()
+        wb_h = active_wb_handles["handles"]
+        if (
+            state["active_tab"] == "workbench"
+            and wb_h is not None
+            and wb_h.project_id == state["project_id"]
+        ):
+            wb_h.refresh_case_data(None, True)
+        else:
+            active_wb_handles["handles"] = None
+            _safe_main_view()
+
+    def _on_arm_changed(prev_armed: int | None, new_armed: int | None) -> None:
+        wb_h = active_wb_handles["handles"]
+        if (
+            state["active_tab"] == "workbench"
+            and wb_h is not None
+            and wb_h.project_id == state["project_id"]
+        ):
+            wb_h.refresh_arm_state(prev_armed, new_armed)
+        elif state["active_tab"] == "workbench":
+            _safe_main_view()
 
     def toggle_theme() -> None:
         state["dark_mode"] = not state["dark_mode"]
         dark_ctrl.set_value(state["dark_mode"])
-        theme_toggle_btn.refresh()
-        main_view.refresh()
+        active_wb_handles["handles"] = None
+        refresh_refs["theme_toggle_btn"]()
+        _safe_main_view()
 
     def toggle_density() -> None:
         new_density = "compact" if state["ui_density"] == "comfortable" else "comfortable"
@@ -109,27 +209,41 @@ def main_page() -> None:
         ui.run_javascript(apply_density_js(new_density))
         if right_drawer is not None:
             right_drawer.props(f"width={400 if new_density == 'comfortable' else 340} breakpoint=1200")
-        density_toggle_btn.refresh()
-        main_view.refresh()
+        active_wb_handles["handles"] = None
+        refresh_refs["density_toggle_btn"]()
+        _safe_main_view()
 
     def jump_to_case(cid: int) -> None:
         tc_brief = services.get_test_case_brief(cid)
+        switched_proj = False
         if tc_brief and tc_brief.get("project_id") != state["project_id"]:
             state["project_id"] = int(tc_brief["project_id"])
-            header_project_select.refresh()
+            active_wb_handles["handles"] = None
+            switched_proj = True
+            _sync_header_project_select()
+        wb_h = active_wb_handles["handles"]
+        if (
+            not switched_proj
+            and state["active_tab"] == "workbench"
+            and wb_h is not None
+            and wb_h.project_id == state["project_id"]
+        ):
+            wb_h.focus_case(int(cid))
+            return
         wb = ensure_wb_state(state, state["project_id"])
         wb["collapsed_cases"].discard(int(cid))
         wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": int(cid), "run_id": None}
         state["active_tab"] = "workbench"
-        nav_tabs.refresh()
-        main_view.refresh()
+        _safe_nav_tabs()
+        _safe_main_view()
 
     def send_group_to_studio(visible_case_ids: list[int], *, chart_type: str | None = None) -> None:
         state["studio_focus_case_ids"] = set(int(i) for i in visible_case_ids) if visible_case_ids else None
         state["studio_initial_chart_type"] = chart_type
+        active_wb_handles["handles"] = None
         state["active_tab"] = "chart_studio"
-        nav_tabs.refresh()
-        main_view.refresh()
+        _safe_nav_tabs()
+        _safe_main_view()
         target_lbl = "Pareto Frontier" if chart_type == "pareto" else "Chart Studio"
         ui.notify(f"Loaded {len(visible_case_ids)} case(s) into {target_lbl}", type="info")
 
@@ -138,7 +252,7 @@ def main_page() -> None:
             state["projects"] = services.list_projects()
             state["db_status"] = services.get_db_status_summary()
             select_project(pid, open_workbench=True)
-            status_bar.refresh()
+            _safe_status_bar()
 
         open_new_project_wizard(on_created=_after_create)
 
@@ -152,11 +266,12 @@ def main_page() -> None:
     capture_ui = create_capture_drawer(
         capture_mgr,
         state,
-        on_workspace_refresh=lambda: main_view.refresh(),
-        on_status_refresh=lambda: status_bar.refresh(),
+        on_workspace_refresh=lambda: post_run_coalescer.request(structural=False, deck_refresh=False, immediate=True),
+        on_status_refresh=_safe_status_bar,
         on_toggle_drawer=toggle_capture_drawer,
         on_set_drawer=set_capture_drawer,
         on_jump_to_case=jump_to_case,
+        on_arm_changed=_on_arm_changed,
     )
 
     # --- 1. Top Header Bar (44px, #1976D2, 4 Primary Navigation Tabs + Global Controls) ---
@@ -176,10 +291,12 @@ def main_page() -> None:
                         ).classes(cls)
 
             nav_tabs()
+            refresh_refs["nav_tabs"] = guard_refreshable(nav_tabs)
 
         with ui.row().classes("items-center gap-1.5 flex-nowrap"):
             @ui.refreshable
             def header_project_select() -> None:
+                header_proj_sig["opts"], header_proj_sig["pid"] = _projects_header_sig()
                 if not state["projects"]:
                     ui.button("+ New Project", on_click=open_new_project_dialog).props(
                         "flat dense no-caps color=white"
@@ -194,6 +311,7 @@ def main_page() -> None:
                 ).props("dense outlined options-dense").classes("ll-header-select w-56")
 
             header_project_select()
+            refresh_refs["header_project_select"] = guard_refreshable(header_project_select)
 
             capture_ui.render_header_button()
 
@@ -211,6 +329,7 @@ def main_page() -> None:
                 )
 
             density_toggle_btn()
+            refresh_refs["density_toggle_btn"] = guard_refreshable(density_toggle_btn)
 
             @ui.refreshable
             def theme_toggle_btn() -> None:
@@ -224,13 +343,14 @@ def main_page() -> None:
                 )
 
             theme_toggle_btn()
+            refresh_refs["theme_toggle_btn"] = guard_refreshable(theme_toggle_btn)
 
     # --- 2. Global Slide-Out Right Drawer (Live Capture Deck) ---
     def _on_drawer_change(e: Any) -> None:
         val = bool(e.value)
         if state["capture_drawer_open"] != val:
             state["capture_drawer_open"] = val
-            capture_ui.render_header_button.refresh()
+            capture_ui.refresh_header_button()
 
     with ui.right_drawer(
         value=False,
@@ -337,8 +457,9 @@ def main_page() -> None:
                     ui.label("Latency Lab v2").classes("ll-text-subtle whitespace-nowrap")
 
         status_bar()
+        refresh_refs["status_bar"] = guard_refreshable(status_bar)
 
-    # --- EventBus Polling Timer (Multi-Tab Safe Sequence Ring Buffer + Level 2 Case Focus) ---
+    # --- EventBus Polling Timer (Multi-Tab Safe Sequence Ring Buffer + Coalesced Scoped Refreshes) ---
     def _focus_ingested_case(case_id: int | None) -> None:
         if case_id is None:
             return
@@ -352,13 +473,12 @@ def main_page() -> None:
     def drain_capture_events() -> None:
         new_seq, events = capture_mgr.events_since(state["last_event_seq"])
         if not events:
+            post_run_coalescer.tick()
             return
         state["last_event_seq"] = new_seq
 
-        need_workspace_refresh = False
         need_deck_refresh = False
         need_progress_refresh = False
-        ingested_case_id: int | None = None
 
         for ev in events:
             src = ev.get("source")
@@ -369,10 +489,22 @@ def main_page() -> None:
                 if msg:
                     ui.notify(msg, type=ev.get("level", "info"))
                 if ev.get("refresh"):
-                    need_workspace_refresh = True
-                    if kind == "ingested" and capture_mgr.armed_case_id is not None:
-                        ingested_case_id = int(capture_mgr.armed_case_id)
+                    cid_raw = ev.get("case_id")
+                    cid_val = int(cid_raw) if cid_raw is not None else (
+                        int(capture_mgr.armed_case_id) if capture_mgr.armed_case_id is not None else None
+                    )
+                    ingest_src = str(ev.get("ingest_source") or "")
+                    awaiting_bridge = bool(ev.get("awaiting_bridge"))
+                    pair_done = ingest_src == "PRESENTMON_BRIDGE" or bool(ev.get("paired"))
+                    post_run_coalescer.request(
+                        case_id=cid_val,
+                        deck_refresh=True,
+                        awaiting_pair=awaiting_bridge,
+                        pair_completed=pair_done,
+                    )
                 else:
+                    if kind in ("bridge_empty", "bridge_error", "bridge_aborted"):
+                        post_run_coalescer.notify_pair_ended()
                     need_deck_refresh = True
             elif src == "OSLTT_SERIAL":
                 if kind == "shot":
@@ -380,14 +512,24 @@ def main_page() -> None:
                 elif kind in ("connected", "disconnected", "armed", "aborted"):
                     need_deck_refresh = True
                 elif kind == "run_saved":
-                    need_workspace_refresh = True
-                    if ev.get("test_case_id") is not None:
-                        ingested_case_id = int(ev["test_case_id"])
+                    cid_raw = ev.get("test_case_id")
+                    cid_val = int(cid_raw) if cid_raw is not None else None
+                    bridge_stopping = (
+                        capture_mgr.bridge.is_active()
+                        and cid_val is not None
+                        and capture_mgr.bridge.snapshot().case_id == cid_val
+                    )
+                    post_run_coalescer.request(
+                        case_id=cid_val,
+                        deck_refresh=True,
+                        awaiting_pair=bridge_stopping,
+                    )
                 elif kind == "run_empty":
                     ui.notify(
                         f"OSLTT run ended with 0 valid shots ({ev.get('failed_shots', 0)} missed). Check sensor alignment.",
                         type="warning",
                     )
+                    post_run_coalescer.notify_pair_ended()
                     need_deck_refresh = True
                 elif kind in ("error", "warning"):
                     ui.notify(ev.get("message") or "OSLTT notice", type="negative" if kind == "error" else "warning")
@@ -396,6 +538,8 @@ def main_page() -> None:
                 if kind == "recording":
                     need_progress_refresh = True
                 elif kind in ("started", "session_open", "waiting_for_process", "waiting_for_frames", "locked", "recording_started", "stopped_event", "finished"):
+                    if kind == "finished":
+                        post_run_coalescer.notify_pair_ended()
                     need_deck_refresh = True
                     if kind == "locked":
                         fps_txt = f" @ {ev['lock_fps']:.0f} FPS" if ev.get("lock_fps") else ""
@@ -405,34 +549,41 @@ def main_page() -> None:
                             ui.notify(f"PresentMon Bridge locked & recording{fps_txt}", type="positive")
                 elif kind == "error":
                     ui.notify(ev.get("message") or "PresentMon Bridge error", type="negative")
+                    post_run_coalescer.notify_pair_ended()
                     need_deck_refresh = True
             elif src == "AUTO_CONVERGE":
                 if ev.get("notify") and ev.get("message"):
                     ui.notify(ev["message"], type=ev.get("level", "info"))
                 if ev.get("refresh"):
-                    need_workspace_refresh = True
+                    cid_raw = ev.get("case_id")
+                    post_run_coalescer.request(
+                        case_id=int(cid_raw) if cid_raw is not None else None,
+                        deck_refresh=True,
+                    )
                 elif kind in ("started", "finished"):
                     need_deck_refresh = True
                 else:
                     need_progress_refresh = True
 
-        if ingested_case_id is not None:
-            _focus_ingested_case(ingested_case_id)
+        flushed = post_run_coalescer.tick()
+        if not flushed:
+            if post_run_coalescer.has_pending:
+                # While waiting for paired bridge completion, only repaint the tiny live strip (no full drawer/tree rebuild).
+                if need_deck_refresh or need_progress_refresh:
+                    capture_ui.refresh_live_progress()
+            elif need_deck_refresh:
+                capture_ui.refresh_deck()
+            elif need_progress_refresh:
+                capture_ui.refresh_live_progress()
 
-        if need_workspace_refresh:
-            refresh_all()
-        elif need_deck_refresh:
-            capture_ui.refresh_deck()
-        elif need_progress_refresh:
-            capture_ui.refresh_live_progress()
-
-    ui.timer(0.4, drain_capture_events)
+    ui.timer(0.15, drain_capture_events)
 
     # --- Tab 1: Projects Portfolio & Release Curation ---
     def _render_projects_tab() -> None:
+        active_wb_handles["handles"] = None
         render_projects_tab(
             state,
-            on_select_project=lambda pid, open_wb: (select_project(pid, open_workbench=open_wb), status_bar.refresh()),
+            on_select_project=lambda pid, open_wb: (select_project(pid, open_workbench=open_wb), _safe_status_bar()),
             on_data_changed=refresh_all,
             on_delete_project=delete_project,
         )
@@ -440,6 +591,7 @@ def main_page() -> None:
     # --- Tab 2: Master-Detail Workbench (Outliner + 3-Level ECharts Analytics) ---
     def _render_workbench_tab(proj: dict[str, Any] | None) -> None:
         if not proj:
+            active_wb_handles["handles"] = None
             with ui.column().classes("w-full items-center justify-center py-20 gap-3"):
                 ui.icon("folder_open", size="36px").classes("ll-text-subtle")
                 ui.label("Select or create a project to get started.").classes("text-sm ll-text-muted")
@@ -448,17 +600,19 @@ def main_page() -> None:
                 ).classes("ll-btn-primary text-xs px-3.5")
             return
 
-        render_workbench(
+        active_wb_handles["handles"] = render_workbench(
             proj,
             state,
             capture_mgr,
             on_data_changed=refresh_all,
             on_smart_arm=capture_ui.smart_arm_case,
             on_send_to_studio=send_group_to_studio,
+            on_case_mutated=refresh_case_scoped,
         )
 
     # --- Tab 3: Chart Studio (Full-Viewport 3-Column Matplotlib Workspace — Zero Feature Loss) ---
     def _render_chart_studio_tab(proj: dict[str, Any] | None) -> None:
+        active_wb_handles["handles"] = None
         if not proj:
             with ui.column().classes("w-full items-center justify-center py-20 gap-2"):
                 ui.icon("bar_chart", size="36px").classes("ll-text-subtle")
@@ -533,6 +687,7 @@ def main_page() -> None:
 
     # --- Tab 4: Library & DB ---
     def _render_library_tab() -> None:
+        active_wb_handles["handles"] = None
         render_refs_workspace(
             on_changed=refresh_all,
             height_css="calc(100vh - 70px)",
@@ -554,6 +709,7 @@ def main_page() -> None:
             _render_workbench_tab(proj)
 
     main_view()
+    refresh_refs["main_view"] = guard_refreshable(main_view)
 
 
 init_db()
