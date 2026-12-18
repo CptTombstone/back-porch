@@ -92,6 +92,23 @@ def ensure_project_published_column(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE project ADD COLUMN is_published INTEGER NOT NULL DEFAULT 0;")
 
 
+def ensure_project_target_ci_column(conn: sqlite3.Connection) -> bool:
+    """Idempotently add `target_ci_moe_ms` (default 2.0) to `project` and backfill NULL/invalid rows."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
+    if not cols:
+        return False
+    changed = False
+    if "target_ci_moe_ms" not in cols:
+        conn.execute("ALTER TABLE project ADD COLUMN target_ci_moe_ms REAL NOT NULL DEFAULT 2.0;")
+        changed = True
+    cur = conn.execute(
+        "UPDATE project SET target_ci_moe_ms = 2.0 WHERE target_ci_moe_ms IS NULL OR target_ci_moe_ms <= 0;"
+    )
+    if cur.rowcount and cur.rowcount > 0:
+        changed = True
+    return changed
+
+
 _CFX_V192_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("sat_cfx_hw_telemetry", "avg_vram_used_mb", "REAL"),
     ("sat_cfx_frametime", "present_mode", "TEXT"),
@@ -407,15 +424,96 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
         conn.execute(stmt)
 
 
+_TEST_CASE_NEW_DDL = """
+CREATE TABLE test_case__new (
+    id                            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id                    INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
+    application_preset_id         INTEGER REFERENCES application_presets(id) ON DELETE SET NULL,
+    operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
+    system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
+    display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
+    peripheral_id                 INTEGER REFERENCES peripheral(id) ON DELETE RESTRICT,
+    tested_resolution_w           INTEGER CHECK (tested_resolution_w IS NULL OR tested_resolution_w > 0),
+    tested_resolution_h           INTEGER CHECK (tested_resolution_h IS NULL OR tested_resolution_h > 0),
+    tested_refresh_rate_hz        REAL NOT NULL CHECK (tested_refresh_rate_hz > 0),
+    tested_v_sync_condition       TEXT NOT NULL CHECK (
+        tested_v_sync_condition IN ('OFF', 'DOUBLE_BUFFER', 'TRIPLE_BUFFER', 'MAILBOX')
+    ),
+    tested_v_sync_provider        TEXT CHECK (
+        tested_v_sync_provider IS NULL OR tested_v_sync_provider IN ('APP', 'DRIVER')
+    ),
+    tested_vrr_condition          INTEGER NOT NULL DEFAULT 1 CHECK (tested_vrr_condition IN (0, 1)),
+    tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap > 0),
+    tested_framerate_cap_provider TEXT CHECK (
+        tested_framerate_cap_provider IS NULL OR tested_framerate_cap_provider IN ('APP', 'DRIVER', 'RTSS', 'SPECIALK')
+    ),
+    input_stimulus                TEXT NOT NULL DEFAULT 'CLICK' CHECK (
+        input_stimulus IN ('CLICK', 'MOUSE_MOVE', 'HOLD_CLICK', 'KEY_PRESS', 'GAMEPAD', 'AUDIO')
+    ),
+    input_action                  TEXT,
+    tech_stack_key                TEXT NOT NULL DEFAULT '',
+    status                        TEXT NOT NULL DEFAULT 'PLANNED' CHECK (
+        status IN ('PLANNED', 'IN-PROGRESS', 'COMPLETED', 'COMPLETED-PRIVATE')
+    )
+);
+"""
+
+
+def ensure_test_case_status_schema(db_path: Path = DB_PATH) -> bool:
+    """Idempotently widen test_case.status CHECK constraint to allow 'COMPLETED-PRIVATE'."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='test_case';"
+        ).fetchone()
+        if not row or not row["sql"]:
+            return False
+        if "COMPLETED-PRIVATE" in str(row["sql"]):
+            return False
+
+        existing_cols = [str(r["name"]) for r in conn.execute("PRAGMA table_info(test_case);")]
+        # Commit any implicit read state so PRAGMA foreign_keys = OFF takes effect cleanly
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("DROP TABLE IF EXISTS test_case__new;")
+            conn.execute(_TEST_CASE_NEW_DDL)
+            target_cols = [str(r["name"]) for r in conn.execute("PRAGMA table_info(test_case__new);")]
+            copy_cols = [c for c in target_cols if c in existing_cols]
+            col_list = ", ".join(copy_cols)
+            conn.execute(f"INSERT INTO test_case__new ({col_list}) SELECT {col_list} FROM test_case;")
+            conn.execute("DROP TABLE test_case;")
+            conn.execute("ALTER TABLE test_case__new RENAME TO test_case;")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);")
+            fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
+            if fk_issues:
+                raise RuntimeError(f"Foreign key check failed during test_case status migration: {fk_issues[:3]}")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+    bump_db_mutation_version(db_path)
+    return True
+
+
 def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing v2 SQLite database."""
     with get_connection(db_path) as conn:
         ensure_project_published_column(conn)
+        ensure_project_target_ci_column(conn)
         ensure_capframex_v192_schema(conn)
         ensure_system_profile_gpu_ref_columns(conn)
         ensure_gpu_clock_schema(conn)
         ensure_performance_indexes(conn)
-    return migrate_application_presets(db_path)
+    res = migrate_application_presets(db_path)
+    ensure_test_case_status_schema(db_path)
+    return res
 
 
 def init_db(db_path: Path = DB_PATH) -> dict[str, Any]:
@@ -439,11 +537,14 @@ def init_db(db_path: Path = DB_PATH) -> dict[str, Any]:
             schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
             conn.executescript(schema_sql)
         ensure_project_published_column(conn)
+        ensure_project_target_ci_column(conn)
         ensure_capframex_v192_schema(conn)
         ensure_system_profile_gpu_ref_columns(conn)
         ensure_gpu_clock_schema(conn)
         ensure_performance_indexes(conn)
-    return migrate_application_presets(db_path)
+    res = migrate_application_presets(db_path)
+    ensure_test_case_status_schema(db_path)
+    return res
 
 
 if __name__ == "__main__":

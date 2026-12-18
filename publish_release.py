@@ -42,8 +42,9 @@ def list_projects_summary(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
             SELECT p.id,
                    p.name,
                    p.is_published,
-                   COUNT(DISTINCT tc.id) AS case_count,
-                   COUNT(DISTINCT tr.id) AS run_count
+                   COUNT(DISTINCT CASE WHEN tc.status != 'COMPLETED-PRIVATE' THEN tc.id END) AS case_count,
+                   COUNT(DISTINCT CASE WHEN tc.status = 'COMPLETED-PRIVATE' THEN tc.id END) AS private_case_count,
+                   COUNT(DISTINCT CASE WHEN tc.status != 'COMPLETED-PRIVATE' THEN tr.id END) AS run_count
             FROM project p
             LEFT JOIN test_case tc ON tc.project_id = p.id
             LEFT JOIN test_run tr ON tr.test_case_id = tc.id
@@ -110,6 +111,8 @@ def _build_snapshot_db(src_db: Path, snap_db: Path, project_ids: list[int] | Non
         c.execute("PRAGMA foreign_keys = ON;")
         placeholders = ", ".join("?" for _ in published_ids)
         c.execute(f"DELETE FROM project WHERE id NOT IN ({placeholders});", published_ids)
+        # Strip private completed cases (cascades their test_runs, tech-stack links, and run-capture links)
+        c.execute("DELETE FROM test_case WHERE status = 'COMPLETED-PRIVATE';")
         c.execute(
             "DELETE FROM hub_capture WHERE id NOT IN (SELECT DISTINCT capture_id FROM lnk_run_capture);"
         )

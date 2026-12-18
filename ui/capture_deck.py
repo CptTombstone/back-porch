@@ -1067,9 +1067,14 @@ def create_capture_drawer(
                 manager.update_settings(CaptureSettings(**merged))
 
             with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
+                armed_ci_target = (
+                    float(armed_tc["project_target_ci_moe_ms"])
+                    if armed_tc and armed_tc.get("project_target_ci_moe_ms") is not None and float(armed_tc["project_target_ci_moe_ms"]) > 0
+                    else float(s.target_precision_ms or 2.0)
+                )
                 with ui.row().classes("w-full items-center justify-between gap-1"):
                     ui.label("Auto-Converge Loop").classes("ll-section-label")
-                    ui.label(f"Target ±{float(s.target_precision_ms or 2.0):g} ms · Assisted").classes(
+                    ui.label(f"Target ±{armed_ci_target:g} ms · Assisted").classes(
                         "text-[0.6875rem] ll-num ll-text-subtle"
                     )
 

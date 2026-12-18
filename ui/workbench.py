@@ -6,13 +6,15 @@ from typing import Any, Callable
 from nicegui import ui
 import numpy as np
 
+from analysis.case_matrix import CASE_STATUS_LABELS, COMPLETED_STATUSES
 from analysis.invariants import analyze_case_invariants
 from analysis.pareto import extract_effective_fps
 from capture.watcher import CaptureManager
 import services
 from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
-from ui.case_matrix_dialogs import open_bulk_edit_group_dialog, open_matrix_planner_dialog
+from ui.case_matrix_dialogs import open_bulk_edit_group_dialog
+from ui.matrix_planner import open_matrix_planner_dialog
 from ui.colors import INK_ON_DARK, INK_ON_WARN, bar_color_for_case, pill_style_css, resolve_tech_pill_colors
 from ui.echart_helpers import (
     build_case_boxplot_option,
@@ -76,7 +78,7 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
 
 
 def sync_default_case_collapse(wb: dict[str, Any], cases: list[dict[str, Any]]) -> None:
-    """Collapse COMPLETED cases the first time they are seen in this project session."""
+    """Collapse COMPLETED / COMPLETED-PRIVATE cases the first time they are seen in this project session."""
     seen: set[int] = wb.setdefault("seen_case_ids", set())
     collapsed: set[int] = wb.setdefault("collapsed_cases", set())
     for tc in cases:
@@ -84,7 +86,7 @@ def sync_default_case_collapse(wb: dict[str, Any], cases: list[dict[str, Any]]) 
         if cid in seen:
             continue
         seen.add(cid)
-        if str(tc.get("status") or "").upper() == "COMPLETED":
+        if str(tc.get("status") or "").upper() in COMPLETED_STATUSES:
             collapsed.add(cid)
 
 
@@ -240,7 +242,7 @@ def _group_cases(cases: list[dict[str, Any]], group_by: str) -> list[dict[str, A
         elif group_by == "status":
             st = str(tc.get("status") or "PLANNED")
             key = f"status:{st}"
-            label = st
+            label = CASE_STATUS_LABELS.get(st, st)
         else:
             cap_str = format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
             vrr_str = "VRR ON" if tc.get("tested_vrr_condition") else "VRR OFF"
@@ -855,10 +857,17 @@ def render_workbench(
                                                                 invariants=grp_inv,
                                                                 dark_mode=dark_mode,
                                                             )
-                                                        if str(tc.get("status") or "").upper() == "COMPLETED":
+                                                        c_status = str(tc.get("status") or "").upper()
+                                                        if c_status == "COMPLETED":
                                                             ui.icon("check_circle", size="14px").classes(
                                                                 "ll-text-positive shrink-0"
                                                             ).tooltip("Completed")
+                                                        elif c_status == "COMPLETED-PRIVATE":
+                                                            with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").tooltip(
+                                                                "Completed (excluded from publishing)"
+                                                            ):
+                                                                ui.icon("check_circle", size="14px").classes("ll-text-muted")
+                                                                ui.icon("visibility_off", size="13px").classes("ll-text-warning")
 
                                                     # Line 2: runs/target · Geomean · ±SD · FPS + Arm + overflow
                                                     with ui.row().classes(
@@ -1364,7 +1373,12 @@ def render_workbench(
         # =====================================================================
         def _render_level2_case(tc: dict[str, Any]) -> None:
             cid = int(tc["id"])
-            target_prec_ms = float(getattr(capture_mgr.settings, "target_precision_ms", 2.0) or 2.0)
+            raw_proj_ci = proj.get("target_ci_moe_ms")
+            target_prec_ms = (
+                max(0.1, float(raw_proj_ci))
+                if raw_proj_ci is not None and float(raw_proj_ci) > 0
+                else float(getattr(capture_mgr.settings, "target_precision_ms", 2.0) or 2.0)
+            )
             data = services.list_test_runs(cid, target_moe_ms=target_prec_ms)
             runs = data["runs"]
             agg = data["aggregate_stats"]
@@ -1414,17 +1428,17 @@ def render_workbench(
                         def on_status_change(e: Any) -> None:
                             new_status = str(e.value or "").upper()
                             services.update_test_case_status(cid, e.value)
-                            if new_status == "COMPLETED":
+                            if new_status in COMPLETED_STATUSES:
                                 wb["collapsed_cases"].add(cid)
                             elif new_status == "IN-PROGRESS":
                                 wb["collapsed_cases"].discard(cid)
                             on_data_changed()
 
                         ui.select(
-                            ["PLANNED", "IN-PROGRESS", "COMPLETED"],
+                            CASE_STATUS_LABELS,
                             value=tc["status"],
                             on_change=on_status_change,
-                        ).props("dense outlined options-dense").classes("w-40 min-w-[10rem] text-xs")
+                        ).props("dense outlined options-dense").classes("w-48 min-w-[11.5rem] text-xs")
 
                         ui.button(
                             "Armed" if is_armed else "Arm Case",

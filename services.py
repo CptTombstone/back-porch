@@ -15,6 +15,7 @@ from typing import Any, Callable
 import numpy as np
 
 from analysis.case_matrix import (
+    EXCLUDED_FROM_PUBLISH_STATUSES,
     apply_bulk_patch as _apply_bulk_patch_conn,
     create_planned_cases as _create_planned_cases_conn,
     load_project_case_signatures as _load_project_case_signatures_conn,
@@ -26,8 +27,10 @@ from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv
 from parsers.presentmon import parse_presentmon_csv
 from stats import (
+    DEFAULT_TARGET_MOE_MS,
     HARD_MIN_LATENCY_MS,
     analyze_run_shots,
+    analyze_sampling_sufficiency,
     classify_run_pooled_anomalies,
     compute_gpu_work_metrics,
     compute_latency_stats,
@@ -752,26 +755,36 @@ def list_projects() -> list[dict[str, Any]]:
             """
             SELECT p.*,
                    (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id) AS test_case_count,
-                   (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id AND tc.status = 'COMPLETED') AS completed_case_count,
+                   (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id AND tc.status IN ('COMPLETED', 'COMPLETED-PRIVATE')) AS completed_case_count,
+                   (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id AND tc.status = 'COMPLETED-PRIVATE') AS private_case_count,
+                   (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id AND tc.status != 'COMPLETED-PRIVATE') AS publishable_case_count,
                    (
                        SELECT COUNT(*)
                        FROM test_run tr
                        JOIN test_case tc ON tc.id = tr.test_case_id
                        WHERE tc.project_id = p.id
-                   ) AS run_count
+                   ) AS run_count,
+                   (
+                       SELECT COUNT(*)
+                       FROM test_run tr
+                       JOIN test_case tc ON tc.id = tr.test_case_id
+                       WHERE tc.project_id = p.id AND tc.status != 'COMPLETED-PRIVATE'
+                   ) AS publishable_run_count
             FROM project p
             ORDER BY p.ts_last_modified DESC, p.id DESC;
             """
         ).fetchall()
 
-        # Direct 3-table indexed scan for pooled outlier counts per project (avoids 10-way UNION ALL view)
-        case_samples: dict[tuple[int, int, str], list[float]] = defaultdict(list)
+        # Direct 3-table indexed scan for OSLTT counts, pooled outlier counts, and per-run CI convergence
+        case_run_samples: dict[tuple[int, int, str], dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
         case_stimulus: dict[tuple[int, int], str] = {}
+        case_status: dict[tuple[int, int], str] = {}
+        osltt_samples_by_proj: dict[int, int] = defaultdict(int)
         cur = conn.cursor()
         cur.row_factory = None
-        for pid_i, cid_i, stim, val in cur.execute(
+        for pid_i, cid_i, rid_i, stim, status_s, val in cur.execute(
             """
-            SELECT tc.project_id, tc.id, tc.input_stimulus, s.total_system_input_lag_ms
+            SELECT tc.project_id, tc.id, tr.id, tc.input_stimulus, tc.status, s.total_system_input_lag_ms
             FROM sat_osltt_latency s
             JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
             JOIN test_run tr ON tr.id = lrc.test_run_id
@@ -780,11 +793,13 @@ def list_projects() -> list[dict[str, Any]]:
             """
         ):
             case_stimulus[(pid_i, cid_i)] = str(stim or "CLICK")
-            case_samples[(pid_i, cid_i, "OSLTT_TOTAL")].append(float(val))
+            case_status[(pid_i, cid_i)] = str(status_s or "PLANNED").upper()
+            case_run_samples[(pid_i, cid_i, "OSLTT_TOTAL")][rid_i].append(float(val))
+            osltt_samples_by_proj[pid_i] += 1
 
-        for pid_i, cid_i, stim, pc_ms, ctp_ms, aip_ms, inst_ms in cur.execute(
+        for pid_i, cid_i, rid_i, stim, status_s, pc_ms, ctp_ms, aip_ms, inst_ms in cur.execute(
             """
-            SELECT tc.project_id, tc.id, tc.input_stimulus,
+            SELECT tc.project_id, tc.id, tr.id, tc.input_stimulus, tc.status,
                    s.pc_latency_ms, s.click_to_photon_ms,
                    s.all_input_to_photon_ms, s.instrumented_latency_ms
             FROM sat_pm_latency s
@@ -795,18 +810,19 @@ def list_projects() -> list[dict[str, Any]]:
             """
         ):
             case_stimulus[(pid_i, cid_i)] = str(stim or "CLICK")
+            case_status[(pid_i, cid_i)] = str(status_s or "PLANNED").upper()
             if pc_ms is not None:
-                case_samples[(pid_i, cid_i, "PM_PC_LATENCY")].append(float(pc_ms))
+                case_run_samples[(pid_i, cid_i, "PM_PC_LATENCY")][rid_i].append(float(pc_ms))
             if ctp_ms is not None:
-                case_samples[(pid_i, cid_i, "PM_CLICK_TO_PHOTON")].append(float(ctp_ms))
+                case_run_samples[(pid_i, cid_i, "PM_CLICK_TO_PHOTON")][rid_i].append(float(ctp_ms))
             if aip_ms is not None:
-                case_samples[(pid_i, cid_i, "PM_ALL_INPUT_TO_PHOTON")].append(float(aip_ms))
+                case_run_samples[(pid_i, cid_i, "PM_ALL_INPUT_TO_PHOTON")][rid_i].append(float(aip_ms))
             if inst_ms is not None:
-                case_samples[(pid_i, cid_i, "PM_INSTRUMENTED")].append(float(inst_ms))
+                case_run_samples[(pid_i, cid_i, "PM_INSTRUMENTED")][rid_i].append(float(inst_ms))
 
-        for pid_i, cid_i, stim, cfx_pc in cur.execute(
+        for pid_i, cid_i, rid_i, stim, status_s, cfx_pc in cur.execute(
             """
-            SELECT tc.project_id, tc.id, tc.input_stimulus, s.pc_latency_ms
+            SELECT tc.project_id, tc.id, tr.id, tc.input_stimulus, tc.status, s.pc_latency_ms
             FROM sat_cfx_latency s
             JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
             JOIN test_run tr ON tr.id = lrc.test_run_id
@@ -815,26 +831,75 @@ def list_projects() -> list[dict[str, Any]]:
             """
         ):
             case_stimulus[(pid_i, cid_i)] = str(stim or "CLICK")
-            case_samples[(pid_i, cid_i, "CFX_PC_LATENCY")].append(float(cfx_pc))
+            case_status[(pid_i, cid_i)] = str(status_s or "PLANNED").upper()
+            case_run_samples[(pid_i, cid_i, "CFX_PC_LATENCY")][rid_i].append(float(cfx_pc))
 
-    # Pick the same primary metric per (project_id, test_case_id) as the Workbench and evaluate pooled fences
-    metrics_by_case: dict[tuple[int, int], dict[str, list[float]]] = defaultdict(dict)
-    for (pid, cid, metric), vals in case_samples.items():
-        metrics_by_case[(pid, cid)][metric] = vals
+        pm_samples_by_proj: dict[int, int] = defaultdict(int)
+        for pid_i, pm_cnt in cur.execute(
+            """
+            SELECT tc.project_id,
+                   SUM(COALESCE(NULLIF(ft.total_frames, 0), lat_cnt.cnt, 0)) AS pm_frames
+            FROM test_run tr
+            JOIN test_case tc ON tc.id = tr.test_case_id
+            JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            LEFT JOIN sat_pm_frametime ft ON ft.capture_id = hc.id
+            LEFT JOIN (
+                SELECT capture_id, COUNT(*) AS cnt
+                FROM sat_pm_latency
+                WHERE is_excluded = 0
+                GROUP BY capture_id
+            ) lat_cnt ON lat_cnt.capture_id = hc.id
+            WHERE hc.source_system = 'PRESENTMON'
+            GROUP BY tc.project_id;
+            """
+        ):
+            pm_samples_by_proj[int(pid_i)] = int(pm_cnt or 0)
+
+    proj_target_ci: dict[int, float] = {}
+    for r in rows:
+        pid_i = int(r["id"])
+        raw_ci = r["target_ci_moe_ms"] if "target_ci_moe_ms" in r.keys() else None
+        proj_target_ci[pid_i] = max(0.1, float(raw_ci)) if raw_ci is not None and float(raw_ci) > 0 else DEFAULT_TARGET_MOE_MS
+
+    # Pick the same primary metric per (project_id, test_case_id) as the Workbench and evaluate pooled fences + CI convergence
+    metrics_by_case: dict[tuple[int, int], dict[str, dict[int, list[float]]]] = defaultdict(dict)
+    for (pid, cid, metric), run_map in case_run_samples.items():
+        metrics_by_case[(pid, cid)][metric] = run_map
 
     outliers_by_proj: dict[int, int] = defaultdict(int)
+    converged_by_proj: dict[int, int] = defaultdict(int)
     for (pid, cid), m_dict in metrics_by_case.items():
         prim = _pick_metric_series(set(m_dict.keys()), case_stimulus.get((pid, cid), "CLICK"))
         if prim and prim in m_dict:
+            run_map = m_dict[prim]
+            pooled_vals = [v for rvals in run_map.values() for v in rvals]
             min_ms = HARD_MIN_LATENCY_MS if prim == "OSLTT_TOTAL" else None
             outliers_by_proj[pid] += int(
-                detect_total_latency_outliers(m_dict[prim], min_valid_ms=min_ms)["count"]
+                detect_total_latency_outliers(pooled_vals, min_valid_ms=min_ms)["count"]
             )
+            if case_status.get((pid, cid), "PLANNED") not in EXCLUDED_FROM_PUBLISH_STATUSES:
+                valid_runs_samples = [rvals for rvals in run_map.values() if len(rvals) >= 2]
+                suff = analyze_sampling_sufficiency(
+                    valid_runs_samples,
+                    target_moe_ms=proj_target_ci.get(pid, DEFAULT_TARGET_MOE_MS),
+                )
+                if suff.get("status") == "converged":
+                    converged_by_proj[pid] += 1
 
     result: list[dict[str, Any]] = []
     for r in rows:
         item = dict(r)
-        item["outlier_count"] = outliers_by_proj.get(int(item["id"]), 0)
+        pid_i = int(item["id"])
+        ci_total_c = int(item.get("publishable_case_count") or 0)
+        conv_c = int(converged_by_proj.get(pid_i, 0))
+        item["target_ci_moe_ms"] = proj_target_ci.get(pid_i, DEFAULT_TARGET_MOE_MS)
+        item["outlier_count"] = outliers_by_proj.get(pid_i, 0)
+        item["osltt_sample_count"] = int(osltt_samples_by_proj.get(pid_i, 0))
+        item["presentmon_sample_count"] = int(pm_samples_by_proj.get(pid_i, 0))
+        item["ci_target_case_count"] = ci_total_c
+        item["ci_converged_count"] = conv_c
+        item["ci_converged_pct"] = int(round((conv_c / ci_total_c) * 100.0)) if ci_total_c > 0 else None
         result.append(item)
 
     if token is not None:
@@ -849,6 +914,7 @@ def create_project(
     description: str | None = None,
     target_runs_per_case: int = 3,
     min_valid_shots_per_run: int = 30,
+    target_ci_moe_ms: float = DEFAULT_TARGET_MOE_MS,
 ) -> int:
     now = _now_iso()
     fields = {
@@ -856,11 +922,50 @@ def create_project(
         "description": (description or "").strip() or None,
         "target_runs_per_case": max(1, int(target_runs_per_case)),
         "min_valid_shots_per_run": max(1, int(min_valid_shots_per_run)),
+        "target_ci_moe_ms": max(0.1, float(target_ci_moe_ms)),
         "ts_created": now,
         "ts_last_modified": now,
     }
     with get_connection() as conn:
         return _upsert_row(conn, "project", fields)
+
+
+def create_project_with_matrix(
+    *,
+    name: str,
+    description: str | None = None,
+    target_runs_per_case: int = 3,
+    min_valid_shots_per_run: int = 30,
+    target_ci_moe_ms: float = DEFAULT_TARGET_MOE_MS,
+    planned_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Atomically create a project and all selected initial matrix test cases in a single SQLite transaction."""
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Project name is required.")
+    now = _now_iso()
+    fields = {
+        "name": clean_name,
+        "description": (description or "").strip() or None,
+        "target_runs_per_case": max(1, int(target_runs_per_case)),
+        "min_valid_shots_per_run": max(1, int(min_valid_shots_per_run)),
+        "target_ci_moe_ms": max(0.1, float(target_ci_moe_ms)),
+        "ts_created": now,
+        "ts_last_modified": now,
+    }
+    with get_connection() as conn:
+        pid = _upsert_row(conn, "project", fields)
+        batch_res = (
+            _create_planned_cases_conn(conn, pid, planned_rows)
+            if planned_rows
+            else {"created_count": 0, "skipped_existing": 0, "created_ids": []}
+        )
+    return {
+        "project_id": int(pid),
+        "created_count": int(batch_res.get("created_count", 0)),
+        "skipped_existing": int(batch_res.get("skipped_existing", 0)),
+        "created_ids": list(batch_res.get("created_ids", [])),
+    }
 
 
 def update_project(
@@ -870,14 +975,17 @@ def update_project(
     description: str | None = None,
     target_runs_per_case: int = 3,
     min_valid_shots_per_run: int = 30,
+    target_ci_moe_ms: float | None = None,
 ) -> None:
-    fields = {
+    fields: dict[str, Any] = {
         "name": name.strip(),
         "description": (description or "").strip() or None,
         "target_runs_per_case": max(1, int(target_runs_per_case)),
         "min_valid_shots_per_run": max(1, int(min_valid_shots_per_run)),
         "ts_last_modified": _now_iso(),
     }
+    if target_ci_moe_ms is not None:
+        fields["target_ci_moe_ms"] = max(0.1, float(target_ci_moe_ms))
     with get_connection() as conn:
         _upsert_row(conn, "project", fields, item_id=int(project_id))
 
@@ -1987,11 +2095,12 @@ def pool_run_telemetry(
     return pooled_hw, pooled_ft
 
 
-def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str, Any]:
+def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> dict[str, Any]:
     with get_connection() as conn:
         tc_row = conn.execute(
             """
             SELECT tc.*,
+                   p.target_ci_moe_ms AS project_target_ci_moe_ms,
                    a.title AS app_title,
                    a.executable_name AS app_executable,
                    ap.name AS app_preset_name,
@@ -2000,6 +2109,7 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str
                    sp.gpu_idle_power_w,
                    sp.gpu_tdp_w
             FROM test_case tc
+            JOIN project p ON p.id = tc.project_id
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
@@ -2008,6 +2118,15 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str
             (test_case_id,),
         ).fetchone()
         tc_dict = dict(tc_row) if tc_row else None
+        if target_moe_ms is None:
+            raw_proj_ci = tc_dict.get("project_target_ci_moe_ms") if tc_dict else None
+            resolved_target_moe_ms = (
+                max(0.1, float(raw_proj_ci))
+                if raw_proj_ci is not None and float(raw_proj_ci) > 0
+                else DEFAULT_TARGET_MOE_MS
+            )
+        else:
+            resolved_target_moe_ms = max(0.1, float(target_moe_ms))
         fb_max_clock: float | None = None
         fb_max_power: float | None = None
         if tc_dict:
@@ -2346,7 +2465,7 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float = 2.0) -> dict[str
         "run_consistency": compute_run_consistency(
             agg_runs,
             case_pattern=case_pattern_dict,
-            target_moe_ms=target_moe_ms,
+            target_moe_ms=resolved_target_moe_ms,
         ),
         "case_pattern": case_pattern_dict,
         "matching_sources": matching_sources,
@@ -2749,7 +2868,8 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
                    d.model AS display_model,
                    p.name AS project_name,
                    p.target_runs_per_case,
-                   p.min_valid_shots_per_run
+                   p.min_valid_shots_per_run,
+                   p.target_ci_moe_ms AS project_target_ci_moe_ms
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id

@@ -1,0 +1,968 @@
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from nicegui import ui
+
+from analysis.case_matrix import (
+    CASE_FIELD_BY_KEY,
+    DEFAULT_ACTION_BY_STIMULUS,
+    QUICK_FPS_CAPS,
+    QUICK_REFRESH_RATES,
+    QUICK_RESOLUTIONS,
+    build_tech_config_tree,
+    compose_tech_stacks,
+    decompose_tech_stacks,
+    extract_scoped_facets,
+    filter_configs_by_facets,
+    format_cap_pair,
+    format_resolution,
+    format_tech_config_chip_label,
+    format_tech_stack_label,
+    generate_matrix_permutations,
+    normalize_cap_pair,
+    normalize_resolution,
+    normalize_tech_stack,
+    seed_matrix_from_cases,
+)
+import services
+from ui.case_matrix_dialogs import (
+    _ancestors_for_config,
+    _collect_branch_keys,
+    _collect_scoped_leaf_ids,
+    _presets_by_app_map,
+    _render_tech_tree_browser,
+    open_inline_new_preset_dialog,
+    open_inline_new_tech_config_dialog,
+)
+from ui.helpers import segmented_toggle
+
+
+# Ordered dimensions exposed in the Experiment Matrix Planner
+MATRIX_DIM_ORDER: tuple[str, ...] = (
+    "application_id",
+    "application_preset_id",
+    "tech_config_ids",
+    "framerate_cap_pair",
+    "tested_v_sync_condition",
+    "tested_v_sync_provider",
+    "tested_vrr_condition",
+    "display_id",
+    "tested_refresh_rate_hz",
+    "resolution",
+    "input_stimulus",
+    "input_action",
+    "system_profile_id",
+    "operating_system_id",
+    "peripheral_id",
+)
+
+
+def build_matrix_planner_state(
+    ref_data: dict[str, Any],
+    *,
+    project_id: int | None = None,
+    seed_cases: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Initialize mutable Matrix Planner state for either an existing project or a draft new project.
+
+    - Existing Project Mode (project_id is int): loads existing project signatures for duplicate detection.
+    - Draft / New Project Mode (project_id is None): skips duplicate lookup so all generated permutations are New.
+    """
+    existing_sigs = (
+        services.list_project_case_signatures(int(project_id))
+        if project_id is not None
+        else set()
+    )
+
+    default_app_id = int(ref_data["applications"][0]["id"]) if ref_data.get("applications") else None
+    default_disp = ref_data["displays"][0] if ref_data.get("displays") else {}
+    default_disp_id = int(default_disp["id"]) if default_disp else None
+    default_hz = float(default_disp.get("max_refresh_rate") or 240.0)
+    default_res = normalize_resolution(default_disp.get("max_resolution_w"), default_disp.get("max_resolution_h"))
+    default_sys = int(ref_data["system_profiles"][0]["id"]) if ref_data.get("system_profiles") else None
+    default_os = int(ref_data["operating_systems"][0]["id"]) if ref_data.get("operating_systems") else None
+    default_periph = int(ref_data["peripherals"][0]["id"]) if ref_data.get("peripherals") else None
+
+    if seed_cases:
+        seed_consts, seed_vars = seed_matrix_from_cases(seed_cases)
+    else:
+        seed_consts = {
+            "application_id": default_app_id,
+            "application_preset_id": None,
+            "display_id": default_disp_id,
+            "tested_refresh_rate_hz": default_hz,
+            "resolution": default_res,
+            "tested_v_sync_condition": "OFF",
+            "tested_v_sync_provider": None,
+            "tested_vrr_condition": True,
+            "framerate_cap_pair": (None, None),
+            "input_stimulus": "CLICK",
+            "input_action": DEFAULT_ACTION_BY_STIMULUS["CLICK"],
+            "system_profile_id": default_sys,
+            "operating_system_id": default_os,
+            "peripheral_id": default_periph,
+            "status": "PLANNED",
+        }
+        seed_vars = {"tech_config_ids": [()]}
+
+    modes: dict[str, str] = {}
+    const_vals: dict[str, Any] = {}
+    var_vals: dict[str, list[Any]] = {}
+    nullable_var_dims = (
+        "application_preset_id",
+        "framerate_cap_pair",
+        "tested_v_sync_provider",
+        "system_profile_id",
+        "operating_system_id",
+        "peripheral_id",
+        "resolution",
+        "input_action",
+    )
+    for k in MATRIX_DIM_ORDER:
+        if k == "tech_config_ids":
+            continue
+        if k in seed_vars:
+            modes[k] = "var"
+            var_vals[k] = list(seed_vars[k])
+            const_vals[k] = seed_vars[k][0] if seed_vars[k] else None
+        else:
+            modes[k] = "const"
+            c_val = seed_consts.get(k)
+            const_vals[k] = c_val
+            var_vals[k] = [c_val] if (c_val is not None or k in nullable_var_dims) else []
+
+    if seed_cases:
+        seed_stacks = [
+            normalize_tech_stack(
+                c.get("tech_config_ids")
+                if c.get("tech_config_ids") is not None
+                else [s["tech_config_id"] for s in (c.get("tech_stack") or []) if s.get("tech_config_id") is not None]
+            )
+            for c in seed_cases
+        ]
+        init_pinned, init_varied_lists = decompose_tech_stacks(seed_stacks)
+        init_varied: list[tuple[int, ...]] = [tuple(v) for v in init_varied_lists]
+    else:
+        init_pinned = []
+        init_varied = [()]
+
+    init_tree = build_tech_config_tree(ref_data.get("pipeline_tech_configs") or [])
+    init_expanded = _collect_branch_keys(init_tree, kinds={"vendor"})
+    for cid in init_pinned:
+        init_expanded.update(_ancestors_for_config(init_tree, cid))
+    for st in init_varied:
+        for cid in st:
+            init_expanded.update(_ancestors_for_config(init_tree, cid))
+
+    custom_caps: list[tuple[int | None, str | None]] = list(QUICK_FPS_CAPS)
+    for c_pair in ([const_vals.get("framerate_cap_pair")] + list(var_vals.get("framerate_cap_pair") or [])):
+        if isinstance(c_pair, tuple) and c_pair not in custom_caps:
+            custom_caps.append(c_pair)
+
+    custom_hzs: list[float] = list(QUICK_REFRESH_RATES)
+    for hz_v in ([const_vals.get("tested_refresh_rate_hz")] + list(var_vals.get("tested_refresh_rate_hz") or [])):
+        if hz_v is not None and float(hz_v) not in custom_hzs:
+            custom_hzs.append(float(hz_v))
+
+    custom_resolutions: list[tuple[int, int]] = list(QUICK_RESOLUTIONS)
+    for r_pair in ([const_vals.get("resolution")] + list(var_vals.get("resolution") or [])):
+        if isinstance(r_pair, tuple) and r_pair[0] and r_pair[1] and r_pair not in custom_resolutions:
+            custom_resolutions.append((int(r_pair[0]), int(r_pair[1])))
+
+    return {
+        "project_id": int(project_id) if project_id is not None else None,
+        "ref_data": ref_data,
+        "existing_sigs": existing_sigs,
+        "modes": modes,
+        "const_vals": const_vals,
+        "var_vals": var_vals,
+        "pinned_tech_ids": list(init_pinned),
+        "varied_tech_stacks": list(init_varied),
+        "tech_tree_expanded": init_expanded,
+        "tech_tree_search": {"q": ""},
+        "tech_extra_filters": {},
+        "configured_branch_keys": set(),
+        "scoped_contributed_ids": set(),
+        "custom_caps": custom_caps,
+        "custom_hzs": custom_hzs,
+        "custom_resolutions": custom_resolutions,
+        "unchecked_sigs": set(),
+    }
+
+
+def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
+    """Compute generated permutations, active variation columns, and selected new rows from m_state."""
+    consts: dict[str, Any] = {"status": "PLANNED"}
+    vars_dict: dict[str, list[Any]] = {}
+    for k in MATRIX_DIM_ORDER:
+        if k == "tech_config_ids":
+            continue
+        if m_state["modes"][k] == "var":
+            vars_dict[k] = list(m_state["var_vals"][k])
+        else:
+            consts[k] = m_state["const_vals"].get(k)
+
+    rows = generate_matrix_permutations(
+        consts,
+        vars_dict,
+        _presets_by_app_map(m_state["ref_data"]),
+        m_state["existing_sigs"],
+        pinned_tech_ids=m_state["pinned_tech_ids"],
+        varied_tech_stacks=m_state["varied_tech_stacks"],
+    )
+    composed_stacks = compose_tech_stacks(m_state["pinned_tech_ids"], m_state["varied_tech_stacks"])
+    tech_is_varying = len(composed_stacks) > 1
+    other_dims = [k for k in MATRIX_DIM_ORDER if k != "tech_config_ids"]
+    active_var_keys = [
+        k
+        for k in MATRIX_DIM_ORDER
+        if (k == "tech_config_ids" and tech_is_varying)
+        or (k != "tech_config_ids" and m_state["modes"][k] == "var")
+    ]
+    const_keys = [k for k in other_dims if m_state["modes"][k] == "const"]
+    if not active_var_keys:
+        active_var_keys = ["application_id", "tech_config_ids"]
+
+    new_rows = [r for r in rows if not r["exists"]]
+    exist_rows = [r for r in rows if r["exists"]]
+    selected_rows = [r for r in new_rows if r["signature"] not in m_state["unchecked_sigs"]]
+
+    return {
+        "rows": rows,
+        "new_rows": new_rows,
+        "exist_rows": exist_rows,
+        "selected_rows": selected_rows,
+        "active_var_keys": active_var_keys,
+        "const_keys": const_keys,
+        "composed_stacks": composed_stacks,
+        "tech_is_varying": tech_is_varying,
+    }
+
+
+def render_matrix_planner_workspace(
+    m_state: dict[str, Any],
+    *,
+    render_footer: Callable[[list[dict[str, Any]]], None] | None = None,
+    on_selection_changed: Callable[[list[dict[str, Any]]], None] | None = None,
+) -> dict[str, Callable[[], None]]:
+    """Render the reusable 3-column Experiment Matrix Planner workspace inside the current NiceGUI container.
+
+    Works identically in Existing Project Mode (m_state['existing_sigs'] populated) and
+    Draft / New Project Mode (m_state['existing_sigs'] empty).
+    """
+
+    def _active_app_ids() -> list[int]:
+        if m_state["modes"]["application_id"] == "var":
+            return [int(a) for a in m_state["var_vals"]["application_id"] if a is not None]
+        v = m_state["const_vals"].get("application_id")
+        return [int(v)] if v is not None else []
+
+    def _toggle_mode(k: str, new_mode: str) -> None:
+        if m_state["modes"][k] == new_mode:
+            return
+        m_state["modes"][k] = new_mode
+        if new_mode == "var" and not m_state["var_vals"][k]:
+            cv = m_state["const_vals"].get(k)
+            if cv is not None or k in ("application_preset_id", "framerate_cap_pair", "tested_v_sync_provider"):
+                m_state["var_vals"][k] = [cv]
+        elif new_mode == "const" and m_state["var_vals"][k]:
+            m_state["const_vals"][k] = m_state["var_vals"][k][0]
+        left_pane.refresh()
+        right_pane.refresh()
+
+    def _toggle_var_chip(k: str, val: Any) -> None:
+        lst = m_state["var_vals"][k]
+        if val in lst:
+            lst.remove(val)
+        else:
+            lst.append(val)
+        left_pane.refresh()
+        right_pane.refresh()
+
+    def _format_cell(k: str, row: dict[str, Any]) -> str:
+        spec = CASE_FIELD_BY_KEY[k]
+        if k == "framerate_cap_pair":
+            val = (row.get("tested_framerate_cap"), row.get("tested_framerate_cap_provider"))
+        elif k == "resolution":
+            val = (row.get("tested_resolution_w"), row.get("tested_resolution_h"))
+        else:
+            val = row.get(k)
+        return spec.formatter(val, m_state["ref_data"]) if spec.formatter else str(val)
+
+    # Main 3-Column Split: [1: Pipeline Tech Stack] | [2: Dimensions & Constants] | [3: Generated Plan Preview]
+    with ui.row().classes("w-full flex-1 min-h-0 gap-3 flex-nowrap overflow-hidden"):
+        # COLUMN 1 (34%): Dedicated Full-Height Composable Pipeline Tech Stack Column
+        with ui.column().classes("h-full min-h-0 ll-panel p-2.5 gap-2 flex-nowrap overflow-hidden").style("flex: 0 0 34%;"):
+            tree_refresh_ref: dict[str, Callable[[], None] | None] = {"fn": None}
+
+            def _sync_tech_views() -> None:
+                tech_header_and_summary.refresh()
+                if tree_refresh_ref["fn"] is not None:
+                    tree_refresh_ref["fn"]()
+                right_pane.refresh()
+
+            def _sync_configured_scope() -> None:
+                """Recompute scoped matching configs from configured branches + active facets into varied_tech_stacks."""
+                all_cfgs = m_state["ref_data"].get("pipeline_tech_configs") or []
+                cfg_by_id = {int(c["id"]): c for c in all_cfgs}
+                raw_tree = build_tech_config_tree(all_cfgs)
+                scoped_keys = m_state["configured_branch_keys"]
+                scoped_ids = _collect_scoped_leaf_ids(raw_tree, scoped_keys)
+
+                if scoped_ids:
+                    avail_facets = extract_scoped_facets(all_cfgs, scoped_ids)
+                    for fk in list(m_state["tech_extra_filters"].keys()):
+                        valid_vals = set(avail_facets.get(fk) or ())
+                        kept = m_state["tech_extra_filters"][fk] & valid_vals
+                        if kept:
+                            m_state["tech_extra_filters"][fk] = kept
+                        else:
+                            m_state["tech_extra_filters"].pop(fk, None)
+                    scoped_cfgs = [cfg_by_id[cid] for cid in scoped_ids if cid in cfg_by_id]
+                    matched_ids = [
+                        int(c["id"])
+                        for c in filter_configs_by_facets(scoped_cfgs, m_state["tech_extra_filters"])
+                    ]
+                else:
+                    matched_ids = []
+
+                pinned_set = set(m_state["pinned_tech_ids"])
+                new_contrib = [cid for cid in matched_ids if cid not in pinned_set]
+                new_contrib_set = set(new_contrib)
+                prev_contrib_set: set[int] = m_state["scoped_contributed_ids"]
+
+                removed_set = prev_contrib_set - new_contrib_set
+                if removed_set:
+                    rm_tuples = {(cid,) for cid in removed_set}
+                    m_state["varied_tech_stacks"] = [
+                        st for st in m_state["varied_tech_stacks"] if st not in rm_tuples
+                    ]
+
+                existing_v = set(m_state["varied_tech_stacks"])
+                for cid in new_contrib:
+                    tup = (cid,)
+                    if tup not in existing_v:
+                        m_state["varied_tech_stacks"].append(tup)
+                        existing_v.add(tup)
+
+                m_state["scoped_contributed_ids"] = new_contrib_set
+
+            def _toggle_configure(branch_key: str) -> None:
+                sk = m_state["configured_branch_keys"]
+                if branch_key in sk:
+                    sk.discard(branch_key)
+                else:
+                    sk.add(branch_key)
+                _sync_configured_scope()
+                _sync_tech_views()
+
+            def _clear_scope() -> None:
+                m_state["configured_branch_keys"].clear()
+                m_state["tech_extra_filters"].clear()
+                _sync_configured_scope()
+                _sync_tech_views()
+
+            def _on_facets_changed() -> None:
+                if m_state["configured_branch_keys"]:
+                    _sync_configured_scope()
+                _sync_tech_views()
+
+            def _toggle_pin(cid: int) -> None:
+                pinned = m_state["pinned_tech_ids"]
+                if cid in pinned:
+                    pinned.remove(cid)
+                else:
+                    pinned.append(cid)
+                    pinned.sort()
+                    if (cid,) in m_state["varied_tech_stacks"]:
+                        m_state["varied_tech_stacks"].remove((cid,))
+                    m_state["scoped_contributed_ids"].discard(cid)
+                if m_state["configured_branch_keys"]:
+                    _sync_configured_scope()
+                _sync_tech_views()
+
+            def _toggle_vary(cid: int) -> None:
+                varied = m_state["varied_tech_stacks"]
+                tup = (cid,)
+                if tup in varied:
+                    varied.remove(tup)
+                    m_state["scoped_contributed_ids"].discard(cid)
+                else:
+                    varied.append(tup)
+                    if cid in m_state["pinned_tech_ids"]:
+                        m_state["pinned_tech_ids"].remove(cid)
+                _sync_tech_views()
+
+            def _toggle_branch_vary(cids: list[int], remove_all: bool) -> None:
+                varied = m_state["varied_tech_stacks"]
+                pinned = m_state["pinned_tech_ids"]
+                if remove_all:
+                    rm_set = {(int(c),) for c in cids}
+                    m_state["varied_tech_stacks"] = [st for st in varied if st not in rm_set]
+                    m_state["scoped_contributed_ids"].difference_update(int(c) for c in cids)
+                else:
+                    existing_v = set(varied)
+                    for c in cids:
+                        ci = int(c)
+                        tup = (ci,)
+                        if tup not in existing_v:
+                            varied.append(tup)
+                            existing_v.add(tup)
+                        if ci in pinned:
+                            pinned.remove(ci)
+                _sync_tech_views()
+
+            def _toggle_baseline(include: bool) -> None:
+                varied = m_state["varied_tech_stacks"]
+                if include and () not in varied:
+                    varied.insert(0, ())
+                elif not include and () in varied:
+                    varied.remove(())
+                _sync_tech_views()
+
+            def _remove_varied(st: tuple[int, ...]) -> None:
+                if st in m_state["varied_tech_stacks"]:
+                    m_state["varied_tech_stacks"].remove(st)
+                if len(st) == 1:
+                    m_state["scoped_contributed_ids"].discard(int(st[0]))
+                _sync_tech_views()
+
+            def _on_new_tech(new_cid: int) -> None:
+                m_state["ref_data"] = services.get_reference_data()
+                tup = (int(new_cid),)
+                if tup not in m_state["varied_tech_stacks"]:
+                    m_state["varied_tech_stacks"].append(tup)
+                new_tree = build_tech_config_tree(m_state["ref_data"].get("pipeline_tech_configs") or [])
+                m_state["tech_tree_expanded"].update(_ancestors_for_config(new_tree, int(new_cid)))
+                _sync_tech_views()
+
+            @ui.refreshable
+            def tech_header_and_summary() -> None:
+                rd_now = m_state["ref_data"]
+                cfgs_by_id = {int(c["id"]): c for c in (rd_now.get("pipeline_tech_configs") or [])}
+                pinned = m_state["pinned_tech_ids"]
+                varied = m_state["varied_tech_stacks"]
+                composed = compose_tech_stacks(pinned, varied)
+
+                with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap shrink-0"):
+                    with ui.row().classes("items-center gap-1.5 min-w-0 flex-wrap"):
+                        ui.label("Pipeline Tech Stack").classes("text-xs font-semibold ll-text")
+                        if len(composed) > 1:
+                            lbl_st = f"Sweeping {len(composed)}" + (f" · {len(pinned)} Pinned" if pinned else "")
+                            ui.label(lbl_st).classes("ll-badge ll-badge-info ll-num")
+                        elif len(composed) == 1 and pinned:
+                            ui.label(f"Const · {len(pinned)} Pinned").classes("ll-badge ll-badge-warn ll-num")
+                        elif len(composed) == 1:
+                            ui.label("Const · 1 Stack").classes("ll-badge ll-badge-neutral ll-num")
+                        else:
+                            ui.label("None Selected").classes("ll-badge ll-badge-warn")
+
+                    ui.button(
+                        "+ New",
+                        color=None,
+                        on_click=lambda: open_inline_new_tech_config_dialog(
+                            m_state["ref_data"],
+                            on_created=_on_new_tech,
+                        ),
+                    ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5 shrink-0")
+
+                with ui.column().classes("w-full ll-surface-inset ll-border p-2 gap-1.5 shrink-0").style("border-radius: 2px;"):
+                    with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
+                        ui.label("Pinned (Constant in all cases):").classes("ll-facet-label shrink-0")
+                        if not pinned:
+                            ui.label("None").classes("text-[0.6875rem] ll-text-subtle")
+                        else:
+                            for pid_t in list(pinned):
+                                cfg_obj = cfgs_by_id.get(int(pid_t))
+                                lbl = format_tech_config_chip_label(cfg_obj) if cfg_obj else f"#{pid_t}"
+                                with ui.row().classes("ll-badge ll-badge-warn items-center gap-0.5"):
+                                    ui.label(lbl)
+                                    ui.button(
+                                        icon="close",
+                                        on_click=lambda x=pid_t: _toggle_pin(x),
+                                    ).props("flat round dense size=xs").classes("ll-btn-ghost")
+
+                    with ui.row().classes("w-full items-center justify-between gap-1.5 flex-wrap pt-1 ll-divider-t"):
+                        ui.label("Varying (Swept across cases):").classes("ll-facet-label shrink-0")
+                        ui.checkbox(
+                            "Include Baseline (no variable layer)",
+                            value=() in varied,
+                            on_change=lambda e: _toggle_baseline(bool(e.value)),
+                        ).props("dense").classes("text-[0.6875rem] ll-text-muted")
+
+                    with ui.row().classes("w-full items-center gap-1 flex-wrap overflow-y-auto").style("max-height: 7.5rem;"):
+                        if not varied:
+                            empty_msg = (
+                                "Pinned only (Constant across all cases)"
+                                if pinned
+                                else "Select Baseline above or click Vary on any config below"
+                            )
+                            ui.label(empty_msg).classes("text-[0.6875rem] ll-text-subtle")
+                        else:
+                            for st in list(varied):
+                                if st == ():
+                                    v_lbl = "Baseline (Pinned only)" if pinned else "Pure Baseline"
+                                else:
+                                    v_lbl = format_tech_stack_label(st, rd_now)
+                                with ui.row().classes("ll-badge ll-badge-info items-center gap-0.5"):
+                                    ui.label(v_lbl)
+                                    ui.button(
+                                        icon="close",
+                                        on_click=lambda s=st: _remove_varied(s),
+                                    ).props("flat round dense size=xs").classes("ll-btn-ghost")
+
+            tech_header_and_summary()
+
+            tree_refresh_ref["fn"] = _render_tech_tree_browser(
+                lambda: m_state["ref_data"].get("pipeline_tech_configs") or [],
+                m_state["tech_tree_expanded"],
+                m_state["tech_tree_search"],
+                extra_filters=m_state["tech_extra_filters"],
+                configured_branch_keys=m_state["configured_branch_keys"],
+                fill_height=True,
+                mode="composable",
+                get_pinned_ids=lambda: set(m_state["pinned_tech_ids"]),
+                get_varied_single_ids=lambda: {st[0] for st in m_state["varied_tech_stacks"] if len(st) == 1},
+                on_toggle_pin=_toggle_pin,
+                on_toggle_vary=_toggle_vary,
+                on_toggle_branch_vary=_toggle_branch_vary,
+                on_toggle_configure=_toggle_configure,
+                on_clear_scope=_clear_scope,
+                on_facets_changed=_on_facets_changed,
+            )
+
+        # COLUMN 2 (31%): Additional Variation Axes & Shared Constants
+        with ui.column().classes("h-full min-h-0 overflow-y-auto pr-1.5 gap-3").style("flex: 0 0 31%;"):
+            @ui.refreshable
+            def left_pane() -> None:
+                rd = m_state["ref_data"]
+                app_ids_active = _active_app_ids()
+
+                def _dim_header(k: str, extra_btn: Callable[[], None] | None = None) -> None:
+                    spec = CASE_FIELD_BY_KEY[k]
+                    with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap"):
+                        ui.label(spec.label).classes("text-xs font-semibold ll-text")
+                        with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
+                            if extra_btn is not None:
+                                extra_btn()
+                            segmented_toggle(
+                                [("const", "Const", None), ("var", "Var", None)],
+                                m_state["modes"][k],
+                                lambda nm, key=k: _toggle_mode(key, nm),
+                            )
+
+                def _render_dim_control(k: str) -> None:
+                    spec = CASE_FIELD_BY_KEY[k]
+                    is_var = m_state["modes"][k] == "var"
+
+                    extra_fn: Callable[[], None] | None = None
+                    if k == "application_preset_id":
+                        def _on_new_preset(new_pid: int, aid: int) -> None:
+                            m_state["ref_data"] = services.get_reference_data()
+                            if m_state["modes"]["application_id"] == "const":
+                                m_state["const_vals"]["application_id"] = aid
+                            elif aid not in m_state["var_vals"]["application_id"]:
+                                m_state["var_vals"]["application_id"].append(aid)
+                            if m_state["modes"]["application_preset_id"] == "var":
+                                if new_pid not in m_state["var_vals"]["application_preset_id"]:
+                                    m_state["var_vals"]["application_preset_id"].append(new_pid)
+                            else:
+                                m_state["const_vals"]["application_preset_id"] = new_pid
+                            left_pane.refresh()
+                            right_pane.refresh()
+
+                        extra_fn = lambda: ui.button(
+                            "+ New",
+                            color=None,
+                            on_click=lambda: open_inline_new_preset_dialog(
+                                m_state["ref_data"],
+                                default_app_id=app_ids_active[0] if app_ids_active else None,
+                                on_created=_on_new_preset,
+                            ),
+                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
+
+                    with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
+                        _dim_header(k, extra_btn=extra_fn)
+
+                        if k == "framerate_cap_pair":
+                            if not is_var:
+                                cur_pair = m_state["const_vals"].get(k) or (None, None)
+                                with ui.row().classes("w-full gap-1 flex-wrap"):
+                                    for pair in m_state["custom_caps"]:
+                                        is_on = cur_pair == pair
+                                        ui.button(
+                                            format_cap_pair(pair),
+                                            color=None,
+                                            on_click=lambda p=pair: (
+                                                m_state["const_vals"].__setitem__(k, p),
+                                                left_pane.refresh(),
+                                                right_pane.refresh(),
+                                            ),
+                                        ).props("flat dense no-caps").classes("ll-chip-on" if is_on else "ll-chip-off")
+                            else:
+                                sel_caps = m_state["var_vals"][k]
+                                with ui.row().classes("w-full gap-1 flex-wrap"):
+                                    for pair in m_state["custom_caps"]:
+                                        is_on = pair in sel_caps
+                                        ui.button(
+                                            format_cap_pair(pair),
+                                            color=None,
+                                            on_click=lambda p=pair: _toggle_var_chip(k, p),
+                                        ).props("flat dense no-caps").classes("ll-chip-on" if is_on else "ll-chip-off")
+
+                            with ui.row().classes("w-full items-center gap-1.5 pt-1 flex-nowrap"):
+                                cfps_in = ui.number("Custom FPS", min=1, placeholder="e.g. 141").props("dense outlined").classes("w-28 ll-num")
+                                cprov_sel = ui.select(
+                                    {None: "None", "APP": "APP", "DRIVER": "DRIVER", "RTSS": "RTSS", "SPECIALK": "SPECIALK"},
+                                    value="DRIVER",
+                                    label="Provider",
+                                ).props("dense outlined").classes("flex-1")
+
+                                def _add_custom_cap() -> None:
+                                    if cfps_in.value in (None, "") or float(cfps_in.value) <= 0:
+                                        ui.notify("Enter a positive FPS cap value.", type="warning")
+                                        return
+                                    pair = normalize_cap_pair(cfps_in.value, cprov_sel.value)
+                                    if pair not in m_state["custom_caps"]:
+                                        m_state["custom_caps"].append(pair)
+                                    if m_state["modes"][k] == "var":
+                                        if pair not in m_state["var_vals"][k]:
+                                            m_state["var_vals"][k].append(pair)
+                                    else:
+                                        m_state["const_vals"][k] = pair
+                                    left_pane.refresh()
+                                    right_pane.refresh()
+
+                                ui.button("+ Add", color=None, on_click=_add_custom_cap).props("dense no-caps").classes(
+                                    "ll-btn-secondary text-[0.6875rem] px-2 shrink-0"
+                                )
+                            return
+
+                        if k == "tested_refresh_rate_hz":
+                            if not is_var:
+                                ui.number(
+                                    "Hz",
+                                    value=m_state["const_vals"].get(k),
+                                    min=1,
+                                    step=0.01,
+                                    on_change=lambda e: (
+                                        m_state["const_vals"].__setitem__(k, float(e.value) if e.value not in (None, "") else 240.0),
+                                        right_pane.refresh(),
+                                    ),
+                                ).props("dense outlined").classes("w-full ll-num")
+                            else:
+                                sel_hzs = m_state["var_vals"][k]
+                                with ui.row().classes("w-full gap-1 flex-wrap"):
+                                    for hz in m_state["custom_hzs"]:
+                                        ui.button(
+                                            f"{hz:g} Hz",
+                                            color=None,
+                                            on_click=lambda v=hz: _toggle_var_chip(k, v),
+                                        ).props("flat dense no-caps").classes("ll-chip-on" if hz in sel_hzs else "ll-chip-off")
+                                with ui.row().classes("w-full items-center gap-1.5 pt-1 flex-nowrap"):
+                                    chz_in = ui.number("Custom Hz", min=1, step=0.01, placeholder="e.g. 280").props("dense outlined").classes("flex-1 ll-num")
+
+                                    def _add_hz() -> None:
+                                        if chz_in.value in (None, "") or float(chz_in.value) <= 0:
+                                            return
+                                        hv = float(chz_in.value)
+                                        if hv not in m_state["custom_hzs"]:
+                                            m_state["custom_hzs"].append(hv)
+                                        if hv not in m_state["var_vals"][k]:
+                                            m_state["var_vals"][k].append(hv)
+                                        left_pane.refresh()
+                                        right_pane.refresh()
+
+                                    ui.button("+ Add", color=None, on_click=_add_hz).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0")
+                            return
+
+                        if k == "resolution":
+                            if not is_var:
+                                rw, rh = m_state["const_vals"].get(k) or (None, None)
+                                with ui.row().classes("w-full gap-2 flex-nowrap"):
+                                    ui.number(
+                                        "Width",
+                                        value=rw,
+                                        min=1,
+                                        on_change=lambda e: (
+                                            m_state["const_vals"].__setitem__(k, normalize_resolution(e.value, (m_state["const_vals"].get(k) or (None, None))[1])),
+                                            right_pane.refresh(),
+                                        ),
+                                    ).props("dense outlined").classes("flex-1 ll-num")
+                                    ui.number(
+                                        "Height",
+                                        value=rh,
+                                        min=1,
+                                        on_change=lambda e: (
+                                            m_state["const_vals"].__setitem__(k, normalize_resolution((m_state["const_vals"].get(k) or (None, None))[0], e.value)),
+                                            right_pane.refresh(),
+                                        ),
+                                    ).props("dense outlined").classes("flex-1 ll-num")
+                            else:
+                                sel_res = m_state["var_vals"][k]
+                                with ui.row().classes("w-full gap-1 flex-wrap"):
+                                    for r_p in m_state["custom_resolutions"]:
+                                        ui.button(
+                                            format_resolution(r_p),
+                                            color=None,
+                                            on_click=lambda v=r_p: _toggle_var_chip(k, v),
+                                        ).props("flat dense no-caps").classes("ll-chip-on" if r_p in sel_res else "ll-chip-off")
+                            return
+
+                        if k == "input_action":
+                            if not is_var:
+                                ui.input(
+                                    value=m_state["const_vals"].get(k) or "",
+                                    placeholder="e.g. Left Click / (L) Small Move",
+                                    on_change=lambda e: (
+                                        m_state["const_vals"].__setitem__(k, (e.value or "").strip() or None),
+                                        right_pane.refresh(),
+                                    ),
+                                ).props("dense outlined").classes("w-full")
+                            else:
+                                sel_acts = m_state["var_vals"][k]
+                                with ui.row().classes("w-full gap-1 flex-wrap"):
+                                    for act in list(sel_acts):
+                                        ui.button(
+                                            act or "Default",
+                                            color=None,
+                                            on_click=lambda v=act: _toggle_var_chip(k, v),
+                                        ).props("flat dense no-caps").classes("ll-chip-on")
+                                with ui.row().classes("w-full items-center gap-1.5 pt-1 flex-nowrap"):
+                                    cact_in = ui.input("Add Action", placeholder="e.g. (L) Small Move").props("dense outlined").classes("flex-1")
+
+                                    def _add_act() -> None:
+                                        av = (cact_in.value or "").strip()
+                                        if av and av not in m_state["var_vals"][k]:
+                                            m_state["var_vals"][k].append(av)
+                                            left_pane.refresh()
+                                            right_pane.refresh()
+
+                                    ui.button("+ Add", color=None, on_click=_add_act).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0")
+                            return
+
+                        parent_arg = app_ids_active if k == "application_preset_id" else None
+                        raw_opts = spec.options_loader(rd, parent_arg) if spec.options_loader else []
+                        if not is_var:
+                            opt_dict = {v: lbl for v, lbl in raw_opts}
+                            cur_v = m_state["const_vals"].get(k)
+                            if cur_v not in opt_dict and opt_dict:
+                                cur_v = next(iter(opt_dict))
+                                m_state["const_vals"][k] = cur_v
+
+                            def _on_const_sel(e: Any, key: str = k) -> None:
+                                m_state["const_vals"][key] = e.value
+                                if key == "application_id":
+                                    valid_p = set(_presets_by_app_map(m_state["ref_data"]).get(int(e.value), ()))
+                                    if m_state["const_vals"].get("application_preset_id") not in valid_p:
+                                        m_state["const_vals"]["application_preset_id"] = None
+                                    m_state["var_vals"]["application_preset_id"] = [
+                                        p for p in m_state["var_vals"]["application_preset_id"]
+                                        if p is None or int(p) in valid_p
+                                    ] or [None]
+                                elif key == "input_stimulus":
+                                    if m_state["modes"]["input_action"] == "const":
+                                        m_state["const_vals"]["input_action"] = DEFAULT_ACTION_BY_STIMULUS.get(str(e.value), "")
+                                elif key == "tested_v_sync_condition" and e.value == "OFF":
+                                    m_state["const_vals"]["tested_v_sync_provider"] = None
+                                left_pane.refresh()
+                                right_pane.refresh()
+
+                            ui.select(opt_dict, value=cur_v, on_change=_on_const_sel).props("dense outlined").classes("w-full")
+                        else:
+                            sel_list = m_state["var_vals"][k]
+                            with ui.row().classes("w-full gap-1 flex-wrap"):
+                                for opt_val, opt_lbl in raw_opts:
+                                    is_on = opt_val in sel_list
+                                    ui.button(
+                                        opt_lbl,
+                                        color=None,
+                                        on_click=lambda v=opt_val, key=k: _toggle_var_chip(key, v),
+                                    ).props("flat dense no-caps").classes("ll-chip-on" if is_on else "ll-chip-off")
+
+                other_dims = [k for k in MATRIX_DIM_ORDER if k != "tech_config_ids"]
+                var_keys = [k for k in other_dims if m_state["modes"][k] == "var"]
+                const_keys = [k for k in other_dims if m_state["modes"][k] == "const"]
+
+                ui.label(f"1. Additional Variation Axes ({len(var_keys)})").classes("ll-section-label")
+                if not var_keys:
+                    ui.label("Toggle any dimension below to 'Var' to sweep across multiple values.").classes("text-xs ll-text-subtle")
+                for vk in var_keys:
+                    _render_dim_control(vk)
+
+                ui.label(f"2. Shared Constants ({len(const_keys)})").classes("ll-section-label pt-2")
+                for ck in const_keys:
+                    _render_dim_control(ck)
+
+            left_pane()
+
+        # COLUMN 3: Live Generated Plan Preview
+        with ui.column().classes("flex-1 h-full min-h-0 min-w-0 gap-2 flex-nowrap overflow-hidden"):
+            @ui.refreshable
+            def right_pane() -> None:
+                rd = m_state["ref_data"]
+                plan = compute_matrix_plan(m_state)
+                rows = plan["rows"]
+                new_rows = plan["new_rows"]
+                exist_rows = plan["exist_rows"]
+                selected_rows = plan["selected_rows"]
+                active_var_keys = plan["active_var_keys"]
+                const_keys = plan["const_keys"]
+                composed_stacks = plan["composed_stacks"]
+                tech_is_varying = plan["tech_is_varying"]
+
+                if on_selection_changed is not None:
+                    on_selection_changed(selected_rows)
+
+                # Compact Shared Constants Pill Bar
+                with ui.column().classes("w-full ll-surface-inset ll-border p-2 gap-1 shrink-0").style("border-radius: 2px;"):
+                    ui.label("Shared Constants").classes("ll-facet-label")
+                    with ui.row().classes("w-full gap-1 flex-wrap"):
+                        if not tech_is_varying and composed_stacks:
+                            ui.label(
+                                f"Pipeline Tech Stack: {format_tech_stack_label(composed_stacks[0], rd)}"
+                            ).classes("ll-tag ll-badge-warn" if m_state["pinned_tech_ids"] else "ll-tag ll-tag-neutral")
+                        elif tech_is_varying and m_state["pinned_tech_ids"]:
+                            ui.label(
+                                f"Pinned Tech: {format_tech_stack_label(m_state['pinned_tech_ids'], rd)}"
+                            ).classes("ll-tag ll-badge-warn")
+
+                        for ck in const_keys:
+                            cv = m_state["const_vals"].get(ck)
+                            if cv is None and ck in ("system_profile_id", "operating_system_id", "peripheral_id", "tested_v_sync_provider"):
+                                continue
+                            spec = CASE_FIELD_BY_KEY[ck]
+                            fmt_v = spec.formatter(cv, rd) if spec.formatter else str(cv)
+                            ui.label(f"{spec.label}: {fmt_v}").classes("ll-tag ll-tag-neutral")
+
+                with ui.row().classes("w-full items-center justify-between gap-2 shrink-0 flex-wrap"):
+                    with ui.row().classes("items-center gap-2"):
+                        ui.label(f"Generated Plan ({len(rows)})").classes("ll-section-label")
+                        ui.label(f"{len(new_rows)} New").classes("ll-badge ll-badge-ok ll-num")
+                        if exist_rows:
+                            ui.label(f"{len(exist_rows)} Already Exists").classes("ll-badge ll-badge-neutral ll-num")
+                    with ui.row().classes("items-center gap-1"):
+                        ui.button(
+                            "Select All New",
+                            color=None,
+                            on_click=lambda: (m_state["unchecked_sigs"].clear(), right_pane.refresh()),
+                        ).props("flat dense no-caps").classes("ll-btn-ghost text-[0.6875rem] px-2")
+                        ui.button(
+                            "Clear",
+                            color=None,
+                            on_click=lambda: (
+                                m_state["unchecked_sigs"].update(r["signature"] for r in new_rows),
+                                right_pane.refresh(),
+                            ),
+                        ).props("flat dense no-caps").classes("ll-btn-ghost text-[0.6875rem] px-2")
+
+                # Preview Table
+                with ui.element("div").classes("w-full flex-1 min-h-0 ll-panel overflow-auto"):
+                    if not rows:
+                        ui.label("Select at least one value on every Variation Axis to preview permutations.").classes(
+                            "text-xs ll-text-subtle p-4"
+                        )
+                    else:
+                        with ui.row().classes("w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"):
+                            ui.label("").classes("w-7 shrink-0")
+                            for vk in active_var_keys:
+                                ui.label(CASE_FIELD_BY_KEY[vk].label).classes("flex-1 min-w-[6rem]")
+                            ui.label("Status").classes("w-24 text-right shrink-0")
+
+                        for r in rows:
+                            sig = r["signature"]
+                            is_ex = bool(r["exists"])
+                            is_chk = (not is_ex) and (sig not in m_state["unchecked_sigs"])
+
+                            def _toggle_row(checked: bool, s: tuple[Any, ...] = sig) -> None:
+                                if checked:
+                                    m_state["unchecked_sigs"].discard(s)
+                                else:
+                                    m_state["unchecked_sigs"].add(s)
+                                right_pane.refresh()
+
+                            row_cls = "w-full ll-flat-row items-center px-2.5 py-1.5 flex-nowrap gap-2 text-xs"
+                            if is_ex:
+                                row_cls += " opacity-50"
+                            with ui.row().classes(row_cls):
+                                chk = ui.checkbox(
+                                    value=is_chk,
+                                    on_change=lambda e, fn=_toggle_row: fn(bool(e.value)),
+                                ).props("dense").classes("w-7 shrink-0")
+                                if is_ex:
+                                    chk.disable()
+
+                                for vk in active_var_keys:
+                                    ui.label(_format_cell(vk, r)).classes("flex-1 min-w-[6rem] truncate ll-text")
+
+                                with ui.row().classes("w-24 justify-end shrink-0"):
+                                    if is_ex:
+                                        ui.label("Already Exists").classes("ll-badge ll-badge-neutral")
+                                    else:
+                                        ui.label("New").classes("ll-badge ll-badge-ok")
+
+                if render_footer is not None:
+                    render_footer(selected_rows)
+
+            right_pane()
+
+    return {
+        "refresh_all": lambda: (tech_header_and_summary.refresh(), left_pane.refresh(), right_pane.refresh()),
+        "refresh_preview": right_pane.refresh,
+    }
+
+
+def open_matrix_planner_dialog(
+    project_id: int,
+    *,
+    on_created: Callable[[], None],
+    seed_cases: list[dict[str, Any]] | None = None,
+    seed_title: str | None = None,
+) -> None:
+    """Open the standalone Experiment Matrix Planner modal for an existing project."""
+    ref_data = services.get_reference_data()
+    if not ref_data.get("applications") or not ref_data.get("displays"):
+        ui.notify("Add at least one Application and Display in '4. Library & DB' first.", type="warning")
+        return
+
+    m_state = build_matrix_planner_state(ref_data, project_id=int(project_id), seed_cases=seed_cases)
+
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog p-4 gap-3 flex flex-col flex-nowrap overflow-hidden").style(
+        "width: 96vw; max-width: 112rem; height: 88vh;"
+    ):
+        with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b shrink-0"):
+            with ui.row().classes("items-center gap-2"):
+                ui.icon("grid_on", size="18px").classes("ll-text-accent")
+                title_txt = f"Plan Experiment Matrix — {seed_title}" if seed_title else "Plan Experiment Matrix"
+                ui.label(title_txt).classes("text-base font-semibold ll-text")
+            ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+
+        def _render_footer(selected_rows: list[dict[str, Any]]) -> None:
+            def _create_all() -> None:
+                if not selected_rows:
+                    return
+                try:
+                    res = services.create_planned_cases_batch(int(project_id), selected_rows)
+                    msg = f"Created {res['created_count']} planned test case(s)"
+                    if res["skipped_existing"]:
+                        msg += f" ({res['skipped_existing']} duplicate(s) skipped)"
+                    ui.notify(msg, type="positive")
+                    dlg.close()
+                    on_created()
+                except Exception as exc:
+                    ui.notify(f"Failed creating planned cases: {exc}", type="negative")
+
+            with ui.row().classes("w-full justify-end items-center gap-2 pt-2 ll-divider-t shrink-0"):
+                ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+                create_btn = ui.button(
+                    f"Create {len(selected_rows)} Planned Case{'s' if len(selected_rows) != 1 else ''}",
+                    icon="add_task",
+                    on_click=_create_all,
+                ).props("dense no-caps").classes("ll-btn-primary px-3.5")
+                if not selected_rows:
+                    create_btn.disable()
+
+        render_matrix_planner_workspace(m_state, render_footer=_render_footer)
+
+    dlg.open()

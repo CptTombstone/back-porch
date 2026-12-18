@@ -27,7 +27,15 @@ VSYNC_CONDITIONS: tuple[str, ...] = ("OFF", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "M
 VSYNC_PROVIDERS: tuple[str | None, ...] = (None, "APP", "DRIVER")
 CAP_PROVIDERS: tuple[str | None, ...] = (None, "APP", "DRIVER", "RTSS", "SPECIALK")
 INPUT_STIMULI: tuple[str, ...] = ("CLICK", "MOUSE_MOVE", "HOLD_CLICK", "KEY_PRESS", "GAMEPAD", "AUDIO")
-CASE_STATUSES: tuple[str, ...] = ("PLANNED", "IN-PROGRESS", "COMPLETED")
+CASE_STATUSES: tuple[str, ...] = ("PLANNED", "IN-PROGRESS", "COMPLETED", "COMPLETED-PRIVATE")
+COMPLETED_STATUSES: frozenset[str] = frozenset({"COMPLETED", "COMPLETED-PRIVATE"})
+EXCLUDED_FROM_PUBLISH_STATUSES: frozenset[str] = frozenset({"COMPLETED-PRIVATE"})
+CASE_STATUS_LABELS: dict[str, str] = {
+    "PLANNED": "PLANNED",
+    "IN-PROGRESS": "IN-PROGRESS",
+    "COMPLETED": "COMPLETED",
+    "COMPLETED-PRIVATE": "COMPLETED (PRIVATE)",
+}
 
 DEFAULT_ACTION_BY_STIMULUS: dict[str, str] = {
     "CLICK": "Left Click",
@@ -1101,8 +1109,8 @@ CASE_FIELD_REGISTRY: tuple[CaseFieldSpec, ...] = (
         label="Status",
         kind="enum",
         default_mode="const",
-        options_loader=lambda _rd, _p=None: [(s, s) for s in CASE_STATUSES],
-        formatter=lambda v, _rd: str(v),
+        options_loader=lambda _rd, _p=None: [(s, CASE_STATUS_LABELS.get(s, s)) for s in CASE_STATUSES],
+        formatter=lambda v, _rd: CASE_STATUS_LABELS.get(str(v), str(v)),
     ),
 )
 

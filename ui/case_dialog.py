@@ -4,6 +4,7 @@ from typing import Any, Callable
 
 from nicegui import ui
 
+from analysis.case_matrix import CASE_STATUS_LABELS
 from analysis.invariants import format_app_setting_entry
 import services
 from ui.helpers import app_option, layer_rank, parse_extra, tech_config_option
@@ -13,7 +14,6 @@ _VSYNC_CONDITIONS = ["OFF", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX"]
 _VSYNC_PROVIDERS = {None: "None", "APP": "APP", "DRIVER": "DRIVER"}
 _VRR_OPTIONS = {True: "ON", False: "OFF"}
 _CAP_PROVIDERS = {None: "None", "APP": "APP", "DRIVER": "DRIVER", "RTSS": "RTSS", "SPECIALK": "SPECIALK"}
-_STATUS_OPTIONS = ["PLANNED", "IN-PROGRESS", "COMPLETED"]
 _STIMULUS_OPTIONS = {
     "CLICK": "Click (Left Click / Fire)",
     "MOUSE_MOVE": "Mouse Move (Camera Pan / Frame Warp)",
@@ -214,7 +214,7 @@ def open_case_dialog(
                 action_in = ui.input("Input Action (OSLTT Mouse Action)", value=init_action, placeholder="e.g. Left Click / (L) Small Move").props("dense outlined")
 
                 vrr_sel = ui.select(_VRR_OPTIONS, value=init_vrr, label="VRR *").props("dense outlined")
-                status_sel = ui.select(_STATUS_OPTIONS, value=src.get("status", "PLANNED") if is_edit else "PLANNED", label="Status").props("dense outlined")
+                status_sel = ui.select(CASE_STATUS_LABELS, value=src.get("status", "PLANNED") if is_edit else "PLANNED", label="Status").props("dense outlined")
 
                 sys_sel = ui.select(sys_opts, value=_selected("system_profile_id", sys_opts), label="System Profile").props("dense outlined")
                 os_sel = ui.select(os_opts, value=_selected("operating_system_id", os_opts), label="Operating System").props("dense outlined")

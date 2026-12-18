@@ -7,11 +7,11 @@ from nicegui import app, background_tasks, run, ui
 
 from capture.watcher import CaptureSettings, get_capture_manager
 from db import init_db
-import publish_release as release_exporter
 import services
 from ui.capture_deck import create_capture_drawer
 from ui.chart_studio import render_chart_studio_workspace
 from ui.helpers import confirm_dialog, fg_title
+from ui.projects import open_new_project_wizard, render_projects_tab
 from ui.refs_dialog import render_refs_workspace
 from ui.theme import apply_density_js, install_theme, normalize_ui_density, register_static_fonts
 from ui.workbench import ensure_wb_state, render_workbench
@@ -133,142 +133,14 @@ def main_page() -> None:
         target_lbl = "Pareto Frontier" if chart_type == "pareto" else "Chart Studio"
         ui.notify(f"Loaded {len(visible_case_ids)} case(s) into {target_lbl}", type="info")
 
-    def open_project_dialog(editing_proj: dict[str, Any] | None = None) -> None:
-        is_edit = editing_proj is not None
-        with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-md p-5 gap-3"):
-            with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
-                ui.label(f"Edit Project #{editing_proj['id']}" if is_edit else "New Project").classes(
-                    "text-base font-semibold ll-text"
-                )
-                ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
-
-            name_in = ui.input("Name *", value=(editing_proj or {}).get("name") or "").props("dense outlined").classes("w-full")
-            desc_in = ui.textarea("Description", value=(editing_proj or {}).get("description") or "").props(
-                "dense outlined rows=2"
-            ).classes("w-full")
-            with ui.row().classes("w-full gap-3"):
-                runs_in = ui.number(
-                    "Target Runs / Case", value=(editing_proj or {}).get("target_runs_per_case", 3), min=1
-                ).props("dense outlined").classes("flex-1")
-                shots_in = ui.number(
-                    "Min Valid Shots / Run", value=(editing_proj or {}).get("min_valid_shots_per_run", 30), min=1
-                ).props("dense outlined").classes("flex-1")
-
-            def save_proj() -> None:
-                name_val = (name_in.value or "").strip()
-                if not name_val:
-                    ui.notify("Project name is required", type="warning")
-                    return
-                t_runs = max(1, int(runs_in.value or 3))
-                m_shots = max(1, int(shots_in.value or 30))
-                if is_edit:
-                    services.update_project(
-                        int(editing_proj["id"]),
-                        name=name_val,
-                        description=desc_in.value,
-                        target_runs_per_case=t_runs,
-                        min_valid_shots_per_run=m_shots,
-                    )
-                    dlg.close()
-                    ui.notify(f'Updated project "{name_val}"', type="positive")
-                    refresh_all()
-                else:
-                    pid = services.create_project(
-                        name=name_val,
-                        description=desc_in.value,
-                        target_runs_per_case=t_runs,
-                        min_valid_shots_per_run=m_shots,
-                    )
-                    dlg.close()
-                    state["projects"] = services.list_projects()
-                    select_project(pid, open_workbench=True)
-                    status_bar.refresh()
-
-            with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
-                ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
-                ui.button("Save Changes" if is_edit else "Create Project", on_click=save_proj).props(
-                    "dense no-caps"
-                ).classes("ll-btn-primary px-3.5")
-
-        dlg.open()
-
     def open_new_project_dialog() -> None:
-        open_project_dialog(None)
+        def _after_create(pid: int) -> None:
+            state["projects"] = services.list_projects()
+            state["db_status"] = services.get_db_status_summary()
+            select_project(pid, open_workbench=True)
+            status_bar.refresh()
 
-    def open_publish_release_dialog() -> None:
-        published = [p for p in state["projects"] if p.get("is_published")]
-        total_cases = sum(int(p.get("test_case_count") or 0) for p in published)
-        total_runs = sum(int(p.get("run_count") or 0) for p in published)
-
-        with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-lg p-5 gap-3"):
-            with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
-                ui.label("Publish Cumulative Release ZIP").classes("text-base font-semibold ll-text")
-                ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
-
-            if not published:
-                with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-warn text-xs"):
-                    ui.icon("warning_amber", size="16px").classes("ll-text-warning shrink-0")
-                    ui.label("No projects are marked Publish yet. Check at least one project in the table first.").classes(
-                        "ll-text"
-                    )
-                with ui.row().classes("w-full justify-end pt-2 ll-divider-t"):
-                    ui.button("Close", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
-                dlg.open()
-                return
-
-            with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-ok text-xs"):
-                ui.icon("inventory_2", size="16px").classes("ll-text-positive shrink-0")
-                ui.label(
-                    f"Cumulative Bundle: {len(published)} published project(s) · {total_cases} cases · {total_runs} runs"
-                ).classes("ll-text font-medium ll-num")
-
-            with ui.column().classes("w-full gap-0.5 text-xs ll-text-muted"):
-                ui.label("Included Projects (is_published = 1)").classes("ll-section-label mb-1")
-                for p in published:
-                    ui.label(f"• {p['name']} ({p['test_case_count']} cases, {p.get('run_count', 0)} runs)").classes("ll-text")
-
-            tag_in = ui.input("Release Tag *", value="dataset-v1", placeholder="e.g. dataset-v1").props(
-                "dense outlined"
-            ).classes("w-full ll-num")
-            notes_in = ui.textarea(
-                "Release Notes (optional)", placeholder="Summary of hardware rig, display/cap settings, and tested games"
-            ).props("dense outlined rows=2").classes("w-full")
-            raw_chk = ui.checkbox(
-                "Include matched raw PresentMon / CapFrameX watch-folder captures", value=True
-            ).props("dense").classes("text-xs ll-text")
-
-            status_lbl = ui.label("").classes("text-xs ll-text-muted ll-num")
-            status_lbl.set_visibility(False)
-
-            async def generate_zip() -> None:
-                tag_val = (tag_in.value or "").strip()
-                if not tag_val:
-                    ui.notify("Release tag is required", type="warning")
-                    return
-                gen_btn.disable()
-                status_lbl.text = "Building compacted SQLite snapshot, CSVs, and ZIP archive..."
-                status_lbl.set_visibility(True)
-                try:
-                    out_path = await run.io_bound(
-                        release_exporter.publish_release,
-                        tag_val,
-                        include_raw_captures=bool(raw_chk.value),
-                        notes=(notes_in.value or "").strip(),
-                    )
-                    ui.notify(f"Exported {out_path.name} ({out_path.stat().st_size / (1024 * 1024):.1f} MB)", type="positive")
-                    dlg.close()
-                except Exception as exc:
-                    ui.notify(f"Release export failed: {exc}", type="negative")
-                    status_lbl.text = f"Error: {exc}"
-                    gen_btn.enable()
-
-            with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
-                ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
-                gen_btn = ui.button("Generate Release ZIP", icon="archive", on_click=generate_zip).props(
-                    "dense no-caps"
-                ).classes("ll-btn-primary px-3.5")
-
-        dlg.open()
+        open_new_project_wizard(on_created=_after_create)
 
     def delete_project(proj: dict[str, Any]) -> None:
         def _do_delete() -> None:
@@ -558,123 +430,12 @@ def main_page() -> None:
 
     # --- Tab 1: Projects Portfolio & Release Curation ---
     def _render_projects_tab() -> None:
-        with ui.column().classes("w-full gap-0"):
-            # Flat CapFrameX Toolbar
-            with ui.row().classes("w-full items-center justify-between px-3 py-2 ll-surface-alt ll-border-b flex-wrap gap-2"):
-                with ui.row().classes("items-baseline gap-2"):
-                    ui.label("Projects Portfolio").classes("ll-section-label")
-                    ui.label(f"({len(state['projects'])} projects)").classes("text-xs ll-text-subtle ll-num")
-                with ui.row().classes("items-center gap-2"):
-                    ui.button("New Project", icon="add", color=None, on_click=open_new_project_dialog).props(
-                        "dense no-caps"
-                    ).classes("ll-btn-secondary text-xs px-2.5")
-                    ui.button("Publish Release ZIP", icon="archive", on_click=open_publish_release_dialog).props(
-                        "dense no-caps"
-                    ).classes("ll-btn-primary text-xs px-3")
-
-            if not state["projects"]:
-                with ui.column().classes("w-full py-16 items-center gap-3"):
-                    ui.icon("folder_open", size="36px").classes("ll-text-subtle")
-                    ui.label("No projects yet. Create one to start benchmarking.").classes("text-sm ll-text-muted")
-                    ui.button("Create Project", icon="add", on_click=open_new_project_dialog).props(
-                        "dense no-caps"
-                    ).classes("ll-btn-primary text-xs px-3.5")
-                return
-
-            with ui.element("div").classes("w-full overflow-x-auto"):
-                with ui.row().classes("w-full ll-table-head px-3 py-2 items-center flex-nowrap gap-3"):
-                    ui.label("Publish").classes("w-16 shrink-0")
-                    ui.label("Project Name & Description").classes("flex-1 min-w-[14rem]")
-                    ui.label("Progress").classes("w-40 shrink-0")
-                    ui.label("Runs").classes("w-14 text-right shrink-0")
-                    ui.label("Data Health").classes("w-44 shrink-0")
-                    ui.label("Last Modified").classes("w-28 shrink-0")
-                    ui.label("Action").classes("w-52 text-right shrink-0")
-
-                for p in state["projects"]:
-                    pid = int(p["id"])
-                    is_active = pid == state["project_id"]
-                    total_c = int(p.get("test_case_count") or 0)
-                    done_c = int(p.get("completed_case_count") or 0)
-                    pct = int(round((done_c / total_c) * 100)) if total_c > 0 else 0
-                    run_cnt = int(p.get("run_count") or 0)
-                    out_cnt = int(p.get("outlier_count") or 0)
-                    row_style = "box-shadow: inset 3px 0 0 var(--ll-accent);" if is_active else ""
-
-                    def on_pub_toggle(e: Any, proj_id: int = pid, proj_name: str = p["name"]) -> None:
-                        services.set_project_published(proj_id, bool(e.value))
-                        state["projects"] = services.list_projects()
-                        ui.notify(
-                            f'"{proj_name}" {"marked for" if e.value else "removed from"} public release',
-                            type="info",
-                        )
-
-                    with ui.row().classes(
-                        "w-full ll-flat-row items-center px-3 py-2 flex-nowrap gap-3 text-xs"
-                    ).style(row_style):
-                        with ui.row().classes("w-16 shrink-0 items-center"):
-                            ui.checkbox(
-                                value=bool(p.get("is_published")),
-                                on_change=on_pub_toggle,
-                            ).props("dense").tooltip("Include in cumulative GitHub Release ZIP (is_published)")
-
-                        with ui.column().classes("flex-1 min-w-[14rem] gap-0.5"):
-                            ui.label(p["name"]).classes("text-[0.845rem] font-semibold ll-text truncate")
-                            desc_bits: list[str] = []
-                            if p.get("description"):
-                                desc_bits.append(str(p["description"]))
-                            desc_bits.append(
-                                f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} samples/run"
-                            )
-                            ui.label(" · ".join(desc_bits)).classes("text-xs ll-text-muted truncate")
-
-                        # Flat Progress Bar + completed / total
-                        with ui.row().classes("w-40 shrink-0 items-center gap-2 flex-nowrap"):
-                            with ui.element("div").classes("ll-progress-track"):
-                                ui.element("div").classes("ll-progress-fill").style(f"width: {pct}%;")
-                            ui.label(f"{done_c} / {total_c}").classes("ll-num text-xs ll-text whitespace-nowrap")
-
-                        # Runs Count
-                        ui.label(str(run_cnt)).classes("w-14 text-right shrink-0 ll-num text-xs ll-text")
-
-                        # Data Health Metric
-                        with ui.row().classes("w-44 shrink-0 items-center"):
-                            if total_c == 0:
-                                ui.label("Empty").classes("ll-badge ll-badge-neutral")
-                            elif done_c < total_c:
-                                with ui.row().classes("ll-badge ll-badge-neutral items-center gap-1"):
-                                    ui.icon("radio_button_unchecked", size="12px")
-                                    ui.label(f"In progress ({done_c}/{total_c})")
-                            elif out_cnt > 0:
-                                with ui.row().classes("ll-badge ll-badge-warn ll-num items-center gap-1"):
-                                    ui.icon("warning_amber", size="13px")
-                                    ui.label(f"{out_cnt} outlier{'s' if out_cnt != 1 else ''}")
-                            else:
-                                with ui.row().classes("ll-badge ll-badge-ok items-center gap-1"):
-                                    ui.icon("check_circle", size="13px")
-                                    ui.label("Strong (KW OK)")
-
-                        # Last Modified
-                        ui.label(str(p.get("ts_last_modified") or "—")[:10]).classes(
-                            "w-28 shrink-0 ll-num text-xs ll-text-muted"
-                        )
-
-                        # Actions: Single-line Open Workbench + Edit + Delete
-                        with ui.row().classes("w-52 justify-end items-center gap-1 shrink-0 flex-nowrap"):
-                            ui.button(
-                                "Open Workbench",
-                                on_click=lambda xid=pid: select_project(xid, open_workbench=True),
-                            ).props("dense no-caps icon-right=arrow_forward").classes(
-                                "ll-btn-primary text-xs px-2.5 whitespace-nowrap"
-                            )
-                            ui.button(
-                                icon="edit",
-                                on_click=lambda proj=p: open_project_dialog(proj),
-                            ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip("Edit Project")
-                            ui.button(
-                                icon="delete_outline",
-                                on_click=lambda proj=p: delete_project(proj),
-                            ).props("flat round dense size=sm").classes("ll-btn-danger-ghost").tooltip("Delete Project")
+        render_projects_tab(
+            state,
+            on_select_project=lambda pid, open_wb: (select_project(pid, open_workbench=open_wb), status_bar.refresh()),
+            on_data_changed=refresh_all,
+            on_delete_project=delete_project,
+        )
 
     # --- Tab 2: Master-Detail Workbench (Outliner + 3-Level ECharts Analytics) ---
     def _render_workbench_tab(proj: dict[str, Any] | None) -> None:

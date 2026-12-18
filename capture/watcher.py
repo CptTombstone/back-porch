@@ -309,6 +309,7 @@ class CaptureManager:
         case_id: int | None = None,
         label_prefix: str = "",
         max_runs: int | None = None,
+        target_precision_ms: float | None = None,
         reset_ls_between_runs: bool = False,
         ls_hotkey: str | None = None,
         cooldown_s: float | None = None,
@@ -322,21 +323,27 @@ class CaptureManager:
         use_bridge = self.settings.capture_source == "PRESENTMON_BRIDGE"
         proc_cfg, fs_cfg = self.bridge_target_config()
         eff_proc = (bridge_process if bridge_process is not None else proc_cfg).strip()
+        tc_brief = services.get_test_case_brief(target_case)
         if use_bridge and not eff_proc:
-            tc = services.get_test_case_brief(target_case)
-            eff_proc = infer_target_process_from_case(tc)
+            eff_proc = infer_target_process_from_case(tc_brief)
         eff_fs = (
             bool(bridge_require_fullscreen)
             if bridge_require_fullscreen is not None
             else (bool(fs_cfg) if fs_cfg is not None else is_lossless_scaling_process(eff_proc))
         )
+        if target_precision_ms is not None and float(target_precision_ms) > 0:
+            eff_target_ci = float(target_precision_ms)
+        elif tc_brief and tc_brief.get("project_target_ci_moe_ms") is not None and float(tc_brief["project_target_ci_moe_ms"]) > 0:
+            eff_target_ci = float(tc_brief["project_target_ci_moe_ms"])
+        else:
+            eff_target_ci = float(self.settings.target_precision_ms or 2.0)
         cfg = AutoConvergeConfig(
             case_id=target_case,
             osltt_config=osltt_config,
             label_prefix=label_prefix,
             save_csv_dir=(self.settings.direct_csv_backup_dir or "").strip() or None,
             max_runs=max(1, int(max_runs if max_runs is not None else self.settings.auto_converge_max_runs)),
-            target_precision_ms=float(self.settings.target_precision_ms or 2.0),
+            target_precision_ms=max(0.1, eff_target_ci),
             use_bridge=use_bridge,
             bridge_process=eff_proc,
             bridge_require_fullscreen=eff_fs,

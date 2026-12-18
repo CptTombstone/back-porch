@@ -485,6 +485,42 @@ body {
     box-shadow: var(--ll-shadow) !important;
     border-radius: 4px !important;
 }
+.ll-wizard-stepper {
+    display: flex !important;
+    flex-direction: column !important;
+    flex-wrap: nowrap !important;
+    width: 100% !important;
+    min-height: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+}
+.ll-wizard-stepper > .q-stepper__header {
+    flex: 0 0 auto !important;
+    width: 100% !important;
+    border-bottom: 1px solid var(--ll-border-subtle);
+}
+.ll-wizard-stepper .q-stepper__tab {
+    min-height: 40px !important;
+    padding: 6px 14px !important;
+}
+.ll-wizard-stepper > .q-stepper__content,
+.ll-wizard-stepper .q-stepper__content > .q-panel,
+.ll-wizard-stepper .q-stepper__step,
+.ll-wizard-stepper .q-stepper__step-content,
+.ll-wizard-stepper .q-stepper__step-inner {
+    flex: 1 1 auto !important;
+    display: flex !important;
+    flex-direction: column !important;
+    width: 100% !important;
+    min-height: 0 !important;
+}
+.ll-wizard-stepper > .q-stepper__content,
+.ll-wizard-stepper .q-stepper__content > .q-panel {
+    overflow: hidden !important;
+}
+.ll-wizard-stepper .q-stepper__step-inner {
+    padding: 12px 2px 2px 2px !important;
+}
 .ll-divider-b {
     border-bottom: 1px solid var(--ll-border-subtle);
 }
