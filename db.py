@@ -153,7 +153,7 @@ def ensure_capframex_v192_schema(conn: sqlite3.Connection) -> None:
     for table, col_name, col_type in _CFX_V192_COLUMN_MIGRATIONS:
         if table not in cols_cache:
             cols_cache[table] = {r["name"] for r in conn.execute(f"PRAGMA table_info({table});")}
-        if col_name not in cols_cache[table]:
+        if cols_cache[table] and col_name not in cols_cache[table]:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type};")
             cols_cache[table].add(col_name)
             changed = True
@@ -554,16 +554,7 @@ def init_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         if not tables or user_ver < EXPECTED_SCHEMA_VERSION:
             schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
             conn.executescript(schema_sql)
-        ensure_project_published_column(conn)
-        ensure_project_target_ci_column(conn)
-        ensure_capframex_v192_schema(conn)
-        ensure_system_profile_gpu_ref_columns(conn)
-        ensure_gpu_clock_schema(conn)
-    res = migrate_application_presets(db_path)
-    ensure_test_case_status_schema(db_path)
-    with get_connection(db_path) as conn:
-        ensure_performance_indexes(conn)
-    return res
+    return migrate_db(db_path)
 
 
 if __name__ == "__main__":

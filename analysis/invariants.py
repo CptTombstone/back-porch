@@ -192,6 +192,30 @@ def lat_stages_for_case(tc: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def format_extra_param_token(key: str, value: Any, *, max_len: int = 24) -> str | None:
+    """Format a single extra_params `(key, value)` pair as a compact canonical display token."""
+    if value in (None, ""):
+        return None
+    if key == "capture_api":
+        s = str(value).strip().upper()
+        return s or None
+    if key == "queue_target":
+        return f"QT={value}"
+    if key == "flow_scale":
+        fs = str(value).strip().rstrip("%").strip()
+        return f"FS={fs}%" if fs else None
+    if key == "draw_ahead":
+        return f"DA={value}"
+    if key == "input_delay":
+        return f"ID={value}ms"
+    if key == "warp_generated_frames":
+        return f"WarpFG={value}"
+    v_txt = str(value)
+    if max_len > 3 and len(v_txt) > max_len:
+        v_txt = v_txt[: max_len - 3] + "..."
+    return f"{key}={v_txt}"
+
+
 def fg_stages_or_fallback(tc: dict[str, Any]) -> list[dict[str, Any]]:
     """Return FG/warp stages from tech_stack, falling back to flat fg_* fields when absent."""
     stages = fg_stages_for_case(tc)
@@ -486,12 +510,10 @@ def analyze_case_invariants(
                 summary_bits[-1] = f"{summary_bits[-1]} ({const_preset})"
             else:
                 summary_bits.append(const_preset)
-        if const_extra.get("capture_api"):
-            summary_bits.append(const_extra["capture_api"])
-        if const_extra.get("queue_target") is not None:
-            summary_bits.append(f"QT={const_extra['queue_target']}")
-        if const_extra.get("flow_scale") is not None:
-            summary_bits.append(f"FS={const_extra['flow_scale']}%")
+        for ex_k in ("capture_api", "queue_target", "flow_scale", "draw_ahead", "input_delay", "warp_generated_frames"):
+            tok = format_extra_param_token(ex_k, const_extra.get(ex_k))
+            if tok:
+                summary_bits.append(tok)
 
         if summary_bits:
             summary_items.append(
@@ -565,9 +587,16 @@ def analyze_case_invariants(
             return parse_extra(tc.get("fg_extra_params")).get(key)
 
         ex_specs = [
-            ("fg_capture_api", "Capture", lambda tc: str(_fg_ex(tc, "capture_api")).upper() if _fg_ex(tc, "capture_api") else None),
-            ("fg_queue_target", None, lambda tc: f"QT={_fg_ex(tc, 'queue_target')}" if _fg_ex(tc, "queue_target") not in (None, "") else None),
-            ("fg_flow_scale", None, lambda tc: f"FS={_fg_ex(tc, 'flow_scale')}%" if _fg_ex(tc, "flow_scale") not in (None, "") else None),
+            ("fg_capture_api", "Capture", lambda tc: format_extra_param_token("capture_api", _fg_ex(tc, "capture_api"))),
+            ("fg_queue_target", None, lambda tc: format_extra_param_token("queue_target", _fg_ex(tc, "queue_target"))),
+            ("fg_flow_scale", None, lambda tc: format_extra_param_token("flow_scale", _fg_ex(tc, "flow_scale"))),
+            ("fg_draw_ahead", None, lambda tc: format_extra_param_token("draw_ahead", _fg_ex(tc, "draw_ahead"))),
+            ("fg_input_delay", None, lambda tc: format_extra_param_token("input_delay", _fg_ex(tc, "input_delay"))),
+            (
+                "fg_warp_generated_frames",
+                None,
+                lambda tc: format_extra_param_token("warp_generated_frames", _fg_ex(tc, "warp_generated_frames")),
+            ),
         ]
         ex_set, ex_pills = collect_common_props(fg_cases, ex_specs)
         fg_common_set |= ex_set

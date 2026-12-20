@@ -6,11 +6,13 @@ from typing import Any, Callable
 from nicegui import run, ui
 
 from analysis.case_matrix import (
+    CAP_PROVIDER_OPTIONS,
     CASE_STATUS_LABELS,
     CASE_STATUSES,
     FACET_NONE_TOKEN,
     INPUT_STIMULI,
     MIXED_SENTINEL,
+    TECH_MODES,
     VSYNC_CONDITIONS,
     VSYNC_PROVIDERS,
     build_bulk_patch,
@@ -18,8 +20,10 @@ from analysis.case_matrix import (
     collect_branch_leaf_ids,
     extract_scoped_facets,
     facet_group_label,
+    filter_configs_by_facets,
     filter_tech_config_tree,
     format_extra_facet_chip_label,
+    format_tech_stack_label,
     normalize_cap_pair,
     normalize_resolution,
     summarize_group_fields,
@@ -27,10 +31,10 @@ from analysis.case_matrix import (
 from analysis.invariants import format_app_setting_entry
 import services
 from ui.colors import VENDOR_COLORS, vendor_family_for_tech
-from ui.helpers import app_option, is_warp_tech, layer_rank, parse_extra
+from ui.helpers import app_option, is_warp_tech, layer_rank, parse_extra, segmented_toggle
 
 
-_TECH_MODES: list[str] = ["ON", "BOOST", "FIXED", "ADAPTIVE", "DYNAMIC", "WARP_ONLY", "WARP_EXTRA_FRAMES", "CUSTOM"]
+_TECH_MODES: list[str] = list(TECH_MODES)
 _KEEP_TOKEN = "__LL_KEEP_MIXED__"
 _NONE_TOKEN = "__LL_NONE__"
 
@@ -944,12 +948,12 @@ def open_bulk_edit_group_dialog(
                                     min=1,
                                     placeholder="e.g. 158",
                                     on_change=lambda e: (
-                                        state.__setitem__("cap_val", int(e.value) if e.value not in (None, "") else None),
+                                        state.__setitem__("cap_val", int(float(e.value)) if e.value not in (None, "") else None),
                                         patch_footer.refresh(),
                                     ),
                                 ).props("dense outlined").classes("w-40 ll-num")
                                 ui.select(
-                                    {None: "None", "APP": "APP", "DRIVER": "DRIVER", "RTSS": "RTSS", "SPECIALK": "SPECIALK"},
+                                    CAP_PROVIDER_OPTIONS,
                                     value=state["cap_prov"],
                                     label="Cap Provider",
                                     on_change=lambda e: (state.__setitem__("cap_prov", e.value), patch_footer.refresh()),
@@ -973,7 +977,7 @@ def open_bulk_edit_group_dialog(
                                     min=1,
                                     placeholder="e.g. 5120",
                                     on_change=lambda e: (
-                                        state.__setitem__("res_w", int(e.value) if e.value not in (None, "") else None),
+                                        state.__setitem__("res_w", int(float(e.value)) if e.value not in (None, "") else None),
                                         patch_footer.refresh(),
                                     ),
                                 ).props("dense outlined").classes("flex-1 ll-num")
@@ -983,7 +987,7 @@ def open_bulk_edit_group_dialog(
                                     min=1,
                                     placeholder="e.g. 2160",
                                     on_change=lambda e: (
-                                        state.__setitem__("res_h", int(e.value) if e.value not in (None, "") else None),
+                                        state.__setitem__("res_h", int(float(e.value)) if e.value not in (None, "") else None),
                                         patch_footer.refresh(),
                                     ),
                                 ).props("dense outlined").classes("flex-1 ll-num")
@@ -995,15 +999,22 @@ def open_bulk_edit_group_dialog(
                         label="Input Stimulus",
                         on_change=lambda e: (ed.__setitem__("input_stimulus", _from_sel(e.value)), patch_footer.refresh()),
                     ).props("dense outlined")
+
+                    def _on_action_change(e: Any) -> None:
+                        val = (e.value or "").strip()
+                        if not val and initial_summary["input_action"] is MIXED_SENTINEL:
+                            state["action_keep"] = True
+                            ed["input_action"] = MIXED_SENTINEL
+                        else:
+                            state["action_keep"] = False
+                            ed["input_action"] = val or None
+                        patch_footer.refresh()
+
                     ui.input(
                         "Input Action",
                         value="" if state["action_keep"] else (ed["input_action"] or ""),
                         placeholder="(Mixed — keep existing)" if state["action_keep"] else "e.g. Left Click / (L) Small Move",
-                        on_change=lambda e: (
-                            state.__setitem__("action_keep", False),
-                            ed.__setitem__("input_action", (e.value or "").strip() or None),
-                            patch_footer.refresh(),
-                        ),
+                        on_change=_on_action_change,
                     ).props("dense outlined")
 
                     # System / OS / Peripheral
@@ -1054,21 +1065,28 @@ def open_bulk_edit_group_dialog(
                             ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2")
 
                     if not state["tech_keep"]:
-                        with ui.row().classes("w-full items-center gap-1 flex-wrap"):
-                            if not state["tech_stack"]:
-                                ui.label("Pure Baseline (no pipeline stages)").classes("text-[0.6875rem] ll-text-subtle")
-                            else:
-                                for tid in list(state["tech_stack"]):
-                                    with ui.row().classes("ll-badge ll-badge-info items-center gap-1"):
-                                        ui.label(format_tech_stack_label((tid,), rd))
-                                        ui.button(
-                                            icon="close",
-                                            on_click=lambda x=tid: (
-                                                state["tech_stack"].remove(x) if x in state["tech_stack"] else None,
-                                                form_body.refresh(),
-                                                patch_footer.refresh(),
-                                            ),
-                                        ).props("flat round dense size=xs").classes("ll-btn-ghost")
+                        tree_refresh_ref: dict[str, Callable[[], None] | None] = {"fn": None}
+
+                        @ui.refreshable
+                        def bulk_stack_chips() -> None:
+                            with ui.row().classes("w-full items-center gap-1 flex-wrap"):
+                                if not state["tech_stack"]:
+                                    ui.label("Pure Baseline (no pipeline stages)").classes("text-[0.6875rem] ll-text-subtle")
+                                else:
+                                    for tid in list(state["tech_stack"]):
+                                        with ui.row().classes("ll-badge ll-badge-info items-center gap-1"):
+                                            ui.label(format_tech_stack_label((tid,), rd))
+                                            ui.button(
+                                                icon="close",
+                                                on_click=lambda x=tid: (
+                                                    state["tech_stack"].remove(x) if x in state["tech_stack"] else None,
+                                                    bulk_stack_chips.refresh(),
+                                                    tree_refresh_ref["fn"]() if tree_refresh_ref["fn"] else None,
+                                                    patch_footer.refresh(),
+                                                ),
+                                            ).props("flat round dense size=xs").classes("ll-btn-ghost")
+
+                        bulk_stack_chips()
 
                         def _toggle_bulk_tech(cid: int) -> None:
                             if cid in state["tech_stack"]:
@@ -1078,10 +1096,12 @@ def open_bulk_edit_group_dialog(
                                 state["tech_stack"].sort(
                                     key=lambda x: layer_rank((tech_by_id.get(x) or {}).get("integration_layer"))
                                 )
-                            form_body.refresh()
+                            bulk_stack_chips.refresh()
+                            if tree_refresh_ref["fn"] is not None:
+                                tree_refresh_ref["fn"]()
                             patch_footer.refresh()
 
-                        _render_tech_tree_browser(
+                        tree_refresh_ref["fn"] = _render_tech_tree_browser(
                             lambda: state["ref_data"].get("pipeline_tech_configs") or [],
                             state["tech_tree_expanded"],
                             state["tech_tree_search"],

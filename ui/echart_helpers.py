@@ -136,7 +136,17 @@ def compute_y_bounds(
     pad_hi: float = 0.14,
 ) -> tuple[float, float]:
     """Compute non-clipping yAxis bounds that enclose data values and reference lines."""
-    all_vals = [float(v) for v in values] + [float(v) for v in extra_vals]
+    all_vals: list[float] = []
+    for src in (values, extra_vals):
+        for v in src:
+            if v is None:
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv):
+                all_vals.append(fv)
     y_lo = min(all_vals) if all_vals else 0.0
     y_hi = max(all_vals) if all_vals else 10.0
     span = max(2.0, y_hi - y_lo)
@@ -184,7 +194,7 @@ def build_sd_reference_overlays(
         sd_plus = float(mean) + float(stddev)
         sd_minus = max(0.0, float(mean) - float(stddev))
         ref_y_vals.extend([sd_plus, sd_minus])
-        sd_bg = "rgba(33, 150, 243, 0.07)" if pal["is_dark"] else "rgba(25, 118, 210, 0.06)"
+        sd_bg = pal.get("iqr_band_bg", "rgba(33, 150, 243, 0.08)")
         mark_areas.append(
             [
                 {"yAxis": round(sd_minus, 2), "itemStyle": {"color": sd_bg}},
@@ -261,6 +271,40 @@ def _contrast_series_color(color: str, pal: dict[str, Any]) -> str:
     return contrast_vendor_color(color, dark_mode=bool(pal.get("is_dark", True)))
 
 
+def _round_group_x_max(max_upper: float) -> float:
+    if max_upper >= 10.0:
+        return float(math.ceil((max_upper * 1.06) / 5.0) * 5.0)
+    return round(max(max_upper * 1.15, 1.0), 1)
+
+
+def _latency_axis_title(cases: list[dict[str, Any]], *, suffix: str = " — lower is better") -> str:
+    classes = {
+        (c.get("latency_source") or {}).get("measurement_class")
+        for c in cases
+        if c.get("latency_source")
+    }
+    if classes == {"SOFTWARE_ESTIMATE"}:
+        return f"PC Latency (ms){suffix}"
+    if len(classes) > 1:
+        return f"Latency (ms){suffix}"
+    return f"End-to-End Latency (ms){suffix}"
+
+
+def _downsample_preserving_outliers(
+    items: list[dict[str, Any]],
+    step: int,
+    important_ids: set[int],
+) -> list[dict[str, Any]]:
+    if step <= 1 or not items:
+        return items
+    out: list[dict[str, Any]] = []
+    for idx, m in enumerate(items):
+        s_rid = int(m.get("sample_row_id", m["id"]))
+        if (idx % step == 0) or (s_rid in important_ids):
+            out.append(m)
+    return out
+
+
 def build_group_bars_option(
     cases_rev: list[dict[str, Any]],
     labels: list[str],
@@ -268,29 +312,35 @@ def build_group_bars_option(
     colors: list[str],
 ) -> dict[str, Any]:
     """Build an ECharts horizontal bars + custom ±1 SD error bars option for Level 1 (Group)."""
-    bar_data = [
-        {
-            "value": round(float(c["stats"]["geomean"]), 2),
-            "caseId": int(c["id"]),
-            "itemStyle": {"color": _contrast_series_color(colors[idx], pal)},
-        }
-        for idx, c in enumerate(cases_rev)
-    ]
-    err_data = [
-        [
-            idx,
-            round(max(0.0, float(c["stats"]["geomean"]) - float(c["stats"]["stddev"] or 0.0)), 2),
-            round(float(c["stats"]["geomean"]) + float(c["stats"]["stddev"] or 0.0), 2),
-            round(float(c["stats"]["geomean"]), 2),
-            round(float(c["stats"]["stddev"] or 0.0), 1),
-        ]
-        for idx, c in enumerate(cases_rev)
-    ]
-    max_upper = max((row[2] for row in err_data), default=10.0)
-    if max_upper >= 10.0:
-        x_max = float(math.ceil((max_upper * 1.06) / 5.0) * 5.0)
-    else:
-        x_max = round(max(max_upper * 1.15, 1.0), 1)
+    bar_data: list[dict[str, Any]] = []
+    err_data: list[list[float | int]] = []
+    valid_labels: list[str] = []
+    for idx, c in enumerate(cases_rev):
+        st = c.get("stats") or {}
+        if st.get("geomean") is None:
+            continue
+        gm = float(st["geomean"])
+        sd = float(st.get("stddev") or 0.0)
+        row_idx = len(bar_data)
+        valid_labels.append(labels[idx] if idx < len(labels) else f"#{c['id']}")
+        bar_data.append(
+            {
+                "value": round(gm, 2),
+                "caseId": int(c["id"]),
+                "itemStyle": {"color": _contrast_series_color(colors[idx], pal)},
+            }
+        )
+        err_data.append(
+            [
+                row_idx,
+                round(max(0.0, gm - sd), 2),
+                round(gm + sd, 2),
+                round(gm, 2),
+                round(sd, 1),
+            ]
+        )
+    max_upper = max((float(row[2]) for row in err_data), default=10.0)
+    x_max = _round_group_x_max(max_upper)
 
     fs = _fonts(pal)
     render_err_js = (
@@ -329,7 +379,7 @@ def build_group_bars_option(
         ),
         "xAxis": echart_value_axis(
             pal,
-            name="End-to-End Latency (ms) — lower is better",
+            name=_latency_axis_title(cases_rev),
             min_val=0,
             max_val=x_max,
             show_grid=True,
@@ -339,7 +389,7 @@ def build_group_bars_option(
         ),
         "yAxis": echart_category_axis(
             pal,
-            labels,
+            valid_labels,
             show_tick=False,
         ),
         "series": [
@@ -356,6 +406,7 @@ def build_group_bars_option(
                 "data": err_data,
                 "z": 6,
                 "silent": True,
+                "tooltip": {"show": False},
                 ":renderItem": render_err_js,
             },
         ],
@@ -375,10 +426,13 @@ def build_group_range_option(
     """
     range_data: list[dict[str, Any]] = []
     gm_data: list[dict[str, Any]] = []
+    valid_labels: list[str] = []
     max_upper = 10.0
 
     for idx, c in enumerate(cases_rev):
-        st = c["stats"]
+        st = c.get("stats") or {}
+        if st.get("geomean") is None:
+            continue
         gm = float(st["geomean"])
         med = float(st["median"]) if st.get("median") is not None else gm
         v_min = float(st["min"]) if st.get("min") is not None else gm
@@ -388,14 +442,16 @@ def build_group_range_option(
         sd = float(st.get("stddev") or 0.0)
         max_upper = max(max_upper, v_max)
 
+        row_idx = len(range_data)
         vis_clr = _contrast_series_color(colors[idx], pal)
         cid = int(c["id"])
-        lbl = labels[idx]
+        lbl = labels[idx] if idx < len(labels) else f"#{cid}"
+        valid_labels.append(lbl)
 
         range_data.append(
             {
                 "value": [
-                    idx,
+                    row_idx,
                     round(v_min, 2),
                     round(p5, 2),
                     round(med, 2),
@@ -411,7 +467,7 @@ def build_group_range_option(
         )
         gm_data.append(
             {
-                "value": [round(gm, 2), idx],
+                "value": [round(gm, 2), row_idx],
                 "caseId": cid,
                 "label": lbl,
                 "geomean": round(gm, 2),
@@ -429,10 +485,7 @@ def build_group_range_option(
             }
         )
 
-    if max_upper >= 10.0:
-        x_max = float(math.ceil((max_upper * 1.06) / 5.0) * 5.0)
-    else:
-        x_max = round(max(max_upper * 1.15, 1.0), 1)
+    x_max = _round_group_x_max(max_upper)
 
     fill_opacity = 0.30 if pal.get("is_dark", True) else 0.24
     fs = _fonts(pal)
@@ -507,7 +560,7 @@ def build_group_range_option(
         ],
         "xAxis": echart_value_axis(
             pal,
-            name="End-to-End Latency (ms) — lower is better",
+            name=_latency_axis_title(cases_rev),
             min_val=0,
             max_val=x_max,
             show_grid=True,
@@ -517,7 +570,7 @@ def build_group_range_option(
         ),
         "yAxis": echart_category_axis(
             pal,
-            labels,
+            valid_labels,
             show_tick=False,
         ),
         "series": [
@@ -842,7 +895,10 @@ def build_case_timeline_option(
     boundary_marks: list[dict[str, Any]] = []
     all_y_vals: list[float] = []
     cursor = 0
-    first_is_hw = (runs_with_vals[0][1].get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
+    first_is_hw = (
+        bool(runs_with_vals)
+        and (runs_with_vals[0][1].get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
+    )
     base_clr = pal["positive"] if first_is_hw else pal["accent"]
 
     pooled_vals = [v for _, _, vals, _ in runs_with_vals for v in vals]
@@ -898,8 +954,8 @@ def build_case_timeline_option(
                 }
             )
 
-        active_ms = [m for m in r["measurements"] if not m.get("is_excluded")][::step]
-        normal_sym = 5 if total_active <= 300 else 3.5
+        active_all = [m for m in r["measurements"] if not m.get("is_excluded")]
+        active_ms = _downsample_preserving_outliers(active_all, step, hard_ids | soft_ids)
         for m in active_ms:
             val = round(float(m["latency_ms"]), 3)
             s_rid = int(m.get("sample_row_id", m["id"]))
@@ -1027,12 +1083,18 @@ def build_case_boxplot_option(
     )
 
     for pos, (orig_idx, r, vals, _legacy_outs) in enumerate(runs_with_vals):
+        if not vals:
+            continue
         rid = int(r["id"])
         run_ids_by_idx.append(rid)
         categories.append(short_run_label(r, orig_idx))
         arr = np.asarray(vals, dtype=float)
-        q_vals = np.percentile(arr, [0, 25, 50, 75, 100])
-        box_data.append([round(float(v), 2) for v in q_vals])
+        arr = arr[np.isfinite(arr)]
+        if arr.size == 0:
+            box_data.append([0.0, 0.0, 0.0, 0.0, 0.0])
+        else:
+            q_vals = np.percentile(arr, [0, 25, 50, 75, 100])
+            box_data.append([round(float(v), 2) for v in q_vals])
 
         is_hw = (r.get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
         base_color = pal["positive"] if is_hw else pal["accent"]
@@ -1086,8 +1148,8 @@ def build_case_boxplot_option(
                 "boxWidth": [20, 44],
                 "data": box_data,
                 "itemStyle": {
-                    "color": "rgba(32, 201, 151, 0.22)",
-                    "borderColor": pal["positive"],
+                    "color": pal.get("box_hw_bg", "rgba(32, 201, 151, 0.22)") if first_is_hw else pal.get("box_sw_bg", "rgba(33, 150, 243, 0.22)"),
+                    "borderColor": pal["positive"] if first_is_hw else pal["accent"],
                     "borderWidth": 1.5,
                 },
             },
@@ -1139,7 +1201,7 @@ def build_run_scatter_option(
     )
 
     step = max(1, len(measurements) // 1500)
-    plot_m = measurements[::step]
+    plot_m = _downsample_preserving_outliers(measurements, step, hard_set | soft_set)
     x_labels = [f"#{m['sample_index']}" if is_hw_lat else f"F{m['sample_index']}" for m in plot_m]
     line_data = [None if m.get("is_excluded") else round(float(m["latency_ms"]), 3) for m in plot_m]
 

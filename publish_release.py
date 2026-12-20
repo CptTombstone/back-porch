@@ -14,8 +14,10 @@ import zipfile
 
 import numpy as np
 
+from analysis.case_matrix import format_tech_config_chip_label, utc_now_iso
+from analysis.pareto import extract_effective_fps
 from db import BASE_DIR, DB_PATH, ensure_project_published_column, get_connection, init_db
-from services import aggregate_case_run_metrics
+from services import _load_hw_and_ft_for_runs, aggregate_case_run_metrics
 
 
 _DEFAULT_SETTINGS_PATH = BASE_DIR / "lab_settings.json"
@@ -29,7 +31,10 @@ def set_project_published(project_id: int, published: bool = True, db_path: Path
         if not row:
             raise ValueError(f"Project #{project_id} not found.")
         val = 1 if published else 0
-        conn.execute("UPDATE project SET is_published = ? WHERE id = ?;", (val, int(project_id)))
+        conn.execute(
+            "UPDATE project SET is_published = ?, ts_last_modified = ? WHERE id = ?;",
+            (val, utc_now_iso(), int(project_id)),
+        )
         return str(row["name"])
 
 
@@ -135,24 +140,29 @@ def _format_csv_bytes(headers: list[str], rows: list[list[Any]]) -> bytes:
 
 def _collect_exports(
     snap_db: Path,
-) -> tuple[bytes, bytes, bytes, list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[bytes, bytes, bytes, list[dict[str, Any]], list[dict[str, Any]], int, int]:
     """Build test_cases.csv, test_runs.csv, and latency_samples.csv from the filtered snapshot DB."""
     with get_connection(snap_db) as conn:
 
         stack_map: dict[int, str] = {}
         for r in conn.execute(
             """
-            SELECT l.test_case_id, t.name, cfg.mode, cfg.multiplier, cfg.target_fps, cfg.app_version, cfg.model_version
+            SELECT l.test_case_id,
+                   t.name AS technology_name,
+                   cfg.mode,
+                   cfg.multiplier,
+                   cfg.target_fps,
+                   cfg.app_version,
+                   cfg.model_version,
+                   cfg.quality_preset,
+                   cfg.extra_params
             FROM lnk_case_tech_config l
             JOIN pipeline_tech_config cfg ON cfg.id = l.tech_config_id
             JOIN pipeline_technology t ON t.id = cfg.technology_id
             ORDER BY l.test_case_id ASC, l.pipeline_order ASC;
             """
         ):
-            mult = f"X{float(r['multiplier']):g}" if r["mode"] == "FIXED" and r["multiplier"] else ""
-            fps = f"@{r['target_fps']}fps" if r["mode"] == "ADAPTIVE" and r["target_fps"] else ""
-            ver = "/".join(x for x in (r["app_version"], r["model_version"]) if x)
-            piece = f"{r['name']}{mult}{fps}" + (f"({ver})" if ver else "")
+            piece = format_tech_config_chip_label(dict(r))
             cid = int(r["test_case_id"])
             stack_map[cid] = f"{stack_map[cid]} + {piece}" if cid in stack_map else piece
 
@@ -196,29 +206,36 @@ def _collect_exports(
             """
         ).fetchall()
 
-        run_rows_db = conn.execute(
+        run_rows_raw = conn.execute(
             """
             SELECT tr.*,
                    tc.project_id,
                    p.name AS project_name,
-                   tc.input_stimulus,
-                   hw.avg_gpu_load_pct, hw.avg_gpu_power_w, hw.avg_gpu_temp_c,
-                   ft.avg_ms_between_presents, ft.avg_ms_between_display_change, ft.present_mode
+                   tc.input_stimulus
             FROM test_run tr
             JOIN test_case tc ON tc.id = tr.test_case_id
             JOIN project p ON p.id = tc.project_id
-            LEFT JOIN vw_run_hw_telemetry_coalesced hw ON hw.test_run_id = tr.id
-            LEFT JOIN (
-                SELECT f.* FROM vw_run_frame_time f
-                WHERE f.source_priority = (
-                    SELECT MIN(f2.source_priority) FROM vw_run_frame_time f2 WHERE f2.test_run_id = f.test_run_id
-                )
-            ) ft ON ft.test_run_id = tr.id
             ORDER BY tc.project_id ASC, tc.id ASC, tr.id ASC;
             """
         ).fetchall()
+        all_run_ids = [int(rr["id"]) for rr in run_rows_raw]
+        hw_by_run, _hw_src, ft_by_run, _pm_ft = _load_hw_and_ft_for_runs(conn, all_run_ids)
 
-    runs_by_case: dict[int, list[sqlite3.Row]] = {}
+    run_rows_db: list[dict[str, Any]] = []
+    for rr in run_rows_raw:
+        d = dict(rr)
+        rid = int(d["id"])
+        hw = hw_by_run.get(rid) or {}
+        ft = ft_by_run.get(rid) or {}
+        d["avg_gpu_load_pct"] = hw.get("avg_gpu_load_pct")
+        d["avg_gpu_power_w"] = hw.get("avg_gpu_power_w")
+        d["avg_gpu_temp_c"] = hw.get("avg_gpu_temp_c")
+        d["avg_ms_between_presents"] = ft.get("avg_ms_between_presents")
+        d["avg_ms_between_display_change"] = ft.get("avg_ms_between_display_change")
+        d["present_mode"] = ft.get("present_mode")
+        run_rows_db.append(d)
+
+    runs_by_case: dict[int, list[dict[str, Any]]] = {}
     for rr in run_rows_db:
         runs_by_case.setdefault(int(rr["test_case_id"]), []).append(rr)
 
@@ -241,9 +258,21 @@ def _collect_exports(
 
         chosen_metric = case_agg["case_primary_metric"] or ""
         st = case_agg["aggregate_stats"]
-        disp_ms_vals = [float(rr["avg_ms_between_display_change"]) for rr in c_runs if rr["avg_ms_between_display_change"]]
-        pwr_vals = [float(rr["avg_gpu_power_w"]) for rr in c_runs if rr["avg_gpu_power_w"]]
-        avg_fps = round(1000.0 / float(np.mean(disp_ms_vals)), 1) if disp_ms_vals else None
+        fps_vals = [
+            f
+            for rr in c_runs
+            if (
+                f := extract_effective_fps(
+                    {
+                        "avg_disp_ms": rr.get("avg_ms_between_display_change"),
+                        "avg_present_ms": rr.get("avg_ms_between_presents"),
+                    }
+                )
+            )
+            is not None
+        ]
+        pwr_vals = [float(rr["avg_gpu_power_w"]) for rr in c_runs if rr["avg_gpu_power_w"] is not None and float(rr["avg_gpu_power_w"]) > 0]
+        avg_fps = round(float(np.mean(fps_vals)), 1) if fps_vals else None
         avg_pwr = round(float(np.mean(pwr_vals)), 1) if pwr_vals else None
         stack_str = stack_map.get(cid) or "Baseline"
         res_str = f"{c['tested_resolution_w']}x{c['tested_resolution_h']}" if c["tested_resolution_w"] and c["tested_resolution_h"] else ""
@@ -370,7 +399,7 @@ def _collect_exports(
         ],
         sample_csv_rows,
     )
-    return cases_bytes, runs_bytes, samples_bytes, case_summaries, linked_capture_items
+    return cases_bytes, runs_bytes, samples_bytes, case_summaries, linked_capture_items, len(runs_csv_rows), len(sample_csv_rows)
 
 
 def publish_release(
@@ -388,6 +417,7 @@ def publish_release(
     if not clean_tag:
         raise ValueError("Release tag is required (e.g. dataset-v1).")
 
+    init_db(db_path)
     out_path = out_zip or (BASE_DIR / "dist" / f"latency-lab-{clean_tag}.zip")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -402,7 +432,7 @@ def publish_release(
     with tempfile.TemporaryDirectory(prefix="llab_release_") as tmp_s:
         snap_db = Path(tmp_s) / "latency_lab.db"
         published_ids = _build_snapshot_db(db_path, snap_db, project_ids)
-        cases_csv, runs_csv, samples_csv, case_summaries, cap_items = _collect_exports(snap_db)
+        cases_csv, runs_csv, samples_csv, case_summaries, cap_items, total_runs_exported, total_samples_exported = _collect_exports(snap_db)
 
         arc_to_src: dict[str, Path] = {}
         missing_raw: list[tuple[str, str]] = []
@@ -429,7 +459,7 @@ def publish_release(
             "",
             f"- **Generated:** {now_str}",
             f"- **Published Projects ({len(published_ids)}):** {', '.join(pub_names) if pub_names else 'None'}",
-            f"- **Test Cases:** {len(case_summaries)} | **Runs:** {len(runs_csv.splitlines()) - 1} | **Samples:** {len(samples_csv.splitlines()) - 1}",
+            f"- **Test Cases:** {len(case_summaries)} | **Runs:** {total_runs_exported} | **Samples:** {total_samples_exported}",
             f"- **Bundled Watch-Folder Captures:** {len(arc_to_src)} file(s)",
             "",
         ]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 import re
 import threading
 import time
@@ -180,10 +181,12 @@ class OslttController:
         self._auto_finish_grace_override_s = auto_finish_grace_s
 
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._port: Any = None
         self._reader_thread: threading.Thread | None = None
         self._stop_reader = threading.Event()
         self._sync_event = threading.Event()
+        self._run_epoch = 0
 
         self._connected = False
         self._port_name: str | None = None
@@ -233,13 +236,23 @@ class OslttController:
             pass
         return ser
 
+    def _reset_run_state_locked(self) -> None:
+        self._capture_triggered = False
+        self._shots = []
+        self._failed_shots = 0
+        self._shots_received = 0
+        self._last_shot_mono = None
+        self._run_epoch += 1
+
     def _write_raw(self, text: str) -> None:
-        port = self._port
-        if port is None or not getattr(port, "is_open", True):
-            raise RuntimeError("OSLTT serial port is not open.")
-        port.write(text.encode("ascii"))
-        if hasattr(port, "flush"):
-            port.flush()
+        with self._io_lock:
+            with self._lock:
+                port = self._port
+            if port is None or not getattr(port, "is_open", True):
+                raise RuntimeError("OSLTT serial port is not open.")
+            port.write(text.encode("ascii"))
+            if hasattr(port, "flush"):
+                port.flush()
 
     def connect(self, port_name: str, probe_timeout_s: float = 3.0) -> dict[str, Any]:
         """Open COM port, verify OSLTT firmware handshake, and start background reader."""
@@ -253,9 +266,7 @@ class OslttController:
             self._firmware_version = None
             self._connected = True
             self._state = "IDLE"
-            self._capture_triggered = False
-            self._shots_received = 0
-            self._last_shot_mono = None
+            self._reset_run_state_locked()
             self._last_error = ""
             self._last_message = f"Connected to {port_name}"
             self._stop_reader.clear()
@@ -309,18 +320,17 @@ class OslttController:
             self._port = None
             self._connected = False
             self._state = "DISCONNECTED"
-            self._capture_triggered = False
-            self._shots_received = 0
-            self._last_shot_mono = None
+            self._reset_run_state_locked()
         if port is not None:
-            try:
-                port.write(b"X")
-            except Exception:
-                pass
-            try:
-                port.close()
-            except Exception:
-                pass
+            with self._io_lock:
+                try:
+                    port.write(b"X")
+                except Exception:
+                    pass
+                try:
+                    port.close()
+                except Exception:
+                    pass
         t = self._reader_thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=1.0)
@@ -359,6 +369,11 @@ class OslttController:
         save_csv_dir: str | None = None,
     ) -> None:
         """Sync settings to hardware and send 'T' to arm the OSLTT for a new run."""
+        with self._lock:
+            if not self._connected:
+                raise RuntimeError("OSLTT device is not connected.")
+            if self._state in ("ARMED", "RUNNING", "FINALIZING"):
+                raise RuntimeError(f"OSLTT is already {self._state.lower()}; stop the active run first.")
         self.sync_settings(cfg)
         clean_prefix = re.sub(r'[<>:"/\\|?*]+', "-", (label_prefix or "").strip()).strip("-")
         with self._lock:
@@ -367,11 +382,7 @@ class OslttController:
             self._active_run_title = title.strip()
             self._active_run_note = note.strip()
             self._save_csv_dir = save_csv_dir
-            self._capture_triggered = False
-            self._shots = []
-            self._failed_shots = 0
-            self._shots_received = 0
-            self._last_shot_mono = None
+            self._reset_run_state_locked()
             self._state = "ARMED"
             self._last_error = ""
             self._last_message = "Armed — press the OSLTT button (or trigger) to begin"
@@ -392,11 +403,7 @@ class OslttController:
         with self._lock:
             was_triggered = self._capture_triggered
             case_id = self._active_case_id
-            self._capture_triggered = False
-            self._shots = []
-            self._failed_shots = 0
-            self._shots_received = 0
-            self._last_shot_mono = None
+            self._reset_run_state_locked()
             if self._connected:
                 self._state = "IDLE"
             self._last_message = "Run aborted (discarded)"
@@ -438,73 +445,75 @@ class OslttController:
             csv_dir = self._save_csv_dir
             was_triggered = self._capture_triggered
 
-            self._capture_triggered = False
-            self._shots = []
-            self._failed_shots = 0
-            self._shots_received = 0
-            self._last_shot_mono = None
-            self._state = "IDLE" if self._connected else "DISCONNECTED"
-            self._last_message = f"Run finished ({len(shots)} valid shots)"
+            self._reset_run_state_locked()
+            self._state = "FINALIZING"
+            self._last_message = f"Finalizing run ({len(shots)} valid shots)…"
 
-        if was_triggered and case_id is not None:
-            self._fire_async(self._on_run_finished, case_id, reason)
-
-        if not shots or case_id is None:
-            self._emit("run_empty", reason=reason, failed_shots=failed)
-            return None
-
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        file_hash = compute_capture_hash(shots, stamp)
-        base_name = label_prefix or f"OSLTT_DIRECT_TC{case_id:03d}"
-        file_name = f"{base_name}_DIRECT_{stamp}.csv"
-
-        if csv_dir:
-            try:
-                from pathlib import Path
-
-                out_dir = Path(csv_dir)
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / file_name).write_text(format_processed_csv(shots), encoding="utf-8")
-            except Exception as exc:
-                self._emit("warning", message=f"Could not write backup CSV: {exc}")
-
-        payload = {
-            "test_case_id": case_id,
-            "file_name": file_name,
-            "file_hash": file_hash,
-            "title": title or f"OSLTT Direct {stamp[-6:]}",
-            "note": note,
-            "trigger_mode": cfg.trigger_mode,
-            "sensor_type": {1: "LIGHT", 2: "AUDIO", 3: "CLICK"}.get(cfg.sensor_type, "LIGHT"),
-            "mouse_action": MOUSE_ACTION_OPTIONS.get(cfg.mouse_action, str(cfg.mouse_action)),
-            "osltt_version": "LatencyLab-Direct",
-            "firmware_version": fw,
-            "board_name": board,
-            "measurements": [
-                {
-                    "shot_number": s.shot_number,
-                    "click_time_ms": s.click_time_ms,
-                    "processing_latency_ms": s.processing_latency_ms,
-                    "display_latency_ms": s.display_latency_ms,
-                    "total_system_input_lag_ms": s.total_system_input_lag_ms,
-                    "is_excluded": 0,
-                }
-                for s in shots
-            ],
-            "failed_shots": failed,
-            "reason": reason,
-        }
-        if self._on_run_complete is not None:
-            try:
-                self._on_run_complete(payload)
-            except Exception as exc:
-                with self._lock:
-                    self._last_error = str(exc)
-                self._emit("error", message=f"Failed saving OSLTT run: {exc}")
+        try:
+            if not shots or case_id is None:
+                if was_triggered and case_id is not None:
+                    self._fire_async(self._on_run_finished, case_id, "run_empty")
+                self._emit("run_empty", reason=reason, failed_shots=failed)
                 return None
 
-        self._emit("run_saved", test_case_id=case_id, shot_count=len(shots), failed_shots=failed)
-        return payload
+            if was_triggered:
+                self._fire_async(self._on_run_finished, case_id, reason)
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            file_hash = compute_capture_hash(shots, stamp)
+            base_name = label_prefix or f"OSLTT_DIRECT_TC{case_id:03d}"
+            file_name = f"{base_name}_DIRECT_{stamp}.csv"
+
+            if csv_dir:
+                try:
+                    out_dir = Path(csv_dir)
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / file_name).write_text(format_processed_csv(shots), encoding="utf-8")
+                except Exception as exc:
+                    self._emit("warning", message=f"Could not write backup CSV: {exc}")
+
+            payload = {
+                "test_case_id": case_id,
+                "file_name": file_name,
+                "file_hash": file_hash,
+                "title": title or f"OSLTT Direct {stamp[-6:]}",
+                "note": note,
+                "trigger_mode": cfg.trigger_mode,
+                "sensor_type": {1: "LIGHT", 2: "AUDIO", 3: "CLICK"}.get(cfg.sensor_type, "LIGHT"),
+                "mouse_action": MOUSE_ACTION_OPTIONS.get(cfg.mouse_action, str(cfg.mouse_action)),
+                "osltt_version": "LatencyLab-Direct",
+                "firmware_version": fw,
+                "board_name": board,
+                "measurements": [
+                    {
+                        "shot_number": s.shot_number,
+                        "click_time_ms": s.click_time_ms,
+                        "processing_latency_ms": s.processing_latency_ms,
+                        "display_latency_ms": s.display_latency_ms,
+                        "total_system_input_lag_ms": s.total_system_input_lag_ms,
+                        "is_excluded": 0,
+                    }
+                    for s in shots
+                ],
+                "failed_shots": failed,
+                "reason": reason,
+            }
+            if self._on_run_complete is not None:
+                try:
+                    self._on_run_complete(payload)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error = str(exc)
+                    self._emit("error", message=f"Failed saving OSLTT run: {exc}")
+                    return None
+
+            self._emit("run_saved", test_case_id=case_id, shot_count=len(shots), failed_shots=failed)
+            return payload
+        finally:
+            with self._lock:
+                if self._state == "FINALIZING":
+                    self._state = "IDLE" if self._connected else "DISCONNECTED"
+                    self._last_message = f"Run finished ({len(shots)} valid shots)"
 
     def _trigger_burst_start_if_needed(self, trigger_reason: str) -> None:
         fire_case_id: int | None = None
@@ -548,11 +557,14 @@ class OslttController:
                 if self._state not in ("ARMED", "RUNNING"):
                     return
                 next_num = len(self._shots) + 1
+                shot_epoch = self._run_epoch
             # Fire companion capture hotkey on the very first shot of the burst
             self._trigger_burst_start_if_needed("shot_1")
 
             processed = process_raw_shot(raw, shot_number=next_num)
             with self._lock:
+                if self._run_epoch != shot_epoch or self._state not in ("ARMED", "RUNNING"):
+                    return
                 self._shots_received += 1
                 self._last_shot_mono = time.monotonic()
                 if processed.valid:
@@ -578,7 +590,7 @@ class OslttController:
             )
             return
 
-        if any(tok in text for tok in ("AUTO FINISHED", "AUDIO TEST FINISHED", "Clicks Finished", "FINISHED")):
+        if any(tok in text for tok in ("Clicks Finished", "FINISHED")):
             try:
                 self._write_raw("X")
             except Exception:
@@ -620,11 +632,26 @@ class OslttController:
                 raw_bytes = port.readline()
             except Exception as exc:
                 if not self._stop_reader.is_set():
+                    dead_port = None
+                    was_triggered = False
+                    case_id: int | None = None
                     with self._lock:
+                        dead_port = self._port
+                        self._port = None
+                        was_triggered = self._capture_triggered
+                        case_id = self._active_case_id
                         self._connected = False
                         self._state = "DISCONNECTED"
-                        self._capture_triggered = False
+                        self._reset_run_state_locked()
                         self._last_error = f"Serial disconnected: {exc}"
+                    if dead_port is not None:
+                        with self._io_lock:
+                            try:
+                                dead_port.close()
+                            except Exception:
+                                pass
+                    if was_triggered and case_id is not None:
+                        self._fire_async(self._on_run_finished, case_id, "aborted")
                     self._emit("error", message=f"OSLTT serial connection lost: {exc}")
                 break
 

@@ -153,9 +153,15 @@ def is_generated_frame_type(raw: Any) -> bool | None:
     """Classify a PresentMon/CapFrameX FrameType entry: True if generated, False if application/unset, None if missing."""
     if raw is None or isinstance(raw, bool):
         return None
-    s = str(raw).strip()
-    if not s or s.lower() in _NA_TOKENS:
-        return None
+    if isinstance(raw, (int, float)):
+        fval = float(raw)
+        if not math.isfinite(fval):
+            return None
+        s = str(int(round(fval)))
+    else:
+        s = str(raw).strip()
+        if not s or s.lower() in _NA_TOKENS:
+            return None
     return s.lower() not in _NON_GENERATED_FRAME_TYPES
 
 

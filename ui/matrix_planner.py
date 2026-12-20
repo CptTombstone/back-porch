@@ -333,6 +333,19 @@ def render_matrix_planner_workspace(
         lst = m_state["var_vals"][k]
         if val in lst:
             lst.remove(val)
+            if k == "application_id":
+                # Prune orphaned settings presets belonging to the removed application
+                valid_pids: set[int] = set()
+                p_map = _presets_by_app_map(m_state["ref_data"])
+                for aid in lst:
+                    valid_pids.update(p_map.get(int(aid), []))
+                m_state["var_vals"]["application_preset_id"] = [
+                    p for p in m_state["var_vals"].get("application_preset_id", [])
+                    if p is None or int(p) in valid_pids
+                ]
+                cur_p = m_state["const_vals"].get("application_preset_id")
+                if cur_p is not None and int(cur_p) not in valid_pids:
+                    m_state["const_vals"]["application_preset_id"] = None
         else:
             lst.append(val)
         left_pane.refresh()

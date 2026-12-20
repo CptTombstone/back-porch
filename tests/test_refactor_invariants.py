@@ -1176,6 +1176,82 @@ class RefactorInvariantTests(unittest.TestCase):
         self.assertLess(lim_off[1], lim_ci[1])
         self.assertLess(lim_ci[1], lim_sd[1])
 
+    def test_audit_regression_fixes(self) -> None:
+        from drivers.osltt_processor import parse_res_line
+        from parsers._common import is_generated_frame_type
+        from stats import analyze_run_shots, detect_total_latency_outliers
+        import ui.case_matrix_dialogs as cmd
+        from ui.chart_renderers import _extract_fg_multiplier
+        from ui.echart_helpers import (
+            build_case_boxplot_option,
+            build_case_timeline_option,
+            build_group_bars_option,
+            compute_y_bounds,
+            echart_palette,
+        )
+        from ui.refresh_coalescer import PostRunRefreshCoalescer
+
+        # 1. Previously missing imports in ui/case_matrix_dialogs.py
+        self.assertTrue(callable(cmd.filter_configs_by_facets))
+        self.assertTrue(callable(cmd.format_tech_stack_label))
+        self.assertTrue(callable(cmd.segmented_toggle))
+
+        # 2. NaN-safe outlier detection, monotonic shot check before sorting, nullable display_latency_ms
+        out_nan = detect_total_latency_outliers([20.0, 21.0, float("nan"), 20.5, 21.2, 55.0], min_valid_ms=1.0)
+        self.assertIsNotNone(out_nan["median"])
+        self.assertEqual(out_nan["hard_count"], 1)
+
+        shots_unsorted = [
+            {"id": i, "shot_number": sn, "click_time_ms": 0.2, "processing_latency_ms": 0.0,
+             "display_latency_ms": None, "total_system_input_lag_ms": 25.0 + i * 0.1, "is_excluded": 0}
+            for i, sn in enumerate([1, 3, 2, 4, 5], start=1)
+        ]
+        diag = analyze_run_shots(shots_unsorted, is_hardware=True)
+        self.assertIn("Non-monotonic shot numbering", diag["flags"])
+        self.assertEqual(diag["hard_outlier_shot_ids"], [])
+
+        # 3. Float 0.0 / 1.0 FrameType normalization
+        self.assertFalse(is_generated_frame_type(0.0))
+        self.assertFalse(is_generated_frame_type(1.0))
+        self.assertTrue(is_generated_frame_type(2.0))
+
+        # 4. Strict RES: header parsing rejects corrupt leading token instead of shifting fields
+        self.assertIsNone(parse_res_line("RES:BAD,10000,100,0," + ",".join(["500"] * 70)))
+
+        # 5. Stacked multi-stage FG multiplier multiplies across stages
+        stacked_tc = {
+            "tech_stack": [
+                {"technology_name": "DLSS-FG", "generates_frames": 1, "mode": "FIXED", "multiplier": 2.0},
+                {"technology_name": "LSFG", "generates_frames": 1, "mode": "FIXED", "multiplier": 2.0},
+            ]
+        }
+        self.assertAlmostEqual(_extract_fg_multiplier(stacked_tc), 4.0)
+
+        # 6. ECharts safety: empty timeline/boxplot, NaN bounds, SW axis title, custom series tooltip suppressed
+        pal = echart_palette(dark=True)
+        self.assertEqual(compute_y_bounds([10.0, float("nan"), None, 20.0]), (8.8, 21.4))
+        tl_opt = build_case_timeline_option([], {"median": None, "mean": None, "stddev": None}, pal)
+        self.assertIn("series", tl_opt)
+        bp_opt, _ = build_case_boxplot_option([(0, {"id": 1, "measurements": [], "latency_source": {"measurement_class": "SOFTWARE_ESTIMATE"}}, [], set())], pal)
+        self.assertEqual(bp_opt["series"][0]["itemStyle"]["borderColor"], pal["accent"])
+
+        sw_case = {
+            "id": 7,
+            "stats": {"geomean": 18.5, "stddev": 1.2, "count": 20},
+            "latency_source": {"measurement_class": "SOFTWARE_ESTIMATE"},
+        }
+        bars_opt = build_group_bars_option([sw_case], ["Case #7"], pal, ["#76B900"])
+        self.assertIn("PC Latency", bars_opt["xAxis"]["name"])
+        self.assertEqual(bars_opt["series"][1]["tooltip"], {"show": False})
+
+        # 7. PostRunRefreshCoalescer preserves focus_case=False for Level 3 edits
+        batches = []
+        c = PostRunRefreshCoalescer(batches.append)
+        c.request(case_ids={7}, deck_refresh=False, immediate=True)
+        self.assertFalse(batches[-1].focus_case)
+        c.request(case_id=7, deck_refresh=True, focus_case=True, immediate=True)
+        self.assertTrue(batches[-1].focus_case)
+
 
 if __name__ == "__main__":
     unittest.main()

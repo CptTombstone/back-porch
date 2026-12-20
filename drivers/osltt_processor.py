@@ -39,24 +39,27 @@ def parse_res_line(line: str, frame_time_ms: float = 0.0) -> RawOslttShot | None
     result_type = "AUDIO" if "AUDIO" in line.upper() else "LIGHT"
     payload = line.split("RES:", 1)[1].strip()
     tokens = [tok.strip() for tok in payload.split(",") if tok.strip()]
-    if len(tokens) < 4:
+    if len(tokens) < 64:
         return None
 
-    ints: list[int] = []
-    for tok in tokens:
+    try:
+        click_us = int(tokens[0])
+        time_taken_us = int(tokens[1])
+        sample_count = int(tokens[2])
+        int(tokens[3])
+    except ValueError:
+        return None
+    if click_us < 0 or sample_count <= 0 or time_taken_us <= 0:
+        return None
+
+    # Matches OSLTT 2.0 Main.cs line 751: intValues.Skip(4)
+    samples: list[int] = []
+    for tok in tokens[4:]:
         try:
-            ints.append(int(tok))
+            samples.append(int(tok))
         except ValueError:
             continue
-    if len(ints) < 60:
-        return None
-
-    click_us = ints[0]
-    time_taken_us = ints[1]
-    sample_count = ints[2]
-    # Matches OSLTT 2.0 Main.cs line 751: intValues.Skip(4)
-    samples = ints[4:]
-    if sample_count <= 0 or time_taken_us <= 0 or len(samples) < 60:
+    if len(samples) < 60:
         return None
 
     return RawOslttShot(

@@ -111,14 +111,11 @@ def rgb01_to_hex(r: float, g: float, b: float) -> str:
 
 
 def is_dark_hex(hex_color: str) -> bool:
-    h = str(hex_color or "").lstrip("#")
+    h = str(hex_color or "").strip().lstrip("#")
     if len(h) != 6:
         return False
-    try:
-        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    except ValueError:
-        return False
-    return (0.299 * r + 0.587 * g + 0.114 * b) < 140
+    r, g, b = hex_to_rgb01(hex_color)
+    return (0.299 * r + 0.587 * g + 0.114 * b) < (140.0 / 255.0)
 
 
 def contrasting_ink(hex_color: str) -> str:
@@ -133,10 +130,7 @@ def contrast_vendor_color(hex_color: str, *, dark_mode: bool = True) -> str:
     h = str(hex_color or "").strip().lstrip("#")
     if len(h) != 6:
         return hex_color
-    try:
-        r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
-    except ValueError:
-        return hex_color
+    r, g, b = hex_to_rgb01(hex_color)
     if r > 0.85 and g > 0.80 and b < 0.25:
         if h.upper() == "FFFF00":
             return "#B5A400"

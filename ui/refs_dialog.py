@@ -685,7 +685,7 @@ def _render_applications_tab(
                                 state["cloning_item"] = None
                                 state["editing_id"] = xid
                                 state["selected_app_id"] = xid
-                                app_form.refresh()
+                                refresh_modal()
 
                             ui.button(icon="edit", on_click=_edit_app).props("flat round dense size=xs").classes(
                                 "ll-btn-ghost"

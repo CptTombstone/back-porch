@@ -28,6 +28,7 @@ from ui.chart_renderers import (
     figure_size,
     format_metric,
     get_combined_common_props,
+    pareto_uses_latency,
     pick_waterfall_case,
 )
 from ui.helpers import bar_color_for_case, fg_title
@@ -166,7 +167,13 @@ def _export_chart_bytes_sync(
     return data if isinstance(data, bytes) else data.encode("utf-8")
 
 
-def _preview_cache_key(cfg_snap: ChartConfig, chosen: list[dict[str, Any]]) -> tuple[Any, ...]:
+def _preview_cache_key(
+    cfg_snap: ChartConfig,
+    chosen: list[dict[str, Any]],
+    *,
+    total_measured: int = 0,
+    target_runs_per_case: int = 3,
+) -> tuple[Any, ...]:
     """Build a deterministic key for (ChartConfig + ordered chosen case summaries) for instant SVG reuse."""
     cfg_parts: list[Any] = []
     for f in dc_fields(ChartConfig):
@@ -177,18 +184,37 @@ def _preview_cache_key(cfg_snap: ChartConfig, chosen: list[dict[str, Any]]) -> t
             cfg_parts.append(tuple(sorted(v.items())))
         else:
             cfg_parts.append(v)
+
+    def _r(v: Any, nd: int = 4) -> float:
+        try:
+            return round(float(v), nd) if v is not None else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
     case_parts = tuple(
         (
             int(c["id"]),
+            int(c.get("run_count") or 0),
             int((c.get("stats") or {}).get("count") or 0),
-            round(float((c.get("stats") or {}).get("geomean") or 0.0), 4),
-            round(float(c.get("avg_disp_ms") or 0.0), 4),
-            round(float(c.get("avg_gpu_power_w") or 0.0), 3),
+            _r((c.get("stats") or {}).get("geomean")),
+            _r((c.get("stats") or {}).get("stddev")),
+            _r((c.get("stats") or {}).get("ci_95_moe_ms")),
+            int(((c.get("stage_stats") or {}).get("PC_LATENCY") or {}).get("count") or 0),
+            _r(((c.get("stage_stats") or {}).get("PC_LATENCY") or {}).get("geomean")),
+            _r(c.get("avg_disp_ms")),
+            _r(c.get("avg_present_ms")),
+            _r(c.get("avg_gpu_power_w"), 3),
+            _r(c.get("avg_gpu_load_pct"), 2),
+            _r(c.get("avg_gpu_clock_mhz"), 1),
+            _r(c.get("gpu_work_index_pct"), 2),
+            _r(c.get("mj_per_frame"), 2),
+            bool(c.get("pipeline_breakdown")),
             str(c.get("tested_app") or ""),
+            str(c.get("tech_stack_key") or ""),
         )
         for c in chosen
     )
-    return (tuple(cfg_parts), case_parts)
+    return (tuple(cfg_parts), int(total_measured), int(target_runs_per_case), case_parts)
 
 
 _METRIC_TITLE_NAMES: dict[str, str] = {
@@ -471,7 +497,12 @@ def render_chart_studio_workspace(
 
         cfg_snap = _snapshot_cfg(cfg)
         props_cases = _props_cases_for_mode(chosen)
-        svg_key = _preview_cache_key(cfg_snap, chosen)
+        svg_key = _preview_cache_key(
+            cfg_snap,
+            chosen,
+            total_measured=len(measured),
+            target_runs_per_case=target_runs_per_case,
+        )
         if (
             session_store is not None
             and session_store.get("last_svg_key") == svg_key
@@ -485,16 +516,22 @@ def render_chart_studio_workspace(
             host.update()
             return
 
-        svg_str, render_ms = await run.io_bound(
-            _render_chart_svg_sync,
-            cfg_snap,
-            list(chosen),
-            list(props_cases),
-            ref_data,
-            len(measured),
-            target_runs_per_case,
-            omnibus,
-        )
+        try:
+            svg_str, render_ms = await run.io_bound(
+                _render_chart_svg_sync,
+                cfg_snap,
+                list(chosen),
+                list(props_cases),
+                ref_data,
+                len(measured),
+                target_runs_per_case,
+                omnibus,
+            )
+        except Exception as exc:
+            if seq == preview_state["seq"] and spinner is not None and not spinner.is_deleted:
+                spinner.set_visibility(False)
+            ui.notify(f"Chart render failed: {exc}", type="negative")
+            return
         # Latest-wins guard: discard stale renders if user changed another control
         if seq != preview_state["seq"] or host.is_deleted:
             return
@@ -1154,8 +1191,8 @@ def render_chart_studio_workspace(
                         "PNG (300 DPI)", icon="download", on_click=lambda: _export_chart("png")
                     ).props("dense no-caps").classes("flex-1 ll-btn-primary text-xs")
                     ui.button(
-                        "SVG", icon="code", on_click=lambda: _export_chart("svg")
-                    ).props("dense no-caps").classes("shrink-0 ll-btn-outline text-xs px-2.5")
+                        "SVG", icon="code", color=None, on_click=lambda: _export_chart("svg")
+                    ).props("dense no-caps").classes("shrink-0 ll-btn-secondary text-xs px-2.5")
 
                 @ui.refreshable
                 def filters_section() -> None:
@@ -1219,7 +1256,16 @@ def render_chart_studio_workspace(
 
             # Instant 0-ms restore when returning to Chart Studio with unchanged data & config
             init_chosen = get_ordered_cases()
-            init_key = _preview_cache_key(_snapshot_cfg(cfg), init_chosen) if init_chosen else None
+            init_key = (
+                _preview_cache_key(
+                    _snapshot_cfg(cfg),
+                    init_chosen,
+                    total_measured=len(measured),
+                    target_runs_per_case=target_runs_per_case,
+                )
+                if init_chosen
+                else None
+            )
             if (
                 init_chosen
                 and session_store is not None
@@ -1372,12 +1418,7 @@ def render_chart_studio_workspace(
             is_scaling = cfg.chart_type == "scaling"
             is_pareto = cfg.chart_type == "pareto"
             is_bar_mode = cfg.chart_type in ("bars", "vbars")
-            pareto_uses_latency = (
-                PARETO_AXIS_METRICS.get(cfg.pareto_x_metric, {}).get("is_latency", False)
-                or PARETO_AXIS_METRICS.get(cfg.pareto_y_metric, {}).get("is_latency", False)
-                or "weighted_score" in (cfg.pareto_x_metric, cfg.pareto_y_metric)
-                or cfg.pareto_third_dim in ("weighted_score", "pareto_3d")
-            )
+            p_uses_lat = pareto_uses_latency(cfg)
 
             wf_layout_sel.set_visibility(is_waterfall)
             wf_case_sel.set_visibility(is_waterfall and cfg.waterfall_layout == "stepped")
@@ -1400,7 +1441,7 @@ def render_chart_studio_workspace(
             range_ci_chk.set_visibility(cfg.chart_type == "range" and is_lat_metric)
             overlay_sel.set_visibility(is_bar_mode or cfg.chart_type == "range")
             stage_sel.set_visibility(
-                (is_pareto and pareto_uses_latency)
+                (is_pareto and p_uses_lat)
                 or (not is_waterfall and not is_pareto and METRIC_SPECS[cfg.metric]["is_latency"])
             )
             connect_chk.set_visibility(cfg.chart_type in ("vbars", "range") and cfg.overlay_metric != "none")

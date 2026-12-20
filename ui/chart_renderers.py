@@ -2223,7 +2223,7 @@ def _draw_waterfall_stepped(
         default=10.0,
     )
     # Leave generous horizontal room on the right for the late-stage reprojection callout when active
-    max_x = base_max * (1.58 if pullback is not None else 1.18)
+    max_x = max(1.0, base_max * (1.58 if pullback is not None else 1.18))
 
     total_idx = len(stages) - 1
     for idx, (_, left, width, color, kind) in enumerate(stages):
@@ -2366,9 +2366,13 @@ def _draw_waterfall_stacked(
     has_any_warp = "warp_savings" in used_keys
     any_split_os = "os_sampling" in used_keys
     max_x = max(
-        (max(m["total_val"], sum(w for _, _, w, _ in m["forward"])) for m in models),
-        default=10.0,
-    ) * (1.30 if has_any_warp else 1.18)
+        1.0,
+        max(
+            (max(m["total_val"], sum(w for _, _, w, _ in m["forward"])) for m in models),
+            default=10.0,
+        )
+        * (1.30 if has_any_warp else 1.18),
+    )
 
     bar_h = 0.56
     for idx, m in enumerate(models):
@@ -2478,11 +2482,13 @@ def _draw_pipeline_waterfall(
 
 
 def _extract_fg_multiplier(tc: dict[str, Any]) -> float | None:
-    """Return numeric FG multiplier (1.0 for Baseline, >1 for FIXED/WARP_EXTRA_FRAMES FG)."""
+    """Return effective numeric FG multiplier (1.0 for Baseline, product across stacked FIXED/WARP_EXTRA_FRAMES stages)."""
     fg_stages = fg_stages_for_case(tc)
     if not fg_stages and not tc.get("fg_technology"):
         return 1.0
     if fg_stages:
+        product = 1.0
+        found = False
         for st in fg_stages:
             mode = str(st.get("mode") or "").upper()
             mult = st.get("multiplier")
@@ -2490,9 +2496,20 @@ def _extract_fg_multiplier(tc: dict[str, Any]) -> float | None:
                 try:
                     m_val = float(mult)
                     if m_val > 0:
-                        return m_val
+                        product *= m_val
+                        found = True
                 except (TypeError, ValueError):
                     pass
+        if found:
+            return product
+    eff = tc.get("effective_fg_multiplier")
+    if eff is not None:
+        try:
+            ef = float(eff)
+            if ef > 1.0:
+                return ef
+        except (TypeError, ValueError):
+            pass
     mode = str(tc.get("fg_mode") or "").upper()
     mult = tc.get("fg_multiplier")
     if mode in ("FIXED", "WARP_EXTRA_FRAMES") and mult:
@@ -2628,6 +2645,8 @@ def _pareto_latency_ci95(
     latency_stage: str,
 ) -> tuple[float, float, float] | None:
     """Resolve `(err_low, err_high, half_width_ms)` for a Pareto latency axis."""
+    if metric_key == "latency_p95_ms":
+        return None
     if metric_key == "latency_geomean_ms":
         lo = metrics.get("latency_ci95_low_ms")
         hi = metrics.get("latency_ci95_high_ms")
@@ -2635,6 +2654,16 @@ def _pareto_latency_ci95(
             return (max(0.0, float(lo)), max(0.0, float(hi)), 0.5 * (max(0.0, float(lo)) + max(0.0, float(hi))))
         return active_latency_ci95(tc, "geomean", latency_stage)
     return active_latency_ci95(tc, "median", latency_stage)
+
+
+def pareto_uses_latency(cfg: ChartConfig) -> bool:
+    """Return True if the active Pareto configuration uses any latency dimension or weighted score."""
+    return (
+        PARETO_AXIS_METRICS.get(cfg.pareto_x_metric, {}).get("is_latency", False)
+        or PARETO_AXIS_METRICS.get(cfg.pareto_y_metric, {}).get("is_latency", False)
+        or "weighted_score" in (cfg.pareto_x_metric, cfg.pareto_y_metric)
+        or cfg.pareto_third_dim in ("weighted_score", "pareto_3d")
+    )
 
 
 def compute_auto_y_limits(
@@ -3350,8 +3379,8 @@ def _draw_pareto_frontier(
     for p in plotted_raw:
         cid = p["tc"]["id"]
         fam_lbl, mkr, fam_clr = family_by_cid.get(cid, ("Other", "o", pal["accent"]))
-        if cid in cfg.custom_colors and cfg.custom_colors[cid]:
-            fam_clr = cfg.custom_colors[cid]
+        if cfg.bar_style == "custom" and cid in cfg.custom_colors and cfg.custom_colors[cid]:
+            fam_clr = contrast_vendor_color(cfg.custom_colors[cid], dark_mode=cfg.dark_mode)
         p["family_label"] = fam_lbl
         p["marker"] = mkr
         p["family_color"] = fam_clr
@@ -3806,10 +3835,27 @@ def _draw_pareto_frontier(
     ax.spines["bottom"].set_color(pal["spine"])
     ax.tick_params(axis="both", colors=pal["text_muted"], labelsize=9.0 * font_scale)
 
+    def _pareto_axis_label(m_key: str, spec_d: dict[str, Any]) -> str:
+        lbl = str(spec_d["label"])
+        if spec_d.get("is_latency"):
+            if cfg.latency_stage == "PC_LATENCY":
+                return lbl.replace("E2E Latency", "PC Latency")
+            if cfg.latency_stage == "AUTO":
+                classes = {
+                    (pt["tc"].get("latency_source") or {}).get("measurement_class")
+                    for pt in plotted_raw
+                    if pt["tc"].get("latency_source")
+                }
+                if classes == {"SOFTWARE_ESTIMATE"}:
+                    return lbl.replace("E2E Latency", "PC Latency")
+                if len(classes) > 1:
+                    return lbl.replace("E2E Latency", "Latency")
+        return lbl
+
     x_dir_txt = "higher is better" if x_dir == "higher" else "lower is better"
     y_dir_txt = "higher is better" if y_dir == "higher" else "lower is better"
-    ax.set_xlabel(f"{x_spec['label']} — {x_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
-    ax.set_ylabel(f"{y_spec['label']} — {y_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
+    ax.set_xlabel(f"{_pareto_axis_label(x_key, x_spec)} — {x_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
+    ax.set_ylabel(f"{_pareto_axis_label(y_key, y_spec)} — {y_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
 
     footer_note = None
     if omitted > 0:

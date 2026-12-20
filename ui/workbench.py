@@ -6,7 +6,6 @@ import time
 from typing import Any, Callable
 
 from nicegui import run, ui
-import numpy as np
 
 from analysis.case_matrix import CASE_STATUS_LABELS, COMPLETED_STATUSES
 from analysis.invariants import analyze_case_invariants
@@ -105,14 +104,6 @@ def sync_default_case_collapse(wb: dict[str, Any], cases: list[dict[str, Any]]) 
             collapsed.add(cid)
 
 
-_PATTERN_FACET_LABEL = {
-    "sawtooth_drift": "Phase Drift",
-    "bimodal": "Bimodal",
-    "spikes": "Spikes",
-    "regime_shift": "Regime Shift",
-    "stable": "Stable",
-}
-
 _PATTERN_BADGE_SPEC = {
     "sawtooth_drift": ("ll-badge-warn", "timeline", "Phase Drift"),
     "bimodal": ("ll-badge-info", "compare_arrows", "Bimodal"),
@@ -120,6 +111,10 @@ _PATTERN_BADGE_SPEC = {
     "regime_shift": ("ll-badge-warn", "trending_up", "Regime Shift"),
     "stable": ("ll-badge-ok", "check_circle", "Stable"),
     "insufficient_data": ("ll-badge-neutral", "hourglass_empty", "Insufficient Data"),
+}
+
+_PATTERN_FACET_LABEL = {
+    code: spec[2] for code, spec in _PATTERN_BADGE_SPEC.items() if code != "insufficient_data"
 }
 
 
@@ -452,29 +447,40 @@ def _open_import_csv_dialog(
 
 def _create_run_attach_pickers(
     case_id: int,
-    run_id: int,
-    run_dict: dict[str, Any],
+    run_id: int | Callable[[], int | None],
+    run_dict: dict[str, Any] | None,
     on_data_changed: Callable[[], None],
 ) -> tuple[Callable[[], None] | None, Callable[[], None], Callable[[], None]]:
     """Create hidden file upload pickers for attaching OSLTT / PresentMon / CapFrameX to an existing run."""
+    resolve_rid = run_id if callable(run_id) else (lambda _rid=int(run_id): _rid)
+
     def _att_osltt(b: bytes, fn: str) -> None:
-        services.import_osltt_bytes(case_id, b, fn, run_id=run_id)
+        rid_t = resolve_rid()
+        if rid_t is None:
+            return
+        services.import_osltt_bytes(case_id, b, fn, run_id=rid_t)
         ui.notify(f"Attached OSLTT {fn}", type="positive")
         on_data_changed()
 
     def _att_pm(b: bytes, fn: str) -> None:
-        services.import_presentmon_bytes(case_id, b, fn, run_id=run_id)
+        rid_t = resolve_rid()
+        if rid_t is None:
+            return
+        services.import_presentmon_bytes(case_id, b, fn, run_id=rid_t)
         ui.notify(f"Attached PresentMon {fn}", type="positive")
         on_data_changed()
 
     def _att_cfx(b: bytes, fn: str) -> None:
-        services.import_capframex_bytes(run_id, b, fn)
+        rid_t = resolve_rid()
+        if rid_t is None:
+            return
+        services.import_capframex_bytes(rid_t, b, fn)
         ui.notify(f"Attached CapFrameX {fn}", type="positive")
         on_data_changed()
 
     pick_osltt = (
         create_hidden_uploader(accept=".csv", on_bytes=_att_osltt, error_prefix="OSLTT import failed")
-        if not run_dict.get("has_osltt")
+        if (run_dict is None or not run_dict.get("has_osltt"))
         else None
     )
     pick_pm = create_hidden_uploader(accept=".csv", on_bytes=_att_pm, error_prefix="PresentMon import failed")
@@ -610,7 +616,6 @@ def render_workbench(
         fn = safe_tree_ref.get("fn")
         if fn is not None:
             fn()
-            _restore_tree_scroll()
 
     def _refresh_detail_safe() -> None:
         fn = safe_detail_ref.get("fn")
@@ -966,19 +971,22 @@ def render_workbench(
                                                     "flat round dense size=xs"
                                                 ).classes("ll-btn-ghost").tooltip("Group actions"):
                                                     with ui.menu():
+                                                        def _fresh_grp_cases(ids: tuple[int, ...] = gc_ids) -> list[dict[str, Any]]:
+                                                            return [wb_data["cases_by_id"][i] for i in ids if i in wb_data["cases_by_id"]]
+
                                                         with ui.menu_item(
-                                                            on_click=lambda xgl=gl, xgc=cur_cases: open_bulk_edit_group_dialog(
-                                                                xgl, xgc, on_applied=on_data_changed
+                                                            on_click=lambda xgl=gl, get_c=_fresh_grp_cases: open_bulk_edit_group_dialog(
+                                                                xgl, get_c(), on_applied=on_data_changed
                                                             )
                                                         ):
                                                             with ui.row().classes("items-center gap-2 text-xs"):
                                                                 ui.icon("edit_note", size="15px").classes("ll-text-muted")
                                                                 ui.label("Bulk Edit Group…")
                                                         with ui.menu_item(
-                                                            on_click=lambda xgl=gl, xgc=cur_cases: open_matrix_planner_dialog(
+                                                            on_click=lambda xgl=gl, get_c=_fresh_grp_cases: open_matrix_planner_dialog(
                                                                 pid_int,
                                                                 on_created=on_data_changed,
-                                                                seed_cases=xgc,
+                                                                seed_cases=get_c(),
                                                                 seed_title=xgl,
                                                             )
                                                         ):
@@ -1165,7 +1173,7 @@ def render_workbench(
                                             _mount_case_row()
 
                 outliner_tree()
-                safe_tree_ref["fn"] = guard_refreshable(outliner_tree)
+                safe_tree_ref["fn"] = guard_refreshable(outliner_tree, on_complete=_restore_tree_scroll)
 
         # ---------------------------------------------------------------------
         # RIGHT PANE: CONTEXT-SENSITIVE ANALYTICS DETAIL (LEVELS 1, 2, 3)
@@ -1232,13 +1240,15 @@ def render_workbench(
             if mixed_cls:
                 grp_om = compute_project_omnibus([], target_runs_per_case=int(cur_proj["target_runs_per_case"]))
                 shot_p = None
-            else:
-                grp_om = (
-                    compute_project_omnibus(grp_omnibus_items, target_runs_per_case=int(cur_proj["target_runs_per_case"]))
-                    if len(grp_omnibus_items) >= 2
-                    else (omnibus_now if not omnibus_now.get("mixed_measurement_classes") else compute_project_omnibus([]))
+            elif len(grp_omnibus_items) >= 2:
+                grp_om = compute_project_omnibus(
+                    grp_omnibus_items,
+                    target_runs_per_case=int(cur_proj["target_runs_per_case"]),
                 )
                 shot_p = (grp_om.get("shot_level") or {}).get("p_value")
+            else:
+                grp_om = compute_project_omnibus([], target_runs_per_case=int(cur_proj["target_runs_per_case"]))
+                shot_p = None
 
             grp_cases_for_meta = measured or visible_cases
             grp_invariants = analyze_case_invariants(
@@ -1457,7 +1467,7 @@ def render_workbench(
                             cid = int(c["id"])
                             gm = float(c["stats"]["geomean"])
                             delta = gm - base_gm
-                            if cid == int(baseline["id"]):
+                            if cid == int(baseline["id"]) or mixed_cls:
                                 d_txt, d_cls = "—", "ll-text-muted"
                             else:
                                 d_txt = f"{delta:+.2f} ms"
@@ -1477,7 +1487,9 @@ def render_workbench(
                                     )
                                 ui.label(str(c["run_count"])).classes("w-11 text-right shrink-0 ll-num")
                                 ui.label(f"{fmt(gm)} ms").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
-                                ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
+                                d_lbl = ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
+                                if mixed_cls and cid != int(baseline["id"]):
+                                    d_lbl.tooltip("N/A (mixed HW/SW)")
                                 ui.label(f"±{fmt(c['stats']['stddev'])}").classes("w-14 text-right shrink-0 ll-num ll-text-muted")
                                 ui.label(str(fps) if fps else "—").classes("w-12 text-right shrink-0 ll-num")
                                 ui.label(gpu_w).classes("w-14 text-right shrink-0 ll-num ll-text-muted")
@@ -1591,34 +1603,12 @@ def render_workbench(
 
             # Single shared set of hidden uploaders for all run rows (avoids 3*N hidden upload elements!)
             attach_target: dict[str, int | None] = {"run_id": None}
-
-            def _shared_att_osltt(b: bytes, fn: str) -> None:
-                rid_t = attach_target.get("run_id")
-                if rid_t is None:
-                    return
-                services.import_osltt_bytes(cid, b, fn, run_id=rid_t)
-                ui.notify(f"Attached OSLTT {fn}", type="positive")
-                _notify_case_mutated({cid}, structural=False)
-
-            def _shared_att_pm(b: bytes, fn: str) -> None:
-                rid_t = attach_target.get("run_id")
-                if rid_t is None:
-                    return
-                services.import_presentmon_bytes(cid, b, fn, run_id=rid_t)
-                ui.notify(f"Attached PresentMon {fn}", type="positive")
-                _notify_case_mutated({cid}, structural=False)
-
-            def _shared_att_cfx(b: bytes, fn: str) -> None:
-                rid_t = attach_target.get("run_id")
-                if rid_t is None:
-                    return
-                services.import_capframex_bytes(rid_t, b, fn)
-                ui.notify(f"Attached CapFrameX {fn}", type="positive")
-                _notify_case_mutated({cid}, structural=False)
-
-            shared_pick_osltt = create_hidden_uploader(accept=".csv", on_bytes=_shared_att_osltt, error_prefix="OSLTT import failed")
-            shared_pick_pm = create_hidden_uploader(accept=".csv", on_bytes=_shared_att_pm, error_prefix="PresentMon import failed")
-            shared_pick_cfx = create_hidden_uploader(accept=".json", on_bytes=_shared_att_cfx, error_prefix="CapFrameX import failed")
+            shared_pick_osltt, shared_pick_pm, shared_pick_cfx = _create_run_attach_pickers(
+                cid,
+                lambda: attach_target.get("run_id"),
+                None,
+                lambda: _notify_case_mutated({cid}, structural=False),
+            )
 
             # Header (toolbar stays mounted on single-case data refreshes; only pattern badge & summary update)
             with ui.element("div").classes("ll-detail-header"):
@@ -1655,7 +1645,11 @@ def render_workbench(
                             set_case_chart_mode,
                         )
 
+                        status_sync = {"flag": False}
+
                         async def on_status_change(e: Any) -> None:
+                            if status_sync["flag"] or e.value == l2_ctx["tc"]["status"]:
+                                return
                             m_key = f"status:{cid}"
                             if m_key in pending_mutations:
                                 return
@@ -1668,6 +1662,7 @@ def render_workbench(
                                 return
                             finally:
                                 pending_mutations.discard(m_key)
+                            l2_ctx["tc"]["status"] = e.value
                             if new_status in COMPLETED_STATUSES:
                                 wb["collapsed_cases"].add(cid)
                             elif new_status == "IN-PROGRESS":
@@ -2006,16 +2001,12 @@ def render_workbench(
                             ui.label("OSLTT + PM / CFX").classes("ll-num text-[0.6875rem] ll-text-subtle")
 
                         with ui.element("div").classes("ll-col-scroll"):
-                            pc_meds = [
-                                float(r["pc_latency_stats"]["median"])
-                                for r in runs
-                                if r.get("pc_latency_stats") and r["pc_latency_stats"].get("median") is not None
-                            ]
-                            if agg["median"] is not None and pc_meds:
-                                pooled_sw = float(np.mean(pc_meds))
-                                total_med = float(agg["median"])
-                                pooled_hw = total_med - pooled_sw
-                                sw_pct = min(90.0, max(15.0, (pooled_sw / max(total_med, 0.1)) * 100.0)) if pooled_hw >= 0 else 100.0
+                            pipe_dec = cur_data.get("pooled_pipeline_decomposition")
+                            if pipe_dec:
+                                pooled_sw = float(pipe_dec["pc_latency_median_ms"])
+                                total_med = float(pipe_dec["total_e2e_median_ms"])
+                                pooled_hw = float(pipe_dec["peripheral_display_overhead_ms"])
+                                sw_pct = float(pipe_dec["sw_pct"])
                                 with ui.column().classes("w-full p-3 ll-border-b gap-1.5"):
                                     with ui.row().classes("w-full items-center justify-between text-[0.6875rem]"):
                                         ui.label("E2E Pipeline Decomposition (Median)").classes("ll-text-muted")
@@ -2102,7 +2093,11 @@ def render_workbench(
                 l2_summary_lbl.set_text(new_txt)
                 l2_summary_lbl.classes(replace=new_cls)
                 if status_sel.value != fresh_tc["status"]:
-                    status_sel.set_value(fresh_tc["status"])
+                    status_sync["flag"] = True
+                    try:
+                        status_sel.set_value(fresh_tc["status"])
+                    finally:
+                        status_sync["flag"] = False
                 safe_l2_pattern()
                 safe_l2_lower()
                 return True

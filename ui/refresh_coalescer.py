@@ -3,8 +3,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import inspect
+import logging
 import time
 from typing import Any, Callable
+
+
+_log = logging.getLogger("latency_lab.refresh")
 
 
 @dataclass(frozen=True)
@@ -14,6 +18,7 @@ class RefreshBatch:
     case_ids: frozenset[int]
     structural: bool = False
     deck_refresh: bool = False
+    focus_case: bool = False
     trigger_count: int = 1
 
 
@@ -28,9 +33,16 @@ class CoalescedRefreshable:
         once the active refresh completes, preventing overlapping/out-of-order WebSocket updates.
     """
 
-    def __init__(self, refresh_fn: Callable[[], Any], *, use_event_loop: bool = True) -> None:
+    def __init__(
+        self,
+        refresh_fn: Callable[[], Any],
+        *,
+        use_event_loop: bool = True,
+        on_complete: Callable[[], None] | None = None,
+    ) -> None:
         self._refresh_fn = refresh_fn
         self._use_event_loop = bool(use_event_loop)
+        self._on_complete = on_complete
         self._in_flight = False
         self._executing = False
         self._rerun_requested = False
@@ -46,17 +58,35 @@ class CoalescedRefreshable:
         while self._task is not None and not self._task.done():
             await self._task
 
+    def _run_on_complete(self) -> None:
+        if self._on_complete is None:
+            return
+        try:
+            self._on_complete()
+        except Exception:
+            _log.debug("CoalescedRefreshable on_complete hook failed", exc_info=True)
+
     async def _run_async_loop(self) -> None:
         try:
             while True:
                 self._rerun_requested = False
                 self._executing = True
                 self.call_count += 1
-                res = self._refresh_fn()
-                if inspect.isawaitable(res):
-                    await res
+                try:
+                    res = self._refresh_fn()
+                    if inspect.isawaitable(res):
+                        await res
+                except RuntimeError as exc:
+                    if "deleted" in str(exc).lower():
+                        break
+                    _log.warning("CoalescedRefreshable refresh error: %s", exc, exc_info=True)
+                    break
+                except Exception:
+                    _log.warning("CoalescedRefreshable refresh failed", exc_info=True)
+                    break
                 self._executing = False
                 if not self._rerun_requested:
+                    self._run_on_complete()
                     break
         finally:
             self._executing = False
@@ -93,6 +123,7 @@ class CoalescedRefreshable:
                 self._refresh_fn()
                 self._executing = False
                 if not self._rerun_requested:
+                    self._run_on_complete()
                     break
         finally:
             self._executing = False
@@ -100,10 +131,14 @@ class CoalescedRefreshable:
             self._rerun_requested = False
 
 
-def guard_refreshable(refreshable_fn: Any) -> CoalescedRefreshable:
+def guard_refreshable(
+    refreshable_fn: Any,
+    *,
+    on_complete: Callable[[], None] | None = None,
+) -> CoalescedRefreshable:
     """Wrap a NiceGUI `@ui.refreshable` function's `.refresh` method with a re-entrancy guard."""
     target = getattr(refreshable_fn, "refresh", refreshable_fn)
-    return CoalescedRefreshable(target)
+    return CoalescedRefreshable(target, on_complete=on_complete)
 
 
 class PostRunRefreshCoalescer:
@@ -142,6 +177,7 @@ class PostRunRefreshCoalescer:
         self._pending_case_ids: set[int] = set()
         self._pending_structural = False
         self._pending_deck = False
+        self._pending_focus = False
         self._pending_triggers = 0
         self._waiting_for_pair = False
         self._deadline: float | None = None
@@ -168,6 +204,7 @@ class PostRunRefreshCoalescer:
         case_ids: set[int] | list[int] | tuple[int, ...] | None = None,
         structural: bool = False,
         deck_refresh: bool = False,
+        focus_case: bool = False,
         awaiting_pair: bool = False,
         pair_completed: bool = False,
         immediate: bool = False,
@@ -189,6 +226,8 @@ class PostRunRefreshCoalescer:
             self._pending_structural = True
         if deck_refresh:
             self._pending_deck = True
+        if focus_case:
+            self._pending_focus = True
 
         if immediate:
             self._waiting_for_pair = False
@@ -252,6 +291,7 @@ class PostRunRefreshCoalescer:
         self._pending_case_ids.clear()
         self._pending_structural = False
         self._pending_deck = False
+        self._pending_focus = False
         self._pending_triggers = 0
         self._waiting_for_pair = False
         self._deadline = None
@@ -261,6 +301,7 @@ class PostRunRefreshCoalescer:
             case_ids=frozenset(self._pending_case_ids),
             structural=self._pending_structural,
             deck_refresh=self._pending_deck,
+            focus_case=self._pending_focus,
             trigger_count=self._pending_triggers,
         )
         self.clear()

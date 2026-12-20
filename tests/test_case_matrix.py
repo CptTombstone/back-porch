@@ -71,6 +71,9 @@ class TestCaseMatrixEngine(unittest.TestCase):
         existing_row = {
             "application_id": 1,
             "application_preset_id": 101,
+            "system_profile_id": 1,
+            "operating_system_id": 1,
+            "peripheral_id": None,
             "display_id": 10,
             "tested_refresh_rate_hz": 165.0,
             "tested_resolution_w": 5120,
@@ -102,6 +105,19 @@ class TestCaseMatrixEngine(unittest.TestCase):
         self.assertEqual(existing_rows[0]["tech_config_ids"], [84, 86])
         self.assertFalse(existing_rows[0]["selected"])
         self.assertEqual(sum(1 for r in rows if r["selected"]), 5)
+
+        # Sweeping system_profile_id / operating_system_id / peripheral_id produces distinct rows (no collision)
+        hw_sweep_rows = generate_matrix_permutations(
+            {**constants, "application_id": 1, "application_preset_id": 101, "tech_config_ids": ()},
+            {"system_profile_id": [1, 2], "operating_system_id": [1, 2]},
+            presets_by_app,
+            set(),
+        )
+        self.assertEqual(len(hw_sweep_rows), 4)
+        self.assertEqual(
+            {(r["system_profile_id"], r["operating_system_id"]) for r in hw_sweep_rows},
+            {(1, 1), (1, 2), (2, 1), (2, 2)},
+        )
 
     def test_dynamic_const_var_sweep_vsync_vrr_and_custom_cap(self) -> None:
         constants = {

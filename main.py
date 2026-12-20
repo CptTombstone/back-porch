@@ -121,8 +121,12 @@ def main_page() -> None:
         t0 = time.perf_counter()
         state["db_status"] = services.get_db_status_summary()
 
-        # Focus newly-ingested case inside Workbench without resetting unrelated state
-        focus_cid: int | None = next(iter(batch.case_ids)) if len(batch.case_ids) == 1 and not batch.structural else None
+        # Focus newly-ingested case inside Workbench only on capture ingestions (never on Level 3 sample edits)
+        focus_cid: int | None = (
+            next(iter(batch.case_ids))
+            if batch.focus_case and len(batch.case_ids) == 1 and not batch.structural
+            else None
+        )
         if focus_cid is not None:
             _focus_ingested_case(focus_cid)
 
@@ -187,6 +191,9 @@ def main_page() -> None:
             and wb_h.project_id == state["project_id"]
         ):
             wb_h.refresh_case_data(None, True)
+        elif state["active_tab"] == "library":
+            # Library modal/tab already refreshes its own scoped view; avoid tearing down open forms.
+            pass
         else:
             active_wb_handles["handles"] = None
             _safe_main_view()
@@ -507,6 +514,7 @@ def main_page() -> None:
                     post_run_coalescer.request(
                         case_id=cid_val,
                         deck_refresh=True,
+                        focus_case=True,
                         awaiting_pair=awaiting_bridge,
                         pair_completed=pair_done,
                     )
@@ -530,6 +538,7 @@ def main_page() -> None:
                     post_run_coalescer.request(
                         case_id=cid_val,
                         deck_refresh=True,
+                        focus_case=True,
                         awaiting_pair=bridge_stopping,
                     )
                 elif kind == "run_empty":
@@ -567,6 +576,7 @@ def main_page() -> None:
                     post_run_coalescer.request(
                         case_id=int(cid_raw) if cid_raw is not None else None,
                         deck_refresh=True,
+                        focus_case=True,
                     )
                 elif kind in ("started", "finished"):
                     need_deck_refresh = True

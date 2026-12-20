@@ -8,7 +8,12 @@ import re
 import sqlite3
 from typing import Any
 
-from analysis.invariants import fg_factor_label, format_quality_preset, scalar_extra_params
+from analysis.invariants import (
+    fg_factor_label,
+    format_extra_param_token,
+    format_quality_preset,
+    scalar_extra_params,
+)
 
 
 class _MixedSentinel:
@@ -67,8 +72,25 @@ QUICK_RESOLUTIONS: tuple[tuple[int, int], ...] = (
 )
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+TECH_MODES: tuple[str, ...] = (
+    "ON",
+    "BOOST",
+    "FIXED",
+    "ADAPTIVE",
+    "DYNAMIC",
+    "WARP_ONLY",
+    "WARP_EXTRA_FRAMES",
+    "CUSTOM",
+)
+CAP_PROVIDER_OPTIONS: dict[str | None, str] = {p: (p if p is not None else "None") for p in CAP_PROVIDERS}
+
+
+def utc_now_iso() -> str:
+    """Canonical UTC SQLite-compatible timestamp ('YYYY-MM-DD HH:MM:SS')."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+_now_iso = utc_now_iso
 
 
 def normalize_tech_stack(raw_ids: Any) -> tuple[int, ...]:
@@ -87,6 +109,11 @@ def normalize_tech_stack(raw_ids: Any) -> tuple[int, ...]:
             seen.add(cid)
             out.append(cid)
     return tuple(out)
+
+
+def tech_stack_key(raw_ids: Any) -> str:
+    """Canonical serialized key for a pipeline tech stack."""
+    return ">".join(str(x) for x in normalize_tech_stack(raw_ids))
 
 
 def normalize_cap_pair(cap: Any, provider: Any) -> tuple[int | None, str | None]:
@@ -239,22 +266,26 @@ def format_extra_facet_chip_label(key: str, value: str) -> str:
         return "None"
     if key in ("multiplier", "quality_preset", "target_fps", "mode"):
         return str(value)
-    if key == "capture_api":
-        return str(value).upper()
-    if key == "queue_target":
-        return f"QT={value}"
-    if key == "flow_scale":
-        return f"FS={str(value).rstrip('%')}%"
-    if key == "draw_ahead":
-        return f"DA={value}"
-    if key == "input_delay":
-        return f"ID={value}ms"
-    if key == "warp_generated_frames":
-        return f"WarpFG={value}"
-    v_txt = str(value)
-    if len(v_txt) > 20:
-        v_txt = v_txt[:17] + "..."
-    return f"{key}={v_txt}"
+    return format_extra_param_token(key, value, max_len=20) or f"{key}={value}"
+
+
+def _facet_key_rank(k: str) -> tuple[int, str]:
+    try:
+        return (_SCOPED_FACET_KEY_ORDER.index(k), k)
+    except ValueError:
+        return (len(_SCOPED_FACET_KEY_ORDER), k.lower())
+
+
+def _normalize_active_facets(
+    active_facets: dict[str, set[str] | Sequence[str]] | None,
+) -> dict[str, set[str]]:
+    norm_active: dict[str, set[str]] = {}
+    for k, vals in (active_facets or {}).items():
+        norm_set = {_normalize_facet_value(k, v) for v in (vals or ()) if str(v if v is not None else "").strip()}
+        norm_set.discard("")
+        if norm_set:
+            norm_active[k] = norm_set
+    return norm_active
 
 
 def _tech_identity_key(config: dict[str, Any]) -> tuple[str, Any]:
@@ -364,12 +395,6 @@ def extract_scoped_facets(
     if "mode" in values_by_key and len(values_by_key["mode"]) <= 1:
         values_by_key.pop("mode", None)
 
-    def _key_rank(k: str) -> tuple[int, str]:
-        try:
-            return (_SCOPED_FACET_KEY_ORDER.index(k), k)
-        except ValueError:
-            return (len(_SCOPED_FACET_KEY_ORDER), k.lower())
-
     def _val_sort_key(v: str) -> tuple[int, tuple[tuple[int, Any], ...]]:
         if v == FACET_NONE_TOKEN:
             return (0, ())
@@ -377,7 +402,7 @@ def extract_scoped_facets(
 
     return {
         k: sorted(vals, key=_val_sort_key)
-        for k, vals in sorted(values_by_key.items(), key=lambda kv: _key_rank(kv[0]))
+        for k, vals in sorted(values_by_key.items(), key=lambda kv: _facet_key_rank(kv[0]))
         if vals
     }
 
@@ -394,13 +419,7 @@ def filter_configs_by_facets(
         * If a config's technology DOES NOT use attribute ``k`` at all (e.g. Reflex has no
           quality_preset on any row; DLSS-FG has no capture_api), it is NOT disqualified on key ``k``.
     """
-    norm_active: dict[str, set[str]] = {}
-    for k, vals in (active_facets or {}).items():
-        norm_set = {_normalize_facet_value(k, v) for v in (vals or ()) if str(v if v is not None else "").strip()}
-        norm_set.discard("")
-        if norm_set:
-            norm_active[k] = norm_set
-
+    norm_active = _normalize_active_facets(active_facets)
     if not norm_active:
         return list(configs or ())
 
@@ -431,15 +450,9 @@ def extract_tech_extra_facets(tech_configs: Sequence[dict[str, Any]]) -> list[di
     if not counts:
         return []
 
-    def _key_rank(k: str) -> tuple[int, str]:
-        try:
-            return (_SCOPED_FACET_KEY_ORDER.index(k), k)
-        except ValueError:
-            return (len(_SCOPED_FACET_KEY_ORDER), k.lower())
-
     ordered = sorted(
         counts.items(),
-        key=lambda kv: (_key_rank(kv[0][0]), _natural_sort_key(kv[0][1])),
+        key=lambda kv: (_facet_key_rank(kv[0][0]), _natural_sort_key(kv[0][1])),
     )
     return [
         {
@@ -467,12 +480,7 @@ def filter_tech_config_tree(
     Recomputes ``leaf_count`` and ``config_ids`` on every surviving branch node.
     """
     tokens = [tok for tok in (query or "").strip().lower().split() if tok]
-    active_facets: dict[str, set[str]] = {}
-    for k, vals in (extra_filters or {}).items():
-        norm_set = {_normalize_facet_value(k, v) for v in (vals or ()) if str(v if v is not None else "").strip()}
-        norm_set.discard("")
-        if norm_set:
-            active_facets[k] = norm_set
+    active_facets = _normalize_active_facets(extra_filters)
 
     if not tokens and not active_facets:
         return list(nodes)
@@ -589,28 +597,19 @@ def format_tech_config_extra_summary(cfg: dict[str, Any]) -> str:
         raw_extra = cfg.get("extra_params_json")
     ex = scalar_extra_params(raw_extra)
 
-    if ex.get("capture_api"):
-        parts.append(str(ex["capture_api"]).upper())
-    if ex.get("queue_target") is not None:
-        parts.append(f"QT={ex['queue_target']}")
-    if ex.get("flow_scale") is not None:
-        fs = str(ex["flow_scale"]).rstrip("%")
-        parts.append(f"FS={fs}%")
-    if ex.get("draw_ahead") is not None:
-        parts.append(f"DA={ex['draw_ahead']}")
-    if ex.get("input_delay") is not None:
-        parts.append(f"ID={ex['input_delay']}ms")
-    if ex.get("warp_generated_frames") is not None:
-        parts.append(f"WarpFG={ex['warp_generated_frames']}")
+    ordered_keys = ("capture_api", "queue_target", "flow_scale", "draw_ahead", "input_delay", "warp_generated_frames")
+    for k in ordered_keys:
+        tok = format_extra_param_token(k, ex.get(k), max_len=24)
+        if tok:
+            parts.append(tok)
 
-    handled = {"capture_api", "queue_target", "flow_scale", "draw_ahead", "input_delay", "warp_generated_frames"}
+    handled = set(ordered_keys)
     for k in sorted(ex):
         if k in handled:
             continue
-        v = str(ex[k])
-        if len(v) > 24:
-            v = v[:21] + "..."
-        parts.append(f"{k}={v}")
+        tok = format_extra_param_token(k, ex[k], max_len=24)
+        if tok:
+            parts.append(tok)
 
     return " · ".join(parts)
 
@@ -1195,7 +1194,11 @@ def _extract_case_field_value(tc: dict[str, Any], key: str) -> Any:
     if key == "tech_config_ids":
         raw = tc.get("tech_config_ids")
         if raw is None and tc.get("tech_stack"):
-            raw = [s["tech_config_id"] for s in tc["tech_stack"] if s.get("tech_config_id") is not None]
+            raw = [
+                (s.get("config_id") if s.get("config_id") is not None else s.get("tech_config_id"))
+                for s in tc["tech_stack"]
+                if (s.get("config_id") is not None or s.get("tech_config_id") is not None)
+            ]
         return normalize_tech_stack(raw)
     if key == "tested_vrr_condition":
         return bool(tc.get("tested_vrr_condition", True))
@@ -1225,6 +1228,12 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
     res_w, res_h = normalize_resolution(row.get("tested_resolution_w"), row.get("tested_resolution_h"))
     preset_raw = row.get("application_preset_id")
     preset_id = int(preset_raw) if preset_raw not in (None, "") else None
+    os_raw = row.get("operating_system_id")
+    os_id = int(os_raw) if os_raw not in (None, "") else None
+    sys_raw = row.get("system_profile_id")
+    sys_id = int(sys_raw) if sys_raw not in (None, "") else None
+    periph_raw = row.get("peripheral_id")
+    periph_id = int(periph_raw) if periph_raw not in (None, "") else None
     action_raw = row.get("input_action")
     action_norm = (str(action_raw).strip() or None) if action_raw is not None else None
     tech_sorted = tuple(sorted(normalize_tech_stack(row.get("tech_config_ids"))))
@@ -1232,7 +1241,10 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
     return (
         int(row["application_id"]),
         preset_id,
+        os_id,
+        sys_id,
         int(row["display_id"]),
+        periph_id,
         round(float(row["tested_refresh_rate_hz"]), 4),
         res_w,
         res_h,
@@ -1657,7 +1669,7 @@ def apply_bulk_patch(
 
     if tech_ids is not None:
         norm_tech = list(normalize_tech_stack(tech_ids))
-        fields["tech_stack_key"] = ">".join(str(x) for x in norm_tech)
+        fields["tech_stack_key"] = tech_stack_key(norm_tech)
     else:
         norm_tech = None
 
@@ -1727,7 +1739,7 @@ def create_planned_cases(
                 )
 
         tech_ids = list(normalize_tech_stack(row.get("tech_config_ids")))
-        stack_key = ">".join(str(x) for x in tech_ids)
+        stack_key = tech_stack_key(tech_ids)
         vsync = str(row.get("tested_v_sync_condition") or "OFF")
         vsync_prov = None if vsync == "OFF" else (row.get("tested_v_sync_provider") or None)
         cap_val, cap_prov = normalize_cap_pair(row.get("tested_framerate_cap"), row.get("tested_framerate_cap_provider"))

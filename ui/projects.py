@@ -68,14 +68,18 @@ def open_edit_project_dialog(
             t_runs = max(1, int(runs_in.value or 3))
             m_shots = max(1, int(shots_in.value or 30))
             ci_val = max(0.1, float(ci_in.value if ci_in.value not in (None, "") else DEFAULT_TARGET_MOE_MS))
-            services.update_project(
-                int(editing_proj["id"]),
-                name=name_val,
-                description=desc_in.value,
-                target_runs_per_case=t_runs,
-                min_valid_shots_per_run=m_shots,
-                target_ci_moe_ms=ci_val,
-            )
+            try:
+                services.update_project(
+                    int(editing_proj["id"]),
+                    name=name_val,
+                    description=desc_in.value,
+                    target_runs_per_case=t_runs,
+                    min_valid_shots_per_run=m_shots,
+                    target_ci_moe_ms=ci_val,
+                )
+            except Exception as exc:
+                ui.notify(f"Failed updating project: {exc}", type="negative")
+                return
             dlg.close()
             ui.notify(f'Updated project "{name_val}"', type="positive")
             on_saved()

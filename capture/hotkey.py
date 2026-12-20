@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import time
 from typing import Callable
 
@@ -203,6 +204,9 @@ def _send_vk_win32(user32: object, vk: int, *, key_up: bool = False) -> None:
         raise OSError(f"Windows SendInput failed for VK 0x{vk:02X} (WinError {err}).")
 
 
+_SEND_LOCK = threading.Lock()
+
+
 def send_hotkey(
     combo: str,
     *,
@@ -220,26 +224,35 @@ def send_hotkey(
     user32.MapVirtualKeyW.argtypes = (ctypes.c_uint, ctypes.c_uint)
     user32.MapVirtualKeyW.restype = ctypes.c_uint
 
-    pressed_mods: list[int] = []
-    try:
-        for mod_vk in modifiers:
-            _send_vk_win32(user32, mod_vk, key_up=False)
-            pressed_mods.append(mod_vk)
-        if pressed_mods:
-            time.sleep(mod_gap_s)
+    with _SEND_LOCK:
+        pressed_mods: list[int] = []
+        main_pressed = False
+        try:
+            for mod_vk in modifiers:
+                _send_vk_win32(user32, mod_vk, key_up=False)
+                pressed_mods.append(mod_vk)
+            if pressed_mods:
+                time.sleep(mod_gap_s)
 
-        _send_vk_win32(user32, main_vk, key_up=False)
-        time.sleep(hold_s)
-        _send_vk_win32(user32, main_vk, key_up=True)
+            _send_vk_win32(user32, main_vk, key_up=False)
+            main_pressed = True
+            time.sleep(hold_s)
+            _send_vk_win32(user32, main_vk, key_up=True)
+            main_pressed = False
 
-        if pressed_mods:
-            time.sleep(mod_gap_s)
-    finally:
-        for mod_vk in reversed(pressed_mods):
-            try:
-                _send_vk_win32(user32, mod_vk, key_up=True)
-            except Exception:
-                pass
+            if pressed_mods:
+                time.sleep(mod_gap_s)
+        finally:
+            if main_pressed:
+                try:
+                    _send_vk_win32(user32, main_vk, key_up=True)
+                except Exception:
+                    pass
+            for mod_vk in reversed(pressed_mods):
+                try:
+                    _send_vk_win32(user32, mod_vk, key_up=True)
+                except Exception:
+                    pass
 
 
 HotkeySender = Callable[[str], None]

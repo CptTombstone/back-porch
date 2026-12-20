@@ -19,7 +19,8 @@ except ImportError:  # pragma: no cover - non-Windows platforms
     _winsound = None
 
 _CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
-_EARLY_STOP_REASONS = frozenset({"idle_timeout", "fullscreen_lost"})
+EARLY_STOP_REASONS = frozenset({"idle_timeout", "fullscreen_lost"})
+_EARLY_STOP_REASONS = EARLY_STOP_REASONS
 _LOSSLESS_EXE = "LosslessScaling.exe"
 
 
@@ -228,25 +229,30 @@ class PresentMonBridgeController:
         self._staging_dir = staging_dir or (Path(tempfile.gettempdir()) / "latency_lab_bridge")
 
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
         self._snap = BridgeSnapshot()
         self._proc: Any = None
         self._reader_thread: threading.Thread | None = None
         self._discard_on_exit = False
+        self._ingesting = False
         self._audio_enabled = True
         self._had_error = False
         self._warned_this_run = False
 
+    def _copy_snap_locked(self) -> BridgeSnapshot:
+        return replace(
+            self._snap,
+            fullscreen_window=dict(self._snap.fullscreen_window) if self._snap.fullscreen_window else None,
+            telemetry_summary=dict(self._snap.telemetry_summary) if self._snap.telemetry_summary else None,
+        )
+
     def snapshot(self) -> BridgeSnapshot:
         with self._lock:
-            return replace(
-                self._snap,
-                fullscreen_window=dict(self._snap.fullscreen_window) if self._snap.fullscreen_window else None,
-                telemetry_summary=dict(self._snap.telemetry_summary) if self._snap.telemetry_summary else None,
-            )
+            return self._copy_snap_locked()
 
     def is_active(self) -> bool:
         with self._lock:
-            return self._proc is not None and self._snap.state not in ("IDLE", "ERROR")
+            return self._ingesting or (self._proc is not None and self._snap.state not in ("IDLE", "ERROR"))
 
     def _emit(self, kind: str, **extra: Any) -> None:
         if self._events is not None:
@@ -395,13 +401,14 @@ class PresentMonBridgeController:
             proc = self._proc
         if proc is None:
             return False
-        try:
-            if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
-                proc.stdin.write("start\n")
-                proc.stdin.flush()
-                return True
-        except Exception:
-            return False
+        with self._stdin_lock:
+            try:
+                if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
+                    proc.stdin.write("start\n")
+                    proc.stdin.flush()
+                    return True
+            except Exception:
+                return False
         return False
 
     def stop(self, *, ingest: bool = True, timeout_s: float = 5.0) -> BridgeSnapshot:
@@ -409,32 +416,36 @@ class PresentMonBridgeController:
             proc = self._proc
             reader = self._reader_thread
             if proc is None:
-                return replace(self._snap)
-            self._discard_on_exit = not ingest
+                if not self._ingesting:
+                    return self._copy_snap_locked()
+            if not ingest:
+                self._discard_on_exit = True
             if self._snap.state not in ("IDLE", "ERROR"):
                 self._snap.state = "STOPPING"
 
-        # Send clean stdin "stop\n" so pmFlushFrames() drains every buffered frame
-        try:
-            if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
-                proc.stdin.write("stop\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-        except Exception:
-            pass
-
-        try:
-            proc.wait(timeout=timeout_s)
-        except Exception:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
-            except Exception:
+        if proc is not None:
+            # Send clean stdin "stop\n" so pmFlushFrames() drains every buffered frame
+            with self._stdin_lock:
                 try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
+                    if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
+                        proc.stdin.write("stop\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
                 except Exception:
                     pass
+
+            try:
+                proc.wait(timeout=timeout_s)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
 
         if reader is not None and reader.is_alive() and reader is not threading.current_thread():
             reader.join(timeout=2.0)
@@ -540,6 +551,31 @@ class PresentMonBridgeController:
             self._emit(emit_kind, **emit_extra)
 
     def _reader_loop(self, proc: Any, case_id: int, out_csv: Path, out_json: Path) -> None:
+        # Continuously drain stderr on a small daemon thread so Windows' 4KB pipe buffer never deadlocks
+        stderr_chunks: list[str] = []
+        stderr_thread: threading.Thread | None = None
+        if getattr(proc, "stderr", None) is not None:
+            def _drain_stderr() -> None:
+                total = 0
+                try:
+                    while True:
+                        chunk = proc.stderr.read(2048)
+                        if not chunk:
+                            break
+                        s = str(chunk)
+                        if total < 8192:
+                            stderr_chunks.append(s)
+                            total += len(s)
+                except Exception:
+                    pass
+
+            stderr_thread = threading.Thread(
+                target=_drain_stderr,
+                name=f"pm-bridge-stderr-{case_id}",
+                daemon=True,
+            )
+            stderr_thread.start()
+
         try:
             stdout = proc.stdout
             if stdout is not None:
@@ -571,12 +607,17 @@ class PresentMonBridgeController:
                     pass
                 rc = -1
 
-            stderr_txt = ""
-            try:
-                if proc.stderr is not None:
-                    stderr_txt = (proc.stderr.read() or "").strip()
-            except Exception:
-                pass
+            if stderr_thread is not None and stderr_thread.is_alive():
+                stderr_thread.join(timeout=1.0)
+            stderr_txt = "".join(stderr_chunks).strip()
+
+            for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if pipe is not None:
+                    try:
+                        if not getattr(pipe, "closed", False):
+                            pipe.close()
+                    except Exception:
+                        pass
 
             with self._lock:
                 discard = self._discard_on_exit
@@ -584,21 +625,15 @@ class PresentMonBridgeController:
                 already_warned = self._warned_this_run
                 if rc not in (0, None) and not had_error and not discard:
                     self._snap.last_error = stderr_txt or f"presentmon-bridge exited with code {rc}"
-                    self._snap.state = "ERROR"
                     had_error = True
-                elif not had_error:
-                    self._snap.state = "IDLE"
-
-                final_snap = replace(
-                    self._snap,
-                    fullscreen_window=dict(self._snap.fullscreen_window) if self._snap.fullscreen_window else None,
-                    telemetry_summary=dict(self._snap.telemetry_summary) if self._snap.telemetry_summary else None,
-                )
-                if self._proc is proc:
-                    self._proc = None
+                # Keep state as STOPPING and _ingesting=True while _on_session_complete ingests CSV
+                self._ingesting = True
+                if self._snap.state not in ("ERROR",):
+                    self._snap.state = "STOPPING"
+                final_snap = self._copy_snap_locked()
 
             stop_reason = final_snap.stop_reason or ("aborted" if discard else "unknown")
-            early_stop = stop_reason in _EARLY_STOP_REASONS
+            early_stop = stop_reason in EARLY_STOP_REASONS
             zero_frames = (final_snap.frames <= 0) and (not discard)
             if (not discard) and (had_error or early_stop or zero_frames):
                 if not already_warned:
@@ -627,6 +662,11 @@ class PresentMonBridgeController:
                 if self._on_session_complete is not None:
                     self._on_session_complete(result)
             finally:
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+                        self._snap.state = "ERROR" if had_error else "IDLE"
+                    self._ingesting = False
                 self._emit(
                     "finished",
                     case_id=case_id,

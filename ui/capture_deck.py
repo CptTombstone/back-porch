@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import math
 from typing import Any, Callable
 
-from nicegui import ui
+from nicegui import run, ui
 
 from capture.hotkey import parse_hotkey
 from capture.presentmon_bridge import (
@@ -39,6 +39,18 @@ from ui.refresh_coalescer import guard_refreshable
 
 def _round_shots_10(n: int) -> int:
     return max(10, min(990, int(math.ceil(max(10, n) / 10.0) * 10)))
+
+
+def _build_osltt_config(deck_state: dict[str, Any]) -> OslttConfig:
+    return OslttConfig(
+        sensor_type=1,
+        trigger_mode=deck_state["trigger_mode"],
+        auto_click=bool(deck_state["auto_click"]),
+        test_source=3,
+        shot_count=_round_shots_10(int(deck_state["shot_count"] or 30)),
+        time_between_s=float(deck_state["time_between_s"] or 0.5),
+        mouse_action=int(deck_state["mouse_action"]),
+    )
 
 
 def resolve_capture_header_status(
@@ -185,7 +197,7 @@ def open_watcher_settings_dialog(
                 ).props("dense outlined").classes("w-full ll-num")
                 bridge_status_lbl = ui.label("").classes("text-[0.6875rem] ll-num ll-text-muted")
 
-                def _refresh_bridge_probe(run_inspect: bool = False) -> None:
+                async def _refresh_bridge_probe(run_inspect: bool = False) -> None:
                     path_val = (bridge_in.value or "").strip()
                     avail = check_bridge_availability(path_val)
                     if not avail["available"]:
@@ -197,7 +209,7 @@ def open_watcher_settings_dialog(
                         bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-positive")
                         return
                     try:
-                        info = inspect_bridge(path_val)
+                        info = await run.io_bound(inspect_bridge, path_val)
                         bridge_status_lbl.set_text(
                             f"OK · PM Service v{info.get('api_version', '?')} · {info.get('gpu', 'Unknown GPU')} "
                             f"({info.get('frame_metrics_count', 0)} frame / {info.get('dynamic_metrics_count', 0)} HW metrics)"
@@ -207,7 +219,14 @@ def open_watcher_settings_dialog(
                         bridge_status_lbl.set_text(f"Inspect failed: {exc}")
                         bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-danger")
 
-                _refresh_bridge_probe(run_inspect=False)
+                # Sync initial probe (no subprocess)
+                init_avail = check_bridge_availability((bridge_in.value or "").strip())
+                if init_avail["available"]:
+                    bridge_status_lbl.set_text(f"Ready: {init_avail['exe_path']} (PresentMonAPI2Loader.dll verified)")
+                    bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-positive")
+                else:
+                    bridge_status_lbl.set_text(f"Unavailable: {init_avail['reason']}")
+                    bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-warning")
 
                 with ui.grid(columns=2).classes("w-full gap-2.5"):
                     bridge_poll_in = ui.number(
@@ -252,28 +271,21 @@ def open_watcher_settings_dialog(
                     ui.notify(str(exc), type="warning")
                     return
 
-            manager.update_settings(
-                CaptureSettings(
-                    osltt_dir=(osltt_in.value or "").strip(),
-                    presentmon_dir=(pm_in.value or "").strip(),
-                    capframex_dir=(cfx_in.value or "").strip(),
-                    direct_csv_backup_dir=(backup_in.value or "").strip(),
-                    pair_window_s=max(0, int(pair_in.value or 0)),
-                    auto_watch_on_arm=bool(auto_chk.value),
-                    hotkey_enabled=bool(hk_enabled_chk.value),
-                    hotkey_combo=combo,
-                    hotkey_mode=str(hk_mode_sel.value or "START_ONLY"),
-                    capture_source=s.capture_source,
-                    presentmon_bridge_path=(bridge_in.value or "").strip(),
-                    bridge_audio_cues=bool(bridge_audio_chk.value),
-                    bridge_poll_ms=max(50, min(5000, int(bridge_poll_in.value or 250))),
-                    bridge_auto_stop_idle_ms=max(0, int(bridge_idle_in.value or 0)),
-                    target_precision_ms=max(0.1, min(25.0, float(target_prec_in.value or 2.0))),
-                    ui_density=s.ui_density,
-                    auto_converge_max_runs=s.auto_converge_max_runs,
-                    auto_converge_ls_hotkey=s.auto_converge_ls_hotkey,
-                    auto_converge_cooldown_s=s.auto_converge_cooldown_s,
-                )
+            manager.patch_settings(
+                osltt_dir=(osltt_in.value or "").strip(),
+                presentmon_dir=(pm_in.value or "").strip(),
+                capframex_dir=(cfx_in.value or "").strip(),
+                direct_csv_backup_dir=(backup_in.value or "").strip(),
+                pair_window_s=max(0, int(pair_in.value or 0)),
+                auto_watch_on_arm=bool(auto_chk.value),
+                hotkey_enabled=bool(hk_enabled_chk.value),
+                hotkey_combo=combo,
+                hotkey_mode=str(hk_mode_sel.value or "START_ONLY"),
+                presentmon_bridge_path=(bridge_in.value or "").strip(),
+                bridge_audio_cues=bool(bridge_audio_chk.value),
+                bridge_poll_ms=max(50, min(5000, int(bridge_poll_in.value or 250))),
+                bridge_auto_stop_idle_ms=max(0, int(bridge_idle_in.value or 0)),
+                target_precision_ms=max(0.1, min(25.0, float(target_prec_in.value or 2.0))),
             )
             ui.notify("Capture, bridge & precision settings saved", type="positive")
             dlg.close()
@@ -312,9 +324,9 @@ def _render_hw_connection_section(
         ).tooltip("Rescan COM ports")
 
     if not snap.connected:
-        def _connect_with(fn: Callable[[], dict[str, Any]]) -> None:
+        async def _connect_with(fn: Callable[[], dict[str, Any]]) -> None:
             try:
-                info = fn()
+                info = await run.io_bound(fn)
                 deck_state["selected_port"] = info["port"]
                 ui.notify(
                     f"Connected to {info['board_name']} on {info['port']} (FW {info['firmware_version']})",
@@ -324,11 +336,11 @@ def _render_hw_connection_section(
                 ui.notify(str(exc), type="negative")
             refresh_deck()
 
-        def do_connect() -> None:
+        async def do_connect() -> None:
             if not deck_state["selected_port"]:
                 ui.notify("Select a COM port first (or click Auto-Connect).", type="warning")
                 return
-            _connect_with(lambda: manager.osltt.connect(deck_state["selected_port"]))
+            await _connect_with(lambda: manager.osltt.connect(deck_state["selected_port"]))
 
         with ui.row().classes("w-full gap-1.5 flex-nowrap"):
             ui.button("Auto-Connect", icon="bolt", on_click=lambda: _connect_with(manager.osltt.auto_connect)).props(
@@ -359,7 +371,6 @@ def _render_hw_controls_section(
     snap: LiveSessionSnapshot,
     armed_tc: dict[str, Any] | None,
     refresh_deck: Callable[[], None],
-    on_workspace_refresh: Callable[[], None],
 ) -> None:
     is_busy = snap.state in ("ARMED", "RUNNING")
     with ui.grid(columns=2).classes("w-full gap-2"):
@@ -421,15 +432,7 @@ def _render_hw_controls_section(
             if manager.armed_case_id is None:
                 ui.notify("Click 'Arm' on a test case first.", type="warning")
                 return
-            cfg = OslttConfig(
-                sensor_type=1,
-                trigger_mode=deck_state["trigger_mode"],
-                auto_click=bool(deck_state["auto_click"]),
-                test_source=3,
-                shot_count=_round_shots_10(int(deck_state["shot_count"] or 30)),
-                time_between_s=float(deck_state["time_between_s"] or 0.5),
-                mouse_action=int(deck_state["mouse_action"]),
-            )
+            cfg = _build_osltt_config(deck_state)
             label_prefix = build_osltt_label(armed_tc) if armed_tc else ""
             try:
                 manager.osltt.arm_run(
@@ -855,7 +858,7 @@ def create_capture_drawer(
                 else:
                     _render_hw_connection_section(manager, deck_state, snap, _refresh_all_capture)
                     _render_hw_controls_section(
-                        manager, deck_state, snap, armed_tc, _refresh_all_capture, on_workspace_refresh
+                        manager, deck_state, snap, armed_tc, _refresh_all_capture
                     )
 
             # 4. Telemetry Capture Source (PresentMon Bridge vs Watch Folders)
@@ -866,8 +869,7 @@ def create_capture_drawer(
             def _set_capture_source(new_src: str) -> None:
                 if manager.settings.capture_source == new_src:
                     return
-                updated = CaptureSettings(**{**manager.settings.__dict__, "capture_source": new_src})
-                manager.update_settings(updated)
+                manager.patch_settings(capture_source=new_src)
                 _refresh_all_capture()
 
             with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
@@ -896,9 +898,9 @@ def create_capture_drawer(
 
                 if cur_source == "PRESENTMON_BRIDGE":
                     # Bridge availability + quick inspect
-                    def _run_quick_inspect() -> None:
+                    async def _run_quick_inspect() -> None:
                         try:
-                            info = inspect_bridge(s.presentmon_bridge_path)
+                            info = await run.io_bound(inspect_bridge, s.presentmon_bridge_path)
                             deck_state["bridge_inspect_text"] = (
                                 f"PM v{info.get('api_version', '?')} · {info.get('gpu', 'Unknown GPU')}"
                             )
@@ -984,8 +986,7 @@ def create_capture_drawer(
                                 btn.disable()
 
                     def _toggle_audio(e: Any) -> None:
-                        updated = CaptureSettings(**{**manager.settings.__dict__, "bridge_audio_cues": bool(e.value)})
-                        manager.update_settings(updated)
+                        manager.patch_settings(bridge_audio_cues=bool(e.value))
 
                     def _on_fs_change(e: Any) -> None:
                         deck_state["bridge_require_fullscreen"] = bool(e.value)
@@ -1041,8 +1042,8 @@ def create_capture_drawer(
                         if not b_avail["available"] or manager.armed_case_id is None:
                             start_b_btn.disable()
                     else:
-                        def _do_stop_bridge(ingest: bool) -> None:
-                            manager.stop_bridge(ingest=ingest)
+                        async def _do_stop_bridge(ingest: bool) -> None:
+                            await run.io_bound(lambda: manager.stop_bridge(ingest=ingest))
                             _refresh_all_capture(force_body=True)
 
                         with ui.row().classes("w-full gap-1.5 flex-nowrap"):
@@ -1108,15 +1109,10 @@ def create_capture_drawer(
             ac_running = bool(ac_snap.running)
 
             def _persist_ac_settings(**overrides: Any) -> None:
-                merged = {**manager.settings.__dict__, **overrides}
-                manager.update_settings(CaptureSettings(**merged))
+                manager.patch_settings(**overrides)
 
             with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
-                armed_ci_target = (
-                    float(armed_tc["project_target_ci_moe_ms"])
-                    if armed_tc and armed_tc.get("project_target_ci_moe_ms") is not None and float(armed_tc["project_target_ci_moe_ms"]) > 0
-                    else float(s.target_precision_ms or 2.0)
-                )
+                armed_ci_target = manager.effective_target_precision_ms(armed_tc)
                 with ui.row().classes("w-full items-center justify-between gap-1"):
                     ui.label("Auto-Converge Loop").classes("ll-section-label")
                     ui.label(f"Target ±{armed_ci_target:g} ms · Assisted").classes(
@@ -1153,13 +1149,21 @@ def create_capture_drawer(
                     ).props("dense").classes("text-xs ll-text shrink-0").tooltip(
                         "Toggle Lossless Scaling off/on between runs so WGC resets its capture-phase lock"
                     )
+                    def _persist_ac_hotkey(e: Any) -> None:
+                        cand = str(e.value or "").strip()
+                        if not cand:
+                            return
+                        try:
+                            parse_hotkey(cand)
+                        except ValueError:
+                            return
+                        _persist_ac_settings(auto_converge_ls_hotkey=cand)
+
                     ac_hk_in = ui.input(
                         "LS Hotkey",
                         value=str(s.auto_converge_ls_hotkey or "Ctrl+Alt+S"),
                         placeholder="Ctrl+Alt+S",
-                        on_change=lambda e: _persist_ac_settings(
-                            auto_converge_ls_hotkey=(str(e.value or "").strip() or "Ctrl+Alt+S")
-                        ),
+                        on_change=_persist_ac_hotkey,
                     ).props("dense outlined").classes("flex-1 min-w-0 ll-num")
 
                 if ac_running:
@@ -1189,15 +1193,7 @@ def create_capture_drawer(
                             except ValueError as exc:
                                 ui.notify(f"Invalid LS Hotkey: {exc}", type="warning")
                                 return
-                        cfg = OslttConfig(
-                            sensor_type=1,
-                            trigger_mode=deck_state["trigger_mode"],
-                            auto_click=bool(deck_state["auto_click"]),
-                            test_source=3,
-                            shot_count=_round_shots_10(int(deck_state["shot_count"] or 30)),
-                            time_between_s=float(deck_state["time_between_s"] or 0.5),
-                            mouse_action=int(deck_state["mouse_action"]),
-                        )
+                        cfg = _build_osltt_config(deck_state)
                         label_prefix = build_osltt_label(armed_tc) if armed_tc else ""
                         try:
                             manager.start_auto_converge(

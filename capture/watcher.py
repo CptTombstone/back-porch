@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import deque
 import atexit
 import ctypes
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -73,7 +73,7 @@ class EventBus:
         with self._lock:
             if last_seq >= self._seq:
                 return self._seq, []
-            events = [ev for seq, ev in self._items if seq > last_seq]
+            events = [dict(ev) for seq, ev in self._items if seq > last_seq]
             return self._seq, events
 
 
@@ -115,19 +115,18 @@ class CaptureSettings:
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> CaptureSettings:
-        if not path.exists():
-            return cls(presentmon_bridge_path=default_bridge_exe_path())
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                return cls(presentmon_bridge_path=default_bridge_exe_path())
-            valid_fields = set(cls.__dataclass_fields__)
-            loaded = cls(**{k: v for k, v in raw.items() if k in valid_fields})
-            if not (loaded.presentmon_bridge_path or "").strip():
-                loaded.presentmon_bridge_path = default_bridge_exe_path()
-            return loaded
-        except Exception:
-            return cls(presentmon_bridge_path=default_bridge_exe_path())
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    valid_fields = set(cls.__dataclass_fields__)
+                    loaded = cls(**{k: v for k, v in raw.items() if k in valid_fields})
+                    if not (loaded.presentmon_bridge_path or "").strip():
+                        loaded.presentmon_bridge_path = default_bridge_exe_path()
+                    return loaded
+            except Exception:
+                pass
+        return cls(presentmon_bridge_path=default_bridge_exe_path())
 
     def save(self, path: Path = SETTINGS_PATH) -> None:
         path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
@@ -256,6 +255,7 @@ class CaptureManager:
         self._hotkey_sender: HotkeySender = hotkey_sender or send_hotkey
 
         self._lock = threading.Lock()
+        self._watch_lock = threading.Lock()
         self._ingest_lock = threading.Lock()
         self._armed_case_id: int | None = None
         self._watching = False
@@ -302,6 +302,44 @@ class CaptureManager:
         rc = run_data.get("run_consistency") or {}
         return dict(rc.get("sufficiency") or {})
 
+    def effective_target_precision_ms(
+        self,
+        tc_brief: dict[str, Any] | None = None,
+        *,
+        override: float | None = None,
+    ) -> float:
+        """Resolve effective 95% CI target precision: explicit override > project target > global setting."""
+        if override is not None and float(override) > 0:
+            return max(0.1, float(override))
+        if (
+            tc_brief
+            and tc_brief.get("project_target_ci_moe_ms") is not None
+            and float(tc_brief["project_target_ci_moe_ms"]) > 0
+        ):
+            return max(0.1, float(tc_brief["project_target_ci_moe_ms"]))
+        return max(0.1, float(self.settings.target_precision_ms or 2.0))
+
+    def _resolve_bridge_target(
+        self,
+        case_id: int,
+        *,
+        bridge_process: str | None = None,
+        bridge_require_fullscreen: bool | None = None,
+        tc_brief: dict[str, Any] | None = None,
+    ) -> tuple[str, bool]:
+        proc_cfg, fs_cfg = self.bridge_target_config()
+        eff_proc = (bridge_process if bridge_process is not None else proc_cfg).strip()
+        if not eff_proc:
+            brief = tc_brief if tc_brief is not None else services.get_test_case_brief(case_id)
+            if brief:
+                eff_proc = infer_target_process_from_case(brief)
+        eff_fs = (
+            bool(bridge_require_fullscreen)
+            if bridge_require_fullscreen is not None
+            else (bool(fs_cfg) if fs_cfg is not None else is_lossless_scaling_process(eff_proc))
+        )
+        return eff_proc, eff_fs
+
     def start_auto_converge(
         self,
         *,
@@ -321,29 +359,24 @@ class CaptureManager:
         if target_case is None:
             raise ValueError("Arm a Test Case before starting Auto-Converge.")
         use_bridge = self.settings.capture_source == "PRESENTMON_BRIDGE"
-        proc_cfg, fs_cfg = self.bridge_target_config()
-        eff_proc = (bridge_process if bridge_process is not None else proc_cfg).strip()
         tc_brief = services.get_test_case_brief(target_case)
-        if use_bridge and not eff_proc:
-            eff_proc = infer_target_process_from_case(tc_brief)
-        eff_fs = (
-            bool(bridge_require_fullscreen)
-            if bridge_require_fullscreen is not None
-            else (bool(fs_cfg) if fs_cfg is not None else is_lossless_scaling_process(eff_proc))
-        )
-        if target_precision_ms is not None and float(target_precision_ms) > 0:
-            eff_target_ci = float(target_precision_ms)
-        elif tc_brief and tc_brief.get("project_target_ci_moe_ms") is not None and float(tc_brief["project_target_ci_moe_ms"]) > 0:
-            eff_target_ci = float(tc_brief["project_target_ci_moe_ms"])
+        if use_bridge:
+            eff_proc, eff_fs = self._resolve_bridge_target(
+                target_case,
+                bridge_process=bridge_process,
+                bridge_require_fullscreen=bridge_require_fullscreen,
+                tc_brief=tc_brief,
+            )
         else:
-            eff_target_ci = float(self.settings.target_precision_ms or 2.0)
+            eff_proc, eff_fs = "", False
+        eff_target_ci = self.effective_target_precision_ms(tc_brief, override=target_precision_ms)
         cfg = AutoConvergeConfig(
             case_id=target_case,
             osltt_config=osltt_config,
             label_prefix=label_prefix,
             save_csv_dir=(self.settings.direct_csv_backup_dir or "").strip() or None,
             max_runs=max(1, int(max_runs if max_runs is not None else self.settings.auto_converge_max_runs)),
-            target_precision_ms=max(0.1, eff_target_ci),
+            target_precision_ms=eff_target_ci,
             use_bridge=use_bridge,
             bridge_process=eff_proc,
             bridge_require_fullscreen=eff_fs,
@@ -359,13 +392,17 @@ class CaptureManager:
         return self.auto_converge.stop(wait=wait)
 
     def shutdown(self) -> None:
-        """Stop auto-converge loop, background watcher, and any active PresentMon Bridge subprocess cleanly."""
+        """Stop auto-converge loop, background watcher, OSLTT hardware, and PresentMon Bridge cleanly."""
         try:
             self.auto_converge.stop(wait=True, timeout_s=2.0)
         except Exception:
             pass
         try:
             self.stop_watching()
+        except Exception:
+            pass
+        try:
+            self.osltt.disconnect()
         except Exception:
             pass
         try:
@@ -384,13 +421,22 @@ class CaptureManager:
     # --- Settings & Armed State ---
 
     def update_settings(self, new_settings: CaptureSettings) -> None:
+        old_dirs = (self.settings.osltt_dir, self.settings.presentmon_dir, self.settings.capframex_dir)
+        new_dirs = (new_settings.osltt_dir, new_settings.presentmon_dir, new_settings.capframex_dir)
+        dirs_changed = old_dirs != new_dirs
         was_watching = self.is_watching()
-        if was_watching:
+        if was_watching and dirs_changed:
             self.stop_watching()
         self.settings = new_settings
         self.settings.save(self._settings_path)
-        if was_watching and self.has_watch_folders():
+        if was_watching and dirs_changed and self.has_watch_folders():
             self.start_watching()
+
+    def patch_settings(self, **changes: Any) -> CaptureSettings:
+        """Atomically patch selected fields on current settings and persist."""
+        updated = replace(self.settings, **changes)
+        self.update_settings(updated)
+        return updated
 
     def has_watch_folders(self) -> bool:
         return any(
@@ -404,10 +450,11 @@ class CaptureManager:
             return self._armed_case_id
 
     def arm_case(self, test_case_id: int | None) -> None:
-        if test_case_id is None and self.auto_converge.is_running():
+        norm_id = int(test_case_id) if test_case_id is not None else None
+        if self.auto_converge.is_running() and norm_id != self.auto_converge.snapshot().case_id:
             self.auto_converge.stop()
         with self._lock:
-            self._armed_case_id = int(test_case_id) if test_case_id is not None else None
+            self._armed_case_id = norm_id
         if test_case_id is not None and self.settings.auto_watch_on_arm and self.has_watch_folders() and not self.is_watching():
             self.start_watching()
         self._log("INFO", f"Armed Test Case #{test_case_id}" if test_case_id is not None else "Disarmed target test case")
@@ -483,11 +530,7 @@ class CaptureManager:
                     )
                 return
             # Fallback: if bridge wasn't pre-armed in standby, start it now in immediate-record mode.
-            proc_name, req_fs = self.bridge_target_config()
-            if not proc_name:
-                tc = services.get_test_case_brief(case_id)
-                if tc:
-                    proc_name = infer_target_process_from_case(tc)
+            proc_name, req_fs = self._resolve_bridge_target(case_id)
             if proc_name:
                 try:
                     self.start_bridge(
@@ -505,7 +548,7 @@ class CaptureManager:
             self._fire_hotkey(combo, f"OSLTT Case #{case_id} burst start via {trigger_reason}")
 
     def _handle_osltt_burst_finished(self, case_id: int, reason: str) -> None:
-        if reason == "aborted" and self.bridge.is_active():
+        if reason in ("aborted", "run_empty") and self.bridge.is_active():
             threading.Thread(
                 target=lambda: self.bridge.stop(ingest=False),
                 name="pm-bridge-abort",
@@ -683,28 +726,41 @@ class CaptureManager:
 
     def _handle_osltt_direct_run(self, payload: dict[str, Any]) -> None:
         case_id = int(payload["test_case_id"])
-        with self._ingest_lock:
-            pair_run_id = self._resolve_pair_run_id(case_id, "OSLTT")
-            run_id = services.import_osltt_direct(
-                case_id,
-                file_name=payload["file_name"],
-                file_hash=payload["file_hash"],
-                measurements=payload["measurements"],
-                title=payload["title"],
-                note=payload["note"],
-                trigger_mode=payload["trigger_mode"],
-                sensor_type=payload["sensor_type"],
-                mouse_action=payload["mouse_action"],
-                osltt_version=payload["osltt_version"],
-                firmware_version=payload["firmware_version"],
-                board_name=payload["board_name"],
-                run_id=pair_run_id,
-            )
-            self._record_run_activity(case_id, run_id, "OSLTT")
+        saved_ok = False
+        pair_run_id: int | None = None
+        run_id: int | None = None
+        try:
+            with self._ingest_lock:
+                pair_run_id = self._resolve_pair_run_id(case_id, "OSLTT")
+                run_id = services.import_osltt_direct(
+                    case_id,
+                    file_name=payload["file_name"],
+                    file_hash=payload["file_hash"],
+                    measurements=payload["measurements"],
+                    title=payload["title"],
+                    note=payload["note"],
+                    trigger_mode=payload["trigger_mode"],
+                    sensor_type=payload["sensor_type"],
+                    mouse_action=payload["mouse_action"],
+                    osltt_version=payload["osltt_version"],
+                    firmware_version=payload["firmware_version"],
+                    board_name=payload["board_name"],
+                    run_id=pair_run_id,
+                )
+                self._record_run_activity(case_id, run_id, "OSLTT")
+            saved_ok = True
+        finally:
+            bridge_snap = self.bridge.snapshot()
+            bridge_matches = self.bridge.is_active() and bridge_snap.case_id == case_id
+            if not saved_ok and bridge_matches:
+                threading.Thread(
+                    target=lambda: self.bridge.stop(ingest=False),
+                    name=f"pm-bridge-abort-on-err-{case_id}",
+                    daemon=True,
+                ).start()
 
         # Synchronized stop: once OSLTT run is saved & recorded, cleanly stop active PresentMon Bridge so it flushes & pairs!
-        bridge_snap = self.bridge.snapshot()
-        bridge_will_pair = self.bridge.is_active() and bridge_snap.case_id == case_id
+        bridge_will_pair = bridge_matches
 
         paired_txt = f" (paired with Run #{run_id})" if pair_run_id else f" (Run #{run_id})"
         self._emit_ui(
@@ -753,40 +809,41 @@ class CaptureManager:
             self._seen_files = seen
 
     def start_watching(self) -> tuple[bool, str]:
-        if self.is_watching():
-            return True, "Already watching"
-        dirs = self._configured_dirs()
-        if not dirs:
-            return False, "Configure at least one existing watch folder first."
+        with self._watch_lock:
+            if self.is_watching():
+                return True, "Already watching"
+            dirs = self._configured_dirs()
+            if not dirs:
+                return False, "Configure at least one existing watch folder first."
 
-        self._seed_existing_files(dirs)
-        self._stop_poll.clear()
+            self._seed_existing_files(dirs)
+            self._stop_poll.clear()
 
-        if HAS_WATCHDOG and Observer is not None:
-            try:
-                obs = Observer()
-                for source, root in dirs:
-                    obs.schedule(_WatchdogBridge(source, self._on_candidate_file), str(root), recursive=True)
-                obs.start()
-                with self._lock:
-                    self._observer = obs
-                    self._watching = True
-                    self._backend_name = "watchdog"
-                names = ", ".join(s for s, _ in dirs)
-                self._emit_ui("watch_started", f"Folder Watcher active ({names} via watchdog)", level="info")
-                return True, f"Watching {names}"
-            except Exception as exc:
-                self._log("WARNING", f"watchdog failed ({exc}); falling back to polling")
+            if HAS_WATCHDOG and Observer is not None:
+                try:
+                    obs = Observer()
+                    for source, root in dirs:
+                        obs.schedule(_WatchdogBridge(source, self._on_candidate_file), str(root), recursive=True)
+                    obs.start()
+                    with self._lock:
+                        self._observer = obs
+                        self._watching = True
+                        self._backend_name = "watchdog"
+                    names = ", ".join(s for s, _ in dirs)
+                    self._emit_ui("watch_started", f"Folder Watcher active ({names} via watchdog)", level="info")
+                    return True, f"Watching {names}"
+                except Exception as exc:
+                    self._log("WARNING", f"watchdog failed ({exc}); falling back to polling")
 
-        t = threading.Thread(target=self._poll_loop, args=(dirs,), name="capture-folder-poller", daemon=True)
-        with self._lock:
-            self._poll_thread = t
-            self._watching = True
-            self._backend_name = "polling"
-        t.start()
-        names = ", ".join(s for s, _ in dirs)
-        self._emit_ui("watch_started", f"Folder Watcher active ({names} via polling)", level="info")
-        return True, f"Watching {names}"
+            t = threading.Thread(target=self._poll_loop, args=(dirs,), name="capture-folder-poller", daemon=True)
+            with self._lock:
+                self._poll_thread = t
+                self._watching = True
+                self._backend_name = "polling"
+            t.start()
+            names = ", ".join(s for s, _ in dirs)
+            self._emit_ui("watch_started", f"Folder Watcher active ({names} via polling)", level="info")
+            return True, f"Watching {names}"
 
     def stop_watching(self) -> None:
         self._stop_poll.set()

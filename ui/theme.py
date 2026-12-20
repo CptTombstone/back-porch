@@ -118,6 +118,9 @@ _DARK_CHART_PALETTE: dict[str, Any] = {
     "err_bar": "#EF5350",
     "ci_bar": "#38BDF8",
     "ci_bar_edge": "#0F172A",
+    "box_hw_bg": "rgba(32, 201, 151, 0.22)",
+    "box_sw_bg": "rgba(33, 150, 243, 0.22)",
+    "iqr_band_bg": "rgba(33, 150, 243, 0.08)",
     "is_dark": True,
 }
 
@@ -155,6 +158,9 @@ _LIGHT_CHART_PALETTE: dict[str, Any] = {
     "err_bar": "#D32F2F",
     "ci_bar": "#0284C7",
     "ci_bar_edge": "#FFFFFF",
+    "box_hw_bg": "rgba(13, 148, 110, 0.18)",
+    "box_sw_bg": "rgba(25, 118, 210, 0.18)",
+    "iqr_band_bg": "rgba(25, 118, 210, 0.08)",
     "is_dark": False,
 }
 
@@ -1339,7 +1345,7 @@ body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-c
 /* Multi-Axis Cross-Sweep Cards & Accent Badges (Blue Ax1, Purple Ax2, Teal Ax3) */
 .ll-axis-card {
     border: 1px solid var(--ll-border);
-    border-left: 3px solid var(--ll-border-strong);
+    border-left: 3px solid var(--ll-text-subtle);
     border-radius: 2px;
     background-color: var(--ll-surface);
     padding: 5px 7px;
@@ -1347,7 +1353,7 @@ body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-c
     transition: border-color 120ms ease, background-color 120ms ease;
 }
 .ll-axis-card:hover {
-    background-color: var(--ll-surface-hover);
+    background-color: var(--ll-hover);
 }
 body.body--dark .ll-axis-card-active-0  { border-color: rgba(41, 182, 246, 0.55); border-left-color: #29B6F6; background-color: rgba(41, 182, 246, 0.08); }
 body.body--dark .ll-axis-card-active-1  { border-color: rgba(186, 104, 200, 0.58); border-left-color: #BA68C8; background-color: rgba(186, 104, 200, 0.09); }
@@ -1451,12 +1457,12 @@ def install_theme(*, dark: bool = True, density: str = DEFAULT_UI_DENSITY) -> An
         primary=BRAND_BLUE,
         secondary="#455A64",
         accent=BRAND_BLUE_LIGHT,
-        positive="#20C997",
-        warning="#F5A623",
-        negative="#E53935",
-        info="#29B6F6",
-        dark="#252526",
-        dark_page="#1E1E1E",
+        positive=_DARK_CHART_PALETTE["positive"],
+        warning=_DARK_CHART_PALETTE["warning"],
+        negative=_DARK_CHART_PALETTE["danger"],
+        info=_DARK_CHART_PALETTE["info"],
+        dark=_DARK_CHART_PALETTE["surface"],
+        dark_page=_DARK_CHART_PALETTE["bg"],
     )
     ui.add_head_html(
         _THEME_CSS

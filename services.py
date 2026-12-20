@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from collections.abc import Sequence
 import hashlib
 import json
 import logging
@@ -19,6 +19,10 @@ from analysis.case_matrix import (
     apply_bulk_patch as _apply_bulk_patch_conn,
     create_planned_cases as _create_planned_cases_conn,
     load_project_case_signatures as _load_project_case_signatures_conn,
+    normalize_cap_pair,
+    normalize_tech_stack,
+    tech_stack_key,
+    utc_now_iso,
 )
 from analysis.pareto import extract_effective_fps
 from analysis.patterns import PatternResult, aggregate_case_patterns, classify_run_pattern
@@ -98,8 +102,7 @@ _METRIC_META: dict[str, dict[str, str]] = {
 }
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+_now_iso = utc_now_iso
 
 
 def _opt_num(val: Any, cast: Callable[[Any], Any]) -> Any:
@@ -212,18 +215,11 @@ def _cleanup_orphan_captures(
 
 
 def _normalize_tech_ids(tech_config_ids: list[int] | None) -> list[int]:
-    seen: set[int] = set()
-    ordered: list[int] = []
-    for raw in tech_config_ids or []:
-        cid = int(raw)
-        if cid not in seen:
-            seen.add(cid)
-            ordered.append(cid)
-    return ordered
+    return list(normalize_tech_stack(tech_config_ids))
 
 
 def _tech_stack_key(tech_config_ids: list[int]) -> str:
-    return ">".join(str(cid) for cid in tech_config_ids)
+    return tech_stack_key(tech_config_ids)
 
 
 def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, list[Any]]:
@@ -245,6 +241,7 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         f"{p}tested_framerate_cap IS ?",
         f"{p}tested_framerate_cap_provider IS ?",
         f"{p}input_stimulus = ?",
+        f"{p}input_action IS ?",
         f"{p}tech_stack_key = ?",
     ]
     stack_key = data.get("tech_stack_key")
@@ -253,6 +250,10 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
 
     raw_preset_id = data.get("application_preset_id")
     preset_id = int(raw_preset_id) if raw_preset_id not in (None, "") else None
+    vsync_cond = data["tested_v_sync_condition"]
+    vsync_prov = None if str(vsync_cond or "OFF") == "OFF" else (data.get("tested_v_sync_provider") or None)
+    cap_val, cap_prov = normalize_cap_pair(data.get("tested_framerate_cap"), data.get("tested_framerate_cap_provider"))
+    action_norm = (str(data.get("input_action") or "").strip() or None)
     params: list[Any] = [
         int(data["application_id"]),
         preset_id,
@@ -263,12 +264,13 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         data.get("tested_resolution_w"),
         data.get("tested_resolution_h"),
         float(data["tested_refresh_rate_hz"]),
-        data["tested_v_sync_condition"],
-        data.get("tested_v_sync_provider"),
+        vsync_cond,
+        vsync_prov,
         int(bool(data["tested_vrr_condition"])),
-        data.get("tested_framerate_cap"),
-        data.get("tested_framerate_cap_provider"),
+        cap_val,
+        cap_prov,
         str(data.get("input_stimulus") or "CLICK"),
+        action_norm,
         str(stack_key),
     ]
     return " AND ".join(clauses), params
@@ -510,12 +512,19 @@ def _mark_services_mutation(
     evict_caps = {int(c) for c in (evicted_capture_ids or ()) if c is not None}
 
     with _SUMMARY_CACHE_LOCK:
+        prev_known = _KNOWN_SERVICES_MUTATION_VER.get(db_key)
+        can_rekey = prev_known is not None and new_mut_ver == prev_known + 1
         _KNOWN_SERVICES_MUTATION_VER[db_key] = new_mut_ver
-        if evict_caps:
+
+        if not can_rekey and prev_known is not None and new_mut_ver != prev_known:
+            # An untracked out-of-band SQL write happened between prev_known and this mutation
+            for k in [k for k in _CAPTURE_SAMPLES_CACHE if k[0] == db_key]:
+                del _CAPTURE_SAMPLES_CACHE[k]
+        elif evict_caps:
             for k in [k for k in _CAPTURE_SAMPLES_CACHE if k[0] == db_key and k[2] in evict_caps]:
                 del _CAPTURE_SAMPLES_CACHE[k]
 
-        # Re-key untouched sibling projects to new_token; evict affected projects (or all if None)
+        # Re-key untouched sibling projects only when no out-of-band write intervened
         if affected_project_ids is not None:
             to_rekey: list[tuple[tuple[Any, int], tuple[list[dict[str, Any]], dict[str, Any]]]] = []
             for k in list(_PROJECT_CASES_CACHE.keys()):
@@ -523,17 +532,24 @@ def _mark_services_mutation(
                 if tok[0] != db_key:
                     continue
                 val = _PROJECT_CASES_CACHE.pop(k)
-                if pid not in aff_pids:
+                if can_rekey and int(tok[1]) == prev_known and pid not in aff_pids:
                     to_rekey.append(((new_token, pid), val))
             for nk, val in to_rekey:
                 _PROJECT_CASES_CACHE[nk] = val
+        elif ref_data_changed:
+            for k in [k for k in _PROJECT_CASES_CACHE if k[0][0] == db_key]:
+                del _PROJECT_CASES_CACHE[k]
 
-        # Preserve _REF_DATA_CACHE when only project/run/sample tables changed
-        if not ref_data_changed:
+        # Preserve _REF_DATA_CACHE only when ref data did not change AND no out-of-band write intervened
+        if ref_data_changed:
+            for k in [k for k in _REF_DATA_CACHE if k[0] == db_key]:
+                del _REF_DATA_CACHE[k]
+        else:
             for k in list(_REF_DATA_CACHE.keys()):
                 if k[0] == db_key and k != new_token:
                     val = _REF_DATA_CACHE.pop(k)
-                    _REF_DATA_CACHE[new_token] = val
+                    if can_rekey and int(k[1]) == prev_known:
+                        _REF_DATA_CACHE[new_token] = val
 
 
 def _sync_capture_cache_for_token(token: Any) -> str | None:
@@ -1119,7 +1135,9 @@ def save_application(data: dict[str, Any], item_id: int | None = None) -> int:
         "version": (data.get("version") or "").strip() or None,
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "application", fields, item_id)
+        saved_id = _upsert_row(conn, "application", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
 
 
 def save_application_preset(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -1134,7 +1152,9 @@ def save_application_preset(data: dict[str, Any], item_id: int | None = None) ->
         "settings_json": _canonical_json(data.get("settings_json")),
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "application_presets", fields, item_id)
+        saved_id = _upsert_row(conn, "application_presets", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
 
 
 def save_operating_system(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -1144,7 +1164,9 @@ def save_operating_system(data: dict[str, Any], item_id: int | None = None) -> i
         "version": data["version"],
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "operating_system", fields, item_id)
+        saved_id = _upsert_row(conn, "operating_system", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
 
 
 def save_system_profile(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -1168,7 +1190,9 @@ def save_system_profile(data: dict[str, Any], item_id: int | None = None) -> int
         "gpu_tdp_w": tdp_w,
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "system_profile", fields, item_id)
+        saved_id = _upsert_row(conn, "system_profile", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
 
 
 def save_display(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -1182,7 +1206,9 @@ def save_display(data: dict[str, Any], item_id: int | None = None) -> int:
         "vrr_min_hz": _opt_num(data.get("vrr_min_hz"), float),
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "display", fields, item_id)
+        saved_id = _upsert_row(conn, "display", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
 
 
 def save_peripheral(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -1193,7 +1219,9 @@ def save_peripheral(data: dict[str, Any], item_id: int | None = None) -> int:
         "connection_method": data["connection_method"],
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "peripheral", fields, item_id)
+        saved_id = _upsert_row(conn, "peripheral", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
 
 
 def save_pipeline_technology(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -1218,7 +1246,9 @@ def save_pipeline_technology(data: dict[str, Any], item_id: int | None = None) -
         "generates_frames": 1 if bool(data.get("generates_frames", False)) else 0,
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "pipeline_technology", fields, item_id)
+        saved_id = _upsert_row(conn, "pipeline_technology", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
 
 
 def merge_technology_vendor(source_vendor: str, target_vendor: str) -> int:
@@ -1234,7 +1264,10 @@ def merge_technology_vendor(source_vendor: str, target_vendor: str) -> int:
             "UPDATE pipeline_technology SET vendor = ? WHERE vendor = ?;",
             (dst, src),
         )
-        return max(0, int(cur.rowcount or 0))
+        updated = max(0, int(cur.rowcount or 0))
+    if updated > 0:
+        _mark_services_mutation(ref_data_changed=True)
+    return updated
 
 
 def save_tech_config(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -1249,7 +1282,9 @@ def save_tech_config(data: dict[str, Any], item_id: int | None = None) -> int:
         "extra_params": _canonical_json(data.get("extra_params")),
     }
     with get_connection() as conn:
-        return _upsert_row(conn, "pipeline_tech_config", fields, item_id)
+        saved_id = _upsert_row(conn, "pipeline_tech_config", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
 
 
 
@@ -1258,6 +1293,7 @@ def delete_reference_item(table: str, item_id: int) -> None:
         raise ValueError(f"Unsupported reference table: {table}")
     with get_connection() as conn:
         conn.execute(f"DELETE FROM {table} WHERE id = ?;", (item_id,))
+    _mark_services_mutation(ref_data_changed=True)
 
 
 # --- Projects ---
@@ -1319,22 +1355,33 @@ def list_projects() -> list[dict[str, Any]]:
             )
         )
 
-        # Determine which cases already have an OSLTT capture (their primary metric is always OSLTT_TOTAL)
+        # Load OSLTT captures first to determine which cases actually have non-excluded OSLTT shots
+        osltt_caps = {
+            (int(cap_id), "OSLTT")
+            for _pid_i, _cid_i, _rid_i, _stim, _status_s, cap_id, src, _pm_tf in all_links
+            if str(src).upper() == "OSLTT"
+        }
+        osltt_cache = _ensure_captures_cached(conn, osltt_caps) if osltt_caps else {}
         cases_with_osltt: set[tuple[int, int]] = set()
-        for pid_i, cid_i, _rid_i, _stim, _status_s, _cap_id, src, _pm_tf in all_links:
-            if src == "OSLTT":
-                cases_with_osltt.add((pid_i, cid_i))
+        for pid_i, cid_i, _rid_i, _stim, _status_s, cap_id, src, _pm_tf in all_links:
+            if str(src).upper() == "OSLTT":
+                entry = osltt_cache.get((int(cap_id), "OSLTT"))
+                if entry and entry["metrics"].get("OSLTT_TOTAL"):
+                    cases_with_osltt.add((pid_i, cid_i))
 
-        needed_caps: set[tuple[int, str]] = set()
+        sw_needed_caps: set[tuple[int, str]] = set()
         for pid_i, cid_i, _rid_i, _stim, _status_s, cap_id, src, pm_tf in all_links:
-            if src == "OSLTT":
-                needed_caps.add((int(cap_id), "OSLTT"))
-            elif (pid_i, cid_i) not in cases_with_osltt:
-                needed_caps.add((int(cap_id), str(src)))
-            elif src == "PRESENTMON" and int(pm_tf or 0) <= 0:
-                needed_caps.add((int(cap_id), "PRESENTMON"))
+            src_u = str(src).upper()
+            if src_u == "OSLTT":
+                continue
+            if (pid_i, cid_i) not in cases_with_osltt:
+                sw_needed_caps.add((int(cap_id), src_u))
+            elif src_u == "PRESENTMON" and int(pm_tf or 0) <= 0:
+                sw_needed_caps.add((int(cap_id), "PRESENTMON"))
 
-        cap_cache = _ensure_captures_cached(conn, needed_caps)
+        cap_cache = dict(osltt_cache)
+        if sw_needed_caps:
+            cap_cache.update(_ensure_captures_cached(conn, sw_needed_caps))
 
         case_run_samples: dict[tuple[int, int, str], dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
         case_stimulus: dict[tuple[int, int], str] = {}
@@ -2145,8 +2192,22 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
     raw_preset_id = data.get("application_preset_id")
     preset_id = int(raw_preset_id) if raw_preset_id not in (None, "") else None
     app_id = int(data["application_id"])
+    vsync_cond = str(data["tested_v_sync_condition"])
+    vsync_prov = None if vsync_cond == "OFF" else (data.get("tested_v_sync_provider") or None)
+    cap_val, cap_prov = normalize_cap_pair(data.get("tested_framerate_cap"), data.get("tested_framerate_cap_provider"))
+    action_norm = (str(data.get("input_action") or "").strip() or None)
 
-    payload_for_check = {**data, "application_id": app_id, "application_preset_id": preset_id, "tech_stack_key": stack_key}
+    payload_for_check = {
+        **data,
+        "application_id": app_id,
+        "application_preset_id": preset_id,
+        "tested_v_sync_condition": vsync_cond,
+        "tested_v_sync_provider": vsync_prov,
+        "tested_framerate_cap": cap_val,
+        "tested_framerate_cap_provider": cap_prov,
+        "input_action": action_norm,
+        "tech_stack_key": stack_key,
+    }
     fields = {
         "project_id": int(data["project_id"]),
         "application_id": app_id,
@@ -2158,13 +2219,13 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         "tested_resolution_w": data.get("tested_resolution_w"),
         "tested_resolution_h": data.get("tested_resolution_h"),
         "tested_refresh_rate_hz": float(data["tested_refresh_rate_hz"]),
-        "tested_v_sync_condition": data["tested_v_sync_condition"],
-        "tested_v_sync_provider": data.get("tested_v_sync_provider"),
+        "tested_v_sync_condition": vsync_cond,
+        "tested_v_sync_provider": vsync_prov,
         "tested_vrr_condition": int(bool(data["tested_vrr_condition"])),
-        "tested_framerate_cap": data.get("tested_framerate_cap"),
-        "tested_framerate_cap_provider": data.get("tested_framerate_cap_provider"),
+        "tested_framerate_cap": cap_val,
+        "tested_framerate_cap_provider": cap_prov,
         "input_stimulus": str(data.get("input_stimulus") or "CLICK"),
-        "input_action": (data.get("input_action") or "").strip() or None,
+        "input_action": action_norm,
         "tech_stack_key": stack_key,
         "status": data.get("status", "PLANNED"),
     }
@@ -2752,10 +2813,33 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
             if pm is None and osltt_shots_by_run.get(rid):
                 pm = "OSLTT_TOTAL"
             elif pm is None:
-                # Fallback for all-excluded SW runs so Level 3 still lists excluded frames
+                # Fallback for all-excluded SW runs so Level 3 still lists excluded frames across any PM metric
                 cap_srcs = {str(c["source_system"]).upper() for c in caps_by_run.get(rid, [])}
                 if "PRESENTMON" in cap_srcs:
-                    pm = "PM_PC_LATENCY"
+                    pm_row = conn.execute(
+                        """
+                        SELECT
+                            MAX(CASE WHEN s.pc_latency_ms IS NOT NULL THEN 1 ELSE 0 END) AS has_pc,
+                            MAX(CASE WHEN s.click_to_photon_ms IS NOT NULL THEN 1 ELSE 0 END) AS has_ctp,
+                            MAX(CASE WHEN s.all_input_to_photon_ms IS NOT NULL THEN 1 ELSE 0 END) AS has_aip,
+                            MAX(CASE WHEN s.instrumented_latency_ms IS NOT NULL THEN 1 ELSE 0 END) AS has_inst
+                        FROM lnk_run_capture lrc
+                        JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
+                        WHERE lrc.test_run_id = ?;
+                        """,
+                        (rid,),
+                    ).fetchone()
+                    present_pm: set[str] = set()
+                    if pm_row:
+                        if pm_row["has_pc"]:
+                            present_pm.add("PM_PC_LATENCY")
+                        if pm_row["has_ctp"]:
+                            present_pm.add("PM_CLICK_TO_PHOTON")
+                        if pm_row["has_aip"]:
+                            present_pm.add("PM_ALL_INPUT_TO_PHOTON")
+                        if pm_row["has_inst"]:
+                            present_pm.add("PM_INSTRUMENTED")
+                    pm = _pick_metric_series(present_pm, stimulus) or "PM_PC_LATENCY"
                 elif "CAPFRAMEX" in cap_srcs:
                     pm = "CFX_PC_LATENCY"
             run_primary_metric_map[rid] = pm
@@ -2956,6 +3040,28 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         run["gpu_work_metrics"] = _work_for(run.get("hw_telemetry"), run.get("frame_time"))
     pooled_gpu_work = _work_for(pooled_hw_telemetry, pooled_frame_time)
 
+    agg_stats = compute_latency_stats(all_valid_totals)
+    pooled_pipeline_decomposition: dict[str, Any] | None = None
+    if case_is_hw and agg_stats.get("median") is not None:
+        pc_meds = [
+            float(r["pc_latency_stats"]["median"])
+            for r in agg_runs
+            if r.get("pc_latency_stats") and r["pc_latency_stats"].get("median") is not None
+        ]
+        if pc_meds:
+            pooled_sw = float(np.mean(pc_meds))
+            pooled_tot = float(agg_stats["median"])
+            pooled_ovh = pooled_tot - pooled_sw
+            sw_pct = min(90.0, max(15.0, (pooled_sw / max(pooled_tot, 0.1)) * 100.0)) if pooled_ovh >= 0.0 else 100.0
+            pooled_pipeline_decomposition = {
+                "total_e2e_median_ms": pooled_tot,
+                "pc_latency_median_ms": pooled_sw,
+                "peripheral_display_overhead_ms": pooled_ovh,
+                "sw_pct": sw_pct,
+                "ovh_pct": max(0.0, 100.0 - sw_pct),
+                "paired_run_count": len(pc_meds),
+            }
+
     log_slow_operation(
         "list_test_runs",
         (time.perf_counter() - t_start) * 1000.0,
@@ -2965,11 +3071,12 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         "runs": runs,
         "case_primary_metric": case_primary_metric,
         "excluded_sw_run_count": excluded_sw_runs,
-        "aggregate_stats": compute_latency_stats(all_valid_totals),
+        "aggregate_stats": agg_stats,
         "pooled_fences": pooled_fences_summary,
         "pooled_hw_telemetry": pooled_hw_telemetry,
         "pooled_frame_time": pooled_frame_time,
         "pooled_gpu_work": pooled_gpu_work,
+        "pooled_pipeline_decomposition": pooled_pipeline_decomposition,
         "run_consistency": compute_run_consistency(
             agg_runs,
             case_pattern=case_pattern_dict,
@@ -3286,6 +3393,8 @@ def import_capframex_bytes(
         run_row = conn.execute("SELECT test_case_id FROM test_run WHERE id = ?;", (run_id,)).fetchone()
         if not run_row:
             raise ValueError("Test run not found.")
+        tc_id = int(run_row["test_case_id"])
+        proj_id = _project_id_for_case(conn, tc_id)
 
         capture_id, created = _get_or_create_capture(conn, "CAPFRAMEX", capture_hash, filename, ingest_method)
         if created:
@@ -3318,10 +3427,15 @@ def import_capframex_bytes(
                     [(capture_id, idx, val) for idx, val in parsed["pc_latency_samples"]],
                 )
 
-        unlinked_caps = _replace_source_link(conn, run_id, "CAPFRAMEX", capture_id)
-        deleted_caps = _cleanup_orphan_captures(conn, unlinked_caps)
-        proj_id = _project_id_for_case(conn, int(run_row["test_case_id"]))
-        _touch_project(conn, proj_id)
+        _saved_run_id, deleted_caps = _finalize_run_capture(
+            conn,
+            tc_id,
+            proj_id,
+            "CAPFRAMEX",
+            capture_id,
+            run_id=run_id,
+            filename=filename,
+        )
     _mark_services_mutation(
         affected_project_ids=[proj_id] if proj_id is not None else [],
         evicted_capture_ids=deleted_caps,

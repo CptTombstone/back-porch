@@ -6,24 +6,8 @@ import time
 from typing import Any, Callable
 
 from capture.hotkey import parse_hotkey
-from capture.presentmon_bridge import play_audio_cue
+from capture.presentmon_bridge import EARLY_STOP_REASONS, play_audio_cue
 from drivers.osltt_serial import OslttConfig
-
-
-AUTO_CONVERGE_STATES = (
-    "IDLE",
-    "CHECKING_PRECISION",
-    "ARMING_BRIDGE",
-    "TOGGLING_LS_ON",
-    "WAITING_LOCK",
-    "TRIGGERING_OSLTT",
-    "RECORDING",
-    "INGESTING",
-    "COOLDOWN",
-    "FINISHED",
-)
-
-_EARLY_BRIDGE_STOPS = frozenset({"fullscreen_lost", "idle_timeout"})
 
 
 @dataclass
@@ -41,7 +25,7 @@ class AutoConvergeConfig:
     ls_hotkey: str = "Ctrl+Alt+S"
     cooldown_s: float = 2.0
     lock_timeout_s: float = 15.0
-    lock_probe_s: float = 0.25
+    lock_probe_s: float = 1.8
     ingest_timeout_s: float = 15.0
     audio_cues: bool = True
     poll_interval_s: float = 0.05
@@ -192,25 +176,23 @@ class AutoConvergeController:
 
     def start(self, cfg: AutoConvergeConfig) -> AutoConvergeSnapshot:
         """Start the Auto-Converge capture loop on a background worker thread."""
-        with self._lock:
-            if self._snap.running:
-                raise RuntimeError("Auto-Converge loop is already running.")
-
         if cfg.reset_ls_between_runs:
             parse_hotkey(cfg.ls_hotkey)
 
         osltt_snap = self._get_osltt_snapshot()
         if not getattr(osltt_snap, "connected", False):
             raise RuntimeError("Connect OSLTT hardware before starting Auto-Converge.")
-        if getattr(osltt_snap, "state", "") in ("ARMED", "RUNNING"):
+        if getattr(osltt_snap, "state", "") in ("ARMED", "RUNNING", "FINALIZING"):
             raise RuntimeError("Finish or abort the active OSLTT run before starting Auto-Converge.")
 
         if cfg.use_bridge and not (cfg.bridge_process or "").strip():
             raise RuntimeError("Specify a PresentMon Bridge Target Process (.exe) first.")
 
-        self._stop_event.clear()
-        self._active_cfg = cfg
         with self._lock:
+            if self._snap.running:
+                raise RuntimeError("Auto-Converge loop is already running.")
+            self._stop_event.clear()
+            self._active_cfg = cfg
             self._snap = AutoConvergeSnapshot(
                 state="CHECKING_PRECISION",
                 running=True,
@@ -225,30 +207,31 @@ class AutoConvergeController:
                 assisted_mode=(self._software_trigger_osltt is None),
                 message="Starting Auto-Converge loop...",
             )
+            t = threading.Thread(
+                target=self._run_loop,
+                args=(cfg,),
+                name=f"auto-converge-tc{cfg.case_id}",
+                daemon=True,
+            )
+            self._worker = t
 
         self._log("INFO", f"Auto-Converge started for Case #{cfg.case_id} (max {cfg.max_runs} runs, target ±{cfg.target_precision_ms:g} ms)")
         self._emit("started", level="info", notify=True)
-
-        t = threading.Thread(
-            target=self._run_loop,
-            args=(cfg,),
-            name=f"auto-converge-tc{cfg.case_id}",
-            daemon=True,
-        )
-        self._worker = t
         t.start()
         return self.snapshot()
 
     def stop(self, *, wait: bool = False, timeout_s: float = 5.0) -> AutoConvergeSnapshot:
         """Signal the Auto-Converge loop to abort cleanly (never discards already-ingested runs)."""
         self._stop_event.set()
-        t = self._worker
+        with self._lock:
+            t = self._worker
         if wait and t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=timeout_s)
         return self.snapshot()
 
     def join(self, timeout_s: float = 10.0) -> None:
-        t = self._worker
+        with self._lock:
+            t = self._worker
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=timeout_s)
 
@@ -319,11 +302,31 @@ class AutoConvergeController:
 
         return False, None, ""
 
-    def _sleep_interruptible(self, seconds: float, poll_s: float) -> bool:
+    def _sleep_interruptible(self, seconds: float) -> bool:
         """Sleep up to `seconds`, returning True immediately if stop_event was triggered."""
         if seconds <= 0:
             return self._stop_event.is_set()
         return self._stop_event.wait(timeout=seconds)
+
+    def _finish_from_precision(self, halt_reason: str, halt_msg: str) -> None:
+        cue = "converged" if halt_reason == "converged" else ("warn" if halt_reason == "systemic_drift" else "stopped")
+        lvl = "positive" if halt_reason == "converged" else ("warning" if halt_reason == "systemic_drift" else "info")
+        self._finish(halt_reason, halt_msg, cue=cue, level=lvl)
+
+    def _bridge_failure_reason(self, default_msg: str) -> str | None:
+        bsnap = self._get_bridge_snapshot()
+        bstate = getattr(bsnap, "state", "IDLE")
+        if bstate == "ERROR" or (not self._is_bridge_active() and bstate == "IDLE"):
+            return str(getattr(bsnap, "last_error", None) or getattr(bsnap, "stop_reason", None) or default_msg)
+        return None
+
+    def _poll_osltt_terminal_event(self, ev_seq: int) -> tuple[int, str | None]:
+        ev_seq, evs = self._events_after(ev_seq)
+        outcome: str | None = None
+        for ev in evs:
+            if ev.get("source") == "OSLTT_SERIAL" and ev.get("kind") in ("run_saved", "run_empty", "aborted", "error"):
+                outcome = str(ev.get("kind"))
+        return ev_seq, outcome
 
     def _events_after(self, seq: int) -> tuple[int, list[dict[str, Any]]]:
         if self._events is None or not hasattr(self._events, "since"):
@@ -341,9 +344,7 @@ class AutoConvergeController:
             # Initial precision check before arming any hardware
             should_stop, halt_reason, halt_msg = self._check_precision_and_decide(cfg)
             if should_stop and halt_reason is not None:
-                cue = "converged" if halt_reason == "converged" else ("warn" if halt_reason == "systemic_drift" else "stopped")
-                lvl = "positive" if halt_reason == "converged" else ("warning" if halt_reason == "systemic_drift" else "info")
-                self._finish(halt_reason, halt_msg, cue=cue, level=lvl)
+                self._finish_from_precision(halt_reason, halt_msg)
                 return
 
             while not self._stop_event.is_set():
@@ -414,8 +415,8 @@ class AutoConvergeController:
                         if bstate in ("LOCKED", "RECORDING"):
                             locked_ok = True
                             break
-                        if bstate == "ERROR" or (not self._is_bridge_active() and bstate == "IDLE"):
-                            err_txt = getattr(bsnap, "last_error", None) or getattr(bsnap, "stop_reason", None) or "Bridge exited before lock"
+                        err_txt = self._bridge_failure_reason("Bridge exited before lock")
+                        if err_txt is not None:
                             self._abort_inflight_capture()
                             self._finish("bridge_error", f"PresentMon Bridge error before lock: {err_txt}", cue="warn", level="negative")
                             return
@@ -474,11 +475,7 @@ class AutoConvergeController:
                         self._finish("user_aborted", "Stopped by user (existing runs preserved)")
                         return
 
-                    ev_seq, evs = self._events_after(ev_seq)
-                    for ev in evs:
-                        if ev.get("source") == "OSLTT_SERIAL" and ev.get("kind") in ("run_saved", "run_empty", "aborted", "error"):
-                            osltt_outcome = str(ev.get("kind"))
-
+                    ev_seq, osltt_outcome = self._poll_osltt_terminal_event(ev_seq)
                     if osltt_outcome is not None:
                         break
 
@@ -496,10 +493,8 @@ class AutoConvergeController:
                         break
 
                     if cfg.use_bridge:
-                        bsnap = self._get_bridge_snapshot()
-                        bstate = getattr(bsnap, "state", "IDLE")
-                        if bstate == "ERROR" or (not self._is_bridge_active() and bstate == "IDLE"):
-                            err_txt = getattr(bsnap, "last_error", None) or getattr(bsnap, "stop_reason", None) or "Bridge stopped while waiting"
+                        err_txt = self._bridge_failure_reason("Bridge stopped while waiting")
+                        if err_txt is not None:
                             self._abort_inflight_capture()
                             self._finish("bridge_error", f"PresentMon Bridge stopped before OSLTT trigger ({err_txt})", cue="warn", level="warning")
                             return
@@ -515,11 +510,7 @@ class AutoConvergeController:
                             self._finish("user_aborted", "Stopped by user (existing runs preserved)")
                             return
 
-                        ev_seq, evs = self._events_after(ev_seq)
-                        for ev in evs:
-                            if ev.get("source") == "OSLTT_SERIAL" and ev.get("kind") in ("run_saved", "run_empty", "aborted", "error"):
-                                osltt_outcome = str(ev.get("kind"))
-
+                        ev_seq, osltt_outcome = self._poll_osltt_terminal_event(ev_seq)
                         if osltt_outcome is not None:
                             break
 
@@ -574,7 +565,7 @@ class AutoConvergeController:
                     if bstate == "ERROR" or berr:
                         self._finish("bridge_error", f"PresentMon Bridge error: {berr or 'unknown'}", cue="warn", level="negative")
                         return
-                    if bstop in _EARLY_BRIDGE_STOPS:
+                    if bstop in EARLY_STOP_REASONS:
                         self._finish(
                             "bridge_error",
                             f"PresentMon Bridge stopped early ({bstop}) — scaling may have dropped mid-run.",
@@ -600,9 +591,7 @@ class AutoConvergeController:
                 # 5. Post-run Precision Check BEFORE cooldown/reset so we don't toggle LS after the final run
                 should_stop, halt_reason, halt_msg = self._check_precision_and_decide(cfg)
                 if should_stop and halt_reason is not None:
-                    cue = "converged" if halt_reason == "converged" else ("warn" if halt_reason == "systemic_drift" else "stopped")
-                    lvl = "positive" if halt_reason == "converged" else ("warning" if halt_reason == "systemic_drift" else "info")
-                    self._finish(halt_reason, halt_msg, cue=cue, level=lvl)
+                    self._finish_from_precision(halt_reason, halt_msg)
                     return
 
                 # 6. COOLDOWN (+ optional Lossless Scaling phase-reset unscale hotkey)
@@ -620,9 +609,22 @@ class AutoConvergeController:
                 else:
                     self._set_state("COOLDOWN", message=f"Cooldown ({cfg.cooldown_s:g}s) before next run...")
 
-                if self._sleep_interruptible(max(0.0, float(cfg.cooldown_s)), poll_s):
+                if self._sleep_interruptible(max(0.0, float(cfg.cooldown_s))):
                     self._finish("user_aborted", "Stopped by user during cooldown (existing runs preserved)")
                     return
+
+                # In watch-folder mode (no bridge TOGGLING_LS_ON stage), toggle LS back ON after cooldown
+                if cfg.reset_ls_between_runs and not cfg.use_bridge:
+                    self._set_state(
+                        "TOGGLING_LS_ON",
+                        message=f"Re-enabling LS ({cfg.ls_hotkey}) before next run...",
+                    )
+                    try:
+                        self._send_hotkey(cfg.ls_hotkey)
+                        self._log("INFO", f"Auto-Converge re-enabled LS via '{cfg.ls_hotkey}' (watch-folder mode)")
+                    except Exception as exc:
+                        self._finish("bridge_error", f"Failed re-enabling LS hotkey '{cfg.ls_hotkey}': {exc}", cue="warn", level="negative")
+                        return
 
             self._finish("user_aborted", "Stopped by user (existing runs preserved)")
         except Exception as exc:

@@ -4,16 +4,22 @@ from typing import Any, Callable
 
 from nicegui import ui
 
-from analysis.case_matrix import CASE_STATUS_LABELS
+from analysis.case_matrix import (
+    CAP_PROVIDER_OPTIONS,
+    CASE_STATUS_LABELS,
+    DEFAULT_ACTION_BY_STIMULUS,
+    VSYNC_CONDITIONS,
+    VSYNC_PROVIDERS,
+)
 from analysis.invariants import format_app_setting_entry
 import services
 from ui.helpers import app_option, layer_rank, parse_extra, tech_config_option
 
 
-_VSYNC_CONDITIONS = ["OFF", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX"]
-_VSYNC_PROVIDERS = {None: "None", "APP": "APP", "DRIVER": "DRIVER"}
+_VSYNC_CONDITIONS = list(VSYNC_CONDITIONS)
+_VSYNC_PROVIDERS = {p: (p if p is not None else "None") for p in VSYNC_PROVIDERS}
 _VRR_OPTIONS = {True: "ON", False: "OFF"}
-_CAP_PROVIDERS = {None: "None", "APP": "APP", "DRIVER": "DRIVER", "RTSS": "RTSS", "SPECIALK": "SPECIALK"}
+_CAP_PROVIDERS = dict(CAP_PROVIDER_OPTIONS)
 _STIMULUS_OPTIONS = {
     "CLICK": "Click (Left Click / Fire)",
     "MOUSE_MOVE": "Mouse Move (Camera Pan / Frame Warp)",
@@ -22,14 +28,7 @@ _STIMULUS_OPTIONS = {
     "GAMEPAD": "Gamepad",
     "AUDIO": "Audio",
 }
-_DEFAULT_ACTION_BY_STIMULUS = {
-    "CLICK": "Left Click",
-    "MOUSE_MOVE": "(L) Small Move",
-    "HOLD_CLICK": "Hold Left Click",
-    "KEY_PRESS": "Key Press",
-    "GAMEPAD": "Button Press",
-    "AUDIO": "Audio Cue",
-}
+_DEFAULT_ACTION_BY_STIMULUS = dict(DEFAULT_ACTION_BY_STIMULUS)
 
 
 def _parse_num(val: Any) -> float | None:

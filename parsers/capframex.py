@@ -108,7 +108,8 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
     if not runs:
         raise ValueError("CapFrameX JSON contains no valid 'Runs' data.")
 
-    capture_hash = data.get("Hash") or hashlib.sha256(content).hexdigest()
+    raw_hash = str(data.get("Hash") or "").strip()
+    capture_hash = raw_hash or hashlib.sha256(content).hexdigest()
     info = data.get("Info") if isinstance(data.get("Info"), dict) else {}
 
     all_presents: list[Any] = []
