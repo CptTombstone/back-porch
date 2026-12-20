@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import textwrap
 from typing import Any
 
-from matplotlib import font_manager as fm
+from matplotlib import font_manager as fm, patheffects as pe
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -31,7 +32,14 @@ from analysis.pareto import (
     extract_effective_fps,
     format_pareto_metric,
 )
-from stats import compute_metric_omnibus, compute_project_omnibus
+from stats import (
+    compute_cluster_ci95,
+    compute_metric_omnibus,
+    compute_pooled_ci95,
+    compute_project_omnibus,
+    summarize_ci_moe,
+    summarize_run_counts,
+)
 from ui.colors import (
     APP_BAND_TINTS,
     PIPELINE_STAGE_COLORS,
@@ -233,6 +241,9 @@ class ChartConfig:
     overlay_metric: str = "none"
     connect_overlay: bool = True
     bar_style: str = "vendor"
+    bar_error_bars: str = "ci95"  # 'ci95' | 'sd' | 'both' | 'off'
+    show_bar_ci_text: bool = False
+    range_show_ci: bool = True
     vendor_color_shift: bool = False
     vendor_shift_mode: str = "hue"  # 'hue' | 'saturation' | 'luminosity'
     vendor_shift_direction: int = 1  # -1 (negative) | 0 (centered ±) | 1 (positive)
@@ -254,6 +265,7 @@ class ChartConfig:
     pareto_w_fps: int = 35
     pareto_w_power: int = 15
     pareto_error_bars: str = "off"  # 'off' | 'frontier' | 'all'
+    pareto_error_bar_type: str = "ci95"  # 'ci95' | 'sd' | 'both'
     pareto_show_trajectories: bool = True
     pareto_show_baseline: bool = True
     pareto_show_labels: bool = True
@@ -274,6 +286,113 @@ def active_latency_stats(tc: dict[str, Any], latency_stage: str = "AUTO") -> dic
         return st if st and st.get("count") else None
     stage_stats = (tc.get("stage_stats") or {}).get(latency_stage)
     return stage_stats if stage_stats and stage_stats.get("count") else None
+
+
+def _active_omnibus_group(tc: dict[str, Any], latency_stage: str = "AUTO") -> dict[str, Any] | None:
+    if latency_stage in ("END_TO_END", "PC_LATENCY"):
+        stage_groups = tc.get("_stage_omnibus_groups")
+        if isinstance(stage_groups, dict):
+            g = stage_groups.get(latency_stage)
+            if isinstance(g, dict):
+                return g
+            if latency_stage in stage_groups:
+                return None
+        want_cls = "HARDWARE_MEASUREMENT" if latency_stage == "END_TO_END" else "SOFTWARE_ESTIMATE"
+        og = tc.get("_omnibus_group")
+        if isinstance(og, dict) and og.get("measurement_class") == want_cls:
+            return og
+        return None
+    og = tc.get("_omnibus_group")
+    return og if isinstance(og, dict) else None
+
+
+def active_latency_run_count(tc: dict[str, Any], latency_stage: str = "AUTO") -> int:
+    """Return the number of independent runs contributing valid latency samples for `latency_stage`."""
+    g = _active_omnibus_group(tc, latency_stage)
+    if g is not None:
+        if g.get("run_count") is not None:
+            return max(0, int(g["run_count"]))
+        return len(g.get("run_medians") or ())
+    st = active_latency_stats(tc, latency_stage)
+    if st and int(st.get("count") or 0) > 0:
+        rc = tc.get("run_count")
+        if rc is not None:
+            return max(0, int(rc))
+    return 0
+
+
+def _format_runs_clause(run_summary: dict[str, int]) -> str:
+    total_runs = int(run_summary.get("total_runs") or 0)
+    if total_runs <= 0:
+        return ""
+    noun = "run" if total_runs == 1 else "runs"
+    cases_with_runs = int(run_summary.get("cases_with_runs") or 0)
+    min_r = int(run_summary.get("min_runs_per_case") or 0)
+    max_r = int(run_summary.get("max_runs_per_case") or 0)
+    if cases_with_runs >= 2 and min_r > 0 and max_r > 0:
+        per_case = f"{min_r}/case" if min_r == max_r else f"{min_r}–{max_r}/case"
+        return f"{total_runs:,} {noun} ({per_case})"
+    return f"{total_runs:,} {noun}"
+
+
+def active_latency_ci95(
+    tc: dict[str, Any],
+    metric: str = "geomean",
+    latency_stage: str = "AUTO",
+) -> tuple[float, float, float] | None:
+    """Return cluster-aware 95% CI `(err_low, err_high, half_width_ms)` for a latency case."""
+    st = active_latency_stats(tc, latency_stage)
+    if not st:
+        return None
+
+    if metric == "geomean":
+        gm = st.get("geomean")
+        gm_lo = st.get("geomean_ci_low")
+        gm_hi = st.get("geomean_ci_high")
+        if gm is not None and gm_lo is not None and gm_hi is not None:
+            val = float(gm)
+            lo = max(0.0, val - float(gm_lo))
+            hi = max(0.0, float(gm_hi) - val)
+            if math.isfinite(lo) and math.isfinite(hi):
+                return (lo, hi, 0.5 * (lo + hi))
+
+    moe = st.get("ci_95_moe_ms")
+    if moe is not None and math.isfinite(float(moe)) and float(moe) >= 0.0:
+        m = float(moe)
+        return (m, m, m)
+
+    # Fallback for synthetic/legacy test case dicts lacking precomputed cluster CI fields
+    og = _active_omnibus_group(tc, latency_stage)
+    if og is not None:
+        rmeds = og.get("run_medians") or ()
+        if len(rmeds) >= 2:
+            ci = compute_cluster_ci95([[float(m)] for m in rmeds])
+            if metric == "geomean" and ci["geomean_ms"] is not None and ci["geomean_ci_low"] is not None and ci["geomean_ci_high"] is not None:
+                lo = max(0.0, float(ci["geomean_ms"]) - float(ci["geomean_ci_low"]))
+                hi = max(0.0, float(ci["geomean_ci_high"]) - float(ci["geomean_ms"]))
+                if math.isfinite(lo) and math.isfinite(hi):
+                    return (lo, hi, 0.5 * (lo + hi))
+            if ci["moe_95_ms"] is not None and math.isfinite(float(ci["moe_95_ms"])):
+                m = max(0.0, float(ci["moe_95_ms"]))
+                return (m, m, m)
+
+    pooled = compute_pooled_ci95(st.get("stddev"), st.get("count"))
+    if pooled is not None:
+        return (pooled, pooled, pooled)
+    return None
+
+
+def _format_ci_moe_pill(moe_summary: dict[str, Any]) -> str:
+    cnt = int(moe_summary.get("count") or 0)
+    lo = moe_summary.get("min_moe")
+    hi = moe_summary.get("max_moe")
+    if cnt <= 0 or lo is None or hi is None:
+        return ""
+    lo_s = f"{float(lo):.2f}"
+    hi_s = f"{float(hi):.2f}"
+    if cnt == 1 or lo_s == hi_s:
+        return f"95% CI MoE: ±{hi_s} ms"
+    return f"95% CI MoE: ±{lo_s}–{hi_s} ms"
 
 
 def active_metric_stats(
@@ -640,6 +759,12 @@ def build_grouped_subtitle_pills(
         tot_m = total_measured if total_measured is not None else len(om_cases)
         if cfg.chart_type == "pareto":
             if _pareto_has_latency:
+                p_lat_metric = (
+                    "median"
+                    if "latency_median_ms" in (cfg.pareto_x_metric, cfg.pareto_y_metric)
+                    and "latency_geomean_ms" not in (cfg.pareto_x_metric, cfg.pareto_y_metric)
+                    else "geomean"
+                )
                 pills.extend(
                     build_omnibus_pills(
                         om_cases,
@@ -647,6 +772,7 @@ def build_grouped_subtitle_pills(
                         target_runs_per_case=target_runs_per_case,
                         latency_stage=cfg.latency_stage,
                         fallback_omnibus=fallback_omnibus,
+                        metric=p_lat_metric,
                         dark_mode=cfg.dark_mode,
                     )
                 )
@@ -667,6 +793,7 @@ def build_grouped_subtitle_pills(
                     target_runs_per_case=target_runs_per_case,
                     latency_stage=cfg.latency_stage,
                     fallback_omnibus=fallback_omnibus,
+                    metric=cfg.metric,
                     dark_mode=cfg.dark_mode,
                 )
             )
@@ -762,6 +889,7 @@ def build_omnibus_pills(
     latency_stage: str = "AUTO",
     fallback_omnibus: dict[str, Any] | None = None,
     *,
+    metric: str = "geomean",
     dark_mode: bool = True,
 ) -> list[PillItem]:
     pal = get_chart_palette(dark_mode)
@@ -778,16 +906,43 @@ def build_omnibus_pills(
     )
     n_clause = f"n = {total_n:,}" if total_n > 0 else ""
 
+    run_summary = summarize_run_counts([active_latency_run_count(c, latency_stage) for c in chosen])
+    if (
+        run_summary["total_runs"] == 0
+        and latency_stage == "AUTO"
+        and fallback_omnibus
+        and len(chosen) == total_measured
+        and not fallback_omnibus.get("mixed_measurement_classes")
+        and int(fallback_omnibus.get("total_runs") or 0) > 0
+    ):
+        run_summary = {
+            "total_runs": int(fallback_omnibus.get("total_runs") or 0),
+            "cases_with_runs": int(fallback_omnibus.get("cases_with_runs") or fallback_omnibus.get("cases_with_data") or 0),
+            "min_runs_per_case": int(fallback_omnibus.get("min_runs_per_case") or 0),
+            "max_runs_per_case": int(fallback_omnibus.get("max_runs_per_case") or 0),
+        }
+    runs_clause = _format_runs_clause(run_summary)
+    size_clause = " · ".join(part for part in (n_clause, runs_clause) if part)
+
+    ci_moe_summary = summarize_ci_moe(
+        [ci[2] if (ci := active_latency_ci95(c, metric, latency_stage)) else None for c in chosen]
+    )
+    ci_pill_txt = _format_ci_moe_pill(ci_moe_summary)
+
+    def _append_ci_pill() -> None:
+        if ci_pill_txt:
+            pills.append((ci_pill_txt, info_style))
+
     mixed_hw_sw = False
     n_in_source = False
     if latency_stage == "END_TO_END":
-        lbl = f"Source: Hardware E2E (OSLTT) · {n_clause}" if n_clause else "Source: Hardware E2E (OSLTT)"
+        lbl = f"Source: Hardware E2E (OSLTT) · {size_clause}" if size_clause else "Source: Hardware E2E (OSLTT)"
         pills.append((lbl, ok_style))
-        n_in_source = bool(n_clause)
+        n_in_source = bool(size_clause)
     elif latency_stage == "PC_LATENCY":
-        lbl = f"Source: PC Latency (Software) · {n_clause}" if n_clause else "Source: PC Latency (Software)"
+        lbl = f"Source: PC Latency (Software) · {size_clause}" if size_clause else "Source: PC Latency (Software)"
         pills.append((lbl, info_style))
-        n_in_source = bool(n_clause)
+        n_in_source = bool(size_clause)
     else:
         classes = {
             (c.get("latency_source") or {}).get("measurement_class")
@@ -797,53 +952,46 @@ def build_omnibus_pills(
         if len(classes) > 1:
             mixed_hw_sw = True
             pills.append(("Source: Mixed HW E2E + SW PC Latency", warn_style))
-            kw_na = f"KW: N/A (mixed HW/SW) · {n_clause}" if n_clause else "KW: N/A (mixed HW/SW)"
+            kw_na = f"KW: N/A (mixed HW/SW) · {size_clause}" if size_clause else "KW: N/A (mixed HW/SW)"
             pills.append((kw_na, warn_style))
             return pills
         if classes == {"HARDWARE_MEASUREMENT"}:
-            lbl = f"Source: Hardware E2E (OSLTT) · {n_clause}" if n_clause else "Source: Hardware E2E (OSLTT)"
+            lbl = f"Source: Hardware E2E (OSLTT) · {size_clause}" if size_clause else "Source: Hardware E2E (OSLTT)"
             pills.append((lbl, ok_style))
-            n_in_source = bool(n_clause)
+            n_in_source = bool(size_clause)
         elif classes == {"SOFTWARE_ESTIMATE"}:
-            lbl = f"Source: PC Latency (Software) · {n_clause}" if n_clause else "Source: PC Latency (Software)"
+            lbl = f"Source: PC Latency (Software) · {size_clause}" if size_clause else "Source: PC Latency (Software)"
             pills.append((lbl, info_style))
-            n_in_source = bool(n_clause)
+            n_in_source = bool(size_clause)
 
     if len(chosen) < 2 or mixed_hw_sw:
-        if not n_in_source and n_clause:
-            pills.append((f"Samples: {n_clause}", ok_style))
+        if not n_in_source and size_clause:
+            pills.append((f"Samples: {size_clause}", ok_style))
+        _append_ci_pill()
         return pills
 
     if latency_stage in ("END_TO_END", "PC_LATENCY"):
-        groups = [
-            g
-            for c in chosen
-            if (g := (c.get("_stage_omnibus_groups") or {}).get(latency_stage))
-        ]
+        groups = [g for c in chosen if (g := _active_omnibus_group(c, latency_stage))]
         if len(groups) < 2:
-            want_cls = "HARDWARE_MEASUREMENT" if latency_stage == "END_TO_END" else "SOFTWARE_ESTIMATE"
-            groups = [
-                c["_omnibus_group"]
-                for c in chosen
-                if c.get("_omnibus_group") and c["_omnibus_group"].get("measurement_class") == want_cls
-            ]
-        if len(groups) < 2:
+            _append_ci_pill()
             return pills
         om = compute_project_omnibus(groups, target_runs_per_case=target_runs_per_case)
     else:
-        groups = [c["_omnibus_group"] for c in chosen if c.get("_omnibus_group")]
+        groups = [g for c in chosen if (g := _active_omnibus_group(c, latency_stage))]
         if len(groups) >= 2:
             om = compute_project_omnibus(groups, target_runs_per_case=target_runs_per_case)
         elif fallback_omnibus and len(chosen) == total_measured and not fallback_omnibus.get("mixed_measurement_classes"):
             om = fallback_omnibus
         else:
-            if not n_in_source and n_clause:
-                pills.append((f"Samples: {n_clause}", ok_style))
+            if not n_in_source and size_clause:
+                pills.append((f"Samples: {size_clause}", ok_style))
+            _append_ci_pill()
             return pills
 
     if om.get("cases_with_data", 0) < 2:
-        if not n_in_source and n_clause:
-            pills.append((f"Samples: {n_clause}", ok_style))
+        if not n_in_source and size_clause:
+            pills.append((f"Samples: {size_clause}", ok_style))
+        _append_ci_pill()
         return pills
 
     shot_p = om["shot_level"]["p_value"]
@@ -852,8 +1000,8 @@ def build_omnibus_pills(
     clauses = [f"Samples {_fmt_p_clause(shot_p)}"]
     if run_p is not None:
         clauses.append(f"Run Medians {_fmt_p_clause(run_p)}")
-    if n_clause and not n_in_source:
-        clauses.append(n_clause)
+    if size_clause and not n_in_source:
+        clauses.append(size_clause)
 
     if shot_p is None:
         kw_style = neutral_style
@@ -863,6 +1011,7 @@ def build_omnibus_pills(
         kw_style = warn_style
 
     pills.append((f"{prefix}: " + " · ".join(clauses), kw_style))
+    _append_ci_pill()
     return pills
 
 
@@ -1374,6 +1523,110 @@ def _draw_app_background_bands(
 # --- Chart Template Renderers ---
 
 
+def _bar_whisker_extents(
+    sd: float,
+    ci: tuple[float, float, float] | None,
+    mode: str,
+) -> tuple[float, float]:
+    """Return `(neg_extent, pos_extent)` for active bar error bars."""
+    if mode == "off":
+        return (0.0, 0.0)
+    if mode == "sd":
+        return (sd, sd)
+    if mode == "ci95":
+        return (ci[0], ci[1]) if ci is not None else (0.0, 0.0)
+    if mode == "both":
+        if ci is not None:
+            return (max(sd, ci[0]), max(sd, ci[1]))
+        return (sd, sd)
+    return (sd, sd)
+
+
+def _draw_bar_error_bars(
+    ax: Axes,
+    positions: np.ndarray,
+    vals: list[float],
+    sds: list[float],
+    cis: list[tuple[float, float, float] | None],
+    mode: str,
+    *,
+    horizontal: bool,
+    pal: dict[str, Any],
+) -> None:
+    """Draw latency error bars (`ci95`, `sd`, `both`, or `off`) with a crisp frameless legend."""
+    if mode == "off":
+        return
+
+    legend_handles: list[Line2D] = []
+    if mode in ("sd", "both") and any(s > 0.0 for s in sds):
+        is_both = mode == "both"
+        sd_lw = 1.4 if is_both else 1.8
+        sd_cap = 3.5 if is_both else 4.0
+        sd_capthick = 1.3 if is_both else 1.6
+        sd_alpha = 0.82 if is_both else 1.0
+        ax.errorbar(
+            vals if horizontal else positions,
+            positions if horizontal else vals,
+            xerr=sds if horizontal else None,
+            yerr=None if horizontal else sds,
+            fmt="none",
+            ecolor=pal["err_bar"],
+            elinewidth=sd_lw,
+            capsize=sd_cap,
+            capthick=sd_capthick,
+            alpha=sd_alpha,
+            zorder=4.0,
+        )
+        legend_handles.append(
+            Line2D([0], [0], color=pal["err_bar"], lw=sd_lw, alpha=sd_alpha, label="±1 SD")
+        )
+
+    if mode in ("ci95", "both"):
+        ci_indices = [i for i, ci in enumerate(cis) if ci is not None and (ci[0] > 0.0 or ci[1] > 0.0)]
+        if ci_indices:
+            ci_pos = [positions[i] for i in ci_indices]
+            ci_vals = [vals[i] for i in ci_indices]
+            ci_err = np.array(
+                [[cis[i][0] for i in ci_indices], [cis[i][1] for i in ci_indices]],
+                dtype=float,
+            )
+            is_both = mode == "both"
+            ci_lw = 2.0 if is_both else 1.8
+            ci_cap = 4.6 if is_both else 4.0
+            ci_capthick = 1.8 if is_both else 1.6
+            ax.errorbar(
+                ci_vals if horizontal else ci_pos,
+                ci_pos if horizontal else ci_vals,
+                xerr=ci_err if horizontal else None,
+                yerr=None if horizontal else ci_err,
+                fmt="none",
+                ecolor=pal["ci_bar"],
+                elinewidth=ci_lw,
+                capsize=ci_cap,
+                capthick=ci_capthick,
+                zorder=4.6,
+            )
+            legend_handles.insert(
+                0,
+                Line2D([0], [0], color=pal["ci_bar"], lw=ci_lw, label="95% CI"),
+            )
+
+    if legend_handles:
+        leg = ax.legend(
+            handles=legend_handles,
+            loc="lower right",
+            bbox_to_anchor=(1.0, 1.012),
+            ncol=len(legend_handles),
+            frameon=False,
+            fontsize=8.2,
+            handlelength=1.5,
+            columnspacing=1.1,
+            borderaxespad=0.0,
+        )
+        for txt_item in leg.get_texts():
+            txt_item.set_color(pal["text_muted"])
+
+
 def _draw_horizontal_bars(
     fig: Figure,
     cases: list[dict[str, Any]],
@@ -1388,6 +1641,13 @@ def _draw_horizontal_bars(
         _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.", pal)
         return
 
+    is_lat = bool(spec["is_latency"])
+    cis = [active_latency_ci95(tc, cfg.metric, cfg.latency_stage) if is_lat else None for tc in plot_cases]
+    extents = [
+        _bar_whisker_extents(sd, ci, cfg.bar_error_bars) if is_lat else (0.0, 0.0)
+        for sd, ci in zip(sds, cis)
+    ]
+
     ax = _setup_canvas(fig, pal)
     y_pos = np.arange(len(plot_cases))
     labels = [_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases]
@@ -1396,30 +1656,33 @@ def _draw_horizontal_bars(
     bars = ax.barh(
         y_pos, vals, height=0.58, color=face_colors, edgecolor=edge_colors, linewidth=line_widths, zorder=3
     )
-    if spec["is_latency"]:
-        ax.errorbar(
-            vals, y_pos, xerr=sds, fmt="none", ecolor=pal["err_bar"], elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
-        )
+    if is_lat:
+        _draw_bar_error_bars(ax, y_pos, vals, sds, cis, cfg.bar_error_bars, horizontal=True, pal=pal)
 
-    max_x = max(1.0, max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.15)
+    right_pad = 1.22 if (is_lat and cfg.show_bar_ci_text) else 1.15
+    max_x = max(1.0, max((v + ext[1] for v, ext in zip(vals, extents)), default=10.0) * right_pad)
     if spec.get("pct_scale"):
         max_x = max(105.0, max_x)
     ax.set_xlim(0, max_x)
 
-    for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
-        inside_x = val - sd - max_x * 0.015
-        if inside_x >= max_x * 0.12:
+    inside_min_frac = 0.22 if (is_lat and cfg.show_bar_ci_text) else 0.12
+    for bar, val, ext, ci, fc in zip(bars, vals, extents, cis, face_colors):
+        val_txt = format_metric(val, cfg.metric, with_suffix=not is_lat)
+        if is_lat and cfg.show_bar_ci_text and ci is not None:
+            val_txt = f"{val_txt} ± {ci[2]:.2f}"
+        inside_x = val - ext[0] - max_x * 0.015
+        if inside_x >= max_x * inside_min_frac:
             text_x, ha, text_color = inside_x, "right", contrasting_ink(fc)
         else:
-            text_x, ha, text_color = val + sd + max_x * 0.015, "left", pal["text"]
+            text_x, ha, text_color = val + ext[1] + max_x * 0.015, "left", pal["text"]
         ax.text(
             text_x,
             bar.get_y() + bar.get_height() / 2.0,
-            format_metric(val, cfg.metric, with_suffix=not spec["is_latency"]),
+            val_txt,
             va="center",
             ha=ha,
             color=text_color,
-            fontsize=10,
+            fontsize=9.5 if (is_lat and cfg.show_bar_ci_text) else 10,
             fontweight="bold",
             zorder=5,
         )
@@ -1448,6 +1711,12 @@ def _draw_vertical_bars(
     plot_cases, app_zones = _group_cases_by_app(raw_cases)
     vals = [val_sd_by_id[tc["id"]][0] for tc in plot_cases]
     sds = [val_sd_by_id[tc["id"]][1] for tc in plot_cases]
+    is_lat = bool(spec["is_latency"])
+    cis = [active_latency_ci95(tc, cfg.metric, cfg.latency_stage) if is_lat else None for tc in plot_cases]
+    extents = [
+        _bar_whisker_extents(sd, ci, cfg.bar_error_bars) if is_lat else (0.0, 0.0)
+        for sd, ci in zip(sds, cis)
+    ]
     label_common_set = (common_set | {"tested_app"}) if app_zones else common_set
 
     ax = _setup_canvas(fig, pal)
@@ -1461,12 +1730,10 @@ def _draw_vertical_bars(
     bars = ax.bar(
         x_pos, vals, width=0.52, color=face_colors, edgecolor=edge_colors, linewidth=line_widths, zorder=3
     )
-    if spec["is_latency"]:
-        ax.errorbar(
-            x_pos, vals, yerr=sds, fmt="none", ecolor=pal["err_bar"], elinewidth=1.8, capsize=4, capthick=1.6, zorder=4
-        )
+    if is_lat:
+        _draw_bar_error_bars(ax, x_pos, vals, sds, cis, cfg.bar_error_bars, horizontal=False, pal=pal)
 
-    auto_y_hi = max(1.0, max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.18)
+    auto_y_hi = max(1.0, max((v + ext[1] for v, ext in zip(vals, extents)), default=10.0) * 1.18)
     if spec.get("pct_scale"):
         auto_y_hi = max(110.0, auto_y_hi)
     y_lo, y_hi = _resolve_y_limits(0.0, auto_y_hi, cfg)
@@ -1477,27 +1744,32 @@ def _draw_vertical_bars(
         ax,
         app_zones,
         [y_lo] * len(plot_cases),
-        [v + s for v, s in zip(vals, sds)],
+        [v + ext[1] for v, ext in zip(vals, extents)],
         y_lo,
         y_hi,
         pal,
     )
 
-    for bar, val, sd, fc in zip(bars, vals, sds, face_colors):
+    inside_min_frac = 0.18 if (is_lat and cfg.show_bar_ci_text) else 0.14
+    for bar, val, ext, ci, fc in zip(bars, vals, extents, cis, face_colors):
         cx = bar.get_x() + bar.get_width() / 2.0
-        if val >= y_lo + y_span * 0.14:
+        val_txt = format_metric(val, cfg.metric, with_suffix=True)
+        if is_lat and cfg.show_bar_ci_text and ci is not None:
+            val_txt = f"{val_txt}\n±{ci[2]:.2f}"
+        if val >= y_lo + y_span * inside_min_frac:
             text_y, text_color = y_lo + y_span * 0.035, contrasting_ink(fc)
         else:
-            text_y, text_color = max(y_lo + y_span * 0.025, val + sd + y_span * 0.025), pal["text"]
+            text_y, text_color = max(y_lo + y_span * 0.025, val + ext[1] + y_span * 0.025), pal["text"]
         ax.text(
             cx,
             text_y,
-            format_metric(val, cfg.metric, with_suffix=True),
+            val_txt,
             ha="center",
             va="bottom",
             color=text_color,
-            fontsize=9.5,
+            fontsize=8.4 if (is_lat and cfg.show_bar_ci_text) else 9.5,
             fontweight="bold",
+            linespacing=1.08,
             zorder=5,
         )
 
@@ -1554,6 +1826,10 @@ def _draw_range_plot(
     ]
     plus_sd = [a + s for a, s in zip(avgs, sds)]
     minus_sd = [max(0.0, a - s) for a, s in zip(avgs, sds)]
+    cis = [
+        active_latency_ci95(tc, lat_metric, cfg.latency_stage) if (is_lat and cfg.range_show_ci) else None
+        for tc in plot_cases
+    ]
 
     higher_better = bool(spec.get("higher_is_better"))
     max_clr = pal["positive"] if higher_better else pal["danger"]
@@ -1562,28 +1838,73 @@ def _draw_range_plot(
     vendor_colors = resolve_vendor_colors(plot_cases, cfg)
     vendor_edges = [contrast_vendor_color(vc, dark_mode=cfg.dark_mode) for vc in vendor_colors]
 
+    drew_range_ci = False
+    ci_stroke_fx = [
+        pe.Stroke(linewidth=5.2, foreground=pal["ci_bar_edge"], alpha=0.58),
+        pe.Normal(),
+    ]
+    ci_cap_stroke_fx = [
+        pe.Stroke(linewidth=3.6, foreground=pal["ci_bar_edge"], alpha=0.68),
+        pe.Normal(),
+    ]
+
     ax.vlines(x_pos, mins, maxs, colors=pal["spine"], linestyles="--", linewidth=1.2, alpha=0.85, zorder=2)
-    for x, mn, mx, avg, psd, msd, vc, ve in zip(
-        x_pos, mins, maxs, avgs, plus_sd, minus_sd, vendor_colors, vendor_edges
+    for x, mn, mx, avg, psd, msd, ci, vc, ve in zip(
+        x_pos, mins, maxs, avgs, plus_sd, minus_sd, cis, vendor_colors, vendor_edges
     ):
         # Solid vendor-colored ±1 SD interval band + end caps
         if psd - msd > 0.01:
             ax.plot([x, x], [msd, psd], color=ve, linewidth=3.4, alpha=0.85, solid_capstyle="butt", zorder=3)
             ax.scatter([x, x], [msd, psd], color=ve, marker="_", s=105, linewidths=2.2, zorder=4)
 
+        has_ci = ci is not None and (ci[0] > 0.0 or ci[1] > 0.0)
+        if has_ci:
+            ci_lo = max(0.0, avg - ci[0])
+            ci_hi = avg + ci[1]
+            ci_line = ax.plot(
+                [x, x],
+                [ci_lo, ci_hi],
+                color=pal["ci_bar"],
+                linewidth=3.8,
+                solid_capstyle="butt",
+                zorder=4.5,
+            )[0]
+            ci_line.set_path_effects(ci_stroke_fx)
+            ci_caps = ax.scatter(
+                [x, x],
+                [ci_lo, ci_hi],
+                color=pal["ci_bar"],
+                marker="_",
+                s=145,
+                linewidths=2.0,
+                zorder=5.2,
+            )
+            ci_caps.set_path_effects(ci_cap_stroke_fx)
+            drew_range_ci = True
+
         if mx - mn > 1e-6:
             ax.scatter([x], [mn], color=min_clr, edgecolors=pal["ax_bg"], linewidths=0.8, s=42, zorder=5)
             ax.scatter([x], [mx], color=max_clr, edgecolors=pal["ax_bg"], linewidths=0.8, s=42, zorder=5)
-        ax.scatter([x], [avg], color=vc, edgecolors=pal["ax_bg"], linewidths=1.0, marker="D", s=62, zorder=6)
+        ax.scatter(
+            [x],
+            [avg],
+            color=vc,
+            edgecolors=pal["ax_bg"],
+            linewidths=1.0,
+            marker="D",
+            s=48 if has_ci else 62,
+            zorder=6,
+        )
 
-    auto_y_hi = max(1.0, max(maxs + plus_sd, default=10.0) * 1.15)
+    ci_his = [a + ci[1] for a, ci in zip(avgs, cis) if ci is not None]
+    auto_y_hi = max(1.0, max(maxs + plus_sd + ci_his, default=10.0) * 1.15)
     y_lo, y_hi = _resolve_y_limits(0.0, auto_y_hi, cfg)
     ax.set_ylim(y_lo, y_hi)
     ax.set_xlim(-0.7, max(len(plot_cases) - 0.3, 0.7))
     _draw_app_background_bands(ax, app_zones, mins, maxs, y_lo, y_hi, pal)
 
-    for x, mn, mx, avg, psd, msd, vc, ve in zip(
-        x_pos, mins, maxs, avgs, plus_sd, minus_sd, vendor_colors, vendor_edges
+    for x, mn, mx, avg, psd, msd, ci, vc, ve in zip(
+        x_pos, mins, maxs, avgs, plus_sd, minus_sd, cis, vendor_colors, vendor_edges
     ):
         avg_txt_clr = contrasting_ink(vc)
         has_span = (mx - mn) > 1e-6
@@ -1600,8 +1921,11 @@ def _draw_range_plot(
                 ha="center", va="top", color=pal["text"], fontsize=8.5, fontweight="bold",
                 bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=pal["surface"], ec=min_clr, lw=1.0),
             )
+        avg_lbl = format_metric(avg, cfg.metric, with_suffix=False)
+        if is_lat and cfg.show_bar_ci_text and ci is not None:
+            avg_lbl = f"{avg_lbl} ± {ci[2]:.2f}"
         ax.annotate(
-            format_metric(avg, cfg.metric, with_suffix=False),
+            avg_lbl,
             (x, avg), xytext=(11, 0), textcoords="offset points",
             ha="left", va="center", color=avg_txt_clr, fontsize=8.5, fontweight="bold",
             bbox=dict(boxstyle="round,pad=0.22,rounding_size=0.14", fc=vc, ec=ve, lw=1.0),
@@ -1646,9 +1970,26 @@ def _draw_range_plot(
     legend_handles = [
         plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=max_clr, markersize=6, label=max_lbl),
         plt.Line2D([0], [0], color=legend_v_clr, lw=3.0, label="±1 SD"),
-        plt.Line2D([0], [0], marker="D", color="none", markerfacecolor=legend_v_clr, markeredgecolor=pal["ax_bg"], markersize=6.5, label=center_lbl),
-        plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=min_clr, markersize=6, label=min_lbl),
     ]
+    if drew_range_ci:
+        legend_handles.append(
+            plt.Line2D(
+                [0],
+                [0],
+                color=pal["ci_bar"],
+                lw=2.6,
+                marker="_",
+                markersize=8.5,
+                markeredgewidth=2.0,
+                label="95% CI",
+            )
+        )
+    legend_handles.extend(
+        [
+            plt.Line2D([0], [0], marker="D", color="none", markerfacecolor=legend_v_clr, markeredgecolor=pal["ax_bg"], markersize=6.0, label=center_lbl),
+            plt.Line2D([0], [0], marker="o", color="none", markerfacecolor=min_clr, markersize=6, label=min_lbl),
+        ]
+    )
     has_overlay = cfg.overlay_metric != "none" and any(
         extract_metric(tc, cfg.overlay_metric, cfg.latency_stage) is not None for tc in plot_cases
     )
@@ -2280,6 +2621,22 @@ def _resolve_y_limits(auto_lo: float, auto_hi: float, cfg: ChartConfig) -> tuple
     return y_lo, y_hi
 
 
+def _pareto_latency_ci95(
+    tc: dict[str, Any],
+    metrics: dict[str, float | None],
+    metric_key: str,
+    latency_stage: str,
+) -> tuple[float, float, float] | None:
+    """Resolve `(err_low, err_high, half_width_ms)` for a Pareto latency axis."""
+    if metric_key == "latency_geomean_ms":
+        lo = metrics.get("latency_ci95_low_ms")
+        hi = metrics.get("latency_ci95_high_ms")
+        if lo is not None and hi is not None:
+            return (max(0.0, float(lo)), max(0.0, float(hi)), 0.5 * (max(0.0, float(lo)) + max(0.0, float(hi))))
+        return active_latency_ci95(tc, "geomean", latency_stage)
+    return active_latency_ci95(tc, "median", latency_stage)
+
+
 def compute_auto_y_limits(
     cases: list[dict[str, Any]],
     common_set: set[str],
@@ -2305,7 +2662,8 @@ def compute_auto_y_limits(
             else {}
         )
         ys: list[float] = []
-        y_sds: list[float] = []
+        y_exts: list[tuple[float, float]] = []
+        p_err_type = cfg.pareto_error_bar_type if cfg.pareto_error_bar_type in ("ci95", "sd", "both") else "ci95"
         for tc in cases:
             m = extract_case_pareto_metrics(tc, latency_stage=cfg.latency_stage)
             xv = ws_map.get(tc["id"]) if x_key == "weighted_score" else m.get(x_key)
@@ -2314,15 +2672,17 @@ def compute_auto_y_limits(
                 continue
             ys.append(float(yv))
             if cfg.pareto_error_bars != "off" and PARETO_AXIS_METRICS[y_key].get("is_latency"):
-                y_sds.append(float(m.get("latency_stddev_ms") or 0.0))
+                sd = float(m.get("latency_stddev_ms") or 0.0)
+                ci = _pareto_latency_ci95(tc, m, y_key, cfg.latency_stage)
+                y_exts.append(_bar_whisker_extents(sd, ci, p_err_type))
             else:
-                y_sds.append(0.0)
+                y_exts.append((0.0, 0.0))
         if not ys:
             return None
         if y_key == "weighted_score":
             return 0.0, 106.0
-        y_min_raw = min(y - sd for y, sd in zip(ys, y_sds))
-        y_max_raw = max(y + sd for y, sd in zip(ys, y_sds))
+        y_min_raw = min(y - ext[0] for y, ext in zip(ys, y_exts))
+        y_max_raw = max(y + ext[1] for y, ext in zip(ys, y_exts))
         span = max(1.0, y_max_raw - y_min_raw)
         lo = max(0.0, y_min_raw - span * 0.18)
         hi = y_max_raw + span * 0.22
@@ -2333,7 +2693,16 @@ def compute_auto_y_limits(
         plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
         if not plot_cases:
             return None
-        hi = max((v + s for v, s in zip(vals, sds)), default=10.0) * 1.18
+        is_lat = bool(spec["is_latency"])
+        hi_vals = []
+        for tc, v, s in zip(plot_cases, vals, sds):
+            if is_lat:
+                ci = active_latency_ci95(tc, cfg.metric, cfg.latency_stage)
+                _, pos_ext = _bar_whisker_extents(s, ci, cfg.bar_error_bars)
+            else:
+                pos_ext = 0.0
+            hi_vals.append(v + pos_ext)
+        hi = max(hi_vals, default=10.0) * 1.18
         if spec.get("pct_scale"):
             hi = max(110.0, hi)
         return 0.0, round(hi, 1)
@@ -2341,9 +2710,10 @@ def compute_auto_y_limits(
     if cfg.chart_type == "range":
         is_lat = bool(spec.get("is_latency"))
         lat_metric = cfg.metric if cfg.metric in ("geomean", "mean", "median") else "geomean"
-        stats_list = [st for tc in cases if (st := active_metric_stats(tc, cfg.metric, cfg.latency_stage))]
-        if not stats_list:
+        plot_pairs = [(tc, st) for tc in cases if (st := active_metric_stats(tc, cfg.metric, cfg.latency_stage))]
+        if not plot_pairs:
             return None
+        stats_list = [st for _, st in plot_pairs]
         if is_lat:
             avgs = [float(st.get(lat_metric) or st.get("geomean") or 0.0) for st in stats_list]
         else:
@@ -2351,7 +2721,13 @@ def compute_auto_y_limits(
         sds = [float(st.get("stddev") or 0.0) for st in stats_list]
         maxs = [float(st["max"]) if st.get("max") is not None else a + s for st, a, s in zip(stats_list, avgs, sds)]
         plus_sd = [a + s for a, s in zip(avgs, sds)]
-        hi = max(maxs + plus_sd, default=10.0) * 1.15
+        ci_his = []
+        if is_lat and cfg.range_show_ci:
+            for (tc, _), a in zip(plot_pairs, avgs):
+                ci = active_latency_ci95(tc, lat_metric, cfg.latency_stage)
+                if ci is not None:
+                    ci_his.append(a + ci[1])
+        hi = max(maxs + plus_sd + ci_his, default=10.0) * 1.15
         return 0.0, round(hi, 1)
 
     # scaling
@@ -2992,24 +3368,27 @@ def _draw_pareto_frontier(
     # Compute axis bounds with breathing room for callouts & error bars
     xs_all = [p["x"] for p in plotted_raw]
     ys_all = [p["y"] for p in plotted_raw]
-    x_sds = [
-        float(p["metrics"].get("latency_stddev_ms") or 0.0)
-        if (cfg.pareto_error_bars != "off" and x_spec.get("is_latency"))
-        else 0.0
-        for p in plotted_raw
-    ]
-    y_sds = [
-        float(p["metrics"].get("latency_stddev_ms") or 0.0)
-        if (cfg.pareto_error_bars != "off" and y_spec.get("is_latency"))
-        else 0.0
-        for p in plotted_raw
-    ]
+    p_err_type = cfg.pareto_error_bar_type if cfg.pareto_error_bar_type in ("ci95", "sd", "both") else "ci95"
+    x_exts: list[tuple[float, float]] = []
+    y_exts: list[tuple[float, float]] = []
+    for p in plotted_raw:
+        sd = float(p["metrics"].get("latency_stddev_ms") or 0.0)
+        p["x_ci95"] = _pareto_latency_ci95(p["tc"], p["metrics"], x_key, cfg.latency_stage) if x_spec.get("is_latency") else None
+        p["y_ci95"] = _pareto_latency_ci95(p["tc"], p["metrics"], y_key, cfg.latency_stage) if y_spec.get("is_latency") else None
+        if cfg.pareto_error_bars != "off" and x_spec.get("is_latency"):
+            x_exts.append(_bar_whisker_extents(sd, p["x_ci95"], p_err_type))
+        else:
+            x_exts.append((0.0, 0.0))
+        if cfg.pareto_error_bars != "off" and y_spec.get("is_latency"):
+            y_exts.append(_bar_whisker_extents(sd, p["y_ci95"], p_err_type))
+        else:
+            y_exts.append((0.0, 0.0))
 
     if x_key == "weighted_score":
         x_lo, x_hi = -4.0, 106.0
     else:
-        x_min_r = min(x - sd for x, sd in zip(xs_all, x_sds))
-        x_max_r = max(x + sd for x, sd in zip(xs_all, x_sds))
+        x_min_r = min(x - ext[0] for x, ext in zip(xs_all, x_exts))
+        x_max_r = max(x + ext[1] for x, ext in zip(xs_all, x_exts))
         x_span_r = max(1.0, x_max_r - x_min_r)
         x_lo = max(0.0, x_min_r - x_span_r * 0.14) if x_min_r >= 0 else x_min_r - x_span_r * 0.14
         x_hi = x_max_r + x_span_r * 0.18
@@ -3017,8 +3396,8 @@ def _draw_pareto_frontier(
     if y_key == "weighted_score":
         auto_y_lo, auto_y_hi = 0.0, 106.0
     else:
-        y_min_r = min(y - sd for y, sd in zip(ys_all, y_sds))
-        y_max_r = max(y + sd for y, sd in zip(ys_all, y_sds))
+        y_min_r = min(y - ext[0] for y, ext in zip(ys_all, y_exts))
+        y_max_r = max(y + ext[1] for y, ext in zip(ys_all, y_exts))
         y_span_r = max(1.0, y_max_r - y_min_r)
         auto_y_lo = max(0.0, y_min_r - y_span_r * 0.18) if y_min_r >= 0 else y_min_r - y_span_r * 0.18
         auto_y_hi = y_max_r + y_span_r * 0.22
@@ -3149,27 +3528,50 @@ def _draw_pareto_frontier(
             return pal["text_subtle"]
         return cmap_obj(norm_obj(float(v)))
 
-    # 5. Optional ±SD error bars on latency axis
+    # 5. Optional latency error bars (95% CI, ±1 SD, or both)
+    drew_pareto_sd = False
+    drew_pareto_ci = False
     if cfg.pareto_error_bars in ("frontier", "all") and (x_spec.get("is_latency") or y_spec.get("is_latency")):
         for p in plotted_raw:
             if cfg.pareto_error_bars == "frontier" and not p["is_frontier_2d"]:
                 continue
-            sd = p["metrics"].get("latency_stddev_ms")
-            if sd is None or sd <= 0:
-                continue
-            err_clr = pal["accent"] if p["is_frontier_2d"] else pal["text_muted"]
-            ax.errorbar(
-                p["x"],
-                p["y"],
-                xerr=sd if x_spec.get("is_latency") else None,
-                yerr=sd if y_spec.get("is_latency") else None,
-                fmt="none",
-                ecolor=err_clr,
-                elinewidth=1.2,
-                capsize=3.2,
-                alpha=0.72 if p["is_frontier_2d"] else 0.45,
-                zorder=4.4,
-            )
+            if p_err_type in ("sd", "both"):
+                sd = p["metrics"].get("latency_stddev_ms")
+                if sd is not None and sd > 0:
+                    sd_clr = pal["err_bar"] if p_err_type == "both" else (pal["accent"] if p["is_frontier_2d"] else pal["text_muted"])
+                    sd_alpha = (0.55 if p["is_frontier_2d"] else 0.35) if p_err_type == "both" else (0.72 if p["is_frontier_2d"] else 0.45)
+                    ax.errorbar(
+                        p["x"],
+                        p["y"],
+                        xerr=sd if x_spec.get("is_latency") else None,
+                        yerr=sd if y_spec.get("is_latency") else None,
+                        fmt="none",
+                        ecolor=sd_clr,
+                        elinewidth=1.05 if p_err_type == "both" else 1.2,
+                        capsize=2.6 if p_err_type == "both" else 3.2,
+                        alpha=sd_alpha,
+                        zorder=4.3,
+                    )
+                    drew_pareto_sd = True
+            if p_err_type in ("ci95", "both"):
+                x_ci = p.get("x_ci95")
+                y_ci = p.get("y_ci95")
+                xerr_ci = np.array([[x_ci[0]], [x_ci[1]]], dtype=float) if (x_ci is not None and (x_ci[0] > 0 or x_ci[1] > 0)) else None
+                yerr_ci = np.array([[y_ci[0]], [y_ci[1]]], dtype=float) if (y_ci is not None and (y_ci[0] > 0 or y_ci[1] > 0)) else None
+                if xerr_ci is not None or yerr_ci is not None:
+                    ax.errorbar(
+                        p["x"],
+                        p["y"],
+                        xerr=xerr_ci,
+                        yerr=yerr_ci,
+                        fmt="none",
+                        ecolor=pal["ci_bar"],
+                        elinewidth=2.0 if p_err_type == "both" else 1.6,
+                        capsize=4.0 if p_err_type == "both" else 3.6,
+                        alpha=0.92 if p["is_frontier_2d"] else 0.58,
+                        zorder=4.5,
+                    )
+                    drew_pareto_ci = True
 
     # 6. Scatter markers (dominated softened, 2D frontier ringed, optional 3D optimal gold halo)
     for p in plotted_raw:
@@ -3354,6 +3756,28 @@ def _draw_pareto_frontier(
                 markeredgewidth=1.8,
                 markersize=7.5,
                 label="3D Pareto Optimal (FPS + Lat + W)",
+            )
+        )
+
+    if drew_pareto_ci:
+        legend_handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=pal["ci_bar"],
+                linewidth=2.0 if p_err_type == "both" else 1.6,
+                label="95% CI",
+            )
+        )
+    if drew_pareto_sd:
+        legend_handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=pal["err_bar"] if p_err_type == "both" else pal["accent"],
+                linewidth=1.2,
+                alpha=0.72,
+                label="±1 SD",
             )
         )
 

@@ -682,6 +682,219 @@ def analyze_run_shots(
     }
 
 
+def summarize_run_counts(run_counts: Sequence[int]) -> dict[str, int]:
+    """Summarize independent run counts across cases that contributed valid data."""
+    active = [int(rc) for rc in run_counts if rc is not None and int(rc) > 0]
+    if not active:
+        return {
+            "total_runs": 0,
+            "cases_with_runs": 0,
+            "min_runs_per_case": 0,
+            "max_runs_per_case": 0,
+        }
+    return {
+        "total_runs": int(sum(active)),
+        "cases_with_runs": len(active),
+        "min_runs_per_case": int(min(active)),
+        "max_runs_per_case": int(max(active)),
+    }
+
+
+def summarize_ci_moe(moe_values: Sequence[float | None]) -> dict[str, Any]:
+    """Summarize per-case 95% CI half-widths (MoE) across plotted cases."""
+    valid = [
+        float(v)
+        for v in moe_values
+        if v is not None and math.isfinite(float(v)) and float(v) >= 0.0
+    ]
+    if not valid:
+        return {"count": 0, "min_moe": None, "max_moe": None}
+    return {
+        "count": len(valid),
+        "min_moe": float(min(valid)),
+        "max_moe": float(max(valid)),
+    }
+
+
+def compute_pooled_ci95(stddev: float | None, count: int | None) -> float | None:
+    """Fallback pooled 95% CI half-width from summary (stddev, count) when per-run arrays are absent."""
+    if stddev is None or count is None or int(count) < 2:
+        return None
+    sd = float(stddev)
+    n = int(count)
+    if not math.isfinite(sd) or sd < 0.0:
+        return None
+    return float(student_t.ppf(0.975, df=n - 1) * (sd / math.sqrt(float(n))))
+
+
+def compute_cluster_ci95(
+    runs_samples: Sequence[Sequence[float] | np.ndarray],
+) -> dict[str, Any]:
+    """
+    Compute two-level random-effects ANOVA cluster-aware 95% confidence intervals
+    across independent test runs (unbalanced-safe Satterthwaite / Searle).
+
+    Returns linear-scale (`moe_95_ms`, `mean_ci_low`, `mean_ci_high`), log-scale
+    geometric-mean (`geomean_ms`, `geomean_ci_low`, `geomean_ci_high`,
+    `geomean_half_ms`, `geomean_moe_pct`), and ANOVA variance components.
+    """
+    arrays: list[np.ndarray] = []
+    for raw in runs_samples:
+        arr = np.asarray(raw, dtype=float)
+        arr = arr[np.isfinite(arr)]
+        if arr.size >= 1:
+            arrays.append(arr)
+
+    r_cnt = len(arrays)
+    total_n = int(sum(a.size for a in arrays))
+
+    if r_cnt == 0:
+        return {
+            "run_count": 0,
+            "total_samples": 0,
+            "n0": None,
+            "ms_within": None,
+            "ms_between": None,
+            "sigma2_within": None,
+            "sigma2_between": None,
+            "icc": None,
+            "n_eff": None,
+            "between_error_share": None,
+            "se_cluster_ms": None,
+            "moe_95_ms": None,
+            "mean_ms": None,
+            "mean_ci_low": None,
+            "mean_ci_high": None,
+            "geomean_ms": None,
+            "geomean_ci_low": None,
+            "geomean_ci_high": None,
+            "geomean_half_ms": None,
+            "geomean_moe_pct": None,
+        }
+
+    if r_cnt == 1:
+        a0 = arrays[0]
+        n0 = float(a0.size)
+        mean_val = float(np.mean(a0))
+        s2_w = float(np.var(a0, ddof=1)) if a0.size > 1 else 0.0
+        se_pooled = math.sqrt(s2_w / n0) if a0.size > 1 else 0.0
+        moe_95 = float(student_t.ppf(0.975, df=a0.size - 1) * se_pooled) if a0.size > 1 else None
+        mean_lo = (mean_val - moe_95) if moe_95 is not None else None
+        mean_hi = (mean_val + moe_95) if moe_95 is not None else None
+
+        pos = a0[a0 > 0]
+        gm_val = float(gmean(pos)) if pos.size > 0 else None
+        gm_lo = gm_hi = gm_half = gm_pct = None
+        if pos.size > 1 and gm_val is not None:
+            log_s2 = float(np.var(np.log(pos), ddof=1))
+            half_log = float(student_t.ppf(0.975, df=pos.size - 1) * math.sqrt(log_s2 / pos.size))
+            gm_lo = float(gm_val * math.exp(-half_log))
+            gm_hi = float(gm_val * math.exp(half_log))
+            gm_half = 0.5 * (gm_hi - gm_lo)
+            gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
+
+        return {
+            "run_count": 1,
+            "total_samples": total_n,
+            "n0": n0,
+            "ms_within": s2_w,
+            "ms_between": None,
+            "sigma2_within": s2_w,
+            "sigma2_between": 0.0,
+            "icc": 0.0,
+            "n_eff": n0,
+            "between_error_share": 0.0,
+            "se_cluster_ms": se_pooled,
+            "moe_95_ms": moe_95,
+            "mean_ms": mean_val,
+            "mean_ci_low": mean_lo,
+            "mean_ci_high": mean_hi,
+            "geomean_ms": gm_val,
+            "geomean_ci_low": gm_lo,
+            "geomean_ci_high": gm_hi,
+            "geomean_half_ms": gm_half,
+            "geomean_moe_pct": gm_pct,
+        }
+
+    # --- R >= 2: One-Way Random-Effects ANOVA (unbalanced-safe Satterthwaite / Searle) ---
+    ns = np.array([float(a.size) for a in arrays], dtype=float)
+    means = np.array([float(np.mean(a)) for a in arrays], dtype=float)
+    grand_mean = float(np.sum(ns * means) / float(total_n))
+
+    n0 = float((float(total_n) - float(np.sum(ns * ns)) / float(total_n)) / float(r_cnt - 1))
+    ss_between = float(np.sum(ns * (means - grand_mean) ** 2))
+    ss_within = float(sum(float(np.sum((a - float(means[i])) ** 2)) for i, a in enumerate(arrays)))
+
+    ms_between = ss_between / float(r_cnt - 1)
+    ms_within = (ss_within / float(total_n - r_cnt)) if total_n > r_cnt else 0.0
+
+    sigma2_within = max(0.0, ms_within)
+    sigma2_between = max(0.0, (ms_between - ms_within) / n0) if n0 > 0.0 else 0.0
+
+    denom_icc = sigma2_between + sigma2_within
+    icc = (sigma2_between / denom_icc) if denom_icc > 0.0 else 0.0
+    design_effect = 1.0 + max(0.0, n0 - 1.0) * icc
+    n_eff = float(total_n) / design_effect if design_effect > 0.0 else float(total_n)
+
+    var_between_term = sigma2_between / float(r_cnt)
+    var_within_term = (sigma2_within / (float(r_cnt) * n0)) if n0 > 0.0 else 0.0
+    var_mean = var_between_term + var_within_term
+    between_error_share = (var_between_term / var_mean) if var_mean > 0.0 else 0.0
+
+    se_cluster = math.sqrt(max(0.0, var_mean))
+    t_crit = float(student_t.ppf(0.975, df=r_cnt - 1))
+    moe_95_ms = float(t_crit * se_cluster)
+    mean_lo = grand_mean - moe_95_ms
+    mean_hi = grand_mean + moe_95_ms
+
+    # Log-space geomean cluster-aware 95% CI (for strictly positive samples)
+    gm_val = gm_lo = gm_hi = gm_half = gm_pct = None
+    pos_arrays = [a[a > 0] for a in arrays]
+    if all(pa.size >= 1 for pa in pos_arrays):
+        all_pos = np.concatenate(pos_arrays)
+        pos_n = int(all_pos.size)
+        gm_val = float(gmean(all_pos))
+        log_arrays = [np.log(pa) for pa in pos_arrays]
+        pos_ns = np.array([float(la.size) for la in log_arrays], dtype=float)
+        log_means = np.array([float(np.mean(la)) for la in log_arrays], dtype=float)
+        log_grand = float(np.sum(pos_ns * log_means) / float(pos_n))
+        log_n0 = float((float(pos_n) - float(np.sum(pos_ns * pos_ns)) / float(pos_n)) / float(r_cnt - 1))
+        log_ms_b = float(np.sum(pos_ns * (log_means - log_grand) ** 2)) / float(r_cnt - 1)
+        log_ss_w = float(sum(float(np.sum((la - float(log_means[i])) ** 2)) for i, la in enumerate(log_arrays)))
+        log_ms_w = (log_ss_w / float(pos_n - r_cnt)) if pos_n > r_cnt else 0.0
+        log_s2_w = max(0.0, log_ms_w)
+        log_s2_b = max(0.0, (log_ms_b - log_ms_w) / log_n0) if log_n0 > 0.0 else 0.0
+        log_se = math.sqrt(max(0.0, log_s2_b / float(r_cnt) + (log_s2_w / (float(r_cnt) * log_n0) if log_n0 > 0.0 else 0.0)))
+        half_log = float(t_crit * log_se)
+        gm_lo = float(gm_val * math.exp(-half_log))
+        gm_hi = float(gm_val * math.exp(half_log))
+        gm_half = 0.5 * (gm_hi - gm_lo)
+        gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
+
+    return {
+        "run_count": r_cnt,
+        "total_samples": total_n,
+        "n0": n0,
+        "ms_within": ms_within,
+        "ms_between": ms_between,
+        "sigma2_within": sigma2_within,
+        "sigma2_between": sigma2_between,
+        "icc": icc,
+        "n_eff": n_eff,
+        "between_error_share": between_error_share,
+        "se_cluster_ms": se_cluster,
+        "moe_95_ms": moe_95_ms,
+        "mean_ms": grand_mean,
+        "mean_ci_low": mean_lo,
+        "mean_ci_high": mean_hi,
+        "geomean_ms": gm_val,
+        "geomean_ci_low": gm_lo,
+        "geomean_ci_high": gm_hi,
+        "geomean_half_ms": gm_half,
+        "geomean_moe_pct": gm_pct,
+    }
+
+
 def compute_project_omnibus(
     case_groups: list[dict[str, Any]],
     target_runs_per_case: int = 3,
@@ -690,6 +903,13 @@ def compute_project_omnibus(
     run_median_arrays = [
         np.asarray(g["run_medians"], dtype=float) for g in case_groups if len(g.get("run_medians", [])) >= 2
     ]
+    run_summary = summarize_run_counts(
+        [
+            int(g["run_count"]) if g.get("run_count") is not None else len(g.get("run_medians") or ())
+            for g in case_groups
+            if len(g.get("shots", [])) >= 1
+        ]
+    )
 
     shot_h, shot_p = _safe_kruskal(shot_arrays)
     run_h, run_p = _safe_kruskal(run_median_arrays)
@@ -713,6 +933,10 @@ def compute_project_omnibus(
     return {
         "cases_with_data": len(shot_arrays),
         "cases_with_multi_runs": len(run_median_arrays),
+        "total_runs": run_summary["total_runs"],
+        "cases_with_runs": run_summary["cases_with_runs"],
+        "min_runs_per_case": run_summary["min_runs_per_case"],
+        "max_runs_per_case": run_summary["max_runs_per_case"],
         "shot_level": {"h_stat": shot_h, "p_value": shot_p},
         "run_level": {"h_stat": run_h, "p_value": run_p},
         "advisory": advisory,
@@ -787,8 +1011,9 @@ def analyze_sampling_sufficiency(
         if arr.size >= 1:
             arrays.append(arr)
 
-    r_cnt = len(arrays)
-    total_n = int(sum(a.size for a in arrays))
+    ci = compute_cluster_ci95(arrays)
+    r_cnt = int(ci["run_count"])
+    total_n = int(ci["total_samples"])
 
     if r_cnt == 0:
         return {
@@ -827,22 +1052,6 @@ def analyze_sampling_sufficiency(
     median_span_ms = float(max(run_medians) - min(run_medians)) if len(run_medians) >= 2 else 0.0
 
     if r_cnt == 1:
-        a0 = arrays[0]
-        n0 = float(a0.size)
-        s2_w = float(np.var(a0, ddof=1)) if a0.size > 1 else 0.0
-        se_pooled = math.sqrt(s2_w / n0) if a0.size > 1 else 0.0
-        moe_95 = float(student_t.ppf(0.975, df=a0.size - 1) * se_pooled) if a0.size > 1 else None
-
-        pos = a0[a0 > 0]
-        gm_val = float(gmean(pos)) if pos.size > 0 else None
-        gm_lo = gm_hi = gm_pct = None
-        if pos.size > 1 and gm_val is not None:
-            log_s2 = float(np.var(np.log(pos), ddof=1))
-            half_log = float(student_t.ppf(0.975, df=pos.size - 1) * math.sqrt(log_s2 / pos.size))
-            gm_lo = float(gm_val * math.exp(-half_log))
-            gm_hi = float(gm_val * math.exp(half_log))
-            gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
-
         return {
             "status": "insufficient_runs",
             "verdict_label": "Need Baseline Runs",
@@ -850,20 +1059,20 @@ def analyze_sampling_sufficiency(
             "run_count": 1,
             "total_samples": total_n,
             "target_moe_ms": target,
-            "n0": n0,
-            "ms_within": s2_w,
+            "n0": ci["n0"],
+            "ms_within": ci["ms_within"],
             "ms_between": None,
-            "sigma2_within": s2_w,
+            "sigma2_within": ci["sigma2_within"],
             "sigma2_between": 0.0,
             "icc": 0.0,
-            "n_eff": n0,
+            "n_eff": ci["n_eff"],
             "between_error_share": 0.0,
-            "se_cluster_ms": se_pooled,
-            "moe_95_ms": moe_95,
-            "geomean_ms": gm_val,
-            "geomean_ci_low_ms": gm_lo,
-            "geomean_ci_high_ms": gm_hi,
-            "geomean_moe_pct": gm_pct,
+            "se_cluster_ms": ci["se_cluster_ms"],
+            "moe_95_ms": ci["moe_95_ms"],
+            "geomean_ms": ci["geomean_ms"],
+            "geomean_ci_low_ms": ci["geomean_ci_low"],
+            "geomean_ci_high_ms": ci["geomean_ci_high"],
+            "geomean_moe_pct": ci["geomean_moe_pct"],
             "drift_rho": None,
             "drift_p_value": None,
             "drift_direction": None,
@@ -875,57 +1084,20 @@ def analyze_sampling_sufficiency(
             "guidance": "Only 1 run recorded — collect 2 more independent runs (target ≥ 3) to measure between-run variance.",
         }
 
-    # --- R >= 2: One-Way Random-Effects ANOVA (unbalanced-safe Satterthwaite / Searle) ---
-    ns = np.array([float(a.size) for a in arrays], dtype=float)
-    means = np.array([float(np.mean(a)) for a in arrays], dtype=float)
-    grand_mean = float(np.sum(ns * means) / float(total_n))
-
-    n0 = float((float(total_n) - float(np.sum(ns * ns)) / float(total_n)) / float(r_cnt - 1))
-    ss_between = float(np.sum(ns * (means - grand_mean) ** 2))
-    ss_within = float(sum(float(np.sum((a - float(means[i])) ** 2)) for i, a in enumerate(arrays)))
-
-    ms_between = ss_between / float(r_cnt - 1)
-    ms_within = (ss_within / float(total_n - r_cnt)) if total_n > r_cnt else 0.0
-
-    sigma2_within = max(0.0, ms_within)
-    sigma2_between = max(0.0, (ms_between - ms_within) / n0) if n0 > 0.0 else 0.0
-
-    denom_icc = sigma2_between + sigma2_within
-    icc = (sigma2_between / denom_icc) if denom_icc > 0.0 else 0.0
-    design_effect = 1.0 + max(0.0, n0 - 1.0) * icc
-    n_eff = float(total_n) / design_effect if design_effect > 0.0 else float(total_n)
-
-    var_between_term = sigma2_between / float(r_cnt)
-    var_within_term = (sigma2_within / (float(r_cnt) * n0)) if n0 > 0.0 else 0.0
-    var_mean = var_between_term + var_within_term
-    between_error_share = (var_between_term / var_mean) if var_mean > 0.0 else 0.0
-
-    se_cluster = math.sqrt(max(0.0, var_mean))
-    t_crit = float(student_t.ppf(0.975, df=r_cnt - 1))
-    moe_95_ms = float(t_crit * se_cluster)
-
-    # Log-space geomean cluster-aware 95% CI (for strictly positive samples)
-    gm_val = gm_lo = gm_hi = gm_pct = None
-    pos_arrays = [a[a > 0] for a in arrays]
-    if all(pa.size >= 1 for pa in pos_arrays):
-        all_pos = np.concatenate(pos_arrays)
-        pos_n = int(all_pos.size)
-        gm_val = float(gmean(all_pos))
-        log_arrays = [np.log(pa) for pa in pos_arrays]
-        pos_ns = np.array([float(la.size) for la in log_arrays], dtype=float)
-        log_means = np.array([float(np.mean(la)) for la in log_arrays], dtype=float)
-        log_grand = float(np.sum(pos_ns * log_means) / float(pos_n))
-        log_n0 = float((float(pos_n) - float(np.sum(pos_ns * pos_ns)) / float(pos_n)) / float(r_cnt - 1))
-        log_ms_b = float(np.sum(pos_ns * (log_means - log_grand) ** 2)) / float(r_cnt - 1)
-        log_ss_w = float(sum(float(np.sum((la - float(log_means[i])) ** 2)) for i, la in enumerate(log_arrays)))
-        log_ms_w = (log_ss_w / float(pos_n - r_cnt)) if pos_n > r_cnt else 0.0
-        log_s2_w = max(0.0, log_ms_w)
-        log_s2_b = max(0.0, (log_ms_b - log_ms_w) / log_n0) if log_n0 > 0.0 else 0.0
-        log_se = math.sqrt(max(0.0, log_s2_b / float(r_cnt) + (log_s2_w / (float(r_cnt) * log_n0) if log_n0 > 0.0 else 0.0)))
-        half_log = float(t_crit * log_se)
-        gm_lo = float(gm_val * math.exp(-half_log))
-        gm_hi = float(gm_val * math.exp(half_log))
-        gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
+    n0 = float(ci["n0"])
+    ms_between = float(ci["ms_between"])
+    ms_within = float(ci["ms_within"])
+    sigma2_within = float(ci["sigma2_within"])
+    sigma2_between = float(ci["sigma2_between"])
+    icc = float(ci["icc"])
+    n_eff = float(ci["n_eff"])
+    between_error_share = float(ci["between_error_share"])
+    se_cluster = float(ci["se_cluster_ms"])
+    moe_95_ms = float(ci["moe_95_ms"])
+    gm_val = ci["geomean_ms"]
+    gm_lo = ci["geomean_ci_low"]
+    gm_hi = ci["geomean_ci_high"]
+    gm_pct = ci["geomean_moe_pct"]
 
     # --- Monotonic Chronological Drift Test (R >= 4) ---
     drift_rho: float | None = None

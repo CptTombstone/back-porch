@@ -359,12 +359,13 @@ class TestParetoFrontier(unittest.TestCase):
 
         ref_data: dict[str, list[dict]] = {}
         combos = [
-            (True, "effective_fps", "latency_geomean_ms", "none", "off", "comfortable"),
-            (False, "effective_fps", "latency_geomean_ms", "gpu_power_w", "frontier", "compact"),
-            (True, "fps_per_watt", "weighted_score", "weighted_score", "all", "comfortable"),
-            (False, "gpu_power_w", "latency_p95_ms", "pareto_3d", "frontier", "comfortable"),
+            (True, "effective_fps", "latency_geomean_ms", "none", "off", "ci95", "comfortable"),
+            (False, "effective_fps", "latency_geomean_ms", "gpu_power_w", "frontier", "ci95", "compact"),
+            (True, "effective_fps", "latency_geomean_ms", "none", "all", "both", "comfortable"),
+            (True, "fps_per_watt", "weighted_score", "weighted_score", "all", "sd", "comfortable"),
+            (False, "gpu_power_w", "latency_p95_ms", "pareto_3d", "frontier", "ci95", "comfortable"),
         ]
-        for dark, x_m, y_m, dim3, err_b, dens in combos:
+        for dark, x_m, y_m, dim3, err_b, err_t, dens in combos:
             cfg = ChartConfig(
                 chart_type="pareto",
                 title="Pareto Trade-off Test",
@@ -373,6 +374,7 @@ class TestParetoFrontier(unittest.TestCase):
                 pareto_y_metric=y_m,
                 pareto_third_dim=dim3,
                 pareto_error_bars=err_b,
+                pareto_error_bar_type=err_t,
                 ui_density=dens,
             )
             c_set, pills = build_grouped_subtitle_pills(cases, ref_data, cfg)

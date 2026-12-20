@@ -591,9 +591,36 @@ class RefactorInvariantTests(unittest.TestCase):
         )
         self.assertEqual(nv_item[1]["ec"], "#76B900")  # Official NVIDIA green RGB(118, 185, 0)
         src_item = next(p for p in pills if isinstance(p, tuple) and p[0].startswith("Source: Hardware E2E (OSLTT)"))
-        self.assertIn("n = 60", src_item[0])
+        self.assertIn("n = 60 · 6 runs (3/case)", src_item[0])
         kw_item = next(p for p in pills if isinstance(p, tuple) and p[0].startswith("KW: Samples p"))
         self.assertIn("Run Medians", kw_item[0])
+
+        # Uneven run counts across a plotted subset show total runs and min–max per-case range
+        case_c = {
+            **base_case,
+            "id": 81,
+            "stats": {"count": 50, "geomean": 40.0, "mean": 40.1, "median": 40.0, "stddev": 2.0},
+            "_omnibus_group": {
+                "shots": [40.0 + i * 0.1 for i in range(25)],
+                "run_medians": [39.6, 39.8, 40.0, 40.2, 40.4],
+                "run_count": 5,
+            },
+        }
+        _, sub_pills = build_grouped_subtitle_pills([base_case, case_c], ref_data, cfg_all, total_measured=3)
+        sub_src = next(p for p in sub_pills if isinstance(p, tuple) and p[0].startswith("Source: Hardware E2E (OSLTT)"))
+        self.assertIn("n = 80 · 8 runs (3–5/case)", sub_src[0])
+        self.assertTrue(any(isinstance(p, tuple) and p[0].startswith("Subset KW: Samples p") for p in sub_pills))
+
+        # Single-case 1-run chart uses singular "1 run" without redundant per-case suffix
+        single_run_case = {
+            **base_case,
+            "id": 82,
+            "stats": {"count": 15, "geomean": 24.5, "mean": 24.6, "median": 24.4, "stddev": 1.0},
+            "_omnibus_group": {"shots": [24.0 + i * 0.1 for i in range(15)], "run_medians": [24.5], "run_count": 1},
+        }
+        _, solo_pills = build_grouped_subtitle_pills([single_run_case], ref_data, cfg_all, total_measured=1)
+        solo_src = next(p for p in solo_pills if isinstance(p, tuple) and p[0].startswith("Source: Hardware E2E (OSLTT)"))
+        self.assertTrue(solo_src[0].endswith("n = 15 · 1 run"), solo_src[0])
 
         # Disabling app_settings and stats removes only those pills while preserving common_set
         cfg_sub = ChartConfig(
@@ -999,6 +1026,155 @@ class RefactorInvariantTests(unittest.TestCase):
                 axis_lbl = fig.axes[0].get_xlabel() if chart_type == "bars" else fig.axes[0].get_ylabel()
                 self.assertIn(expected_word, axis_lbl, f"{chart_type}/{metric_key}: {axis_lbl!r}")
                 self.assertIn("(ms)", axis_lbl, f"{chart_type}/{metric_key}: {axis_lbl!r}")
+
+    def test_bar_95ci_whiskers_labels_and_stats_pill_moe(self) -> None:
+        from stats import analyze_sampling_sufficiency, compute_cluster_ci95
+
+        # Parity between compute_cluster_ci95 and analyze_sampling_sufficiency
+        r1 = [31.5, 32.0, 32.2, 31.8, 32.1]
+        r2 = [32.4, 32.8, 32.5, 32.7, 32.6]
+        r3 = [31.9, 32.1, 32.3, 32.0, 32.2]
+        ci = compute_cluster_ci95([r1, r2, r3])
+        suff = analyze_sampling_sufficiency([r1, r2, r3])
+        self.assertAlmostEqual(ci["moe_95_ms"], suff["moe_95_ms"], places=9)
+        self.assertAlmostEqual(ci["geomean_ci_low"], suff["geomean_ci_low_ms"], places=9)
+        self.assertAlmostEqual(ci["geomean_ci_high"], suff["geomean_ci_high_ms"], places=9)
+
+        cases = [
+            {
+                "id": 101,
+                "tested_app": "Cyberpunk 2077",
+                "fg_technology": None,
+                "latency_source": {"measurement_class": "HARDWARE_MEASUREMENT", "label": "OSLTT"},
+                "stats": {
+                    "count": 255,
+                    "geomean": 32.29,
+                    "mean": 32.40,
+                    "median": 32.20,
+                    "stddev": 3.80,
+                    "ci_95_moe_ms": 0.44,
+                    "geomean_ci_low": 31.87,
+                    "geomean_ci_high": 32.73,
+                    "geomean_ci_half_ms": 0.43,
+                },
+                "_omnibus_group": {
+                    "shots": [32.0 + i * 0.05 for i in range(20)],
+                    "run_medians": [31.9, 32.3, 32.6],
+                    "run_count": 3,
+                },
+            },
+            {
+                "id": 102,
+                "tested_app": "Cyberpunk 2077",
+                "fg_technology": "DLSS-FG",
+                "fg_mode": "FIXED",
+                "fg_multiplier": 2.0,
+                "latency_source": {"measurement_class": "HARDWARE_MEASUREMENT", "label": "OSLTT"},
+                "stats": {
+                    "count": 255,
+                    "geomean": 34.25,
+                    "mean": 34.40,
+                    "median": 34.20,
+                    "stddev": 4.40,
+                    "ci_95_moe_ms": 0.72,
+                    "geomean_ci_low": 33.56,
+                    "geomean_ci_high": 34.96,
+                    "geomean_ci_half_ms": 0.70,
+                },
+                "_omnibus_group": {
+                    "shots": [34.0 + i * 0.05 for i in range(20)],
+                    "run_medians": [33.8, 34.2, 34.7],
+                    "run_count": 3,
+                },
+            },
+        ]
+
+        # Stats pill includes 95% CI MoE range across plotted subset
+        cfg_base = ChartConfig(chart_type="bars", metric="geomean", title="CI Test", dark_mode=True)
+        c_set, pills = build_grouped_subtitle_pills(cases, {}, cfg_base, total_measured=2)
+        pill_texts = [p[0] if isinstance(p, tuple) else p for p in pills]
+        self.assertTrue(
+            any(t == "95% CI MoE: ±0.43–0.70 ms" for t in pill_texts),
+            f"Expected 95% CI MoE range pill, got {pill_texts}",
+        )
+
+        # Single-case pill formats single MoE without range dash
+        _, solo_pills = build_grouped_subtitle_pills([cases[0]], {}, cfg_base, total_measured=2)
+        solo_texts = [p[0] if isinstance(p, tuple) else p for p in solo_pills]
+        self.assertTrue(
+            any(t == "95% CI MoE: ±0.43 ms" for t in solo_texts),
+            f"Expected single-case 95% CI MoE pill, got {solo_texts}",
+        )
+
+        # Horizontal & vertical bars render all 4 error bar modes + numeric ± CI text toggle
+        for chart_type in ("bars", "vbars"):
+            for mode, exp_leg in (
+                ("ci95", ["95% CI"]),
+                ("sd", ["±1 SD"]),
+                ("both", ["95% CI", "±1 SD"]),
+                ("off", []),
+            ):
+                for show_txt in (False, True):
+                    cfg = ChartConfig(
+                        chart_type=chart_type,
+                        metric="geomean",
+                        title=f"{chart_type}-{mode}",
+                        bar_error_bars=mode,
+                        show_bar_ci_text=show_txt,
+                        dark_mode=(mode != "sd"),
+                    )
+                    fig = Figure(figsize=(10, 6), dpi=100)
+                    draw_chart(fig, cases, c_set, pills, cfg)
+                    ax = fig.axes[0]
+                    leg = ax.get_legend()
+                    got_leg = [t.get_text() for t in leg.get_texts()] if leg is not None else []
+                    self.assertEqual(got_leg, exp_leg, f"{chart_type}/{mode}: legend {got_leg!r}")
+                    bar_texts = [t.get_text() for t in ax.texts]
+                    if show_txt:
+                        self.assertTrue(
+                            any("± 0.43" in txt or "±0.43" in txt for txt in bar_texts),
+                            f"{chart_type}/{mode}: expected numeric CI text in {bar_texts}",
+                        )
+                    else:
+                        self.assertFalse(
+                            any("±" in txt for txt in bar_texts),
+                            f"{chart_type}/{mode}: unexpected ± text in {bar_texts}",
+                        )
+
+        # Range plot renders integrated 95% CI dashes inside ±1 SD columns & legend entry
+        for show_ci, show_txt in ((True, False), (True, True), (False, False)):
+            rcfg = ChartConfig(
+                chart_type="range",
+                metric="geomean",
+                title="Range CI Test",
+                range_show_ci=show_ci,
+                show_bar_ci_text=show_txt,
+                dark_mode=True,
+            )
+            rfig = Figure(figsize=(10, 6), dpi=100)
+            draw_chart(rfig, cases, c_set, pills, rcfg)
+            rax = rfig.axes[0]
+            rleg = rax.get_legend()
+            rleg_labels = [t.get_text() for t in rleg.get_texts()] if rleg is not None else []
+            if show_ci:
+                self.assertIn("95% CI", rleg_labels)
+            else:
+                self.assertNotIn("95% CI", rleg_labels)
+            r_texts = [t.get_text() for t in rax.texts]
+            if show_ci and show_txt:
+                self.assertTrue(any("± 0.43" in txt for txt in r_texts), r_texts)
+            else:
+                self.assertFalse(any("±" in txt for txt in r_texts), r_texts)
+
+        # Auto Y-limits on vbars respond to bar_error_bars mode (SD > CI > off)
+        lim_off = compute_auto_y_limits(cases, c_set, ChartConfig(chart_type="vbars", bar_error_bars="off"))
+        lim_ci = compute_auto_y_limits(cases, c_set, ChartConfig(chart_type="vbars", bar_error_bars="ci95"))
+        lim_sd = compute_auto_y_limits(cases, c_set, ChartConfig(chart_type="vbars", bar_error_bars="sd"))
+        self.assertIsNotNone(lim_off)
+        self.assertIsNotNone(lim_ci)
+        self.assertIsNotNone(lim_sd)
+        self.assertLess(lim_off[1], lim_ci[1])
+        self.assertLess(lim_ci[1], lim_sd[1])
 
 
 if __name__ == "__main__":

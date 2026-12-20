@@ -675,6 +675,30 @@ def render_chart_studio_workspace(
                         on_change=lambda e: _update("bar_style", e.value),
                     ).props("dense outlined").classes("col-span-2")
 
+                    bar_err_sel = ui.select(
+                        {
+                            "ci95": "95% CI (Cluster)",
+                            "sd": "±1 SD (Samples)",
+                            "both": "Both (95% CI + ±1 SD)",
+                            "off": "Off",
+                        },
+                        value=cfg.bar_error_bars,
+                        label="Error Bars",
+                        on_change=lambda e: _update("bar_error_bars", e.value),
+                    ).props("dense outlined").classes("col-span-2")
+
+                bar_ci_txt_chk = ui.checkbox(
+                    "Show ± 95% CI on value labels",
+                    value=cfg.show_bar_ci_text,
+                    on_change=lambda e: _update("show_bar_ci_text", bool(e.value)),
+                ).props("dense").classes("text-xs ll-text")
+
+                range_ci_chk = ui.checkbox(
+                    "Show 95% CI ticks on SD column",
+                    value=cfg.range_show_ci,
+                    on_change=lambda e: _update("range_show_ci", bool(e.value)),
+                ).props("dense").classes("text-xs ll-text")
+
                 @ui.refreshable
                 def color_shift_section() -> None:
                     show_shift = (cfg.chart_type == "range") or (
@@ -867,9 +891,25 @@ def render_chart_studio_workspace(
                         ui.select(
                             err_opts,
                             value=cfg.pareto_error_bars,
-                            label="Latency ±SD Error Bars",
+                            label="Latency Error Bars",
                             on_change=lambda e: _update("pareto_error_bars", e.value),
                         ).props("dense outlined").classes("w-full")
+
+                        has_lat_axis = (
+                            PARETO_AXIS_METRICS.get(cfg.pareto_x_metric, {}).get("is_latency", False)
+                            or PARETO_AXIS_METRICS.get(cfg.pareto_y_metric, {}).get("is_latency", False)
+                        )
+                        if cfg.pareto_error_bars != "off" and has_lat_axis:
+                            ui.select(
+                                {
+                                    "ci95": "95% CI (Cluster)",
+                                    "sd": "±1 SD (Samples)",
+                                    "both": "Both (95% CI + ±1 SD)",
+                                },
+                                value=cfg.pareto_error_bar_type,
+                                label="Error Bar Metric",
+                                on_change=lambda e: _update("pareto_error_bar_type", e.value),
+                            ).props("dense outlined").classes("w-full")
 
                         with ui.column().classes("w-full gap-1 pt-1"):
                             ui.checkbox(
@@ -1354,6 +1394,10 @@ def render_chart_studio_workspace(
             )
             primary_sel.update()
             bar_style_sel.set_visibility(is_bar_mode)
+            is_lat_metric = METRIC_SPECS[cfg.metric]["is_latency"]
+            bar_err_sel.set_visibility(is_bar_mode and is_lat_metric)
+            bar_ci_txt_chk.set_visibility((is_bar_mode or cfg.chart_type == "range") and is_lat_metric)
+            range_ci_chk.set_visibility(cfg.chart_type == "range" and is_lat_metric)
             overlay_sel.set_visibility(is_bar_mode or cfg.chart_type == "range")
             stage_sel.set_visibility(
                 (is_pareto and pareto_uses_latency)
@@ -1414,7 +1458,7 @@ def render_chart_studio_workspace(
 
             if key == "subtitle_mode":
                 pill_groups_section.refresh()
-            if key in {"chart_type", "pareto_x_metric", "pareto_y_metric", "pareto_third_dim"}:
+            if key in {"chart_type", "pareto_x_metric", "pareto_y_metric", "pareto_third_dim", "pareto_error_bars"}:
                 pareto_controls_section.refresh()
             if key in {"chart_type", "bar_style", "vendor_color_shift", "vendor_shift_mode", "vendor_shift_direction"}:
                 color_shift_section.refresh()
@@ -1422,12 +1466,15 @@ def render_chart_studio_workspace(
                 "chart_type",
                 "metric",
                 "latency_stage",
+                "bar_error_bars",
+                "range_show_ci",
                 "scaling_baseline_mode",
                 "scaling_group_by",
                 "overlay_metric",
                 "pareto_x_metric",
                 "pareto_y_metric",
                 "pareto_error_bars",
+                "pareto_error_bar_type",
             }:
                 y_axis_range_section.refresh()
             if key in {"chart_type", "waterfall_layout", "waterfall_case_id", "bar_style", "sort_order", "metric", "latency_stage"}:

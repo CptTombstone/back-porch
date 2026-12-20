@@ -214,19 +214,35 @@ class TestHwSwLatencySeparation(unittest.TestCase):
             auto_pills = build_omnibus_pills(cases, total_measured=2, target_runs_per_case=2, latency_stage="AUTO")
             auto_texts = [t for t, _ in auto_pills]
             self.assertTrue(any("Mixed HW E2E + SW PC Latency" in t for t in auto_texts), auto_texts)
-            self.assertTrue(any("KW: N/A (mixed HW/SW)" in t for t in auto_texts), auto_texts)
+            self.assertTrue(
+                any("KW: N/A (mixed HW/SW) · n = 20 · 4 runs (2/case)" == t for t in auto_texts),
+                auto_texts,
+            )
             self.assertFalse(any("Samples p" in t for t in auto_texts), auto_texts)
+            self.assertFalse(any("95% CI MoE:" in t for t in auto_texts), auto_texts)
 
             pm_pills = build_omnibus_pills(cases, total_measured=2, target_runs_per_case=2, latency_stage="PC_LATENCY")
             pm_texts = [t for t, _ in pm_pills]
-            self.assertTrue(any("Source: PC Latency (Software)" in t for t in pm_texts), pm_texts)
+            self.assertTrue(
+                any("Source: PC Latency (Software) · n = 25 · 5 runs (2–3/case)" == t for t in pm_texts),
+                pm_texts,
+            )
             self.assertTrue(any("KW:" in t and "Samples p" in t for t in pm_texts), pm_texts)
+            self.assertTrue(any(t.startswith("95% CI MoE: ±") for t in pm_texts), pm_texts)
             self.assertFalse(any("N/A (mixed HW/SW)" in t for t in pm_texts), pm_texts)
 
-            # Pure HW E2E under AUTO also emits Source: Hardware E2E (OSLTT) pill
+            # Pure HW E2E under AUTO also emits Source: Hardware E2E (OSLTT) pill with 2 HW runs (excluding orphan SW run)
             hw_auto_pills = build_omnibus_pills([tc_hw], total_measured=1, target_runs_per_case=2, latency_stage="AUTO")
             hw_auto_texts = [t for t, _ in hw_auto_pills]
-            self.assertTrue(any("Source: Hardware E2E (OSLTT)" in t for t in hw_auto_texts), hw_auto_texts)
+            self.assertTrue(
+                any("Source: Hardware E2E (OSLTT) · n = 10 · 2 runs" == t for t in hw_auto_texts),
+                hw_auto_texts,
+            )
+            self.assertTrue(any(t.startswith("95% CI MoE: ±") for t in hw_auto_texts), hw_auto_texts)
+            self.assertEqual(tc_hw["stats"]["ci_95_run_count"], 2)
+            self.assertIsNotNone(tc_hw["stats"]["geomean_ci_low"])
+            self.assertIsNotNone(tc_hw["stats"]["geomean_ci_high"])
+            self.assertEqual(tc_hw["stage_stats"]["PC_LATENCY"]["ci_95_run_count"], 3)
 
             # 4. publish_release CSV export uses the same canonical aggregation & flags excluded SW run
             out_zip = root / "release.zip"

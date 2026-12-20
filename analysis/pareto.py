@@ -172,6 +172,17 @@ def extract_case_pareto_metrics(
     lat_med = _pos_float(st.get("median")) or lat_gm
     lat_p95 = _pos_float(st.get("p95"))
     lat_sd = _nonneg_float(st.get("stddev"))
+    lat_ci_moe = _nonneg_float(st.get("ci_95_moe_ms"))
+    gm_ci_lo_val = _pos_float(st.get("geomean_ci_low"))
+    gm_ci_hi_val = _pos_float(st.get("geomean_ci_high"))
+    if lat_gm is not None and gm_ci_lo_val is not None and gm_ci_hi_val is not None:
+        lat_ci_low = max(0.0, lat_gm - gm_ci_lo_val)
+        lat_ci_high = max(0.0, gm_ci_hi_val - lat_gm)
+        lat_ci_half = 0.5 * (lat_ci_low + lat_ci_high)
+    else:
+        lat_ci_low = lat_ci_moe
+        lat_ci_high = lat_ci_moe
+        lat_ci_half = lat_ci_moe
     fps = extract_effective_fps(tc)
     pwr = _pos_float(tc.get("avg_gpu_power_w"))
     if pwr is None:
@@ -192,6 +203,9 @@ def extract_case_pareto_metrics(
         "latency_median_ms": lat_med,
         "latency_p95_ms": lat_p95,
         "latency_stddev_ms": lat_sd,
+        "latency_ci95_low_ms": lat_ci_low,
+        "latency_ci95_high_ms": lat_ci_high,
+        "latency_ci95_moe_ms": lat_ci_half,
         "effective_fps": fps,
         "gpu_power_w": pwr,
         "gpu_work_index_pct": gpu_work_idx,

@@ -116,6 +116,8 @@ _DARK_CHART_PALETTE: dict[str, Any] = {
     "overlay": "#F5A623",
     "overlay_text": "#FFF8EB",
     "err_bar": "#EF5350",
+    "ci_bar": "#38BDF8",
+    "ci_bar_edge": "#0F172A",
     "is_dark": True,
 }
 
@@ -151,6 +153,8 @@ _LIGHT_CHART_PALETTE: dict[str, Any] = {
     "overlay": "#D97706",
     "overlay_text": "#1E1E22",
     "err_bar": "#D32F2F",
+    "ci_bar": "#0284C7",
+    "ci_bar_edge": "#FFFFFF",
     "is_dark": False,
 }
 

@@ -32,6 +32,7 @@ from stats import (
     analyze_run_shots,
     analyze_sampling_sufficiency,
     classify_run_pooled_anomalies,
+    compute_cluster_ci95,
     compute_gpu_work_metrics,
     compute_latency_stats,
     compute_project_omnibus,
@@ -1857,10 +1858,22 @@ def list_test_cases_with_stats(
                 return compute_latency_stats([]), [], []
             all_vals: list[float] = []
             run_meds: list[float] = []
+            run_arrays: list[list[float]] = []
             for vals in case_metrics[metric_key].values():
                 all_vals.extend(vals)
                 run_meds.append(float(np.median(vals)))
-            return compute_latency_stats(all_vals), all_vals, run_meds
+                run_arrays.append(vals)
+            st = compute_latency_stats(all_vals)
+            ci = compute_cluster_ci95(run_arrays)
+            st["ci_95_run_count"] = ci["run_count"]
+            st["ci_95_moe_ms"] = ci["moe_95_ms"]
+            st["mean_ci_low"] = ci["mean_ci_low"]
+            st["mean_ci_high"] = ci["mean_ci_high"]
+            st["geomean_ci_low"] = ci["geomean_ci_low"]
+            st["geomean_ci_high"] = ci["geomean_ci_high"]
+            st["geomean_ci_half_ms"] = ci["geomean_half_ms"]
+            st["geomean_ci_moe_pct"] = ci["geomean_moe_pct"]
+            return st, all_vals, run_meds
 
         primary_stats, all_shots, run_medians = _summarize_metric(primary_metric)
         pc_stats, pc_shots, pc_run_medians = _summarize_metric(pc_metric)
