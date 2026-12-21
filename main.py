@@ -525,7 +525,7 @@ def main_page() -> None:
             elif src == "OSLTT_SERIAL":
                 if kind == "shot":
                     need_progress_refresh = True
-                elif kind in ("connected", "disconnected", "armed", "aborted"):
+                elif kind in ("connected", "disconnected", "device_info", "armed", "aborted"):
                     need_deck_refresh = True
                 elif kind == "run_saved":
                     cid_raw = ev.get("test_case_id")

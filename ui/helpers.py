@@ -55,6 +55,43 @@ _STIMULUS_SLUGS = {
 }
 
 
+def current_client() -> Any:
+    """Safely capture the active NiceGUI client before an `await` so callbacks survive slot rebuilds."""
+    try:
+        return ui.context.client
+    except RuntimeError:
+        return None
+
+
+def safe_notify(
+    message: Any,
+    *,
+    client: Any = None,
+    **kwargs: Any,
+) -> bool:
+    """Show a NiceGUI notification even if the originating widget/slot was deleted during an `await`.
+
+    Pass ``client=current_client()`` captured *before* an ``await`` in async handlers living inside
+    ``@ui.refreshable`` containers or dialogs. Falls back to the current slot context when omitted.
+    Returns ``True`` if queued, ``False`` if the client/slot is no longer alive.
+    """
+    target = client
+    if target is None:
+        try:
+            ui.notify(message, **kwargs)
+            return True
+        except RuntimeError:
+            return False
+    if getattr(target, "is_deleted", False):
+        return False
+    try:
+        with target:
+            ui.notify(message, **kwargs)
+        return True
+    except RuntimeError:
+        return False
+
+
 def fmt(val: float | None, digits: int = 2) -> str:
     return "—" if val is None else f"{float(val):.{digits}f}"
 
@@ -332,6 +369,7 @@ def confirm_dialog(
             if busy["flag"]:
                 return
             busy["flag"] = True
+            client = current_client()
             confirm_btn.props("loading")
             confirm_btn.disable()
             cancel_btn.disable()
@@ -339,13 +377,16 @@ def confirm_dialog(
                 res = on_confirm()
                 if inspect.isawaitable(res):
                     await res
-                dlg.close()
+                if not dlg.is_deleted:
+                    dlg.close()
             except Exception as exc:
                 busy["flag"] = False
-                confirm_btn.props(remove="loading")
-                confirm_btn.enable()
-                cancel_btn.enable()
-                ui.notify(f"Action failed: {exc}", type="negative")
+                if not confirm_btn.is_deleted:
+                    confirm_btn.props(remove="loading")
+                    confirm_btn.enable()
+                if not cancel_btn.is_deleted:
+                    cancel_btn.enable()
+                safe_notify(f"Action failed: {exc}", client=client, type="negative")
 
         confirm_btn.on_click(_confirm)
     dlg.open()
@@ -483,13 +524,14 @@ def create_hidden_uploader(
     uploader_ref: list[Any] = []
 
     async def _on_upload(e: Any) -> None:
+        client = current_client()
         try:
             raw_bytes, filename = await _read_upload_bytes(e)
             on_bytes(raw_bytes, filename)
         except Exception as exc:
-            ui.notify(f"{error_prefix}: {exc}", type="negative")
+            safe_notify(f"{error_prefix}: {exc}", client=client, type="negative")
         finally:
-            if uploader_ref:
+            if uploader_ref and not getattr(uploader_ref[0], "is_deleted", False):
                 try:
                     uploader_ref[0].reset()
                 except Exception:

@@ -264,11 +264,11 @@ class OslttController:
             self._port_name = port_name
             self._board_name = None
             self._firmware_version = None
-            self._connected = True
-            self._state = "IDLE"
+            self._connected = False
+            self._state = "DISCONNECTED"
             self._reset_run_state_locked()
             self._last_error = ""
-            self._last_message = f"Connected to {port_name}"
+            self._last_message = f"Probing {port_name}..."
             self._stop_reader.clear()
             self._sync_event.clear()
 
@@ -296,6 +296,13 @@ class OslttController:
                 f"Close the official OSLTT app if it is currently open and verify the COM port."
             )
 
+        with self._lock:
+            if self._port is not ser:
+                raise RuntimeError(f"OSLTT serial connection on {port_name} closed during handshake.")
+            self._connected = True
+            self._state = "IDLE"
+            self._last_message = f"Connected to {port_name}"
+
         info = {"port": port_name, "board_name": board or "OSLTT", "firmware_version": fw or "2.x"}
         self._emit("connected", **info)
         return info
@@ -316,6 +323,7 @@ class OslttController:
     def disconnect(self) -> None:
         self._stop_reader.set()
         with self._lock:
+            was_connected = self._connected
             port = self._port
             self._port = None
             self._connected = False
@@ -335,7 +343,8 @@ class OslttController:
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=1.0)
         self._reader_thread = None
-        self._emit("disconnected")
+        if was_connected:
+            self._emit("disconnected")
 
     def sync_settings(self, cfg: OslttConfig, timeout_s: float = 2.5) -> str:
         with self._lock:
@@ -531,14 +540,24 @@ class OslttController:
             return
 
         if text in ("Seeed", "Feather"):
+            notify_info = False
             with self._lock:
+                if self._connected and self._board_name != text:
+                    notify_info = True
                 self._board_name = text
+            if notify_info:
+                self._emit("device_info", board_name=text)
             return
 
         if text.startswith("FW:"):
             fw = text.split(":", 1)[1].strip()
+            notify_info = False
             with self._lock:
+                if self._connected and self._firmware_version != fw:
+                    notify_info = True
                 self._firmware_version = fw
+            if notify_info:
+                self._emit("device_info", firmware_version=fw)
             return
 
         if "Settings Synced" in text:

@@ -33,7 +33,7 @@ from drivers.osltt_serial import (
 import services
 from stats import compute_latency_stats
 from ui.colors import HEADER_STATUS_DOT_COLORS
-from ui.helpers import build_osltt_label, fg_title, fmt, stimulus_label
+from ui.helpers import build_osltt_label, current_client, fg_title, fmt, safe_notify, stimulus_label
 from ui.refresh_coalescer import guard_refreshable
 
 
@@ -210,12 +210,16 @@ def open_watcher_settings_dialog(
                         return
                     try:
                         info = await run.io_bound(inspect_bridge, path_val)
+                        if bridge_status_lbl.is_deleted:
+                            return
                         bridge_status_lbl.set_text(
                             f"OK · PM Service v{info.get('api_version', '?')} · {info.get('gpu', 'Unknown GPU')} "
                             f"({info.get('frame_metrics_count', 0)} frame / {info.get('dynamic_metrics_count', 0)} HW metrics)"
                         )
                         bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-positive")
                     except Exception as exc:
+                        if bridge_status_lbl.is_deleted:
+                            return
                         bridge_status_lbl.set_text(f"Inspect failed: {exc}")
                         bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-danger")
 
@@ -325,15 +329,17 @@ def _render_hw_connection_section(
 
     if not snap.connected:
         async def _connect_with(fn: Callable[[], dict[str, Any]]) -> None:
+            client = current_client()
             try:
                 info = await run.io_bound(fn)
                 deck_state["selected_port"] = info["port"]
-                ui.notify(
+                safe_notify(
                     f"Connected to {info['board_name']} on {info['port']} (FW {info['firmware_version']})",
+                    client=client,
                     type="positive",
                 )
             except Exception as exc:
-                ui.notify(str(exc), type="negative")
+                safe_notify(str(exc), client=client, type="negative")
             refresh_deck()
 
         async def do_connect() -> None:
@@ -579,6 +585,9 @@ def create_capture_drawer(
         return (
             bool(snap.connected),
             snap.state,
+            snap.port,
+            snap.board_name,
+            snap.firmware_version,
             manager.armed_case_id,
             s.capture_source,
             manager.is_watching(),
@@ -899,15 +908,20 @@ def create_capture_drawer(
                 if cur_source == "PRESENTMON_BRIDGE":
                     # Bridge availability + quick inspect
                     async def _run_quick_inspect() -> None:
+                        client = current_client()
                         try:
                             info = await run.io_bound(inspect_bridge, s.presentmon_bridge_path)
                             deck_state["bridge_inspect_text"] = (
                                 f"PM v{info.get('api_version', '?')} · {info.get('gpu', 'Unknown GPU')}"
                             )
-                            ui.notify(f"PresentMon Service OK ({deck_state['bridge_inspect_text']})", type="positive")
+                            safe_notify(
+                                f"PresentMon Service OK ({deck_state['bridge_inspect_text']})",
+                                client=client,
+                                type="positive",
+                            )
                         except Exception as exc:
                             deck_state["bridge_inspect_text"] = f"Inspect error: {exc}"
-                            ui.notify(str(exc), type="negative")
+                            safe_notify(str(exc), client=client, type="negative")
                         _refresh_all_capture()
 
                     with ui.row().classes("w-full items-center justify-between gap-1 text-[0.6875rem]"):

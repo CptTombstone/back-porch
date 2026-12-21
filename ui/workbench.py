@@ -31,6 +31,7 @@ from ui.helpers import (
     confirm_dialog,
     copy_to_clipboard,
     create_hidden_uploader,
+    current_client,
     extract_stage_facet_tokens,
     fg_stages_for_case,
     fg_title,
@@ -41,6 +42,7 @@ from ui.helpers import (
     latency_source_pill,
     render_matching_sources_banner,
     render_pipeline_tech_tags,
+    safe_notify,
     segmented_toggle,
     short_run_label,
 )
@@ -673,16 +675,17 @@ def render_workbench(
         if m_key in pending_mutations:
             return
         pending_mutations.add(m_key)
+        client = current_client()
         if btn is not None:
             btn.props("loading")
             btn.disable()
         try:
             await run.io_bound(services.delete_test_run, int(run_id))
         except Exception as exc:
-            if btn is not None:
+            if btn is not None and not getattr(btn, "is_deleted", False):
                 btn.props(remove="loading")
                 btn.enable()
-            ui.notify(f"Failed to discard run: {exc}", type="negative")
+            safe_notify(f"Failed to discard run: {exc}", client=client, type="negative")
             return
         finally:
             pending_mutations.discard(m_key)
@@ -691,20 +694,21 @@ def render_workbench(
         wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": None}
         if rearm:
             on_smart_arm(case_id)
-            ui.notify(f"Discarded run & kept Case #{case_id} armed", type="info")
+            safe_notify(f"Discarded run & kept Case #{case_id} armed", client=client, type="info")
         else:
-            ui.notify(f"Discarded run from Case #{case_id}", type="info")
+            safe_notify(f"Discarded run from Case #{case_id}", client=client, type="info")
         _notify_case_mutated({int(case_id)}, structural=False)
 
     def delete_case(tc: dict[str, Any]) -> None:
         async def _do_delete() -> None:
+            client = current_client()
             cid_del = int(tc["id"])
             if capture_mgr.armed_case_id == cid_del:
                 capture_mgr.arm_case(None)
             await run.io_bound(services.delete_test_case, cid_del)
             if wb["sel"].get("case_id") == cid_del:
                 wb["sel"] = {"level": 1, "group_key": None, "case_id": None, "run_id": None}
-            ui.notify(f"Deleted test case #{cid_del}", type="info")
+            safe_notify(f"Deleted test case #{cid_del}", client=client, type="info")
             on_data_changed()
 
         confirm_dialog(
@@ -1654,11 +1658,12 @@ def render_workbench(
                             if m_key in pending_mutations:
                                 return
                             pending_mutations.add(m_key)
+                            client = current_client()
                             new_status = str(e.value or "").upper()
                             try:
                                 await run.io_bound(services.update_test_case_status, cid, e.value)
                             except Exception as exc:
-                                ui.notify(f"Failed to update status: {exc}", type="negative")
+                                safe_notify(f"Failed to update status: {exc}", client=client, type="negative")
                                 return
                             finally:
                                 pending_mutations.discard(m_key)
@@ -2155,15 +2160,17 @@ def render_workbench(
                 if m_key in pending_mutations:
                     return
                 pending_mutations.add(m_key)
+                client = current_client()
                 try:
                     await run.io_bound(services.set_sample_excluded, src_sys, int(sample_row_id), bool(new_excluded))
                 except Exception as exc:
-                    ui.notify(f"Failed to update sample: {exc}", type="negative")
+                    safe_notify(f"Failed to update sample: {exc}", client=client, type="negative")
                     return
                 finally:
                     pending_mutations.discard(m_key)
-                ui.notify(
+                safe_notify(
                     f"Sample #{label_num} {'excluded' if new_excluded else 're-included'} — stats recalculated",
+                    client=client,
                     type="info",
                 )
                 _notify_case_mutated({cid}, structural=False)
@@ -2177,6 +2184,7 @@ def render_workbench(
                 if m_key in pending_mutations:
                     return
                 pending_mutations.add(m_key)
+                client = current_client()
                 btn = excl_btn_ref.get("btn")
                 if btn is not None:
                     btn.props("loading")
@@ -2184,14 +2192,18 @@ def render_workbench(
                 try:
                     n = await run.io_bound(services.set_samples_excluded_batch, src_sys, list(active_hard_ids), True)
                 except Exception as exc:
-                    if btn is not None:
+                    if btn is not None and not getattr(btn, "is_deleted", False):
                         btn.props(remove="loading")
                         btn.enable()
-                    ui.notify(f"Failed to exclude anomalies: {exc}", type="negative")
+                    safe_notify(f"Failed to exclude anomalies: {exc}", client=client, type="negative")
                     return
                 finally:
                     pending_mutations.discard(m_key)
-                ui.notify(f"Excluded {n} hard anomaly sample(s) — stats recalculated", type="positive")
+                safe_notify(
+                    f"Excluded {n} hard anomaly sample(s) — stats recalculated",
+                    client=client,
+                    type="positive",
+                )
                 _notify_case_mutated({cid}, structural=False)
 
             # Hidden uploaders for quick attach from Level 3
