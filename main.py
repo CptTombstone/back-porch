@@ -11,6 +11,7 @@ from db import init_db
 import services
 from ui.capture_deck import create_capture_drawer
 from ui.chart_studio import render_chart_studio_workspace
+from ui.compare import add_item_to_compare_tray, render_compare_tab
 from ui.helpers import confirm_dialog, fg_title
 from ui.projects import open_new_project_wizard, render_projects_tab
 from ui.refs_dialog import render_refs_workspace
@@ -22,8 +23,9 @@ from ui.workbench import WorkbenchHandles, ensure_wb_state, render_workbench
 _NAV_TABS: tuple[tuple[str, str], ...] = (
     ("projects", "1. Projects"),
     ("workbench", "2. Workbench"),
-    ("chart_studio", "3. Chart Studio"),
-    ("library", "4. Library & DB"),
+    ("compare", "3. Compare"),
+    ("chart_studio", "4. Chart Studio"),
+    ("library", "5. Library & DB"),
 )
 
 
@@ -145,6 +147,8 @@ def main_page() -> None:
             _safe_main_view()
         elif tab == "chart_studio":
             _safe_main_view()
+        elif tab == "compare":
+            _safe_main_view()
         elif tab == "workbench":
             _safe_main_view()
         # Note: tab == "library" intentionally untouched on run ingests so open forms stay intact.
@@ -261,6 +265,29 @@ def main_page() -> None:
         _safe_main_view()
         target_lbl = "Pareto Frontier" if chart_type == "pareto" else "Chart Studio"
         ui.notify(f"Loaded {len(visible_case_ids)} case(s) into {target_lbl}", type="info")
+
+    def add_to_compare(
+        *,
+        kind: str,
+        item_id: int,
+        label: str,
+        case_meta: dict[str, Any] | None = None,
+        sublabel: str = "",
+        project_name: str = "",
+        jump: bool = False,
+    ) -> None:
+        added, msg = add_item_to_compare_tray(
+            state,
+            kind=kind,
+            item_id=item_id,
+            label=label,
+            case_meta=case_meta,
+            sublabel=sublabel,
+            project_name=project_name,
+        )
+        ui.notify(msg, type="positive" if added else "info")
+        if jump:
+            switch_tab("compare")
 
     def open_new_project_dialog() -> None:
         def _after_create(pid: int) -> None:
@@ -626,6 +653,17 @@ def main_page() -> None:
             on_smart_arm=capture_ui.smart_arm_case,
             on_send_to_studio=send_group_to_studio,
             on_case_mutated=refresh_case_scoped,
+            on_add_to_compare=add_to_compare,
+        )
+
+    # --- Tab 3: Interactive Compare (Cases + Runs across Bars, Lines/L-Shapes, Variances, Dist, Waveforms) ---
+    def _render_compare_tab() -> None:
+        active_wb_handles["handles"] = None
+        render_compare_tab(
+            state,
+            active_project_id=state["project_id"],
+            dark_mode=state["dark_mode"],
+            ui_density=state.get("ui_density", "comfortable"),
         )
 
     # --- Tab 3: Chart Studio (Full-Viewport 3-Column Matplotlib Workspace — Zero Feature Loss) ---
@@ -719,6 +757,8 @@ def main_page() -> None:
         tab = state["active_tab"]
         if tab == "projects":
             _render_projects_tab()
+        elif tab == "compare":
+            _render_compare_tab()
         elif tab == "chart_studio":
             _render_chart_studio_tab(proj)
         elif tab == "library":

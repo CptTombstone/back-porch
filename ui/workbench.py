@@ -524,6 +524,7 @@ def render_workbench(
     on_smart_arm: Callable[[int | None], None],
     on_send_to_studio: Callable[[list[int]], None],
     on_case_mutated: Callable[[set[int], bool], None] | None = None,
+    on_add_to_compare: Callable[..., None] | None = None,
 ) -> WorkbenchHandles:
     """Render Tab 2: Master-Detail Workbench (355px Hierarchical Outliner + 3-Level ECharts Detail Pane)."""
     pid_int = int(proj["id"])
@@ -1120,6 +1121,21 @@ def render_workbench(
                                                                                 with ui.row().classes("items-center gap-2 text-xs"):
                                                                                     ui.icon("content_copy", size="14px").classes("ll-text-muted")
                                                                                     ui.label("Copy OSLTT Label")
+                                                                            if on_add_to_compare is not None:
+                                                                                with ui.menu_item(
+                                                                                    on_click=lambda cur=tc, xid=cid: on_add_to_compare(
+                                                                                        kind="case",
+                                                                                        item_id=xid,
+                                                                                        label=f"#{xid} {str(cur.get('tested_app') or '').split('(')[0].strip()} · {fg_title(cur)}",
+                                                                                        case_meta=cur,
+                                                                                        sublabel=f"{int(cur.get('run_count') or 0)} runs",
+                                                                                        project_name=str(cur_proj.get("name") or ""),
+                                                                                        jump=True,
+                                                                                    )
+                                                                                ):
+                                                                                    with ui.row().classes("items-center gap-2 text-xs"):
+                                                                                        ui.icon("compare_arrows", size="14px").classes("ll-text-accent")
+                                                                                        ui.label("Add to Compare & Open")
                                                                             with ui.menu_item(
                                                                                 on_click=lambda cur=tc: open_case_dialog(
                                                                                     pid_int, wb_data["ref_data"], on_saved=on_case_saved, editing_case=cur
@@ -1715,6 +1731,23 @@ def render_workbench(
                             ),
                         ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
 
+                        if on_add_to_compare is not None:
+                            ui.button(
+                                icon="compare_arrows",
+                                color=None,
+                                on_click=lambda: on_add_to_compare(
+                                    kind="case",
+                                    item_id=cid,
+                                    label=f"#{cid} {str(l2_ctx['tc'].get('tested_app') or '').split('(')[0].strip()} · {fg_title(l2_ctx['tc'])}",
+                                    case_meta=l2_ctx["tc"],
+                                    sublabel=f"{len(l2_ctx['data']['runs'])} runs",
+                                    project_name=str(wb_data["proj"].get("name") or ""),
+                                    jump=False,
+                                ),
+                            ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip(
+                                "Add this Case (aggregate) to Compare tray"
+                            )
+
                         ui.button(
                             "Back to Group",
                             icon="arrow_back",
@@ -1983,6 +2016,22 @@ def render_workbench(
                                         with ui.row().classes("w-44 justify-end items-center gap-1 shrink-0 flex-nowrap").on(
                                             "click.stop", lambda: None
                                         ):
+                                            if on_add_to_compare is not None:
+                                                ui.button(
+                                                    icon="compare_arrows",
+                                                    color=None,
+                                                    on_click=lambda _e, xrid=rid, ridx=idx + 1, rcur=r: on_add_to_compare(
+                                                        kind="run",
+                                                        item_id=xrid,
+                                                        label=f"#{cid} R{ridx} · {fg_title(cur_tc)}",
+                                                        case_meta=cur_tc,
+                                                        sublabel=f"{rcur['stats']['count']} valid" + (" · WF" if rcur.get("has_waveforms") else ""),
+                                                        project_name=str(wb_data["proj"].get("name") or ""),
+                                                        jump=False,
+                                                    ),
+                                                ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip(
+                                                    "Add this Run to Compare tray"
+                                                )
                                             if r.get("has_osltt"):
                                                 has_wf = bool(r.get("has_waveforms"))
                                                 wf_flags_n = int(r.get("waveform_flag_count") or 0)
@@ -2310,6 +2359,23 @@ def render_workbench(
                                 ],
                                 run_chart_mode,
                                 set_run_chart_mode,
+                            )
+
+                        if on_add_to_compare is not None:
+                            ui.button(
+                                icon="compare_arrows",
+                                color=None,
+                                on_click=lambda xrid=run_id: on_add_to_compare(
+                                    kind="run",
+                                    item_id=xrid,
+                                    label=f"#{cid} {r['title'] or f'Run #{xrid}'} · {fg_title(tc)}",
+                                    case_meta=tc,
+                                    sublabel=f"{r['stats']['count']} valid" + (" · WF" if r.get("has_waveforms") else ""),
+                                    project_name=str(wb_data["proj"].get("name") or ""),
+                                    jump=False,
+                                ),
+                            ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip(
+                                "Add this Run to Compare tray"
                             )
 
                         l3_discard_btn = ui.button(
