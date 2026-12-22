@@ -51,6 +51,91 @@ PIPELINE_STAGE_COLORS: dict[str, str] = {
     "pc_total": "#38bdf8",
 }
 
+WAVEFORM_TRACE_COLORS: dict[bool, dict[str, Any]] = {
+    True: {
+        "normal": "#38BDF8",
+        "flagged": "#FB923C",
+        "excluded": "#EF5350",
+        "selected": "#FFFFFF",
+        "t50_line": "#20C997",
+        "stock_line": "#F5A623",
+        "t10_line": "#7DD3FC",
+        "t90_line": "#A78BFA",
+        "threshold_guide": "rgba(160, 160, 168, 0.35)",
+        "run_palette": ("#38BDF8", "#20C997", "#A78BFA", "#FACC15", "#F472B6", "#60A5FA"),
+    },
+    False: {
+        "normal": "#0284C7",
+        "flagged": "#EA580C",
+        "excluded": "#D32F2F",
+        "selected": "#111827",
+        "t50_line": "#0D946E",
+        "stock_line": "#C87A0A",
+        "t10_line": "#0369A1",
+        "t90_line": "#7C3AED",
+        "threshold_guide": "rgba(85, 85, 94, 0.30)",
+        "run_palette": ("#0284C7", "#0D946E", "#7C3AED", "#CA8A04", "#DB2777", "#2563EB"),
+    },
+}
+
+
+def waveform_trace_palette(*, dark_mode: bool = True) -> dict[str, Any]:
+    """Return centralized trace colors for the Workbench Waveform Inspector."""
+    return dict(WAVEFORM_TRACE_COLORS[bool(dark_mode)])
+
+
+# CapFrameX-inspired semantic severity buckets for Consecutive Variances (<2, <4, <8, <12, >12 ms)
+VARIANCE_BUCKET_COLORS: tuple[str, ...] = (
+    "#2196F3",  # < 2 ms (tight / smooth)
+    "#0D9488",  # < 4 ms (good)
+    "#FACC15",  # < 8 ms (noticeable)
+    "#F97316",  # < 12 ms (stutter)
+    "#EF5350",  # > 12 ms (severe spike)
+)
+
+
+def assign_compare_tray_colors(
+    tray_items: list[dict[str, Any]],
+    *,
+    dark_mode: bool = True,
+) -> list[str]:
+    """Assign cohesive vendor colors with procedural hue shifts across same-vendor tray items."""
+    if not tray_items:
+        return []
+    base_hexes: list[str] = []
+    for item in tray_items:
+        tc_meta = item.get("case_meta")
+        if isinstance(tc_meta, dict):
+            base_hexes.append(bar_color_for_case(tc_meta))
+        else:
+            base_hexes.append(BASELINE_COLORS["plain"])
+
+    idxs_by_hex: dict[str, list[int]] = {}
+    for idx, bhex in enumerate(base_hexes):
+        idxs_by_hex.setdefault(bhex.upper(), []).append(idx)
+
+    resolved: list[str] = list(base_hexes)
+    for idxs in idxs_by_hex.values():
+        cnt = len(idxs)
+        if cnt <= 1:
+            continue
+        for pos, item_idx in enumerate(idxs):
+            resolved[item_idx] = shift_hex_color(
+                base_hexes[item_idx],
+                variant_idx=pos,
+                variant_count=cnt,
+                mode="hue",
+                magnitude=0.48,
+                direction=0,
+            )
+
+    out: list[str] = []
+    for item, auto_hex in zip(tray_items, resolved):
+        custom = str(item.get("custom_color") or "").strip()
+        chosen = custom if (custom.startswith("#") and len(custom) in (4, 7)) else auto_hex
+        out.append(contrast_vendor_color(chosen, dark_mode=dark_mode))
+    return out
+
 SCALING_PALETTE_DARK: tuple[str, ...] = (
     "#F97316",  # Vivid Orange (e.g. LSFG 3.1)
     "#FACC15",  # Warm Gold (e.g. LSFG 4.0)

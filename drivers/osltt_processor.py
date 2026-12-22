@@ -30,6 +30,8 @@ class ProcessedOslttShot:
     transition_type: str  # 'PULSE' | 'RISING' | 'FALLING' | 'NONE'
     trans_start_idx: int
     valid: bool
+    raw_samples: list[int] | None = None
+    sample_interval_us: float | None = None
 
 
 def parse_res_line(line: str, frame_time_ms: float = 0.0) -> RawOslttShot | None:
@@ -192,6 +194,8 @@ def process_raw_shot(raw: RawOslttShot, shot_number: int) -> ProcessedOslttShot:
         transition_type=transition_type,
         trans_start_idx=trans_idx,
         valid=True,
+        raw_samples=list(raw.samples),
+        sample_interval_us=sample_time_us,
     )
 
 

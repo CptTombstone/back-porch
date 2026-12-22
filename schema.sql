@@ -224,10 +224,33 @@ CREATE TABLE IF NOT EXISTS sat_osltt_latency (
     display_latency_ms        REAL,
     total_system_input_lag_ms REAL NOT NULL,
     is_excluded               INTEGER NOT NULL DEFAULT 0 CHECK (is_excluded IN (0, 1)),
+    t10_ms                    REAL,
+    t50_ms                    REAL,
+    t90_ms                    REAL,
+    t_centroid_ms             REAL,
+    rise_time_ms              REAL,
+    interp_step_count         INTEGER,
+    contrast_adc              REAL,
+    waveform_flags            TEXT,
     UNIQUE (capture_id, shot_number)
 );
 
 CREATE INDEX IF NOT EXISTS idx_sat_osltt_lat_cap ON sat_osltt_latency(capture_id, is_excluded);
+
+-- Compressed per-shot raw OSLTT photodiode ADC traces (strictly isolated from hot-path queries)
+CREATE TABLE IF NOT EXISTS sat_osltt_waveform (
+    capture_id         INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE CASCADE,
+    shot_index         INTEGER NOT NULL,
+    sample_count       INTEGER NOT NULL,
+    sample_interval_us REAL NOT NULL,
+    baseline_adc       REAL,
+    plateau_adc        REAL,
+    adc_min            INTEGER,
+    adc_max            INTEGER,
+    encoding           TEXT NOT NULL DEFAULT 'delta_i16_zlib',
+    adc_blob           BLOB NOT NULL,
+    PRIMARY KEY (capture_id, shot_index)
+);
 
 -- 4B. PresentMon 2.6 Satellites (Hardware Telemetry + Frame Time + Sparse Latency Estimates)
 CREATE TABLE IF NOT EXISTS sat_pm_hw_telemetry (

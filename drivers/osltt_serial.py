@@ -504,6 +504,15 @@ class OslttController:
                     }
                     for s in shots
                 ],
+                "waveforms": [
+                    {
+                        "shot_index": s.shot_number,
+                        "sample_interval_us": float(s.sample_interval_us),
+                        "samples": s.raw_samples,
+                    }
+                    for s in shots
+                    if s.raw_samples and s.sample_interval_us and s.sample_interval_us > 0
+                ],
                 "failed_shots": failed,
                 "reason": reason,
             }
