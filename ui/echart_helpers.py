@@ -1364,6 +1364,32 @@ def build_waveform_overlay_option(
     pts_key = "norm_points" if is_norm else "raw_points"
     run_pal = wf_colors["run_palette"]
 
+    # Scale trace opacity down smoothly on dense multi-run overlays so individual shelves stay crisp
+    vis_normal_cnt = 0
+    vis_flagged_cnt = 0
+    for sh in shots:
+        if not (sh.get(pts_key) or []):
+            continue
+        is_e = bool(sh.get("is_excluded"))
+        if is_e and not show_excluded:
+            continue
+        has_f = bool(sh.get("flags"))
+        if flagged_only and not has_f:
+            continue
+        if not is_e:
+            if has_f:
+                vis_flagged_cnt += 1
+            else:
+                vis_normal_cnt += 1
+
+    normal_opacity = 0.18 if vis_normal_cnt >= 60 else (0.24 if vis_normal_cnt >= 35 else 0.30)
+    if vis_flagged_cnt >= 50:
+        flagged_opacity, flagged_width = 0.22, 1.15
+    elif vis_flagged_cnt >= 20:
+        flagged_opacity, flagged_width = 0.32, 1.25
+    else:
+        flagged_opacity, flagged_width = 0.62, 1.45
+
     series: list[dict[str, Any]] = []
     selected_shot_obj: dict[str, Any] | None = None
     data_y_min: float | None = None
@@ -1414,8 +1440,8 @@ def build_waveform_overlay_option(
         elif is_flagged:
             line_style = {
                 "color": wf_colors["flagged"],
-                "width": 1.45,
-                "opacity": 0.62,
+                "width": flagged_width,
+                "opacity": flagged_opacity,
             }
             z_lvl = 5
         else:
@@ -1426,7 +1452,7 @@ def build_waveform_overlay_option(
             line_style = {
                 "color": base_c,
                 "width": 1.15,
-                "opacity": 0.30,
+                "opacity": normal_opacity,
             }
             z_lvl = 3
 
@@ -1491,6 +1517,11 @@ def build_waveform_overlay_option(
 
     mean_t50 = summary.get("mean_t50_ms")
     mean_stock = summary.get("mean_stock_ms")
+    t50_is_right = (
+        mean_t50 is not None
+        and mean_stock is not None
+        and float(mean_t50) >= float(mean_stock)
+    )
     if mean_t50 is not None:
         mt50 = float(mean_t50)
         mark_lines.append(
@@ -1499,8 +1530,10 @@ def build_waveform_overlay_option(
                 "lineStyle": {"type": "solid", "color": wf_colors["t50_line"], "width": 2.1},
                 "label": {
                     "show": True,
-                    "position": "insideEndTop",
-                    "formatter": f"Mean t50  {mt50:.2f} ms",
+                    "position": "end",
+                    "distance": 4,
+                    "align": "left" if t50_is_right else "right",
+                    "formatter": f"Mean t50 {mt50:.2f} ms",
                     "color": wf_colors["t50_line"],
                     "backgroundColor": pal["surface"],
                     "padding": [2, 5],
@@ -1519,8 +1552,10 @@ def build_waveform_overlay_option(
                 "lineStyle": {"type": "dashed", "color": wf_colors["stock_line"], "width": 1.8},
                 "label": {
                     "show": True,
-                    "position": "insideStartTop",
-                    "formatter": f"Mean Stock  {mst:.2f} ms",
+                    "position": "end",
+                    "distance": 4,
+                    "align": "right" if t50_is_right else "left",
+                    "formatter": f"Mean Stock {mst:.2f} ms",
                     "color": wf_colors["stock_line"],
                     "backgroundColor": pal["surface"],
                     "padding": [2, 5],
@@ -1623,7 +1658,7 @@ def build_waveform_overlay_option(
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animation": False,
-        "grid": {"left": 58, "right": 24, "top": 34, "bottom": 60},
+        "grid": {"left": 58, "right": 24, "top": 38, "bottom": 56},
         "tooltip": echart_tooltip(
             pal,
             trigger="axis",

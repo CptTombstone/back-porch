@@ -47,7 +47,11 @@ from ui.helpers import (
     short_run_label,
 )
 from ui.refresh_coalescer import guard_refreshable
-from ui.waveform_inspector import open_case_waveform_inspector, open_run_waveform_inspector
+from ui.waveform_inspector import (
+    render_case_waveform_pane,
+    render_run_waveform_pane,
+    render_waveform_flag_pills,
+)
 
 
 @dataclass
@@ -79,6 +83,7 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
             "seen_case_ids": set(),
             "group_chart_mode": "range",
             "case_chart_mode": "timeline",
+            "run_chart_mode": "scatter",
             "sel": {"level": 1, "group_key": None, "case_id": None, "run_id": None},
         },
     )
@@ -91,6 +96,7 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
         wb["seen_case_ids"] = set()
         wb["sel"] = {"level": 1, "group_key": None, "case_id": None, "run_id": None}
     wb.setdefault("seen_case_ids", set())
+    wb.setdefault("run_chart_mode", "scatter")
     return wb
 
 
@@ -1634,21 +1640,27 @@ def render_workbench(
                         l2_summary_lbl = ui.label(sum_txt).classes(sum_cls)
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
+                        has_any_osltt = any(r.get("has_osltt") for r in data["runs"])
                         chart_mode = wb.get("case_chart_mode", "timeline")
+                        if chart_mode == "waveforms" and not has_any_osltt:
+                            chart_mode = "timeline"
+                            wb["case_chart_mode"] = "timeline"
 
                         def set_case_chart_mode(mode: str) -> None:
                             if wb.get("case_chart_mode") != mode:
                                 wb["case_chart_mode"] = mode
                                 _refresh_detail_safe()
 
-                        segmented_toggle(
+                        l2_chart_opts: list[tuple[str, str, str]] = []
+                        if has_any_osltt:
+                            l2_chart_opts.append(("waveforms", "Waveforms", "waves"))
+                        l2_chart_opts.extend(
                             [
                                 ("boxplot", "Boxplot", "candlestick_chart"),
                                 ("timeline", "Shots Over Time", "show_chart"),
-                            ],
-                            chart_mode,
-                            set_case_chart_mode,
+                            ]
                         )
+                        segmented_toggle(l2_chart_opts, chart_mode, set_case_chart_mode)
 
                         status_sync = {"flag": False}
 
@@ -1703,24 +1715,6 @@ def render_workbench(
                             ),
                         ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
 
-                        if any(r.get("has_osltt") for r in data["runs"]):
-                            any_case_wf = any(r.get("has_waveforms") for r in data["runs"])
-                            ui.button(
-                                "Waveforms",
-                                icon="waves",
-                                color=None,
-                                on_click=lambda xid=cid, xtitle=f"{tc['tested_app']} — {fg_title(tc)}": open_case_waveform_inspector(
-                                    xid,
-                                    xtitle,
-                                    dark_mode=dark_mode,
-                                    ui_density=str(pal.get("density") or "comfortable"),
-                                    on_mutated=lambda: _notify_case_mutated({xid}, structural=False),
-                                ),
-                            ).props("dense no-caps").classes(
-                                ("ll-btn-secondary ll-text-accent" if any_case_wf else "ll-btn-secondary")
-                                + " text-xs px-2.5"
-                            ).tooltip("Overlay raw OSLTT photodiode waveforms across runs of this case")
-
                         ui.button(
                             "Back to Group",
                             icon="arrow_back",
@@ -1728,17 +1722,24 @@ def render_workbench(
                             on_click=lambda gk=back_group_key: select_level1(gk),
                         ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2")
 
-            # Upper ECharts Pane (~47%): Run-to-Run Boxplot OR Multi-Run Shots Over Time
+            # Upper ECharts Pane (~47%): Waveforms | Run-to-Run Boxplot | Multi-Run Shots Over Time
             l2_chart_state: dict[str, Any] = {
                 "chart": None,
-                "mode": wb.get("case_chart_mode", "timeline"),
+                "wf_handle": None,
+                "mode": chart_mode,
                 "renderer": None,
                 "run_ids_by_idx": [],
             }
             with ui.element("div").classes("ll-upper-chart"):
                 runs_with_vals = _extract_runs_with_vals(data["runs"])
                 pooled_fences = data.get("pooled_fences")
-                if not runs_with_vals:
+                if l2_chart_state["mode"] == "waveforms":
+                    l2_chart_state["wf_handle"] = render_case_waveform_pane(
+                        cid,
+                        dark_mode=dark_mode,
+                        ui_density=str(pal.get("density") or "comfortable"),
+                    )
+                elif not runs_with_vals:
                     with ui.column().classes("w-full h-full items-center justify-center gap-2"):
                         ui.label(f"No runs recorded for Case #{cid} yet.").classes("text-xs ll-text-muted")
                 elif l2_chart_state["mode"] == "timeline":
@@ -1997,15 +1998,9 @@ def render_workbench(
                                                 ui.button(
                                                     icon="waves",
                                                     color=None,
-                                                    on_click=lambda _e, xrid=rid, rtitle=(
-                                                        r["title"] or r["file_name"] or f"Run {idx + 1}"
-                                                    ): open_run_waveform_inspector(
-                                                        xrid,
-                                                        cid,
-                                                        rtitle,
-                                                        dark_mode=dark_mode,
-                                                        ui_density=str(pal.get("density") or "comfortable"),
-                                                        on_mutated=lambda: _notify_case_mutated({cid}, structural=False),
+                                                    on_click=lambda _e, xrid=rid: (
+                                                        wb.__setitem__("run_chart_mode", "waveforms"),
+                                                        select_level3(cid, xrid),
                                                     ),
                                                 ).props("flat round dense size=xs").classes(
                                                     f"ll-btn-ghost {wf_cls}"
@@ -2117,26 +2112,32 @@ def render_workbench(
                     return False
                 fresh_prec = _resolve_target_prec()
                 fresh_data = services.list_test_runs(cid, target_moe_ms=fresh_prec)
-                fresh_rwv = _extract_runs_with_vals(fresh_data["runs"])
-                chart_el = l2_chart_state["chart"]
-                if (chart_el is None) != (not fresh_rwv):
-                    return False
-                if chart_el is not None and fresh_rwv:
-                    if l2_chart_state["mode"] == "timeline":
-                        tl_pts = sum(len(v) for _, _, v, _ in fresh_rwv)
-                        if echart_renderer_for_points(tl_pts) != l2_chart_state["renderer"]:
-                            return False
-                        new_opt = build_case_timeline_option(
-                            fresh_rwv, fresh_data["aggregate_stats"], pal, pooled_fences=fresh_data.get("pooled_fences")
-                        )
-                    else:
-                        new_opt, new_rids = build_case_boxplot_option(
-                            fresh_rwv, pal, pooled_fences=fresh_data.get("pooled_fences")
-                        )
-                        l2_chart_state["run_ids_by_idx"] = list(new_rids)
-                    chart_el.options.clear()
-                    chart_el.options.update(new_opt)
-                    chart_el.update()
+                if l2_chart_state["mode"] == "waveforms":
+                    wf_h = l2_chart_state.get("wf_handle")
+                    if wf_h is None or not any(r.get("has_osltt") for r in fresh_data["runs"]):
+                        return False
+                    wf_h["reload"]()
+                else:
+                    fresh_rwv = _extract_runs_with_vals(fresh_data["runs"])
+                    chart_el = l2_chart_state["chart"]
+                    if (chart_el is None) != (not fresh_rwv):
+                        return False
+                    if chart_el is not None and fresh_rwv:
+                        if l2_chart_state["mode"] == "timeline":
+                            tl_pts = sum(len(v) for _, _, v, _ in fresh_rwv)
+                            if echart_renderer_for_points(tl_pts) != l2_chart_state["renderer"]:
+                                return False
+                            new_opt = build_case_timeline_option(
+                                fresh_rwv, fresh_data["aggregate_stats"], pal, pooled_fences=fresh_data.get("pooled_fences")
+                            )
+                        else:
+                            new_opt, new_rids = build_case_boxplot_option(
+                                fresh_rwv, pal, pooled_fences=fresh_data.get("pooled_fences")
+                            )
+                            l2_chart_state["run_ids_by_idx"] = list(new_rids)
+                        chart_el.options.clear()
+                        chart_el.options.update(new_opt)
+                        chart_el.update()
 
                 l2_ctx["tc"] = fresh_tc
                 l2_ctx["data"] = fresh_data
@@ -2291,35 +2292,23 @@ def render_workbench(
                             )
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
+                        run_chart_mode = wb.get("run_chart_mode", "scatter")
+                        if not r.get("has_osltt"):
+                            run_chart_mode = "scatter"
+
                         if r.get("has_osltt"):
-                            has_wf = bool(r.get("has_waveforms"))
-                            wf_flags_n = int(r.get("waveform_flag_count") or 0)
-                            wf_lbl = (
-                                f"Waveforms ({wf_flags_n} flagged)"
-                                if (has_wf and wf_flags_n > 0)
-                                else ("Inspect Waveforms" if has_wf else "Waveforms")
-                            )
-                            wf_btn_cls = (
-                                "ll-btn-warn"
-                                if (has_wf and wf_flags_n > 0)
-                                else ("ll-btn-secondary ll-text-positive" if has_wf else "ll-btn-secondary")
-                            )
-                            ui.button(
-                                wf_lbl,
-                                icon="waves",
-                                color=None,
-                                on_click=lambda xrid=run_id, rtitle=(
-                                    r["title"] or r["file_name"] or f"Run #{run_id}"
-                                ): open_run_waveform_inspector(
-                                    xrid,
-                                    cid,
-                                    rtitle,
-                                    dark_mode=dark_mode,
-                                    ui_density=str(pal.get("density") or "comfortable"),
-                                    on_mutated=lambda: _notify_case_mutated({cid}, structural=False),
-                                ),
-                            ).props("dense no-caps").classes(f"{wf_btn_cls} text-xs px-2.5").tooltip(
-                                "Inspect raw OSLTT photodiode response curves, t10/t50/t90 thresholds, and Frame Gen staircases"
+                            def set_run_chart_mode(mode: str) -> None:
+                                if wb.get("run_chart_mode") != mode:
+                                    wb["run_chart_mode"] = mode
+                                    _refresh_detail_safe()
+
+                            segmented_toggle(
+                                [
+                                    ("waveforms", "Waveforms", "waves"),
+                                    ("scatter", "Shot Scatter", "scatter_plot"),
+                                ],
+                                run_chart_mode,
+                                set_run_chart_mode,
                             )
 
                         l3_discard_btn = ui.button(
@@ -2355,9 +2344,22 @@ def render_workbench(
                             on_click=lambda: select_level2(cid),
                         ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2")
 
-            # Upper ECharts Pane (~46%): Shot-by-Shot Scatter + Line + MarkLines
+            # Upper ECharts Pane (~46%): Inline Waveforms OR Shot-by-Shot Scatter
+            l3_wf_handle: dict[str, Any] | None = None
+            l3_sel_refresh_ref: dict[str, Callable[[], None] | None] = {"fn": None}
             with ui.element("div").classes("ll-upper-chart").style("flex: 0 0 46%;"):
-                if not measurements:
+                if r.get("has_osltt") and run_chart_mode == "waveforms":
+                    l3_wf_handle = render_run_waveform_pane(
+                        run_id,
+                        cid,
+                        dark_mode=dark_mode,
+                        ui_density=str(pal.get("density") or "comfortable"),
+                        on_mutated=lambda: _notify_case_mutated({cid}, structural=False),
+                        on_selection_changed=lambda _sid: (
+                            l3_sel_refresh_ref["fn"]() if callable(l3_sel_refresh_ref.get("fn")) else None
+                        ),
+                    )
+                elif not measurements:
                     with ui.column().classes("w-full h-full items-center justify-center"):
                         ui.label("No latency samples in this run.").classes("text-xs ll-text-muted")
                 else:
@@ -2425,7 +2427,12 @@ def render_workbench(
                 with ui.element("div").classes("ll-lower-col").style("flex: 1;"):
                     with ui.row().classes("w-full items-center justify-between ll-col-head gap-2"):
                         ui.label(f"Samples ({incl_n} included · {excl_n} excluded)").classes("ll-section-label")
-                        ui.label("Click dot on chart or checkbox to toggle").classes("text-[0.6875rem] ll-text-subtle")
+                        hint_txt = (
+                            "Click row to highlight waveform trace · checkbox to exclude"
+                            if l3_wf_handle is not None
+                            else "Click dot on chart or checkbox to toggle"
+                        )
+                        ui.label(hint_txt).classes("text-[0.6875rem] ll-text-subtle")
 
                     with ui.element("div").classes("ll-col-scroll"):
                         if len(measurements) > _MAX_INLINE_SAMPLES:
@@ -2441,89 +2448,114 @@ def render_workbench(
                                 ).classes("text-[0.6875rem] ll-text-subtle")
                         else:
                             show_wf_col = bool(is_hw_lat and r.get("has_waveforms"))
-                            with ui.row().classes(
-                                "w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"
-                            ):
-                                ui.label("#").classes("w-10 shrink-0")
-                                if is_hw_lat:
-                                    ui.label("Click").classes("w-14 text-right shrink-0")
-                                    ui.label("Proc").classes("w-14 text-right shrink-0")
-                                    ui.label("Display").classes("w-16 text-right shrink-0")
-                                else:
-                                    ui.label("Time (s)").classes("w-20 text-right shrink-0")
-                                ui.label("Total (ms)").classes("w-20 text-right shrink-0")
-                                if show_wf_col:
-                                    ui.label("t50 (ms)").classes("w-16 text-right shrink-0").tooltip(
-                                        "50% normalized photodiode rise crossing"
-                                    )
-                                ui.label("Flag").classes("flex-1 min-w-0")
-                                ui.label("Exclude").classes("w-14 text-right shrink-0")
 
-                            for m in measurements:
-                                s_rid = int(m.get("sample_row_id", m["id"]))
-                                is_excl = bool(m.get("is_excluded"))
-                                is_hard = (not is_excl) and (s_rid in hard_out_ids)
-                                is_soft = (not is_excl) and (not is_hard) and (s_rid in soft_tail_ids)
-                                is_within_pooled = (
-                                    (not is_excl) and (not is_hard) and (not is_soft) and (s_rid in within_pooled_ids)
+                            @ui.refreshable
+                            def l3_samples_rows() -> None:
+                                sel_wf_sid = (
+                                    l3_wf_handle["get_selected_shot_id"]() if l3_wf_handle is not None else None
                                 )
-                                row_cls = "w-full ll-flat-row items-center px-2.5 py-1 flex-nowrap gap-2 text-xs ll-num"
-                                if is_excl:
-                                    row_cls += " ll-flat-row--excluded"
-                                elif is_hard:
-                                    row_cls += " ll-flat-row--hard-outlier"
-                                elif is_soft:
-                                    row_cls += " ll-flat-row--outlier"
-
-                                with ui.row().classes(row_cls):
-                                    ui.label(f"#{m['sample_index']}" if is_hw_lat else f"F{m['sample_index']}").classes(
-                                        "w-10 shrink-0 ll-text-subtle"
-                                    )
+                                with ui.row().classes(
+                                    "w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"
+                                ):
+                                    ui.label("#").classes("w-10 shrink-0")
                                     if is_hw_lat:
-                                        ui.label(fmt(m.get("click_time_ms"), 3)).classes("w-14 text-right shrink-0 ll-text-muted")
-                                        ui.label(fmt(m.get("processing_latency_ms"), 3)).classes("w-14 text-right shrink-0 ll-text-subtle")
-                                        ui.label(fmt(m.get("display_latency_ms"), 3)).classes("w-16 text-right shrink-0 ll-text")
+                                        ui.label("Click").classes("w-14 text-right shrink-0")
+                                        ui.label("Proc").classes("w-14 text-right shrink-0")
+                                        ui.label("Display").classes("w-16 text-right shrink-0")
                                     else:
-                                        ts_txt = f"{fmt(m.get('timestamp_s'), 2)}s" if m.get("timestamp_s") is not None else "—"
-                                        ui.label(ts_txt).classes("w-20 text-right shrink-0 ll-text-muted")
-
-                                    tot_cls = (
-                                        "ll-text-danger"
-                                        if is_hard
-                                        else ("ll-text-warning" if is_soft else ("ll-text-positive" if is_hw_lat else "ll-text-info"))
-                                    )
-                                    ui.label(fmt(m["latency_ms"], 3)).classes(f"w-20 text-right shrink-0 font-semibold {tot_cls}")
+                                        ui.label("Time (s)").classes("w-20 text-right shrink-0")
+                                    ui.label("Total (ms)").classes("w-20 text-right shrink-0")
                                     if show_wf_col:
-                                        t50_v = m.get("t50_ms")
-                                        ui.label(fmt(t50_v, 2) if t50_v is not None else "—").classes(
-                                            "w-16 text-right shrink-0 "
-                                            + ("ll-text-warning font-semibold" if m.get("waveform_flags") else "ll-text-info")
+                                        ui.label("t50 (ms)").classes("w-16 text-right shrink-0").tooltip(
+                                            "50% normalized photodiode rise crossing"
                                         )
+                                    ui.label("Flag").classes("flex-1 min-w-0")
+                                    ui.label("Exclude").classes("w-14 text-right shrink-0")
 
-                                    with ui.element("div").classes("flex-1 min-w-0"):
-                                        if is_excl:
-                                            ui.label("EXCLUDED").classes("ll-badge ll-badge-neutral")
-                                        elif is_hard:
-                                            reason_txt = outlier_reasons.get(s_rid) or "Hard anomaly (<3.0 ms or >3× IQR)"
-                                            ui.label("HARD ANOMALY").classes("ll-badge ll-badge-danger").tooltip(reason_txt)
-                                        elif is_soft:
-                                            reason_txt = outlier_reasons.get(s_rid) or (
-                                                f"Soft tail outside 1.5× IQR ({fmt(iqr_fence)} ms)" if iqr_fence else "Soft tail (1.5× IQR)"
-                                            )
-                                            ui.label("SOFT TAIL").classes("ll-badge ll-badge-warn").tooltip(reason_txt)
-                                        elif is_within_pooled:
-                                            reason_txt = outlier_reasons.get(s_rid) or "Within pooled case IQR"
-                                            ui.label("WITHIN POOLED IQR").classes("ll-badge ll-badge-neutral").tooltip(reason_txt)
+                                for m in measurements:
+                                    s_rid = int(m.get("sample_row_id", m["id"]))
+                                    is_excl = bool(m.get("is_excluded"))
+                                    is_hard = (not is_excl) and (s_rid in hard_out_ids)
+                                    is_soft = (not is_excl) and (not is_hard) and (s_rid in soft_tail_ids)
+                                    is_within_pooled = (
+                                        (not is_excl) and (not is_hard) and (not is_soft) and (s_rid in within_pooled_ids)
+                                    )
+                                    is_wf_sel = sel_wf_sid is not None and int(sel_wf_sid) == s_rid
+                                    row_cls = "w-full ll-flat-row items-center px-2.5 py-1 flex-nowrap gap-2 text-xs ll-num"
+                                    if l3_wf_handle is not None:
+                                        row_cls += " cursor-pointer"
+                                    if is_excl:
+                                        row_cls += " ll-flat-row--excluded"
+                                    elif is_hard:
+                                        row_cls += " ll-flat-row--hard-outlier"
+                                    elif is_soft:
+                                        row_cls += " ll-flat-row--outlier"
+                                    sel_style = (
+                                        "background-color: var(--ll-selected); border-left: 2px solid var(--ll-accent);"
+                                        if is_wf_sel
+                                        else ""
+                                    )
+
+                                    row_el = ui.row().classes(row_cls).style(sel_style)
+                                    if l3_wf_handle is not None:
+                                        row_el.on(
+                                            "click",
+                                            lambda _e, target_id=s_rid, h=l3_wf_handle: h["select_shot"](target_id),
+                                        )
+                                    with row_el:
+                                        ui.label(f"#{m['sample_index']}" if is_hw_lat else f"F{m['sample_index']}").classes(
+                                            "w-10 shrink-0 ll-text-subtle"
+                                        )
+                                        if is_hw_lat:
+                                            ui.label(fmt(m.get("click_time_ms"), 3)).classes("w-14 text-right shrink-0 ll-text-muted")
+                                            ui.label(fmt(m.get("processing_latency_ms"), 3)).classes("w-14 text-right shrink-0 ll-text-subtle")
+                                            ui.label(fmt(m.get("display_latency_ms"), 3)).classes("w-16 text-right shrink-0 ll-text")
                                         else:
-                                            ui.label("OK").classes("text-xs ll-text-subtle")
+                                            ts_txt = f"{fmt(m.get('timestamp_s'), 2)}s" if m.get("timestamp_s") is not None else "—"
+                                            ui.label(ts_txt).classes("w-20 text-right shrink-0 ll-text-muted")
 
-                                    with ui.row().classes("w-14 justify-end shrink-0"):
-                                        ui.checkbox(
-                                            value=is_excl,
-                                            on_change=lambda e, xrid=s_rid, sidx=int(m["sample_index"]): toggle_sample(
-                                                xrid, bool(e.value), sidx
-                                            ),
-                                        ).props("dense")
+                                        tot_cls = (
+                                            "ll-text-danger"
+                                            if is_hard
+                                            else ("ll-text-warning" if is_soft else ("ll-text-positive" if is_hw_lat else "ll-text-info"))
+                                        )
+                                        ui.label(fmt(m["latency_ms"], 3)).classes(f"w-20 text-right shrink-0 font-semibold {tot_cls}")
+                                        if show_wf_col:
+                                            t50_v = m.get("t50_ms")
+                                            ui.label(fmt(t50_v, 2) if t50_v is not None else "—").classes(
+                                                "w-16 text-right shrink-0 "
+                                                + ("ll-text-warning font-semibold" if m.get("waveform_flags") else "ll-text-info")
+                                            )
+
+                                        with ui.row().classes("flex-1 min-w-0 items-center gap-1 flex-wrap"):
+                                            if is_excl:
+                                                ui.label("EXCLUDED").classes("ll-badge ll-badge-neutral")
+                                            elif is_hard:
+                                                reason_txt = outlier_reasons.get(s_rid) or "Hard anomaly (<3.0 ms or >3× IQR)"
+                                                ui.label("HARD ANOMALY").classes("ll-badge ll-badge-danger").tooltip(reason_txt)
+                                            elif is_soft:
+                                                reason_txt = outlier_reasons.get(s_rid) or (
+                                                    f"Soft tail outside 1.5× IQR ({fmt(iqr_fence)} ms)" if iqr_fence else "Soft tail (1.5× IQR)"
+                                                )
+                                                ui.label("SOFT TAIL").classes("ll-badge ll-badge-warn").tooltip(reason_txt)
+                                            elif is_within_pooled:
+                                                reason_txt = outlier_reasons.get(s_rid) or "Within pooled case IQR"
+                                                ui.label("WITHIN POOLED IQR").classes("ll-badge ll-badge-neutral").tooltip(reason_txt)
+                                            elif not m.get("waveform_flags"):
+                                                ui.label("OK").classes("text-xs ll-text-subtle")
+                                            if show_wf_col and m.get("waveform_flags"):
+                                                render_waveform_flag_pills(m.get("waveform_flags"), compact=True)
+
+                                        with ui.row().classes("w-14 justify-end shrink-0").on("click.stop", lambda: None):
+                                            ui.checkbox(
+                                                value=is_excl,
+                                                on_change=lambda e, xrid=s_rid, sidx=int(m["sample_index"]): toggle_sample(
+                                                    xrid, bool(e.value), sidx
+                                                ),
+                                            ).props("dense")
+
+                            l3_samples_rows()
+                            l3_sel_refresh_ref["fn"] = guard_refreshable(l3_samples_rows)
 
         detail_pane()
         safe_detail_ref["fn"] = guard_refreshable(detail_pane)
