@@ -1092,6 +1092,29 @@ body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-c
 }
 
 /* Right Context-Sensitive Analytics Detail Workspace */
+.ll-detail-shell {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background-color: var(--ll-surface);
+}
+.ll-protocol-strip {
+    padding: 5px 14px;
+    background-color: var(--ll-surface-inset);
+    border-bottom: 1px solid var(--ll-border);
+    flex-shrink: 0;
+}
+.ll-protocol-drawer {
+    padding: 10px 14px;
+    background-color: var(--ll-surface-alt);
+    border-bottom: 1px solid var(--ll-border);
+    max-height: 16rem;
+    overflow-y: auto;
+    flex-shrink: 0;
+}
 .ll-detail-pane {
     flex: 1;
     min-width: 0;

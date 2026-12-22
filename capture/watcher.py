@@ -23,6 +23,11 @@ from capture.presentmon_bridge import (
     infer_target_process_from_case,
     is_lossless_scaling_process,
 )
+from capture.process_identity import (
+    CaptureProcessSnapshot,
+    is_scaler_wrapper_exe,
+    resolve_capture_processes,
+)
 from db import BASE_DIR
 from drivers.osltt_serial import OslttController
 import services
@@ -267,6 +272,7 @@ class CaptureManager:
         self._inflight: set[str] = set()
 
         self._latest_run_by_case: dict[int, dict[str, Any]] = {}
+        self._case_process_snapshots: dict[int, CaptureProcessSnapshot] = {}
         self._activity_log: deque[dict[str, str]] = deque(maxlen=25)
         self._bridge_target_process: str = ""
         self._bridge_require_fullscreen: bool | None = None
@@ -449,12 +455,49 @@ class CaptureManager:
         with self._lock:
             return self._armed_case_id
 
+    def _resolve_process_snapshot_for_case(
+        self,
+        case_id: int,
+        *,
+        presentmon_pid: int | None = None,
+        merge_cached: bool = True,
+    ) -> CaptureProcessSnapshot:
+        """Resolve live game + scaler process fingerprints safely without blocking UI callers."""
+        target_exe: str | None = None
+        app_hint: str | None = None
+        try:
+            brief = services.get_test_case_brief(int(case_id))
+            if brief:
+                proj_exe = str(brief.get("target_game_exe") or "").strip()
+                app_exe = str(brief.get("app_executable") or "").strip()
+                target_exe = proj_exe or (app_exe if (app_exe and not is_scaler_wrapper_exe(app_exe)) else None)
+                app_hint = str(brief.get("app_title") or "").strip() or None
+        except Exception:
+            pass
+        try:
+            live = resolve_capture_processes(
+                presentmon_pid=presentmon_pid,
+                target_game_exe=target_exe,
+                app_hint=app_hint,
+            )
+        except Exception:
+            live = CaptureProcessSnapshot()
+
+        with self._lock:
+            cached = self._case_process_snapshots.get(int(case_id)) if merge_cached else None
+            merged = cached.merge_with(live) if cached is not None else live
+            if not merged.is_empty():
+                self._case_process_snapshots[int(case_id)] = merged
+            return merged
+
     def arm_case(self, test_case_id: int | None) -> None:
         norm_id = int(test_case_id) if test_case_id is not None else None
         if self.auto_converge.is_running() and norm_id != self.auto_converge.snapshot().case_id:
             self.auto_converge.stop()
         with self._lock:
             self._armed_case_id = norm_id
+            if norm_id is not None:
+                self._case_process_snapshots.pop(norm_id, None)
         if test_case_id is not None and self.settings.auto_watch_on_arm and self.has_watch_folders() and not self.is_watching():
             self.start_watching()
         self._log("INFO", f"Armed Test Case #{test_case_id}" if test_case_id is not None else "Disarmed target test case")
@@ -520,6 +563,9 @@ class CaptureManager:
         threading.Thread(target=_worker, name="hotkey-test", daemon=True).start()
 
     def _handle_osltt_burst_started(self, case_id: int, trigger_reason: str) -> None:
+        b_snap = self.bridge.snapshot()
+        b_pid = b_snap.pid if (self.bridge.is_active() and b_snap.case_id == int(case_id)) else None
+        self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=False)
         if self.settings.capture_source == "PRESENTMON_BRIDGE":
             if self.bridge.is_active():
                 if self.bridge.begin_recording():
@@ -657,6 +703,9 @@ class CaptureManager:
             raw_csv = csv_path.read_bytes()
             safe_proc = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(proc_name).stem).strip("_") or "bridge"
             fname = f"pmbridge_{safe_proc}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            pm_pid_raw = result.get("pid")
+            pm_pid = int(pm_pid_raw) if pm_pid_raw is not None else None
+            proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=pm_pid, merge_cached=True)
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "PRESENTMON")
                 run_id = services.import_presentmon_bytes(
@@ -665,6 +714,7 @@ class CaptureManager:
                     filename=fname,
                     run_id=pair_run_id,
                     ingest_method="FOLDER_WATCH",
+                    process_snapshot=proc_snap,
                 )
                 self._record_run_activity(case_id, run_id, "PRESENTMON")
             tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
@@ -729,6 +779,9 @@ class CaptureManager:
         saved_ok = False
         pair_run_id: int | None = None
         run_id: int | None = None
+        b_snap_pre = self.bridge.snapshot()
+        b_pid = b_snap_pre.pid if (self.bridge.is_active() and b_snap_pre.case_id == case_id) else None
+        proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=True)
         try:
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "OSLTT")
@@ -747,6 +800,7 @@ class CaptureManager:
                     firmware_version=payload["firmware_version"],
                     board_name=payload["board_name"],
                     run_id=pair_run_id,
+                    process_snapshot=proc_snap,
                 )
                 self._record_run_activity(case_id, run_id, "OSLTT")
             saved_ok = True
@@ -932,6 +986,7 @@ class CaptureManager:
                 )
                 return
 
+            proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=None, merge_cached=True)
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, source)
                 if source == "OSLTT":
@@ -953,6 +1008,7 @@ class CaptureManager:
                         run_id=pair_run_id,
                         ingest_method="FOLDER_WATCH",
                         raw_waveform_bytes=raw_sibling_bytes,
+                        process_snapshot=proc_snap,
                     )
                     self._record_run_activity(case_id, run_id, source)
                     tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
@@ -968,7 +1024,12 @@ class CaptureManager:
                     )
                 elif source == "PRESENTMON":
                     run_id = services.import_presentmon_bytes(
-                        case_id, raw, filename=path.name, run_id=pair_run_id, ingest_method="FOLDER_WATCH"
+                        case_id,
+                        raw,
+                        filename=path.name,
+                        run_id=pair_run_id,
+                        ingest_method="FOLDER_WATCH",
+                        process_snapshot=proc_snap,
                     )
                     self._record_run_activity(case_id, run_id, source)
                     tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"

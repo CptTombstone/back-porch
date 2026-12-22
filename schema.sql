@@ -10,15 +10,17 @@ PRAGMA user_version = 2;
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS project (
-    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
-    name                    TEXT NOT NULL,
-    description             TEXT,
-    target_runs_per_case    INTEGER NOT NULL DEFAULT 3 CHECK (target_runs_per_case >= 1),
-    min_valid_shots_per_run INTEGER NOT NULL DEFAULT 30 CHECK (min_valid_shots_per_run >= 1),
-    target_ci_moe_ms        REAL NOT NULL DEFAULT 2.0 CHECK (target_ci_moe_ms > 0),
-    ts_created              TEXT NOT NULL,
-    ts_last_modified        TEXT NOT NULL,
-    is_published INTEGER NOT NULL DEFAULT 0 CHECK (is_published IN (0, 1))
+    id                            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                          TEXT NOT NULL,
+    description                   TEXT,
+    target_runs_per_case          INTEGER NOT NULL DEFAULT 3 CHECK (target_runs_per_case >= 1),
+    min_valid_shots_per_run       INTEGER NOT NULL DEFAULT 30 CHECK (min_valid_shots_per_run >= 1),
+    target_ci_moe_ms              REAL NOT NULL DEFAULT 2.0 CHECK (target_ci_moe_ms > 0),
+    ts_created                    TEXT NOT NULL,
+    ts_last_modified              TEXT NOT NULL,
+    is_published                  INTEGER NOT NULL DEFAULT 0 CHECK (is_published IN (0, 1)),
+    require_restart_between_cases INTEGER NOT NULL DEFAULT 1 CHECK (require_restart_between_cases IN (0, 1)),
+    target_game_exe               TEXT
 );
 
 CREATE TABLE IF NOT EXISTS operating_system (
@@ -164,14 +166,38 @@ CREATE INDEX IF NOT EXISTS idx_lnk_case_tech_cfg ON lnk_case_tech_config(tech_co
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS test_run (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    test_case_id  INTEGER NOT NULL REFERENCES test_case(id) ON DELETE CASCADE,
-    title         TEXT NOT NULL,
-    run_timestamp TEXT NOT NULL,
-    note          TEXT
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    test_case_id         INTEGER NOT NULL REFERENCES test_case(id) ON DELETE CASCADE,
+    title                TEXT NOT NULL,
+    run_timestamp        TEXT NOT NULL,
+    note                 TEXT,
+    game_exe             TEXT,
+    game_pid             INTEGER,
+    game_start_time_ms   INTEGER,
+    game_session_key     TEXT,
+    scaler_exe           TEXT,
+    scaler_pid           INTEGER,
+    scaler_start_time_ms INTEGER,
+    scaler_session_key   TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_test_run_case ON test_run(test_case_id);
+CREATE INDEX IF NOT EXISTS idx_test_run_game_session ON test_run(game_session_key);
+
+CREATE TABLE IF NOT EXISTS project_run_queue (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id       INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    block_index      INTEGER NOT NULL CHECK (block_index >= 1),
+    position         INTEGER NOT NULL CHECK (position >= 0),
+    test_case_id     INTEGER NOT NULL REFERENCES test_case(id) ON DELETE CASCADE,
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'skipped')),
+    completed_run_id INTEGER REFERENCES test_run(id) ON DELETE SET NULL,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_run_queue_proj_block_pos ON project_run_queue(project_id, block_index, position);
+CREATE INDEX IF NOT EXISTS idx_project_run_queue_case ON project_run_queue(test_case_id);
+CREATE INDEX IF NOT EXISTS idx_project_run_queue_completed_run ON project_run_queue(completed_run_id);
 
 
 -- ============================================================================

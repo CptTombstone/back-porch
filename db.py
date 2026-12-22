@@ -427,6 +427,10 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);",
         "CREATE INDEX IF NOT EXISTS idx_test_run_case ON test_run(test_case_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_run_game_session ON test_run(game_session_key);",
+        "CREATE INDEX IF NOT EXISTS idx_project_run_queue_proj_block_pos ON project_run_queue(project_id, block_index, position);",
+        "CREATE INDEX IF NOT EXISTS idx_project_run_queue_case ON project_run_queue(test_case_id);",
+        "CREATE INDEX IF NOT EXISTS idx_project_run_queue_completed_run ON project_run_queue(completed_run_id);",
         "CREATE INDEX IF NOT EXISTS idx_lnk_run_capture_cap ON lnk_run_capture(capture_id);",
         "CREATE INDEX IF NOT EXISTS idx_sat_osltt_lat_cap ON sat_osltt_latency(capture_id, is_excluded);",
         "CREATE INDEX IF NOT EXISTS idx_sat_pm_lat_cap ON sat_pm_latency(capture_id, is_excluded);",
@@ -570,6 +574,76 @@ def ensure_osltt_waveform_schema(conn: sqlite3.Connection) -> bool:
     return changed
 
 
+_PROJECT_PROTOCOL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("require_restart_between_cases", "INTEGER NOT NULL DEFAULT 1"),
+    ("target_game_exe", "TEXT"),
+)
+
+_TEST_RUN_SESSION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("game_exe", "TEXT"),
+    ("game_pid", "INTEGER"),
+    ("game_start_time_ms", "INTEGER"),
+    ("game_session_key", "TEXT"),
+    ("scaler_exe", "TEXT"),
+    ("scaler_pid", "INTEGER"),
+    ("scaler_start_time_ms", "INTEGER"),
+    ("scaler_session_key", "TEXT"),
+)
+
+
+def ensure_protocol_and_session_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently add RCBD queue table, project protocol settings, and process session columns on test_run."""
+    changed = False
+    proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
+    if proj_cols:
+        for col_name, col_def in _PROJECT_PROTOCOL_COLUMNS:
+            if col_name not in proj_cols:
+                conn.execute(f"ALTER TABLE project ADD COLUMN {col_name} {col_def};")
+                proj_cols.add(col_name)
+                changed = True
+
+    run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(test_run);")}
+    if run_cols:
+        for col_name, col_def in _TEST_RUN_SESSION_COLUMNS:
+            if col_name not in run_cols:
+                conn.execute(f"ALTER TABLE test_run ADD COLUMN {col_name} {col_def};")
+                run_cols.add(col_name)
+                changed = True
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_test_run_game_session ON test_run(game_session_key);")
+
+    tables = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        )
+    }
+    if "project" in tables and "test_case" in tables and "project_run_queue" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS project_run_queue (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id       INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+                block_index      INTEGER NOT NULL CHECK (block_index >= 1),
+                position         INTEGER NOT NULL CHECK (position >= 0),
+                test_case_id     INTEGER NOT NULL REFERENCES test_case(id) ON DELETE CASCADE,
+                status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'skipped')),
+                completed_run_id INTEGER REFERENCES test_run(id) ON DELETE SET NULL,
+                created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            """
+        )
+        changed = True
+    if "project_run_queue" in tables or changed:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_project_run_queue_proj_block_pos ON project_run_queue(project_id, block_index, position);"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_project_run_queue_case ON project_run_queue(test_case_id);")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_project_run_queue_completed_run ON project_run_queue(completed_run_id);"
+        )
+    return changed
+
+
 def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing v2 SQLite database."""
     with get_connection(db_path) as conn:
@@ -579,6 +653,7 @@ def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         ensure_system_profile_gpu_ref_columns(conn)
         ensure_gpu_clock_schema(conn)
         ensure_osltt_waveform_schema(conn)
+        ensure_protocol_and_session_schema(conn)
     res = migrate_application_presets(db_path)
     ensure_test_case_status_schema(db_path)
     with get_connection(db_path) as conn:

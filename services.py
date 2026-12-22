@@ -26,6 +26,16 @@ from analysis.case_matrix import (
 )
 from analysis.pareto import extract_effective_fps
 from analysis.patterns import PatternResult, aggregate_case_patterns, classify_run_pattern
+from analysis.protocol import (
+    SessionConflict,
+    check_live_session_conflict_conn as _check_live_session_conflict_conn,
+    complete_queue_step_for_run_conn as _complete_queue_step_for_run_conn,
+    get_or_init_project_queue_conn as _get_or_init_project_queue_conn,
+    get_project_session_warnings_conn as _get_project_session_warnings_conn,
+    reshuffle_pending_block_conn as _reshuffle_pending_block_conn,
+    skip_queue_step_conn as _skip_queue_step_conn,
+    sync_queue_with_project_cases_conn as _sync_queue_with_project_cases_conn,
+)
 from analysis.waveform import (
     WAVEFORM_ENCODING,
     analyze_waveform,
@@ -35,6 +45,7 @@ from analysis.waveform import (
     normalize_waveform,
     parse_waveform_flags,
 )
+from capture.process_identity import CaptureProcessSnapshot, format_start_time_local
 from db import get_connection, get_db_cache_token
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv, parse_osltt_raw_csv
@@ -186,6 +197,70 @@ def _mark_case_in_progress(conn: sqlite3.Connection, test_case_id: int) -> None:
         "UPDATE test_case SET status = 'IN-PROGRESS' WHERE id = ? AND status = 'PLANNED';",
         (test_case_id,),
     )
+
+
+def _sync_existing_queue_if_present(conn: sqlite3.Connection, project_id: int | None) -> None:
+    """Keep an already-initialized project RCBD queue in sync when cases are added, removed, or re-classified."""
+    if project_id is None:
+        return
+    exists = conn.execute(
+        "SELECT 1 FROM project_run_queue WHERE project_id = ? LIMIT 1;",
+        (int(project_id),),
+    ).fetchone()
+    if exists is not None:
+        _sync_queue_with_project_cases_conn(conn, int(project_id))
+
+
+def _normalize_session_fields(
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None,
+) -> dict[str, Any]:
+    if process_snapshot is None:
+        return {}
+    if isinstance(process_snapshot, CaptureProcessSnapshot):
+        raw = process_snapshot.to_db_fields()
+    elif isinstance(process_snapshot, dict):
+        raw = dict(process_snapshot)
+    else:
+        return {}
+    keys = (
+        "game_exe",
+        "game_pid",
+        "game_start_time_ms",
+        "game_session_key",
+        "scaler_exe",
+        "scaler_pid",
+        "scaler_start_time_ms",
+        "scaler_session_key",
+    )
+    return {k: raw.get(k) for k in keys if raw.get(k) is not None}
+
+
+def _enrich_run_session_fields_conn(
+    conn: sqlite3.Connection,
+    run_id: int,
+    session_fields: dict[str, Any],
+) -> None:
+    """Fill missing game_* or scaler_* session columns on an existing test_run without clobbering existing values."""
+    if not session_fields:
+        return
+    cur = conn.execute(
+        "SELECT game_session_key, scaler_session_key FROM test_run WHERE id = ?;",
+        (int(run_id),),
+    ).fetchone()
+    if cur is None:
+        return
+    updates: dict[str, Any] = {}
+    if not cur["game_session_key"] and session_fields.get("game_session_key"):
+        for k in ("game_exe", "game_pid", "game_start_time_ms", "game_session_key"):
+            if k in session_fields:
+                updates[k] = session_fields[k]
+    if not cur["scaler_session_key"] and session_fields.get("scaler_session_key"):
+        for k in ("scaler_exe", "scaler_pid", "scaler_start_time_ms", "scaler_session_key"):
+            if k in session_fields:
+                updates[k] = session_fields[k]
+    if updates:
+        set_sql = ", ".join(f"{k} = ?" for k in updates)
+        conn.execute(f"UPDATE test_run SET {set_sql} WHERE id = ?;", (*updates.values(), int(run_id)))
 
 
 def _cleanup_orphan_captures(
@@ -1607,6 +1682,138 @@ def set_project_published(project_id: int, is_published: bool) -> None:
     _mark_services_mutation(affected_project_ids=[int(project_id)])
 
 
+_UNSET = object()
+
+
+def update_project_protocol_settings(
+    project_id: int,
+    *,
+    require_restart_between_cases: bool | None = None,
+    target_game_exe: Any = _UNSET,
+) -> dict[str, Any]:
+    """Update project-level run protocol / restart-guard settings and return the updated values."""
+    pid = int(project_id)
+    updates: dict[str, Any] = {}
+    if require_restart_between_cases is not None:
+        updates["require_restart_between_cases"] = 1 if bool(require_restart_between_cases) else 0
+    if target_game_exe is not _UNSET:
+        clean_exe = str(target_game_exe or "").strip() or None
+        updates["target_game_exe"] = clean_exe
+    with get_connection() as conn:
+        if updates:
+            updates["ts_last_modified"] = _now_iso()
+            set_sql = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(f"UPDATE project SET {set_sql} WHERE id = ?;", (*updates.values(), pid))
+        row = conn.execute(
+            "SELECT id, require_restart_between_cases, target_game_exe FROM project WHERE id = ?;",
+            (pid,),
+        ).fetchone()
+    if updates:
+        _mark_services_mutation(affected_project_ids=[pid])
+    if not row:
+        raise ValueError(f"Project #{pid} not found.")
+    return {
+        "project_id": pid,
+        "require_restart_between_cases": bool(int(row["require_restart_between_cases"])),
+        "target_game_exe": str(row["target_game_exe"] or "").strip() or None,
+    }
+
+
+def get_or_init_project_queue(project_id: int, *, rng: Any = None) -> dict[str, Any]:
+    """Return the active RCBD block queue for `project_id`, initializing or rolling over blocks as needed."""
+    pid = int(project_id)
+    with get_connection() as conn:
+        queue_dict, mutated = _get_or_init_project_queue_conn(conn, pid, rng=rng)
+    if mutated:
+        _mark_services_mutation(affected_project_ids=[pid])
+    return queue_dict
+
+
+def sync_queue_with_project_cases(project_id: int, *, rng: Any = None) -> bool:
+    """Sync the active RCBD block with current active test cases without disturbing completed/skipped slots."""
+    pid = int(project_id)
+    with get_connection() as conn:
+        mutated = _sync_queue_with_project_cases_conn(conn, pid, rng=rng)
+    if mutated:
+        _mark_services_mutation(affected_project_ids=[pid])
+    return mutated
+
+
+def complete_queue_step_for_run(
+    project_id: int,
+    test_case_id: int,
+    run_id: int,
+    *,
+    rng: Any = None,
+) -> bool:
+    """Mark the earliest pending queue slot for `test_case_id` as completed and roll over to Block N+1 if done."""
+    pid = int(project_id)
+    with get_connection() as conn:
+        completed = _complete_queue_step_for_run_conn(conn, pid, int(test_case_id), int(run_id), rng=rng)
+    if completed:
+        _mark_services_mutation(affected_project_ids=[pid])
+    return completed
+
+
+def skip_queue_step(queue_item_id: int, *, rng: Any = None) -> dict[str, Any]:
+    """Mark a pending RCBD queue item as skipped and return the updated project queue."""
+    with get_connection() as conn:
+        pid, queue_dict = _skip_queue_step_conn(conn, int(queue_item_id), rng=rng)
+    _mark_services_mutation(affected_project_ids=[pid])
+    return queue_dict
+
+
+def reshuffle_pending_block(project_id: int, *, rng: Any = None) -> dict[str, Any]:
+    """Reshuffle only pending items in the active block, preserving completed and skipped history."""
+    pid = int(project_id)
+    with get_connection() as conn:
+        queue_dict, mutated = _reshuffle_pending_block_conn(conn, pid, rng=rng)
+    if mutated:
+        _mark_services_mutation(affected_project_ids=[pid])
+    return queue_dict
+
+
+def get_project_session_warnings(project_id: int) -> dict[str, Any]:
+    """Return same-case and (if enabled) cross-case game session collision warnings for a project."""
+    with get_connection() as conn:
+        return _get_project_session_warnings_conn(conn, int(project_id))
+
+
+def check_live_session_conflict(
+    project_id: int,
+    test_case_id: int,
+    *,
+    resolver: Callable[..., CaptureProcessSnapshot] | None = None,
+) -> SessionConflict | None:
+    """Check whether the currently running game process already recorded a run in this case or project."""
+    with get_connection() as conn:
+        return _check_live_session_conflict_conn(
+            conn,
+            int(project_id),
+            int(test_case_id),
+            resolver=resolver,
+        )
+
+
+def save_run_session_snapshot(
+    run_id: int,
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None,
+) -> None:
+    """Persist or enrich composite game/scaler process session columns on an existing test_run."""
+    session_fields = _normalize_session_fields(process_snapshot)
+    if not session_fields:
+        return
+    proj_id: int | None = None
+    with get_connection() as conn:
+        row = conn.execute("SELECT test_case_id FROM test_run WHERE id = ?;", (int(run_id),)).fetchone()
+        if not row:
+            return
+        proj_id = _project_id_for_case(conn, int(row["test_case_id"]))
+        _enrich_run_session_fields_conn(conn, int(run_id), session_fields)
+    if proj_id is not None:
+        _mark_services_mutation(affected_project_ids=[proj_id])
+
+
 def delete_project(project_id: int) -> None:
     deleted_caps: list[int] = []
     with get_connection() as conn:
@@ -1843,7 +2050,8 @@ def list_test_cases_with_stats(
         all_run_ids: list[int] = []
         for rr in conn.execute(
             """
-            SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp
+            SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp,
+                   tr.game_exe, tr.game_pid, tr.game_start_time_ms, tr.game_session_key
             FROM test_run tr
             JOIN test_case tc ON tc.id = tr.test_case_id
             WHERE tc.project_id = ?
@@ -1855,6 +2063,7 @@ def list_test_cases_with_stats(
             runs_meta_by_case[int(rr["test_case_id"])].append(r_dict)
             all_run_ids.append(int(rr["id"]))
 
+        session_warnings = _get_project_session_warnings_conn(conn, pid)
         hw_by_run, hw_src_by_run, ft_by_run, _pm_ft_by_run = _load_hw_and_ft_for_runs(conn, all_run_ids)
 
         run_telemetry_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -2018,9 +2227,12 @@ def list_test_cases_with_stats(
                     "soft_tail_count": soft_cnt,
                     "outlier_count": out_cnt,
                     "pattern": pat.to_dict(),
+                    "game_pid": rm.get("game_pid"),
+                    "session_warning": session_warnings["by_run"].get(rid),
                 }
             )
         tc["run_summaries"] = run_summaries
+        tc["session_warning"] = session_warnings["by_case"].get(cid)
         tc["total_hard_outliers"] = sum(rs["hard_outlier_count"] for rs in run_summaries)
         tc["total_soft_tails"] = sum(rs["soft_tail_count"] for rs in run_summaries)
         tc["total_outliers"] = sum(rs["outlier_count"] for rs in run_summaries)
@@ -2342,6 +2554,7 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
                 "INSERT INTO lnk_case_tech_config (test_case_id, tech_config_id, pipeline_order) VALUES (?, ?, ?);",
                 [(saved_id, cfg_id, idx) for idx, cfg_id in enumerate(tech_ids, start=1)],
             )
+        _sync_existing_queue_if_present(conn, fields["project_id"])
         _touch_project(conn, fields["project_id"])
     _mark_services_mutation(affected_project_ids=[fields["project_id"]])
     return saved_id
@@ -2405,6 +2618,9 @@ def apply_bulk_case_patch(case_ids: list[int] | tuple[int, ...], patch: dict[str
                 ).fetchall()
             }
         updated = _apply_bulk_patch_conn(conn, case_ids, patch)
+        if updated > 0:
+            for pid_t in touched_pids:
+                _sync_existing_queue_if_present(conn, pid_t)
     if updated > 0 and touched_pids:
         _mark_services_mutation(affected_project_ids=touched_pids)
     return updated
@@ -2420,6 +2636,8 @@ def create_planned_cases_batch(project_id: int, planned_rows: list[dict[str, Any
     """Create multiple planned matrix test cases atomically, skipping exact duplicates."""
     with get_connection() as conn:
         res = _create_planned_cases_conn(conn, int(project_id), planned_rows)
+        if int(res.get("created_count", 0)) > 0:
+            _sync_existing_queue_if_present(conn, int(project_id))
     if int(res.get("created_count", 0)) > 0:
         _mark_services_mutation(affected_project_ids=[int(project_id)])
     return res
@@ -2431,6 +2649,7 @@ def update_test_case_status(test_case_id: int, status: str) -> None:
         proj_id = _project_id_for_case(conn, test_case_id)
         if proj_id is not None:
             conn.execute("UPDATE test_case SET status = ? WHERE id = ?;", (status, test_case_id))
+            _sync_existing_queue_if_present(conn, proj_id)
             _touch_project(conn, proj_id)
     if proj_id is not None:
         _mark_services_mutation(affected_project_ids=[proj_id])
@@ -2456,6 +2675,7 @@ def delete_test_case(test_case_id: int) -> None:
         ]
         conn.execute("DELETE FROM test_case WHERE id = ?;", (test_case_id,))
         deleted_caps = _cleanup_orphan_captures(conn, cand_caps)
+        _sync_existing_queue_if_present(conn, proj_id)
         _touch_project(conn, proj_id)
     _mark_services_mutation(
         affected_project_ids=[proj_id] if proj_id is not None else [],
@@ -2601,6 +2821,14 @@ def link_runs_from_case(source_case_id: int, target_case_id: int) -> dict[str, i
                     "title": sr["title"],
                     "run_timestamp": sr["run_timestamp"],
                     "note": sr["note"],
+                    "game_exe": sr["game_exe"],
+                    "game_pid": sr["game_pid"],
+                    "game_start_time_ms": sr["game_start_time_ms"],
+                    "game_session_key": sr["game_session_key"],
+                    "scaler_exe": sr["scaler_exe"],
+                    "scaler_pid": sr["scaler_pid"],
+                    "scaler_start_time_ms": sr["scaler_start_time_ms"],
+                    "scaler_session_key": sr["scaler_session_key"],
                 },
             )
             conn.executemany(
@@ -2944,6 +3172,11 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
 
         # Direct indexed HW telemetry & Frame Time fetch (no vw_run_hw_telemetry_coalesced / vw_run_frame_time scan)
         hw_by_run, _hw_src_by_run, ft_by_run, pm_ft_by_run = _load_hw_and_ft_for_runs(conn, run_ids)
+        session_warnings = (
+            _get_project_session_warnings_conn(conn, int(tc_dict["project_id"]))
+            if tc_dict
+            else {"by_run": {}, "by_case": {}, "same_case_count": 0, "cross_case_count": 0}
+        )
 
         matching_sources = _find_matching_cases_with_runs(conn, tc_dict) if tc_dict else []
 
@@ -2964,6 +3197,17 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         run["has_capframex"] = "CAPFRAMEX" in sources_present
         run["file_name"] = ", ".join(c["file_name"] for c in caps) if caps else ""
         run["is_shared"] = any(int(c.get("ref_count") or 1) > 1 for c in caps)
+        run["session_warning"] = session_warnings["by_run"].get(rid)
+        run["game_start_time_str"] = (
+            format_start_time_local(run.get("game_start_time_ms"))
+            if run.get("game_start_time_ms") is not None
+            else None
+        )
+        run["scaler_start_time_str"] = (
+            format_start_time_local(run.get("scaler_start_time_ms"))
+            if run.get("scaler_start_time_ms") is not None
+            else None
+        )
 
         run_valid_map = metrics_by_run_valid.get(rid, {})
         run_agg_entry = case_agg["runs"].get(rid, {})
@@ -3214,6 +3458,7 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         ),
         "case_pattern": case_pattern_dict,
         "matching_sources": matching_sources,
+        "session_warnings": session_warnings,
     }
 
 
@@ -3303,8 +3548,11 @@ def _finalize_run_capture(
     filename: str,
     title: str = "",
     note: str = "",
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
 ) -> tuple[int, list[int]]:
-    if run_id is None:
+    session_fields = _normalize_session_fields(process_snapshot)
+    is_new_run = run_id is None
+    if is_new_run:
         run_id = _upsert_row(
             conn,
             "test_run",
@@ -3313,11 +3561,16 @@ def _finalize_run_capture(
                 "title": title.strip() or Path(filename).stem,
                 "run_timestamp": _now_iso(),
                 "note": note.strip() or None,
+                **session_fields,
             },
         )
+    elif session_fields:
+        _enrich_run_session_fields_conn(conn, int(run_id), session_fields)
     unlinked_caps = _replace_source_link(conn, run_id, source_system, capture_id)
     deleted_caps = _cleanup_orphan_captures(conn, unlinked_caps)
     _mark_case_in_progress(conn, test_case_id)
+    if is_new_run:
+        _complete_queue_step_for_run_conn(conn, proj_id, test_case_id, int(run_id))
     _touch_project(conn, proj_id)
     return run_id, deleted_caps
 
@@ -3377,6 +3630,7 @@ def _persist_osltt_capture(
     title: str = "",
     note: str = "",
     run_id: int | None = None,
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
 ) -> int:
     if not measurements:
         raise ValueError("Cannot save OSLTT capture with 0 valid shots.")
@@ -3521,6 +3775,7 @@ def _persist_osltt_capture(
             filename=file_name,
             title=title,
             note=note,
+            process_snapshot=process_snapshot,
         )
     _mark_services_mutation(affected_project_ids=[proj_id], evicted_capture_ids=deleted_caps)
     return saved_run_id
@@ -3535,6 +3790,7 @@ def import_osltt_bytes(
     run_id: int | None = None,
     ingest_method: str = "FILE_IMPORT",
     raw_waveform_bytes: bytes | None = None,
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
 ) -> int:
     parsed = parse_osltt_csv(raw_bytes, filename=filename)
     file_hash = parsed.get("file_hash") or hashlib.sha256(raw_bytes).hexdigest()
@@ -3560,6 +3816,7 @@ def import_osltt_bytes(
         title=title,
         note=note,
         run_id=run_id,
+        process_snapshot=process_snapshot,
     )
 
 
@@ -3579,6 +3836,7 @@ def import_osltt_direct(
     firmware_version: str | None = None,
     board_name: str | None = None,
     run_id: int | None = None,
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
 ) -> int:
     """Persist a Tier 2 direct-serial OSLTT capture into hub_capture, sat_osltt_*, and test_run."""
     return _persist_osltt_capture(
@@ -3599,6 +3857,7 @@ def import_osltt_direct(
         title=title,
         note=note,
         run_id=run_id,
+        process_snapshot=process_snapshot,
     )
 
 
@@ -4226,6 +4485,7 @@ def import_presentmon_bytes(
     note: str = "",
     run_id: int | None = None,
     ingest_method: str = "FILE_IMPORT",
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
 ) -> int:
     parsed = parse_presentmon_csv(raw_bytes, filename=filename)
     file_hash = parsed["file_hash"]
@@ -4273,6 +4533,7 @@ def import_presentmon_bytes(
             filename=filename,
             title=title,
             note=note,
+            process_snapshot=process_snapshot,
         )
     _mark_services_mutation(affected_project_ids=[proj_id], evicted_capture_ids=deleted_caps)
     return saved_run_id
@@ -4446,7 +4707,9 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
                    p.name AS project_name,
                    p.target_runs_per_case,
                    p.min_valid_shots_per_run,
-                   p.target_ci_moe_ms AS project_target_ci_moe_ms
+                   p.target_ci_moe_ms AS project_target_ci_moe_ms,
+                   p.require_restart_between_cases,
+                   p.target_game_exe
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id

@@ -10,6 +10,7 @@ from nicegui import run, ui
 from analysis.case_matrix import CASE_STATUS_LABELS, COMPLETED_STATUSES
 from analysis.invariants import analyze_case_invariants
 from analysis.pareto import extract_effective_fps
+from capture.process_identity import list_candidate_game_processes
 from capture.watcher import CaptureManager
 import services
 from stats import compute_project_omnibus
@@ -84,6 +85,7 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
             "group_chart_mode": "range",
             "case_chart_mode": "timeline",
             "run_chart_mode": "scatter",
+            "protocol_drawer_open": False,
             "sel": {"level": 1, "group_key": None, "case_id": None, "run_id": None},
         },
     )
@@ -94,9 +96,11 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
         wb["collapsed_groups"] = set()
         wb["collapsed_cases"] = set()
         wb["seen_case_ids"] = set()
+        wb["protocol_drawer_open"] = False
         wb["sel"] = {"level": 1, "group_key": None, "case_id": None, "run_id": None}
     wb.setdefault("seen_case_ids", set())
     wb.setdefault("run_chart_mode", "scatter")
+    wb.setdefault("protocol_drawer_open", False)
     return wb
 
 
@@ -531,6 +535,7 @@ def render_workbench(
     wb = ensure_wb_state(ui_state, pid_int)
     init_ref_data = services.get_reference_data()
     init_cases, init_omnibus = services.list_test_cases_with_stats(pid_int)
+    init_queue = services.get_or_init_project_queue(pid_int)
     sync_default_case_collapse(wb, init_cases)
     if not ui_state.get("last_template") and init_cases:
         ui_state["last_template"] = dict(init_cases[-1])
@@ -540,6 +545,7 @@ def render_workbench(
         "ref_data": init_ref_data,
         "cases": init_cases,
         "omnibus": init_omnibus,
+        "queue": init_queue,
         "cases_by_id": {int(c["id"]): c for c in init_cases},
         "facet_catalog": _build_facet_catalog(init_cases),
         "group_invariants": {},
@@ -567,6 +573,7 @@ def render_workbench(
         sync_default_case_collapse(wb, fresh_cases)
         wb_data["cases"] = fresh_cases
         wb_data["omnibus"] = fresh_omnibus
+        wb_data["queue"] = services.get_or_init_project_queue(pid_int)
         wb_data["cases_by_id"] = {int(c["id"]): c for c in fresh_cases}
         wb_data["facet_catalog"] = _build_facet_catalog(fresh_cases)
         if not ui_state.get("last_template") and fresh_cases:
@@ -616,6 +623,7 @@ def render_workbench(
     case_row_refreshers: dict[int, Callable[[], None]] = {}
     safe_tree_ref: dict[str, Callable[[], None]] = {}
     safe_detail_ref: dict[str, Callable[[], None]] = {}
+    safe_protocol_ref: dict[str, Callable[[], None]] = {}
     safe_facets_refs: dict[str, Callable[[], None]] = {}
     active_l2_ref: dict[str, Any] = {"cid": None, "update": None}
 
@@ -629,6 +637,11 @@ def render_workbench(
 
     def _refresh_detail_safe() -> None:
         fn = safe_detail_ref.get("fn")
+        if fn is not None:
+            fn()
+
+    def _refresh_protocol_safe() -> None:
+        fn = safe_protocol_ref.get("fn")
         if fn is not None:
             fn()
 
@@ -661,12 +674,14 @@ def render_workbench(
         prev_sel = dict(wb["sel"])
         wb["sel"] = {"level": 1, "group_key": group_key, "case_id": None, "run_id": None}
         _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_protocol_safe()
         _refresh_detail_safe()
 
     def select_level2(case_id: int) -> None:
         prev_sel = dict(wb["sel"])
         wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": None}
         _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_protocol_safe()
         _refresh_detail_safe()
 
     def select_level3(case_id: int, run_id: int) -> None:
@@ -674,9 +689,70 @@ def render_workbench(
         wb["collapsed_cases"].discard(int(case_id))
         wb["sel"] = {"level": 3, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": int(run_id)}
         _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_protocol_safe()
         _refresh_detail_safe()
 
     pending_mutations: set[str] = set()
+
+    async def guarded_arm_case(case_id: int | None, *, focus_after: bool = False) -> None:
+        """Pre-arm restart guard: check live game process against active runs before arming."""
+        if case_id is None:
+            on_smart_arm(None)
+            return
+        cid_target = int(case_id)
+        m_key = f"guard_arm:{cid_target}"
+        if m_key in pending_mutations:
+            return
+        pending_mutations.add(m_key)
+        client = current_client()
+        try:
+            conflict = await run.io_bound(services.check_live_session_conflict, pid_int, cid_target)
+        except Exception:
+            conflict = None
+        finally:
+            pending_mutations.discard(m_key)
+
+        if conflict is None:
+            on_smart_arm(cid_target)
+            if focus_after:
+                select_level2(cid_target)
+            return
+
+        proc = conflict.process
+        proc_line = f"{proc.exe} · PID {proc.pid} · started {proc.start_time_str}"
+        title_txt = (
+            "Same Game Launch Already Captured"
+            if conflict.kind == "same_case"
+            else "Game Not Restarted Between Cases"
+        )
+        with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-md p-5 gap-3"):
+            with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("warning_amber", size="20px").classes("ll-text-warning")
+                    ui.label(title_txt).classes("text-base font-semibold ll-text")
+                ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+
+            with ui.column().classes("w-full ll-callout ll-callout-warn gap-1"):
+                ui.label(proc_line).classes("ll-num text-xs font-semibold ll-text")
+                ui.label(conflict.summary).classes("text-xs ll-text-warning font-medium")
+
+            ui.label(conflict.detail).classes("text-xs ll-text-muted leading-snug")
+
+            def _arm_anyway() -> None:
+                dlg.close()
+                on_smart_arm(cid_target)
+                if focus_after:
+                    select_level2(cid_target)
+
+            with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
+                ui.button("Arm Anyway", color=None, on_click=_arm_anyway).props("dense no-caps").classes(
+                    "ll-btn-warn text-xs px-3"
+                )
+                ui.button("Cancel (Restart Game First)", on_click=dlg.close).props("dense no-caps").classes(
+                    "ll-btn-primary text-xs px-3"
+                )
+
+        dlg.open()
 
     async def discard_run(case_id: int, run_id: int, *, rearm: bool, btn: Any = None) -> None:
         m_key = f"discard_run:{int(run_id)}"
@@ -1098,6 +1174,14 @@ def render_workbench(
                                                                     else:
                                                                         ui.label("· PLANNED").classes("ll-text-subtle")
 
+                                                                c_sw = tc.get("session_warning")
+                                                                if c_sw and int(c_sw.get("same_case_duplicate_run_count") or 0) > 0:
+                                                                    with ui.row().classes(
+                                                                        "ll-badge ll-badge-warn items-center gap-0.5 shrink-0 text-[0.625rem]"
+                                                                    ).tooltip(c_sw.get("tooltip") or c_sw.get("summary_label") or "Duplicate game session"):
+                                                                        ui.icon("warning_amber", size="11px")
+                                                                        ui.label(str(c_sw.get("summary_label") or "Same launch"))
+
                                                                 with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
                                                                     "click.stop", lambda: None
                                                                 ):
@@ -1110,7 +1194,7 @@ def render_workbench(
                                                                         "Armed" if is_armed else "Arm",
                                                                         icon="bolt" if is_armed else None,
                                                                         color=None,
-                                                                        on_click=lambda xid=cid, armed=is_armed: on_smart_arm(None if armed else xid),
+                                                                        on_click=lambda xid=cid, armed=is_armed: guarded_arm_case(None if armed else xid),
                                                                     ).props("dense no-caps").classes(arm_cls)
 
                                                                     with ui.button(icon="more_vert").props(
@@ -1177,6 +1261,16 @@ def render_workbench(
                                                                             ui.label(f"{fmt(rs['geomean'], 1)} ms").classes("ll-text font-semibold")
 
                                                                         with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
+                                                                            r_sw = rs.get("session_warning")
+                                                                            if r_sw and (r_sw.get("same_case_duplicate") or r_sw.get("cross_case_duplicate")):
+                                                                                sw_tip_bits = []
+                                                                                if r_sw.get("same_case_duplicate"):
+                                                                                    sw_tip_bits.append(str(r_sw["same_case_duplicate"]["tooltip"]))
+                                                                                if r_sw.get("cross_case_duplicate"):
+                                                                                    sw_tip_bits.append(str(r_sw["cross_case_duplicate"]["tooltip"]))
+                                                                                ui.icon("warning_amber", size="13px").classes(
+                                                                                    "ll-text-warning shrink-0"
+                                                                                ).tooltip("\n".join(sw_tip_bits))
                                                                             if out_cnt > 0:
                                                                                 o_cls = "ll-text-danger" if hard_cnt > 0 else "ll-text-warning"
                                                                                 o_lbl = f"{hard_cnt}/{soft_cnt}" if (hard_cnt > 0 and soft_cnt > 0) else str(out_cnt)
@@ -1203,8 +1297,246 @@ def render_workbench(
                 safe_tree_ref["fn"] = guard_refreshable(outliner_tree, on_complete=_restore_tree_scroll)
 
         # ---------------------------------------------------------------------
-        # RIGHT PANE: CONTEXT-SENSITIVE ANALYTICS DETAIL (LEVELS 1, 2, 3)
+        # RIGHT PANE: RUN PROTOCOL BAR + CONTEXT-SENSITIVE ANALYTICS DETAIL
         # ---------------------------------------------------------------------
+        detail_shell = ui.element("div").classes("ll-detail-shell")
+        with detail_shell:
+            @ui.refreshable
+            def protocol_strip() -> None:
+                q = wb_data.get("queue") or {}
+                total_n = int(q.get("total_count") or 0)
+                if total_n <= 0:
+                    return
+                block_idx = int(q.get("block_index") or 1)
+                done_n = int(q.get("done_count") or 0)
+                step_num = min(done_n + 1, total_n)
+                next_it = q.get("next_item")
+                is_level1 = wb["sel"].get("level", 1) == 1
+                drawer_open = bool(wb.get("protocol_drawer_open", False))
+
+                async def _do_skip() -> None:
+                    if not next_it:
+                        return
+                    client = current_client()
+                    try:
+                        wb_data["queue"] = await run.io_bound(services.skip_queue_step, int(next_it["id"]))
+                        safe_notify(f"Skipped {next_it['short_label']} in Block {block_idx}", client=client, type="info")
+                        _refresh_protocol_safe()
+                    except Exception as exc:
+                        safe_notify(f"Skip failed: {exc}", client=client, type="negative")
+
+                async def _do_reshuffle() -> None:
+                    client = current_client()
+                    try:
+                        wb_data["queue"] = await run.io_bound(services.reshuffle_pending_block, pid_int)
+                        safe_notify(f"Reshuffled remaining steps in Block {block_idx}", client=client, type="info")
+                        _refresh_protocol_safe()
+                    except Exception as exc:
+                        safe_notify(f"Reshuffle failed: {exc}", client=client, type="negative")
+
+                def _toggle_drawer() -> None:
+                    wb["protocol_drawer_open"] = not bool(wb.get("protocol_drawer_open", False))
+                    _refresh_protocol_safe()
+
+                with ui.element("div").classes("ll-protocol-strip"):
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        with ui.row().classes("items-center gap-2 min-w-0 flex-1 flex-nowrap overflow-hidden"):
+                            ui.icon("playlist_play", size="16px").classes("ll-text-accent shrink-0")
+                            ui.label(f"Block {block_idx} · Step {step_num}/{total_n}").classes(
+                                "ll-num text-xs font-semibold ll-text shrink-0"
+                            )
+                            if next_it:
+                                ui.label("— Next:").classes("text-xs ll-text-muted shrink-0")
+                                ui.button(
+                                    str(next_it["case_label"]),
+                                    color=None,
+                                    on_click=lambda cid_j=int(next_it["test_case_id"]): select_level2(cid_j),
+                                ).props("flat dense no-caps").classes(
+                                    "ll-btn-ghost text-xs font-semibold ll-text-accent px-1.5 min-w-0 truncate"
+                                ).tooltip("Jump to next scheduled test case")
+
+                        with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
+                            if next_it:
+                                ui.button(
+                                    "Arm Next",
+                                    icon="bolt",
+                                    color=None,
+                                    on_click=lambda cid_a=int(next_it["test_case_id"]): guarded_arm_case(
+                                        cid_a, focus_after=True
+                                    ),
+                                ).props("dense no-caps").classes("ll-btn-primary text-[0.72rem] px-2.5")
+                            if is_level1 and next_it:
+                                ui.button(
+                                    "Skip",
+                                    icon="skip_next",
+                                    color=None,
+                                    on_click=_do_skip,
+                                ).props("dense no-caps").classes("ll-btn-secondary text-[0.72rem] px-2").tooltip(
+                                    "Skip this step in the current block"
+                                )
+                                ui.button(
+                                    "Reshuffle",
+                                    icon="shuffle",
+                                    color=None,
+                                    on_click=_do_reshuffle,
+                                ).props("dense no-caps").classes("ll-btn-secondary text-[0.72rem] px-2").tooltip(
+                                    "Randomly reorder remaining pending steps (completed history preserved)"
+                                )
+                            ui.button(
+                                "Queue & Protocol",
+                                icon="expand_less" if drawer_open else "expand_more",
+                                color=None,
+                                on_click=_toggle_drawer,
+                            ).props("dense no-caps").classes("ll-btn-secondary text-[0.72rem] px-2")
+
+                if drawer_open:
+                    with ui.element("div").classes("ll-protocol-drawer"):
+                        with ui.column().classes("w-full gap-2.5"):
+                            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                                ui.label(f"Block {block_idx} Randomized Order ({done_n}/{total_n} done)").classes(
+                                    "ll-section-label"
+                                )
+                                if not is_level1 and next_it:
+                                    with ui.row().classes("items-center gap-1"):
+                                        ui.button("Skip Next", icon="skip_next", color=None, on_click=_do_skip).props(
+                                            "dense no-caps"
+                                        ).classes("ll-btn-secondary text-[0.6875rem] px-2")
+                                        ui.button("Reshuffle", icon="shuffle", color=None, on_click=_do_reshuffle).props(
+                                            "dense no-caps"
+                                        ).classes("ll-btn-secondary text-[0.6875rem] px-2")
+
+                            next_id = int(next_it["id"]) if next_it else None
+                            with ui.row().classes("w-full gap-1.5 flex-wrap"):
+                                for it in q.get("items") or []:
+                                    st = str(it["status"])
+                                    is_next = next_id is not None and int(it["id"]) == next_id
+                                    if st == "completed":
+                                        chip_cls, icon_n, st_lbl = "ll-badge-ok", "check_circle", "Done"
+                                    elif st == "skipped":
+                                        chip_cls, icon_n, st_lbl = "ll-badge-warn", "redo", "Skipped"
+                                    elif is_next:
+                                        chip_cls, icon_n, st_lbl = "ll-badge-info", "arrow_forward", "Next"
+                                    else:
+                                        chip_cls, icon_n, st_lbl = "ll-badge-neutral", "radio_button_unchecked", "Pending"
+
+                                    with ui.row().classes(
+                                        f"ll-badge {chip_cls} items-center gap-1 cursor-pointer px-2 py-0.5"
+                                    ).on("click", lambda _e, cid_j=int(it["test_case_id"]): select_level2(cid_j)).tooltip(
+                                        f"{it['case_label']} · {st_lbl} ({it['run_count']} runs) — click to inspect"
+                                    ):
+                                        ui.icon(icon_n, size="12px")
+                                        ui.label(str(it["short_label"])).classes("text-[0.72rem]")
+                                        if st == "pending":
+                                            ui.button(
+                                                icon="bolt",
+                                                color=None,
+                                                on_click=lambda _e, cid_a=int(it["test_case_id"]): guarded_arm_case(
+                                                    cid_a, focus_after=True
+                                                ),
+                                            ).props("flat round dense size=xs").classes("ll-btn-ghost").on(
+                                                "click.stop", lambda: None
+                                            ).tooltip("Arm this test case")
+
+                            # Protocol & Restart Guard Settings
+                            with ui.row().classes("w-full items-center justify-between gap-3 pt-2 ll-divider-t flex-wrap"):
+                                async def _on_req_restart_change(e: Any) -> None:
+                                    client = current_client()
+                                    try:
+                                        await run.io_bound(
+                                            services.update_project_protocol_settings,
+                                            pid_int,
+                                            require_restart_between_cases=bool(e.value),
+                                        )
+                                        safe_notify("Updated cross-case restart guard setting", client=client, type="positive")
+                                        _notify_case_mutated(set(wb_data["cases_by_id"].keys()), structural=False)
+                                    except Exception as exc:
+                                        safe_notify(f"Failed saving setting: {exc}", client=client, type="negative")
+
+                                ui.checkbox(
+                                    "Warn if game wasn't restarted between different test cases",
+                                    value=bool(q.get("require_restart_between_cases", True)),
+                                    on_change=_on_req_restart_change,
+                                ).props("dense").classes("text-xs ll-text")
+
+                                with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                                    exe_in = ui.input(
+                                        label="Target Game Executable",
+                                        value=str(q.get("target_game_exe") or ""),
+                                        placeholder="e.g. Cyberpunk2077.exe",
+                                    ).props("dense outlined clearable").classes("w-56 ll-num text-xs")
+
+                                    async def _save_target_exe(override: str | None = None) -> None:
+                                        client = current_client()
+                                        val = (override if override is not None else (exe_in.value or "")).strip()
+                                        try:
+                                            res = await run.io_bound(
+                                                services.update_project_protocol_settings,
+                                                pid_int,
+                                                target_game_exe=val or None,
+                                            )
+                                            wb_data["queue"]["target_game_exe"] = res["target_game_exe"]
+                                            if override is not None:
+                                                exe_in.set_value(res["target_game_exe"] or "")
+                                            safe_notify(
+                                                f"Target game executable set to {res['target_game_exe']}"
+                                                if res["target_game_exe"]
+                                                else "Cleared target game executable override",
+                                                client=client,
+                                                type="positive",
+                                            )
+                                        except Exception as exc:
+                                            safe_notify(f"Failed saving executable: {exc}", client=client, type="negative")
+
+                                    exe_in.on("keydown.enter", lambda: _save_target_exe())
+
+                                    async def _open_autodetect_picker() -> None:
+                                        client = current_client()
+                                        try:
+                                            procs = await run.io_bound(list_candidate_game_processes)
+                                        except Exception as exc:
+                                            safe_notify(f"Process scan failed: {exc}", client=client, type="negative")
+                                            return
+                                        with ui.dialog() as pdlg, ui.card().classes("ll-dialog w-full max-w-md p-4 gap-2.5"):
+                                            with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+                                                ui.label("Select Running Game Process").classes("text-sm font-semibold ll-text")
+                                                ui.button(icon="close", on_click=pdlg.close).props(
+                                                    "flat round dense size=xs"
+                                                ).classes("ll-btn-ghost")
+                                            if not procs:
+                                                ui.label("No candidate game windows detected right now.").classes(
+                                                    "text-xs ll-text-muted py-2"
+                                                )
+                                            else:
+                                                with ui.column().classes("w-full max-h-64 overflow-y-auto gap-1"):
+                                                    for pr in procs:
+                                                        async def _pick(exe_name: str = pr.exe) -> None:
+                                                            pdlg.close()
+                                                            await _save_target_exe(exe_name)
+
+                                                        with ui.row().classes(
+                                                            "w-full ll-flat-row items-center justify-between px-2.5 py-1.5 cursor-pointer text-xs"
+                                                        ).on("click", _pick):
+                                                            ui.label(pr.exe).classes("ll-num font-semibold ll-text")
+                                                            ui.label(f"PID {pr.pid} · {pr.start_time_str}").classes(
+                                                                "ll-num text-[0.6875rem] ll-text-muted"
+                                                            )
+                                        pdlg.open()
+
+                                    ui.button("Save", color=None, on_click=lambda: _save_target_exe()).props(
+                                        "dense no-caps"
+                                    ).classes("ll-btn-secondary text-xs px-2")
+                                    ui.button(
+                                        "Auto-detect",
+                                        icon="radar",
+                                        color=None,
+                                        on_click=_open_autodetect_picker,
+                                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2").tooltip(
+                                        "Scan currently running windowed processes to pick the game .exe"
+                                    )
+
+            protocol_strip()
+            safe_protocol_ref["fn"] = guard_refreshable(protocol_strip)
+
         @ui.refreshable
         def detail_pane() -> None:
             active_l2_ref["cid"] = None
@@ -1413,7 +1745,7 @@ def render_workbench(
                             f"Arm Next Planned Case (#{p0['id']})",
                             icon="bolt",
                             color=None,
-                            on_click=lambda xid=int(p0["id"]): (on_smart_arm(xid), select_level2(xid)),
+                            on_click=lambda xid=int(p0["id"]): guarded_arm_case(xid, focus_after=True),
                         ).props("dense no-caps").classes("ll-btn-positive text-xs px-3")
                 return
 
@@ -1506,12 +1838,19 @@ def render_workbench(
                                 "w-full ll-flat-row items-center px-2.5 py-1.5 flex-nowrap gap-2 text-xs cursor-pointer"
                             ).on("click", lambda _e, xid=cid: select_level2(xid)):
                                 ui.label(f"#{cid}").classes("w-11 shrink-0 ll-num ll-text-muted")
-                                with ui.element("div").classes("flex-1 min-w-0"):
+                                with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-wrap"):
                                     render_pipeline_tech_tags(
                                         c,
                                         invariants=grp_invariants,
                                         dark_mode=dark_mode,
                                     )
+                                    c_sw = c.get("session_warning")
+                                    if c_sw and int(c_sw.get("same_case_duplicate_run_count") or 0) > 0:
+                                        with ui.row().classes(
+                                            "ll-badge ll-badge-warn items-center gap-0.5 shrink-0 text-[0.65rem]"
+                                        ).tooltip(c_sw.get("tooltip") or c_sw.get("summary_label") or "Same launch"):
+                                            ui.icon("warning_amber", size="12px")
+                                            ui.label(str(c_sw.get("summary_label") or "Same launch"))
                                 ui.label(str(c["run_count"])).classes("w-11 text-right shrink-0 ll-num")
                                 ui.label(f"{fmt(gm)} ms").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
                                 d_lbl = ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
@@ -1572,7 +1911,7 @@ def render_workbench(
                                     f"Arm Next Planned Case (#{p0['id']})",
                                     icon="bolt",
                                     color=None,
-                                    on_click=lambda xid=int(p0["id"]): (on_smart_arm(xid), select_level2(xid)),
+                                    on_click=lambda xid=int(p0["id"]): guarded_arm_case(xid, focus_after=True),
                                 ).props("dense no-caps").classes("ll-btn-positive text-xs w-full")
                             else:
                                 with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-ok text-xs"):
@@ -1713,7 +2052,7 @@ def render_workbench(
                             "Armed" if is_armed else "Arm Case",
                             icon="bolt" if is_armed else "sensors",
                             color=None,
-                            on_click=lambda: on_smart_arm(None if is_armed else cid),
+                            on_click=lambda: guarded_arm_case(None if is_armed else cid),
                         ).props("dense no-caps").classes(
                             "ll-btn-positive text-xs px-2.5" if is_armed else "ll-btn-secondary text-xs px-2.5"
                         )
@@ -1955,9 +2294,44 @@ def render_workbench(
                                     ).style(row_opacity).on("click", lambda _e, xrid=rid: select_level3(cid, xrid)):
                                         ui.label(f"Run {idx + 1}").classes("w-14 shrink-0 font-semibold ll-text")
                                         with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-nowrap"):
+                                            cap_tip = r["file_name"] or r["title"] or f"Run {idx + 1}"
+                                            if r.get("game_pid") is not None:
+                                                cap_tip += (
+                                                    f"\nProcess: {r.get('game_exe') or 'Game'} · "
+                                                    f"PID {r['game_pid']} · started {r.get('game_start_time_str') or '?'}"
+                                                )
+                                            if r.get("scaler_pid") is not None:
+                                                cap_tip += (
+                                                    f"\nScaler: {r.get('scaler_exe') or 'Scaler'} · "
+                                                    f"PID {r['scaler_pid']} · started {r.get('scaler_start_time_str') or '?'}"
+                                                )
                                             ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
                                                 "truncate ll-num text-[0.6875rem] ll-text-muted min-w-0"
-                                            ).tooltip(r["file_name"] or r["title"])
+                                            ).tooltip(cap_tip)
+                                            r_sw = r.get("session_warning") or {}
+                                            same_dup = r_sw.get("same_case_duplicate")
+                                            cross_dup = r_sw.get("cross_case_duplicate")
+                                            if same_dup:
+                                                pid_lbl = (
+                                                    f"Same Session (PID {same_dup['game_pid']})"
+                                                    if same_dup.get("game_pid") is not None
+                                                    else "Same Session"
+                                                )
+                                                with ui.row().classes(
+                                                    "ll-badge ll-badge-warn ll-num items-center gap-0.5 shrink-0 text-[0.625rem]"
+                                                ).tooltip(str(same_dup.get("tooltip") or pid_lbl)):
+                                                    ui.icon("warning_amber", size="12px")
+                                                    ui.label(pid_lbl)
+                                            if cross_dup:
+                                                with ui.row().classes(
+                                                    "ll-badge ll-badge-warn items-center gap-0.5 shrink-0 text-[0.625rem]"
+                                                ).tooltip(str(cross_dup.get("tooltip") or "Shared game launch")):
+                                                    ui.icon("warning_amber", size="12px")
+                                                    ui.label("Shared Launch")
+                                            if r.get("game_pid") is not None and not same_dup:
+                                                ui.label(f"PID {r['game_pid']}").classes(
+                                                    "ll-num text-[0.625rem] ll-text-subtle shrink-0"
+                                                ).tooltip(cap_tip)
                                             if not in_agg:
                                                 ui.label("SW-only (excluded from HW aggregate)").classes(
                                                     "ll-badge ll-badge-neutral shrink-0 text-[0.625rem]"
@@ -2322,6 +2696,26 @@ def render_workbench(
                             _render_pattern_badge(r.get("pattern"))
                             if prov_txt:
                                 ui.label(prov_txt).classes("text-[0.6875rem] ll-text-muted")
+                            if r.get("game_pid") is not None:
+                                proc_txt = f"{r.get('game_exe') or 'Game'} · PID {r['game_pid']}"
+                                if r.get("game_start_time_str"):
+                                    proc_txt += f" · {r['game_start_time_str']}"
+                                ui.label(proc_txt).classes("ll-badge ll-badge-neutral ll-num")
+                            r_sw3 = r.get("session_warning") or {}
+                            if r_sw3.get("same_case_duplicate"):
+                                sd3 = r_sw3["same_case_duplicate"]
+                                with ui.row().classes("ll-badge ll-badge-warn ll-num items-center gap-1").tooltip(
+                                    str(sd3.get("tooltip") or "")
+                                ):
+                                    ui.icon("warning_amber", size="12px")
+                                    ui.label(f"Same Session (PID {sd3.get('game_pid')})")
+                            if r_sw3.get("cross_case_duplicate"):
+                                cd3 = r_sw3["cross_case_duplicate"]
+                                with ui.row().classes("ll-badge ll-badge-warn items-center gap-1").tooltip(
+                                    str(cd3.get("tooltip") or "")
+                                ):
+                                    ui.icon("warning_amber", size="12px")
+                                    ui.label("Shared Launch")
                             for flag in diag.get("flags", []):
                                 is_hard_flag = "hard anomal" in flag.lower()
                                 b_cls = "ll-badge ll-badge-danger" if is_hard_flag else "ll-badge ll-badge-warn"
@@ -2631,7 +3025,8 @@ def render_workbench(
                             l3_samples_rows()
                             l3_sel_refresh_ref["fn"] = guard_refreshable(l3_samples_rows)
 
-        detail_pane()
+        with detail_shell:
+            detail_pane()
         safe_detail_ref["fn"] = guard_refreshable(detail_pane)
 
     def _refresh_case_data(affected_case_ids: set[int] | frozenset[int] | None, structural: bool) -> None:
@@ -2679,6 +3074,7 @@ def render_workbench(
             in_place_ok = bool(active_l2_ref["update"]())
         if not in_place_ok:
             _refresh_detail_safe()
+        _refresh_protocol_safe()
         services.log_slow_operation(
             "ui_workbench_refresh",
             (time.perf_counter() - t0) * 1000.0,
@@ -2703,6 +3099,7 @@ def render_workbench(
         wb["collapsed_cases"].discard(cid)
         wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": cid, "run_id": None}
         _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_protocol_safe()
         _refresh_detail_safe()
 
     return WorkbenchHandles(
