@@ -11,9 +11,11 @@ import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.collections import LineCollection, PatchCollection
-from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.colors import LinearSegmentedColormap, to_rgba
 from matplotlib.figure import Figure
+from matplotlib.legend_handler import HandlerBase
 from matplotlib.lines import Line2D
+from matplotlib.offsetbox import AnnotationBbox, HPacker, TextArea
 from matplotlib.patches import FancyBboxPatch, Rectangle
 import numpy as np
 from scipy.interpolate import PchipInterpolator
@@ -37,6 +39,7 @@ from stats import (
     compute_metric_omnibus,
     compute_pooled_ci95,
     compute_project_omnibus,
+    compute_series_ci95,
     summarize_ci_moe,
     summarize_run_counts,
 )
@@ -46,6 +49,7 @@ from ui.colors import (
     bar_color_for_case,
     contrast_vendor_color,
     contrasting_ink,
+    resolve_scaling_series_colors,
     resolve_vendor_colors as _resolve_vendor_colors_core,
     scaling_palette,
     vendor_family_for_tech,
@@ -257,7 +261,11 @@ class ChartConfig:
     scaling_group_by: str = "auto"  # 'auto' | 'model_version' | 'app_version' | 'quality_preset' | 'capture_api' | 'queue_target'
     scaling_curve_style: str = "smooth"  # 'smooth' | 'linear'
     scaling_baseline_mode: str = "reference"  # 'reference' | 'anchor' | 'off'
+    scaling_color_style: str = "vendor"  # 'vendor' | 'palette' | 'custom'
     scaling_show_values: bool = True
+    scaling_bands_show_center: bool = True
+    scaling_bands_show_ci_text: bool = False
+    scaling_bands_opacity: float = 0.05
     pareto_x_metric: str = "effective_fps"
     pareto_y_metric: str = "latency_geomean_ms"
     pareto_third_dim: str = "none"  # 'none' | 'gpu_power_w' | 'weighted_score' | 'pareto_3d'
@@ -275,6 +283,7 @@ class ChartConfig:
     dark_mode: bool = True
     custom_labels: dict[int, str] = field(default_factory=dict)
     custom_colors: dict[int, str] = field(default_factory=dict)
+    custom_series_colors: dict[str, str] = field(default_factory=dict)
 
 
 # --- Metric, Facet & Label Helpers ---
@@ -382,17 +391,50 @@ def active_latency_ci95(
     return None
 
 
-def _format_ci_moe_pill(moe_summary: dict[str, Any]) -> str:
+def active_metric_ci95(
+    tc: dict[str, Any],
+    metric: str = "geomean",
+    latency_stage: str = "AUTO",
+) -> tuple[float, float, float] | None:
+    """Return `(err_low, err_high, half_width)` 95% CI for any latency or telemetry metric."""
+    spec = METRIC_SPECS.get(metric)
+    if not spec or spec.get("is_latency"):
+        return active_latency_ci95(tc, metric, latency_stage)
+    run_vals = (tc.get("telemetry_run_values") or {}).get(metric)
+    t_stats = (tc.get("telemetry_stats") or {}).get(metric) or {}
+    moe = compute_series_ci95(
+        run_vals,
+        stddev=t_stats.get("stddev"),
+        count=t_stats.get("count"),
+    )
+    if moe is not None and math.isfinite(moe) and moe >= 0.0:
+        return (moe, moe, moe)
+    return None
+
+
+def _format_ci_moe_value(val: float, metric: str = "geomean") -> str:
+    spec = METRIC_SPECS.get(metric)
+    if not spec or spec.get("is_latency"):
+        return f"{float(val):.2f}"
+    fmt = str(spec.get("fmt") or "{:.2f}")
+    if fmt == "{:.0f}":
+        return f"{float(val):.1f}"
+    return fmt.format(float(val))
+
+
+def _format_ci_moe_pill(moe_summary: dict[str, Any], metric: str = "geomean") -> str:
     cnt = int(moe_summary.get("count") or 0)
     lo = moe_summary.get("min_moe")
     hi = moe_summary.get("max_moe")
     if cnt <= 0 or lo is None or hi is None:
         return ""
-    lo_s = f"{float(lo):.2f}"
-    hi_s = f"{float(hi):.2f}"
+    spec = METRIC_SPECS.get(metric)
+    suffix = str(spec.get("suffix") or " ms") if spec else " ms"
+    lo_s = _format_ci_moe_value(float(lo), metric)
+    hi_s = _format_ci_moe_value(float(hi), metric)
     if cnt == 1 or lo_s == hi_s:
-        return f"95% CI MoE: ±{hi_s} ms"
-    return f"95% CI MoE: ±{lo_s}–{hi_s} ms"
+        return f"95% CI MoE: ±{hi_s}{suffix}"
+    return f"95% CI MoE: ±{lo_s}–{hi_s}{suffix}"
 
 
 def active_metric_stats(
@@ -857,16 +899,27 @@ def build_telemetry_omnibus_pills(
         pills.append((f"Source: {src_txt} · {n_clause}", src_style))
         n_in_source = True
 
+    ci_moe_summary = summarize_ci_moe(
+        [ci[2] if (ci := active_metric_ci95(c, metric_key)) else None for c in chosen]
+    )
+    ci_pill_txt = _format_ci_moe_pill(ci_moe_summary, metric_key)
+
+    def _append_tel_ci_pill() -> None:
+        if ci_pill_txt:
+            pills.append((ci_pill_txt, info_style))
+
     prefix = "Subset KW (Runs)" if len(chosen) < total_measured else "KW (Runs)"
 
     if om["cases_with_data"] < 2:
         if not n_in_source:
             pills.append((f"Telemetry: {n_clause}", neutral_style))
+        _append_tel_ci_pill()
         return pills
 
     if om["cases_with_multi_runs"] < 2:
         kw_lbl = f"{prefix}: n/a (need ≥2 runs/case)" if n_in_source else f"{prefix}: n/a (need ≥2 runs/case) · {n_clause}"
         pills.append((kw_lbl, neutral_style))
+        _append_tel_ci_pill()
         return pills
 
     p_val = om["p_value"]
@@ -879,6 +932,7 @@ def build_telemetry_omnibus_pills(
 
     kw_lbl = f"{prefix}: {_fmt_p_clause(p_val)}" if n_in_source else f"{prefix}: {_fmt_p_clause(p_val)} · {n_clause}"
     pills.append((kw_lbl, style))
+    _append_tel_ci_pill()
     return pills
 
 
@@ -1018,7 +1072,7 @@ def build_omnibus_pills(
 def figure_size(chart_type: str, n_cases: int, waterfall_layout: str = "stepped") -> tuple[float, float]:
     if chart_type == "pareto":
         return (12.2, 7.2)
-    if chart_type == "scaling":
+    if chart_type in ("scaling", "scaling_bands"):
         return (11.5, 6.4)
     if chart_type == "waterfall":
         if waterfall_layout == "stepped":
@@ -2604,30 +2658,44 @@ def _build_scaling_series_specs(
 
 def _assign_scaling_colors(
     series_list: list[tuple[str, str, list[dict[str, Any]]]],
-    dark_mode: bool,
+    cfg_or_dark: ChartConfig | bool,
 ) -> list[str]:
-    palette = list(scaling_palette(dark_mode=dark_mode))
-    techs = {str(grp[2][0].get("fg_technology") or "").upper() for grp in series_list if grp[2]}
-    single_vendor = len(techs) <= 1
+    if isinstance(cfg_or_dark, bool):
+        return resolve_scaling_series_colors(
+            series_list,
+            color_style="palette",
+            dark_mode=cfg_or_dark,
+        )
+    return resolve_scaling_series_colors(
+        series_list,
+        color_style=cfg_or_dark.scaling_color_style,
+        dark_mode=cfg_or_dark.dark_mode,
+        shift_enabled=cfg_or_dark.vendor_color_shift,
+        shift_mode=cfg_or_dark.vendor_shift_mode,
+        shift_magnitude=cfg_or_dark.vendor_shift_magnitude,
+        shift_direction=cfg_or_dark.vendor_shift_direction,
+        custom_series_colors=cfg_or_dark.custom_series_colors,
+    )
 
-    colors: list[str] = []
-    used: set[str] = set()
-    pal_idx = 0
 
-    for _, _, grp_cases in series_list:
-        if not single_vendor and grp_cases:
-            vendor_clr = bar_color_for_case(grp_cases[0])
-            if vendor_clr not in used:
-                colors.append(vendor_clr)
-                used.add(vendor_clr)
-                continue
-        while pal_idx < len(palette) and palette[pal_idx] in used:
-            pal_idx += 1
-        clr = palette[pal_idx % len(palette)]
-        pal_idx += 1
-        colors.append(clr)
-        used.add(clr)
-    return colors
+def list_scaling_series(
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    cfg: ChartConfig,
+) -> list[tuple[str, str, str]]:
+    """Return ordered `(series_key, display_label, resolved_hex)` tuples for Scaling / Scaling CI Bands."""
+    fg_cases = [
+        tc
+        for tc in cases
+        if tc.get("fg_technology")
+        and extract_metric(tc, cfg.metric, cfg.latency_stage) is not None
+        and _extract_fg_multiplier(tc) is not None
+    ]
+    if not fg_cases:
+        return []
+    series_specs = _build_scaling_series_specs(fg_cases, common_set, cfg.scaling_group_by)
+    series_colors = _assign_scaling_colors(series_specs, cfg)
+    return [(key, lbl, clr) for (key, lbl, _grp), clr in zip(series_specs, series_colors)]
 
 
 def _resolve_y_limits(auto_lo: float, auto_hi: float, cfg: ChartConfig) -> tuple[float, float]:
@@ -2672,7 +2740,7 @@ def compute_auto_y_limits(
     cfg: ChartConfig,
 ) -> tuple[float, float] | None:
     """Compute the default Matplotlib (y_min, y_max) bounds for Y-axis value charts."""
-    if not cases or cfg.chart_type not in ("vbars", "range", "scaling", "pareto"):
+    if not cases or cfg.chart_type not in ("vbars", "range", "scaling", "scaling_bands", "pareto"):
         return None
 
     if cfg.chart_type == "pareto":
@@ -2759,27 +2827,328 @@ def compute_auto_y_limits(
         hi = max(maxs + plus_sd + ci_his, default=10.0) * 1.15
         return 0.0, round(hi, 1)
 
-    # scaling
-    valid_pairs: list[tuple[dict[str, Any], float, float]] = []
-    for tc in cases:
-        yv = extract_metric(tc, cfg.metric, cfg.latency_stage)
-        xm = _extract_fg_multiplier(tc)
-        if yv is not None and xm is not None:
-            valid_pairs.append((tc, xm, float(yv)))
-    fg_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if tc.get("fg_technology")]
-    if not fg_pairs:
+    # scaling & scaling_bands
+    include_ci = cfg.chart_type == "scaling_bands"
+    prep = _prepare_scaling_data(cases, common_set, cfg, include_ci=include_ci)
+    if prep is None:
         return None
-    base_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if not tc.get("fg_technology")]
-    all_y = [yv for _, _, yv in fg_pairs]
-    if cfg.scaling_baseline_mode in ("reference", "anchor") and base_pairs:
-        all_y.extend(yv for _, _, yv in base_pairs)
+    all_y = prep["all_y"]
+    if not all_y:
+        return None
     y_min_raw, y_max_raw = min(all_y), max(all_y)
     y_span = max(1.0, y_max_raw - y_min_raw)
-    lo = max(0.0, y_min_raw - y_span * 0.24)
-    hi = y_max_raw + y_span * 0.22
+    pad_lo = 0.26 if include_ci else 0.24
+    pad_hi = 0.24 if include_ci else 0.22
+    lo = max(0.0, y_min_raw - y_span * pad_lo)
+    hi = y_max_raw + y_span * pad_hi
     if spec.get("pct_scale") and hi > 100.0 and y_max_raw <= 100.0:
         hi = min(105.0, max(100.0, y_max_raw + y_span * 0.12))
     return round(lo, 1), round(hi, 1)
+
+
+def _aggregate_scaling_point(
+    items: list[tuple[float, tuple[float, float, float] | None]],
+    *,
+    include_ci: bool,
+) -> tuple[float, float, float, bool]:
+    """Combine one or more `(y_val, ci95)` observations at a single `(series, multiplier)` knot."""
+    y_vals = [yv for yv, _ in items]
+    y_mid = float(np.mean(y_vals))
+    if not include_ci:
+        return y_mid, 0.0, 0.0, False
+
+    cis = [ci for _, ci in items if ci is not None]
+    if cis:
+        err_lo = float(np.mean([c[0] for c in cis]))
+        err_hi = float(np.mean([c[1] for c in cis]))
+        has_ci = True
+    elif len(y_vals) >= 2:
+        m = compute_series_ci95(y_vals)
+        if m is not None and math.isfinite(m) and m >= 0.0:
+            err_lo = err_hi = float(m)
+            has_ci = True
+        else:
+            err_lo = err_hi = 0.0
+            has_ci = False
+    else:
+        err_lo = err_hi = 0.0
+        has_ci = False
+
+    err_lo = min(max(0.0, err_lo), max(0.0, y_mid))
+    err_hi = max(0.0, err_hi)
+    return y_mid, err_lo, err_hi, has_ci
+
+
+def _prepare_scaling_data(
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    cfg: ChartConfig,
+    *,
+    include_ci: bool = False,
+) -> dict[str, Any] | None:
+    """Build grouped multiplier series, baseline references, and smooth/linear curves for scaling charts."""
+    valid_pairs: list[tuple[dict[str, Any], float, float]] = []
+    for tc in cases:
+        y_val = extract_metric(tc, cfg.metric, cfg.latency_stage)
+        x_mult = _extract_fg_multiplier(tc)
+        if y_val is not None and x_mult is not None:
+            valid_pairs.append((tc, x_mult, float(y_val)))
+
+    fg_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if tc.get("fg_technology")]
+    base_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if not tc.get("fg_technology")]
+    if not fg_pairs:
+        return None
+
+    fg_cases = [tc for tc, _, _ in fg_pairs]
+    val_by_id = {tc["id"]: (xm, yv) for tc, xm, yv in valid_pairs}
+    ci_by_id = (
+        {tc["id"]: active_metric_ci95(tc, cfg.metric, cfg.latency_stage) for tc, _, _ in valid_pairs}
+        if include_ci
+        else {}
+    )
+    series_specs = _build_scaling_series_specs(fg_cases, common_set, cfg.scaling_group_by)
+    series_colors = _assign_scaling_colors(series_specs, cfg)
+
+    def _find_matching_baseline(sample_tc: dict[str, Any]) -> list[tuple[float, tuple[float, float, float] | None]]:
+        if not base_pairs:
+            return []
+        matches = [
+            (yv, ci_by_id.get(btc["id"]))
+            for btc, _, yv in base_pairs
+            if btc.get("tested_app") == sample_tc.get("tested_app")
+            and btc.get("tested_framerate_cap") == sample_tc.get("tested_framerate_cap")
+            and btc.get("display_model") == sample_tc.get("display_model")
+        ]
+        if matches:
+            return matches
+        if len(base_pairs) == 1:
+            btc, _, yv = base_pairs[0]
+            return [(yv, ci_by_id.get(btc["id"]))]
+        return [
+            (yv, ci_by_id.get(btc["id"]))
+            for btc, _, yv in base_pairs
+            if btc.get("tested_app") == sample_tc.get("tested_app")
+        ]
+
+    plotted_series: list[dict[str, Any]] = []
+    all_x: set[float] = set()
+    all_y: list[float] = []
+    missing_ci_count = 0
+
+    for (_key, lbl, grp_cases), clr in zip(series_specs, series_colors):
+        by_x: dict[float, list[tuple[float, tuple[float, float, float] | None]]] = {}
+        for tc in grp_cases:
+            xm, yv = val_by_id[tc["id"]]
+            by_x.setdefault(xm, []).append((yv, ci_by_id.get(tc["id"])))
+        if cfg.scaling_baseline_mode == "anchor" and grp_cases:
+            b_items = _find_matching_baseline(grp_cases[0])
+            if b_items and 1.0 not in by_x:
+                by_x[1.0] = list(b_items)
+
+        xs_list = sorted(by_x.keys())
+        if not xs_list:
+            continue
+        xs = np.array(xs_list, dtype=float)
+        ys_list: list[float] = []
+        err_lo_list: list[float] = []
+        err_hi_list: list[float] = []
+        has_ci_list: list[bool] = []
+        for x in xs_list:
+            ym, elo, ehi, hci = _aggregate_scaling_point(by_x[x], include_ci=include_ci)
+            ys_list.append(ym)
+            err_lo_list.append(elo)
+            err_hi_list.append(ehi)
+            has_ci_list.append(hci)
+            if include_ci and not hci:
+                missing_ci_count += 1
+
+        ys = np.array(ys_list, dtype=float)
+        err_los = np.array(err_lo_list, dtype=float)
+        err_his = np.array(err_hi_list, dtype=float)
+        y_los = np.maximum(0.0, ys - err_los)
+        y_his = ys + err_his
+
+        all_x.update(xs.tolist())
+        if include_ci:
+            all_y.extend(y_los.tolist())
+            all_y.extend(y_his.tolist())
+        else:
+            all_y.extend(ys.tolist())
+
+        plotted_series.append(
+            {
+                "label": lbl,
+                "color": clr,
+                "xs": xs,
+                "ys": ys,
+                "err_los": err_los,
+                "err_his": err_his,
+                "y_los": y_los,
+                "y_his": y_his,
+                "has_ci": has_ci_list,
+            }
+        )
+
+    if not plotted_series:
+        return None
+
+    ref_baselines: list[tuple[str, float, float, float, bool]] = []
+    if cfg.scaling_baseline_mode == "reference" and base_pairs:
+        if "tested_app" in common_set or len(base_pairs) == 1:
+            items = [(yv, ci_by_id.get(btc["id"])) for btc, _, yv in base_pairs]
+            bm, belo, behi, bhci = _aggregate_scaling_point(items, include_ci=include_ci)
+            ref_baselines.append(("Baseline (1×)", bm, belo, behi, bhci))
+        else:
+            by_app: dict[str, list[tuple[float, tuple[float, float, float] | None]]] = {}
+            for btc, _, yv in base_pairs:
+                by_app.setdefault(str(btc.get("tested_app") or "Baseline"), []).append((yv, ci_by_id.get(btc["id"])))
+            for app_name, items in sorted(by_app.items()):
+                bm, belo, behi, bhci = _aggregate_scaling_point(items, include_ci=include_ci)
+                ref_baselines.append((f"Baseline · {app_name}", bm, belo, behi, bhci))
+        for _, b_val, belo, behi, _ in ref_baselines:
+            if include_ci:
+                all_y.extend([max(0.0, b_val - belo), b_val + behi])
+            else:
+                all_y.append(b_val)
+
+    curve_arrays: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for s in plotted_series:
+        xs, ys = s["xs"], s["ys"]
+        err_los, err_his = s["err_los"], s["err_his"]
+        if cfg.scaling_curve_style == "smooth" and xs.size >= 3:
+            x_dense = np.linspace(float(xs[0]), float(xs[-1]), 220)
+            y_mid_dense = PchipInterpolator(xs, ys)(x_dense)
+            if include_ci:
+                elo_dense = np.maximum(0.0, PchipInterpolator(xs, err_los)(x_dense))
+                ehi_dense = np.maximum(0.0, PchipInterpolator(xs, err_his)(x_dense))
+                y_lo_dense = np.maximum(0.0, y_mid_dense - elo_dense)
+                y_hi_dense = y_mid_dense + ehi_dense
+                all_y.extend([float(np.min(y_lo_dense)), float(np.max(y_hi_dense))])
+            else:
+                y_lo_dense = y_mid_dense
+                y_hi_dense = y_mid_dense
+                all_y.extend([float(np.min(y_mid_dense)), float(np.max(y_mid_dense))])
+            curve_arrays.append((x_dense, y_mid_dense, y_lo_dense, y_hi_dense))
+        else:
+            curve_arrays.append((xs, ys, s["y_los"], s["y_his"]))
+
+    return {
+        "plotted_series": plotted_series,
+        "curve_arrays": curve_arrays,
+        "ref_baselines": ref_baselines,
+        "sorted_x": sorted(all_x),
+        "all_y": all_y,
+        "missing_ci_count": missing_ci_count,
+    }
+
+
+def _style_and_finalize_scaling_axes(
+    fig: Figure,
+    ax: Axes,
+    cfg: ChartConfig,
+    auto_pills: list[PillItem],
+    pal: dict[str, str],
+    spec: dict[str, Any],
+    sorted_x: list[float],
+    plotted_series: list[dict[str, Any]],
+    y_lo: float,
+    y_hi: float,
+    left_pad: float,
+    *,
+    end_label_dx_frac: float = 0.032,
+    footer_note: str | None = None,
+    footer_style: dict[str, str] | None = None,
+) -> tuple[float, float]:
+    """Place end-of-line series labels, style multiplier axes, finalize layout, and return final xlim."""
+    final_y_span = max(1e-6, y_hi - y_lo)
+    x_min_val, x_max_val = sorted_x[0], sorted_x[-1]
+    x_span = max(1.0, x_max_val - x_min_val)
+
+    end_labels = sorted(
+        [
+            {
+                "x": float(s["xs"][-1]),
+                "y": float(s["ys"][-1]),
+                "label": s["label"],
+                "color": s["color"],
+            }
+            for s in plotted_series
+        ],
+        key=lambda item: item["y"],
+    )
+    min_gap = final_y_span * 0.065
+    placed_ys = [item["y"] for item in end_labels]
+    for i in range(1, len(placed_ys)):
+        if placed_ys[i] - placed_ys[i - 1] < min_gap:
+            placed_ys[i] = placed_ys[i - 1] + min_gap
+    if placed_ys and placed_ys[-1] > y_hi - final_y_span * 0.04:
+        overflow = placed_ys[-1] - (y_hi - final_y_span * 0.04)
+        placed_ys = [py - overflow for py in placed_ys]
+
+    lbl_dx = x_span * end_label_dx_frac
+    end_label_artists: list[tuple[Any, float]] = []
+    for item, py in zip(end_labels, placed_ys):
+        t_art = ax.text(
+            item["x"] + lbl_dx,
+            py,
+            item["label"],
+            color=item["color"],
+            fontsize=9.5,
+            fontweight="bold",
+            va="center",
+            ha="left",
+            zorder=7,
+        )
+        end_label_artists.append((t_art, float(item["x"]) + lbl_dx))
+
+    tick_labels = [
+        "1× (Base)" if abs(x - 1.0) < 1e-6 else f"{x:g}×"
+        for x in sorted_x
+    ]
+    ax.set_xticks(sorted_x)
+    ax.set_xticklabels(tick_labels, fontsize=9.5, fontweight="bold")
+    ax.tick_params(axis="x", length=4, color=pal["spine"], labelcolor=pal["text"], pad=6)
+    ax.tick_params(axis="y", colors=pal["text_muted"], labelsize=9)
+    ax.yaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
+    ax.xaxis.grid(True, color=pal["grid"], linestyle=":", linewidth=0.6, alpha=0.55, zorder=0)
+    ax.set_axisbelow(True)
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["left"].set_color(pal["spine"])
+    ax.spines["bottom"].set_color(pal["spine"])
+    ax.set_xlabel("Frame Gen Multiplier", color=pal["text_muted"], fontsize=9.8, labelpad=8)
+    ax.set_ylabel(spec["v_axis"], color=pal["text_muted"], fontsize=9.8, labelpad=8)
+
+    if end_label_artists:
+        if not hasattr(fig.canvas, "get_renderer"):
+            FigureCanvasAgg(fig)
+        renderer = fig.canvas.get_renderer()
+        max_lbl_w_in = max(
+            (art.get_window_extent(renderer=renderer).width / fig.dpi for art, _ in end_label_artists),
+            default=0.0,
+        )
+        fig_w, fig_h = fig.get_size_inches()
+        target_w = min(16.5, max(fig_w, 1.35 + 8.6 + max_lbl_w_in + 0.35))
+        if target_w > fig_w + 0.05:
+            fig.set_size_inches(target_w, fig_h, forward=False)
+
+    _finalize_figure(fig, ax, cfg, auto_pills, pal, footer_note=footer_note, footer_style=footer_style)
+
+    x_lo_cur = x_min_val - left_pad
+    needed_x_hi = x_max_val + x_span * 0.14
+    if end_label_artists:
+        renderer = fig.canvas.get_renderer()
+        ax_bb = ax.get_window_extent(renderer=renderer)
+        ax_w_px = max(1.0, float(ax_bb.width))
+        pad_px = 18.0
+        for art, start_x in end_label_artists:
+            lbl_w_px = float(art.get_window_extent(renderer=renderer).width) + pad_px
+            frac_lbl = min(0.62, lbl_w_px / ax_w_px)
+            req_hi = x_lo_cur + (start_x - x_lo_cur) / max(0.38, 1.0 - frac_lbl)
+            if req_hi > needed_x_hi:
+                needed_x_hi = req_hi
+        ax.set_xlim(x_lo_cur, needed_x_hi)
+    return x_lo_cur, needed_x_hi
 
 
 def _draw_scaling_curves(
@@ -2792,18 +3161,8 @@ def _draw_scaling_curves(
     """Plot a selectable Y-axis metric across Frame Gen multipliers as smooth/linear comparison curves."""
     pal = get_chart_palette(cfg.dark_mode)
     spec = METRIC_SPECS[cfg.metric]
-
-    valid_pairs: list[tuple[dict[str, Any], float, float]] = []
-    for tc in cases:
-        y_val = extract_metric(tc, cfg.metric, cfg.latency_stage)
-        x_mult = _extract_fg_multiplier(tc)
-        if y_val is not None and x_mult is not None:
-            valid_pairs.append((tc, x_mult, float(y_val)))
-
-    fg_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if tc.get("fg_technology")]
-    base_pairs = [(tc, xm, yv) for tc, xm, yv in valid_pairs if not tc.get("fg_technology")]
-
-    if not fg_pairs:
+    prep = _prepare_scaling_data(cases, common_set, cfg, include_ci=False)
+    if prep is None:
         _draw_empty_message(
             fig,
             cfg.title,
@@ -2812,86 +3171,15 @@ def _draw_scaling_curves(
         )
         return
 
-    fg_cases = [tc for tc, _, _ in fg_pairs]
-    val_by_id = {tc["id"]: (xm, yv) for tc, xm, yv in valid_pairs}
-    series_specs = _build_scaling_series_specs(fg_cases, common_set, cfg.scaling_group_by)
-    series_colors = _assign_scaling_colors(series_specs, cfg.dark_mode)
-
-    def _find_matching_baseline(sample_tc: dict[str, Any]) -> float | None:
-        if not base_pairs:
-            return None
-        matches = [
-            yv
-            for btc, _, yv in base_pairs
-            if btc.get("tested_app") == sample_tc.get("tested_app")
-            and btc.get("tested_framerate_cap") == sample_tc.get("tested_framerate_cap")
-            and btc.get("display_model") == sample_tc.get("display_model")
-        ]
-        if matches:
-            return float(np.mean(matches))
-        if len(base_pairs) == 1:
-            return float(base_pairs[0][2])
-        app_matches = [yv for btc, _, yv in base_pairs if btc.get("tested_app") == sample_tc.get("tested_app")]
-        return float(np.mean(app_matches)) if app_matches else None
-
-    # Build sorted (x, y) arrays per series (averaging duplicate multipliers within the same series)
-    plotted_series: list[dict[str, Any]] = []
-    all_x: set[float] = set()
-    all_y: list[float] = []
-
-    for (_key, lbl, grp_cases), clr in zip(series_specs, series_colors):
-        by_x: dict[float, list[float]] = {}
-        for tc in grp_cases:
-            xm, yv = val_by_id[tc["id"]]
-            by_x.setdefault(xm, []).append(yv)
-        if cfg.scaling_baseline_mode == "anchor" and grp_cases:
-            b_val = _find_matching_baseline(grp_cases[0])
-            if b_val is not None:
-                by_x.setdefault(1.0, []).append(b_val)
-
-        xs = np.array(sorted(by_x.keys()), dtype=float)
-        ys = np.array([float(np.mean(by_x[x])) for x in xs], dtype=float)
-        if xs.size == 0:
-            continue
-        all_x.update(xs.tolist())
-        all_y.extend(ys.tolist())
-        plotted_series.append({"label": lbl, "color": clr, "xs": xs, "ys": ys})
-
-    if not plotted_series:
-        _draw_empty_message(fig, cfg.title, "Not enough multiplier points to render scaling curves.", pal)
-        return
+    plotted_series = prep["plotted_series"]
+    curve_arrays = prep["curve_arrays"]
+    ref_baselines = prep["ref_baselines"]
+    sorted_x = prep["sorted_x"]
+    all_y = prep["all_y"]
 
     ax = _setup_canvas(fig, pal)
 
-    # Optional horizontal baseline reference line(s)
-    ref_baselines: list[tuple[str, float]] = []
-    if cfg.scaling_baseline_mode == "reference" and base_pairs:
-        if "tested_app" in common_set or len(base_pairs) == 1:
-            b_mean = float(np.mean([yv for _, _, yv in base_pairs]))
-            ref_baselines.append(("Baseline (1×)", b_mean))
-        else:
-            by_app: dict[str, list[float]] = {}
-            for btc, _, yv in base_pairs:
-                by_app.setdefault(str(btc.get("tested_app") or "Baseline"), []).append(yv)
-            for app_name, vals in sorted(by_app.items()):
-                ref_baselines.append((f"Baseline · {app_name}", float(np.mean(vals))))
-        for _, b_val in ref_baselines:
-            all_y.append(b_val)
-
-    # Compute smooth/linear curves and extend Y bounds to enclose interpolated spline curves
-    curve_arrays: list[tuple[np.ndarray, np.ndarray]] = []
-    for s in plotted_series:
-        xs, ys = s["xs"], s["ys"]
-        if cfg.scaling_curve_style == "smooth" and xs.size >= 3:
-            x_dense = np.linspace(float(xs[0]), float(xs[-1]), 200)
-            y_dense = PchipInterpolator(xs, ys)(x_dense)
-            curve_arrays.append((x_dense, y_dense))
-            all_y.extend([float(np.min(y_dense)), float(np.max(y_dense))])
-        else:
-            curve_arrays.append((xs, ys))
-
-    y_min_raw = min(all_y)
-    y_max_raw = max(all_y)
+    y_min_raw, y_max_raw = min(all_y), max(all_y)
     y_span = max(1.0, y_max_raw - y_min_raw)
     auto_y_lo = max(0.0, y_min_raw - y_span * 0.24)
     auto_y_hi = y_max_raw + y_span * 0.22
@@ -2901,17 +3189,14 @@ def _draw_scaling_curves(
     ax.set_ylim(y_lo, y_hi)
     final_y_span = max(1e-6, y_hi - y_lo)
 
-    sorted_x = sorted(all_x)
     x_min_val, x_max_val = sorted_x[0], sorted_x[-1]
     x_span = max(1.0, x_max_val - x_min_val)
     max_lbl_len = max((len(s["label"]) for s in plotted_series), default=8)
     left_pad = x_span * 0.08
-    # Initial conservative right padding before exact glyph measurement below
     right_pad = x_span * min(0.60, max(0.18, 0.017 * max_lbl_len + 0.08))
     ax.set_xlim(x_min_val - left_pad, x_max_val + right_pad)
 
-    # Draw baseline reference line(s)
-    for b_lbl, b_val in ref_baselines:
+    for b_lbl, b_val, _belo, _behi, _bhci in ref_baselines:
         ax.axhline(
             b_val,
             color=pal["text_muted"],
@@ -2932,8 +3217,7 @@ def _draw_scaling_curves(
             zorder=3,
         )
 
-    # Draw curves and measured points
-    for s, (xc, yc) in zip(plotted_series, curve_arrays):
+    for s, (xc, yc, _ylo, _yhi) in zip(plotted_series, curve_arrays):
         ax.plot(
             xc,
             yc,
@@ -2952,7 +3236,6 @@ def _draw_scaling_curves(
             zorder=5,
         )
 
-    # Collision-aware value annotations at each measured multiplier
     if cfg.scaling_show_values:
         points_by_x: dict[float, list[tuple[float, str]]] = {}
         for s in plotted_series:
@@ -2962,10 +3245,7 @@ def _draw_scaling_curves(
             pts_sorted = sorted(pts, key=lambda p: p[0])
             n_pts = len(pts_sorted)
             for idx, (yv, clr) in enumerate(pts_sorted):
-                # Highest point annotates above, lowest below, avoiding close-crossing overlap
-                if n_pts == 1:
-                    dy_pt, va = 8, "bottom"
-                elif idx == n_pts - 1:
+                if n_pts == 1 or idx == n_pts - 1:
                     dy_pt, va = 8, "bottom"
                 elif idx == 0:
                     dy_pt, va = -10, "top"
@@ -2984,96 +3264,605 @@ def _draw_scaling_curves(
                     zorder=6,
                 )
 
-    # Direct end-of-line series labels (collision-spread vertically)
-    end_labels = sorted(
-        [
-            {
-                "x": float(s["xs"][-1]),
-                "y": float(s["ys"][-1]),
-                "label": s["label"],
-                "color": s["color"],
-            }
-            for s in plotted_series
-        ],
-        key=lambda item: item["y"],
+    _style_and_finalize_scaling_axes(
+        fig,
+        ax,
+        cfg,
+        auto_pills,
+        pal,
+        spec,
+        sorted_x,
+        plotted_series,
+        y_lo,
+        y_hi,
+        left_pad,
     )
-    min_gap = final_y_span * 0.065
-    placed_ys = [item["y"] for item in end_labels]
-    for i in range(1, len(placed_ys)):
-        if placed_ys[i] - placed_ys[i - 1] < min_gap:
-            placed_ys[i] = placed_ys[i - 1] + min_gap
-    # Re-center if pushed above y_hi
-    if placed_ys and placed_ys[-1] > y_hi - final_y_span * 0.04:
-        overflow = placed_ys[-1] - (y_hi - final_y_span * 0.04)
-        placed_ys = [py - overflow for py in placed_ys]
 
-    lbl_dx = x_span * 0.028
-    end_label_artists: list[tuple[Any, float]] = []
-    for item, py in zip(end_labels, placed_ys):
-        t_art = ax.text(
-            item["x"] + lbl_dx,
-            py,
-            item["label"],
-            color=item["color"],
-            fontsize=9.5,
-            fontweight="bold",
-            va="center",
-            ha="left",
-            zorder=7,
+
+_SCALING_BAND_MARKERS: tuple[str, ...] = ("o", "D", "s", "^", "v", "P", "X", "h")
+_SCALING_BAND_MARKER_SIZES: dict[str, float] = {
+    "o": 52.0,
+    "D": 40.0,
+    "s": 44.0,
+    "^": 50.0,
+    "v": 50.0,
+    "P": 54.0,
+    "X": 50.0,
+    "h": 54.0,
+}
+
+
+class _ScalingBandLegendProxy:
+    """Proxy artist for the composite Scaling CI Bands legend key swatch."""
+
+    def __init__(
+        self,
+        *,
+        color: str,
+        bg_color: str,
+        bridged: bool = False,
+        fill_alpha: float = 0.05,
+    ) -> None:
+        self.color = color
+        self.bg_color = bg_color
+        self.bridged = bridged
+        self.fill_alpha = max(0.0, min(1.0, float(fill_alpha)))
+
+
+class _ScalingBandLegendHandler(HandlerBase):
+    """Draw a miniature [translucent band + whisker + center line + marker] or bridged-gap legend swatch."""
+
+    def create_artists(
+        self,
+        legend: Any,
+        orig_handle: Any,
+        xdescent: float,
+        ydescent: float,
+        width: float,
+        height: float,
+        fontsize: float,
+        trans: Any,
+    ) -> list[Any]:
+        x0 = -float(xdescent)
+        w = float(width)
+        h = float(height)
+        xc = x0 + 0.5 * w
+        yc = 0.5 * (h - float(ydescent))
+        clr = orig_handle.color
+        bg = orig_handle.bg_color
+
+        if orig_handle.bridged:
+            band_h = 0.64 * h
+            band_y = yc - 0.5 * band_h
+            b_fill = orig_handle.fill_alpha * 0.68
+            b_edge = (min(0.40, 0.10 + orig_handle.fill_alpha * 0.95) if orig_handle.fill_alpha > 0.0 else 0.0)
+            rect = Rectangle(
+                (x0, band_y),
+                w,
+                band_h,
+                facecolor=to_rgba(clr, b_fill),
+                edgecolor="none",
+                transform=trans,
+            )
+            top_ln = Line2D([x0, x0 + w], [band_y + band_h, band_y + band_h], color=clr, lw=0.75, ls="--", alpha=b_edge, transform=trans)
+            bot_ln = Line2D([x0, x0 + w], [band_y, band_y], color=clr, lw=0.75, ls="--", alpha=b_edge, transform=trans)
+            mid_ln = Line2D([x0, x0 + w], [yc, yc], color=clr, lw=1.9, ls=(0, (4.2, 2.8)), alpha=0.88, transform=trans)
+            return [rect, top_ln, bot_ln, mid_ln]
+
+        band_h = 0.78 * h
+        band_y = yc - 0.5 * band_h
+        cap_half = min(3.2, 0.11 * w)
+        m_edge = (min(0.45, 0.12 + orig_handle.fill_alpha * 1.1) if orig_handle.fill_alpha > 0.0 else 0.0)
+        rect = Rectangle(
+            (x0, band_y),
+            w,
+            band_h,
+            facecolor=to_rgba(clr, orig_handle.fill_alpha),
+            edgecolor="none",
+            transform=trans,
         )
-        end_label_artists.append((t_art, float(item["x"]) + lbl_dx))
+        top_ln = Line2D([x0, x0 + w], [band_y + band_h, band_y + band_h], color=clr, lw=0.8, alpha=m_edge, transform=trans)
+        bot_ln = Line2D([x0, x0 + w], [band_y, band_y], color=clr, lw=0.8, alpha=m_edge, transform=trans)
+        stem = Line2D([xc, xc], [band_y, band_y + band_h], color=clr, lw=1.15, alpha=0.78, transform=trans)
+        cap_t = Line2D([xc - cap_half, xc + cap_half], [band_y + band_h, band_y + band_h], color=clr, lw=1.15, alpha=0.78, transform=trans)
+        cap_b = Line2D([xc - cap_half, xc + cap_half], [band_y, band_y], color=clr, lw=1.15, alpha=0.78, transform=trans)
+        mid_ln = Line2D([x0, x0 + w], [yc, yc], color=clr, lw=2.2, alpha=0.95, solid_capstyle="round", transform=trans)
+        dot = Line2D(
+            [xc],
+            [yc],
+            marker="o",
+            markersize=4.8,
+            markerfacecolor=clr,
+            markeredgecolor=bg,
+            markeredgewidth=1.3,
+            linestyle="none",
+            transform=trans,
+        )
+        return [rect, top_ln, bot_ln, stem, cap_t, cap_b, mid_ln, dot]
 
-    # Axes styling (clean desktop frame matching Chart Studio + sketch clarity)
-    tick_labels = [
-        "1× (Base)" if abs(x - 1.0) < 1e-6 else f"{x:g}×"
-        for x in sorted_x
+
+def _split_scaling_curve_spans(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    y_los: np.ndarray,
+    y_his: np.ndarray,
+    xc: np.ndarray,
+    y_mid_c: np.ndarray,
+    y_lo_c: np.ndarray,
+    y_hi_c: np.ndarray,
+    sorted_x: list[float],
+) -> list[tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Split a series curve into merged `(is_bridged, sx, smid, slo, shi)` spans across unmeasured X ticks."""
+    n = int(xs.size)
+    if n < 2:
+        return []
+    is_linear = int(xc.size) == n
+    raw_spans: list[tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for i in range(n - 1):
+        xa, xb = float(xs[i]), float(xs[i + 1])
+        bridged = any((xa + 1e-9) < xm < (xb - 1e-9) for xm in sorted_x)
+        if is_linear:
+            sx = np.array([xa, xb], dtype=float)
+            sm = np.array([float(ys[i]), float(ys[i + 1])], dtype=float)
+            sl = np.array([float(y_los[i]), float(y_los[i + 1])], dtype=float)
+            sh = np.array([float(y_his[i]), float(y_his[i + 1])], dtype=float)
+        else:
+            mask = (xc > xa + 1e-9) & (xc < xb - 1e-9)
+            sx = np.concatenate(([xa], xc[mask], [xb]))
+            sm = np.concatenate(([float(ys[i])], y_mid_c[mask], [float(ys[i + 1])]))
+            sl = np.concatenate(([float(y_los[i])], y_lo_c[mask], [float(y_los[i + 1])]))
+            sh = np.concatenate(([float(y_his[i])], y_hi_c[mask], [float(y_his[i + 1])]))
+        raw_spans.append((bridged, sx, sm, sl, sh))
+
+    merged: list[tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for span in raw_spans:
+        if merged and merged[-1][0] == span[0]:
+            prev_b, px, pm, pl, ph = merged[-1]
+            merged[-1] = (
+                prev_b,
+                np.concatenate((px, span[1][1:])),
+                np.concatenate((pm, span[2][1:])),
+                np.concatenate((pl, span[3][1:])),
+                np.concatenate((ph, span[4][1:])),
+            )
+        else:
+            merged.append(span)
+    return merged
+
+
+def _draw_scaling_bands(
+    fig: Figure,
+    cases: list[dict[str, Any]],
+    common_set: set[str],
+    auto_pills: list[PillItem],
+    cfg: ChartConfig,
+) -> None:
+    """Plot a selectable Y-axis metric across Frame Gen multipliers with primary center curves,
+    soft 95% CI ribbons, fixed haloed markers, and crisp vertical CI whiskers."""
+    pal = get_chart_palette(cfg.dark_mode)
+    spec = METRIC_SPECS[cfg.metric]
+    prep = _prepare_scaling_data(cases, common_set, cfg, include_ci=True)
+    if prep is None:
+        _draw_empty_message(
+            fig,
+            cfg.title,
+            f"No selected Frame Gen cases have both a fixed multiplier and {spec['label']} data.",
+            pal,
+        )
+        return
+
+    plotted_series = prep["plotted_series"]
+    curve_arrays = prep["curve_arrays"]
+    ref_baselines = prep["ref_baselines"]
+    sorted_x = prep["sorted_x"]
+    all_y = prep["all_y"]
+    missing_ci_count = int(prep["missing_ci_count"])
+
+    ax = _setup_canvas(fig, pal)
+
+    y_min_raw, y_max_raw = min(all_y), max(all_y)
+    y_span = max(1.0, y_max_raw - y_min_raw)
+    auto_y_lo = max(0.0, y_min_raw - y_span * 0.26)
+    auto_y_hi = y_max_raw + y_span * 0.24
+    if spec.get("pct_scale") and auto_y_hi > 100.0 and y_max_raw <= 100.0:
+        auto_y_hi = min(105.0, max(100.0, y_max_raw + y_span * 0.12))
+    y_lo, y_hi = _resolve_y_limits(auto_y_lo, auto_y_hi, cfg)
+    final_y_span = max(1e-6, y_hi - y_lo)
+
+    x_min_val, x_max_val = sorted_x[0], sorted_x[-1]
+    x_span = max(1.0, x_max_val - x_min_val)
+    max_lbl_len = max((len(s["label"]) for s in plotted_series), default=8)
+    left_pad = x_span * 0.08
+    right_pad = x_span * min(0.60, max(0.18, 0.017 * max_lbl_len + 0.08))
+
+    # Choose clean legend corner (prefer upper right when clear, upper left if rising curves occupy upper right)
+    x_mid_lo = x_min_val - left_pad
+    x_mid_hi = x_max_val + right_pad
+    x_tot = max(1e-6, x_mid_hi - x_mid_lo)
+
+    def _corner_is_clear(x_start: float, x_end: float, y_thresh: float) -> bool:
+        for s, (xc, _ym, _yl, yh) in zip(plotted_series, curve_arrays):
+            if xc.size == 0:
+                continue
+            mask = (xc >= x_start) & (xc <= x_end)
+            if np.any(mask) and float(np.max(yh[mask])) >= y_thresh:
+                return False
+            pt_mask = (s["xs"] >= x_start) & (s["xs"] <= x_end)
+            if np.any(pt_mask) and float(np.max(s["y_his"][pt_mask])) >= y_thresh:
+                return False
+        return True
+
+    y_legend_thresh = y_hi - final_y_span * 0.27
+    ur_clear = _corner_is_clear(x_mid_lo + 0.52 * x_tot, x_mid_hi, y_legend_thresh)
+    ul_clear = _corner_is_clear(x_mid_lo, x_mid_lo + 0.44 * x_tot, y_legend_thresh)
+    if ur_clear:
+        legend_loc = "upper right"
+    elif ul_clear:
+        legend_loc = "upper left"
+    else:
+        legend_loc = "upper right"
+        if cfg.y_max is None:
+            y_hi = round(y_hi + final_y_span * 0.14, 1)
+            final_y_span = max(1e-6, y_hi - y_lo)
+
+    ax.set_ylim(y_lo, y_hi)
+    ax.set_xlim(x_mid_lo, x_mid_hi)
+
+    base_band_alpha = max(0.0, min(1.0, float(cfg.scaling_bands_opacity)))
+
+    # Draw baseline reference line(s) + subtle horizontal 95% CI band
+    for _b_lbl, b_val, belo, behi, bhci in ref_baselines:
+        b_lo = max(0.0, b_val - belo) if bhci else b_val
+        b_hi = (b_val + behi) if bhci else b_val
+        if bhci and (belo > 0.0 or behi > 0.0) and base_band_alpha > 0.0:
+            ax.axhspan(
+                b_lo,
+                b_hi,
+                color=pal["text_muted"],
+                alpha=min(0.25, 0.03 + base_band_alpha * 0.45),
+                zorder=1.5,
+            )
+        ax.axhline(
+            b_val,
+            color=pal["text_muted"],
+            linestyle="--",
+            linewidth=1.15,
+            alpha=0.72,
+            zorder=2,
+        )
+
+    # Draw softened CI ribbons (split cleanly on bridged unmeasured ticks), primary center lines, whiskers & fixed markers
+    measured_fill_alpha = base_band_alpha
+    bridged_fill_alpha = base_band_alpha * 0.68
+    measured_border_alpha = min(0.45, 0.12 + base_band_alpha * 1.1)
+    bridged_border_alpha = min(0.40, 0.10 + base_band_alpha * 0.95)
+    any_bridged_gap = False
+
+    for s_idx, (s, (xc, y_mid_c, y_lo_c, y_hi_c)) in enumerate(zip(plotted_series, curve_arrays)):
+        clr = s["color"]
+        spans = _split_scaling_curve_spans(
+            s["xs"],
+            s["ys"],
+            s["y_los"],
+            s["y_his"],
+            xc,
+            y_mid_c,
+            y_lo_c,
+            y_hi_c,
+            sorted_x,
+        )
+        for is_bridged, sx, sm, sl, sh in spans:
+            if is_bridged:
+                any_bridged_gap = True
+            if base_band_alpha > 0.0:
+                ax.fill_between(
+                    sx,
+                    sl,
+                    sh,
+                    facecolor=clr,
+                    edgecolor="none",
+                    alpha=bridged_fill_alpha if is_bridged else measured_fill_alpha,
+                    zorder=2.8,
+                )
+                border_ls = "--" if is_bridged else "-"
+                border_lw = 0.85 if is_bridged else 0.95
+                border_alpha = bridged_border_alpha if is_bridged else measured_border_alpha
+                ax.plot(sx, sh, color=clr, linewidth=border_lw, linestyle=border_ls, alpha=border_alpha, zorder=3.2)
+                ax.plot(sx, sl, color=clr, linewidth=border_lw, linestyle=border_ls, alpha=border_alpha, zorder=3.2)
+
+            if cfg.scaling_bands_show_center:
+                if is_bridged:
+                    ax.plot(
+                        sx,
+                        sm,
+                        color=clr,
+                        linewidth=2.45,
+                        linestyle=(0, (5.5, 4.0)),
+                        alpha=0.92,
+                        solid_capstyle="round",
+                        zorder=4.5,
+                    )
+                else:
+                    ax.plot(
+                        sx,
+                        sm,
+                        color=clr,
+                        linewidth=2.65,
+                        linestyle="-",
+                        alpha=1.0,
+                        solid_capstyle="round",
+                        zorder=4.6,
+                    )
+
+        # Crisp vertical 95% CI whiskers with subtle horizontal end-caps at each measured tick
+        ci_xs: list[float] = []
+        ci_ys: list[float] = []
+        ci_elo: list[float] = []
+        ci_ehi: list[float] = []
+        for xv, yv, elo, ehi, hci in zip(s["xs"], s["ys"], s["err_los"], s["err_his"], s["has_ci"]):
+            if hci and (float(elo) > 0.0 or float(ehi) > 0.0):
+                ci_xs.append(float(xv))
+                ci_ys.append(float(yv))
+                ci_elo.append(float(elo))
+                ci_ehi.append(float(ehi))
+        if ci_xs:
+            ax.errorbar(
+                ci_xs,
+                ci_ys,
+                yerr=[ci_elo, ci_ehi],
+                fmt="none",
+                ecolor=clr,
+                elinewidth=1.35,
+                capsize=3.6,
+                capthick=1.35,
+                alpha=0.72,
+                zorder=5.0,
+            )
+
+        # Fixed-size central markers with distinct per-series shapes and dark/canvas halo stroke
+        marker_shape = _SCALING_BAND_MARKERS[s_idx % len(_SCALING_BAND_MARKERS)]
+        marker_size = _SCALING_BAND_MARKER_SIZES.get(marker_shape, 48.0)
+        ax.scatter(
+            s["xs"],
+            s["ys"],
+            marker=marker_shape,
+            color=clr,
+            edgecolors=pal["ax_bg"],
+            linewidths=1.5,
+            s=marker_size,
+            zorder=6.0,
+        )
+
+    # Compact legend key in clear top corner (composite band + whisker + line + marker swatch)
+    legend_clr = pal["text"] if cfg.dark_mode else pal["text_muted"]
+    legend_handles: list[Any] = [
+        _ScalingBandLegendProxy(
+            color=legend_clr,
+            bg_color=pal["ax_bg"],
+            bridged=False,
+            fill_alpha=base_band_alpha,
+        )
     ]
-    ax.set_xticks(sorted_x)
-    ax.set_xticklabels(tick_labels, fontsize=9.5, fontweight="bold")
-    ax.tick_params(axis="x", length=4, color=pal["spine"], labelcolor=pal["text"], pad=6)
-    ax.tick_params(axis="y", colors=pal["text_muted"], labelsize=9)
-    ax.yaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
-    ax.xaxis.grid(True, color=pal["grid"], linestyle=":", linewidth=0.6, alpha=0.55, zorder=0)
-    ax.set_axisbelow(True)
-    for spine in ("top", "right"):
-        ax.spines[spine].set_visible(False)
-    ax.spines["left"].set_color(pal["spine"])
-    ax.spines["bottom"].set_color(pal["spine"])
-    ax.set_xlabel("Frame Gen Multiplier", color=pal["text_muted"], fontsize=9.8, labelpad=8)
-    ax.set_ylabel(spec["v_axis"], color=pal["text_muted"], fontsize=9.8, labelpad=8)
-
-    # Measure exact rendered label widths, widen figure if needed, and expand xlim so all
-    # end-of-line series titles fit strictly inside the chart axes area.
-    if end_label_artists:
-        if not hasattr(fig.canvas, "get_renderer"):
-            FigureCanvasAgg(fig)
-        renderer = fig.canvas.get_renderer()
-        max_lbl_w_in = max(
-            (art.get_window_extent(renderer=renderer).width / fig.dpi for art, _ in end_label_artists),
-            default=0.0,
+    legend_labels: list[str] = ["Estimate ± 95% CI"]
+    if any_bridged_gap and cfg.scaling_bands_show_center:
+        legend_handles.append(
+            _ScalingBandLegendProxy(
+                color=pal["text_muted"],
+                bg_color=pal["ax_bg"],
+                bridged=True,
+                fill_alpha=base_band_alpha,
+            )
         )
-        fig_w, fig_h = fig.get_size_inches()
-        target_w = min(16.5, max(fig_w, 1.35 + 8.6 + max_lbl_w_in + 0.35))
-        if target_w > fig_w + 0.05:
-            fig.set_size_inches(target_w, fig_h, forward=False)
+        legend_labels.append("Bridged gap (unmeasured tick)")
 
-    _finalize_figure(fig, ax, cfg, auto_pills, pal)
+    leg = ax.legend(
+        legend_handles,
+        legend_labels,
+        handler_map={_ScalingBandLegendProxy: _ScalingBandLegendHandler()},
+        loc=legend_loc,
+        frameon=True,
+        facecolor=pal["surface"],
+        edgecolor=pal["grid"],
+        framealpha=0.92,
+        fontsize=8.2,
+        labelcolor=pal["text_muted"],
+        handlelength=2.8,
+        handleheight=1.35,
+        borderpad=0.55,
+        labelspacing=0.45,
+    )
+    leg.set_zorder(7.5)
 
-    if end_label_artists:
-        renderer = fig.canvas.get_renderer()
-        ax_bb = ax.get_window_extent(renderer=renderer)
-        ax_w_px = max(1.0, float(ax_bb.width))
-        x_lo_cur = x_min_val - left_pad
-        pad_px = 18.0
-        needed_x_hi = x_max_val + x_span * 0.14
-        for art, start_x in end_label_artists:
-            lbl_w_px = float(art.get_window_extent(renderer=renderer).width) + pad_px
-            frac_lbl = min(0.62, lbl_w_px / ax_w_px)
-            # Ensure (start_x - x_lo_cur) / (x_hi - x_lo_cur) <= 1.0 - frac_lbl
-            req_hi = x_lo_cur + (start_x - x_lo_cur) / max(0.38, 1.0 - frac_lbl)
-            if req_hi > needed_x_hi:
-                needed_x_hi = req_hi
-        ax.set_xlim(x_lo_cur, needed_x_hi)
+    footer_note = None
+    footer_style = None
+    if missing_ci_count > 0:
+        footer_note = (
+            f"Note: 95% CI unavailable for {missing_ci_count} point(s) with <2 runs "
+            "(band collapses to point estimate)"
+        )
+        footer_style = {"fc": pal["chip_bg"], "ec": pal["chip_ec"], "color": pal["chip_text"]}
+
+    _style_and_finalize_scaling_axes(
+        fig,
+        ax,
+        cfg,
+        auto_pills,
+        pal,
+        spec,
+        sorted_x,
+        plotted_series,
+        y_lo,
+        y_hi,
+        left_pad,
+        end_label_dx_frac=0.038,
+        footer_note=footer_note,
+        footer_style=footer_style,
+    )
+
+    # Place collision-free point value labels & baseline text in finalized pixel coordinates
+    if not hasattr(fig.canvas, "get_renderer"):
+        FigureCanvasAgg(fig)
+    renderer = fig.canvas.get_renderer()
+    ax_bb = ax.get_window_extent(renderer=renderer)
+    ax_h_px = max(1.0, float(ax_bb.height))
+    px_per_y = ax_h_px / final_y_span
+    pt_to_px = float(fig.dpi) / 72.0
+    lbl_h_px = 10.5 * pt_to_px
+    base_clear_px = max(10.0, 8.0 * pt_to_px)
+    baseline_ys = [float(b_val) for _, b_val, _, _, _ in ref_baselines]
+
+    # Track lowest label pixel at leftmost X tick so Baseline (1×) text stays cleanly clear of it
+    leftmost_lbl_intervals: list[tuple[float, float]] = []
+
+    if cfg.scaling_show_values:
+        points_by_x: dict[float, list[tuple[float, float, float, float, bool, str]]] = {}
+        for s in plotted_series:
+            for xv, yv, ylo, yhi, elo, ehi, hci in zip(
+                s["xs"], s["ys"], s["y_los"], s["y_his"], s["err_los"], s["err_his"], s["has_ci"]
+            ):
+                half_w = 0.5 * (float(elo) + float(ehi))
+                points_by_x.setdefault(float(xv), []).append(
+                    (float(yv), float(ylo), float(yhi), half_w, bool(hci), s["color"])
+                )
+
+        for xv, pts in points_by_x.items():
+            pts_sorted = sorted(pts, key=lambda p: p[0])
+            n_pts = len(pts_sorted)
+            for idx, (yv, ylo, yhi, half_w, hci, clr) in enumerate(pts_sorted):
+                if n_pts == 1 or idx == n_pts - 1:
+                    anchor_y, dy_pt, va = yhi, 6.5, "bottom"
+                elif idx == 0:
+                    anchor_y, dy_pt, va = ylo, -7.5, "top"
+                else:
+                    gap_above = pts_sorted[idx + 1][1] - yhi
+                    gap_below = ylo - pts_sorted[idx - 1][2]
+                    if gap_above >= gap_below:
+                        anchor_y, dy_pt, va = yhi, 6.5, "bottom"
+                    else:
+                        anchor_y, dy_pt, va = ylo, -7.5, "top"
+
+                # Enforce ±10px vertical clearance from every horizontal Baseline (1×) dashed line
+                for b_val in baseline_ys:
+                    b_px = (b_val - y_lo) * px_per_y
+                    anchor_px = (anchor_y - y_lo) * px_per_y
+                    if va == "bottom":
+                        lbl_bot_px = anchor_px + dy_pt * pt_to_px
+                        lbl_top_px = lbl_bot_px + lbl_h_px
+                        if lbl_bot_px < (b_px + base_clear_px) and lbl_top_px > (b_px - base_clear_px):
+                            dy_pt = max(dy_pt, (b_px + base_clear_px - anchor_px) / pt_to_px)
+                    else:
+                        lbl_top_px = anchor_px + dy_pt * pt_to_px
+                        lbl_bot_px = lbl_top_px - lbl_h_px
+                        if lbl_bot_px < (b_px + base_clear_px) and lbl_top_px > (b_px - base_clear_px):
+                            cand_top_px = b_px - base_clear_px
+                            if cand_top_px - lbl_h_px >= 4.0:
+                                dy_pt = min(dy_pt, (cand_top_px - anchor_px) / pt_to_px)
+                            else:
+                                anchor_y = yhi
+                                va = "bottom"
+                                anchor_px = (anchor_y - y_lo) * px_per_y
+                                dy_pt = max(6.5, (b_px + base_clear_px - anchor_px) / pt_to_px)
+
+                final_anchor_px = (anchor_y - y_lo) * px_per_y
+                if va == "bottom":
+                    f_bot_px = final_anchor_px + dy_pt * pt_to_px
+                    f_top_px = f_bot_px + lbl_h_px
+                else:
+                    f_top_px = final_anchor_px + dy_pt * pt_to_px
+                    f_bot_px = f_top_px - lbl_h_px
+                if abs(xv - x_min_val) <= x_span * 0.14:
+                    leftmost_lbl_intervals.append((f_bot_px, f_top_px))
+
+                if cfg.scaling_bands_show_ci_text and hci:
+                    val_no_sfx = format_metric(yv, cfg.metric, with_suffix=False)
+                    ci_str = _format_ci_moe_value(half_w, cfg.metric)
+                    ta_val = TextArea(
+                        val_no_sfx,
+                        textprops=dict(color=clr, fontsize=8.2, fontweight="bold"),
+                    )
+                    ta_ci = TextArea(
+                        f" ± {ci_str}{spec['suffix']}",
+                        textprops=dict(color=clr, fontsize=8.2 * 0.85, fontweight="normal", alpha=0.75),
+                    )
+                    box = HPacker(children=[ta_val, ta_ci], align="baseline", pad=0.0, sep=0.0)
+                    ab = AnnotationBbox(
+                        box,
+                        (xv, anchor_y),
+                        xybox=(0.0, dy_pt),
+                        xycoords="data",
+                        boxcoords="offset points",
+                        box_alignment=(0.5, 0.0 if va == "bottom" else 1.0),
+                        frameon=False,
+                        pad=0.0,
+                        zorder=6.5,
+                    )
+                    ax.add_artist(ab)
+                else:
+                    ax.annotate(
+                        format_metric(yv, cfg.metric),
+                        (xv, anchor_y),
+                        xytext=(0, dy_pt),
+                        textcoords="offset points",
+                        ha="center",
+                        va=va,
+                        color=clr,
+                        fontsize=8.2,
+                        fontweight="bold",
+                        zorder=6.5,
+                    )
+
+    # Place Baseline (1×) label with its CI margin, avoiding leftmost bands and shifted value labels
+    x_min_bands_px = [
+        ((float(s["y_los"][0]) - y_lo) * px_per_y, (float(s["y_his"][0]) - y_lo) * px_per_y)
+        for s in plotted_series
+        if s["xs"].size > 0 and abs(float(s["xs"][0]) - x_min_val) <= x_span * 0.14
+    ]
+    blocked_left_px = x_min_bands_px + leftmost_lbl_intervals
+    for b_lbl, b_val, belo, behi, bhci in ref_baselines:
+        b_lo = max(0.0, b_val - belo) if bhci else b_val
+        b_hi = (b_val + behi) if bhci else b_val
+        if bhci and (belo > 0.0 or behi > 0.0):
+            b_half = 0.5 * (float(belo) + float(behi))
+            b_val_no_sfx = format_metric(b_val, cfg.metric, with_suffix=False)
+            b_ci_str = _format_ci_moe_value(b_half, cfg.metric)
+            b_text = f"{b_lbl}: {b_val_no_sfx} ± {b_ci_str}{spec['suffix']}"
+        else:
+            b_text = f"{b_lbl}: {format_metric(b_val, cfg.metric)}"
+
+        b_lo_px = (b_lo - y_lo) * px_per_y
+        b_hi_px = (b_hi - y_lo) * px_per_y
+        gap_px = 4.5 * pt_to_px
+        above_bot = b_hi_px + gap_px
+        above_top = above_bot + lbl_h_px
+        above_blocked = any(
+            (ilo - 3.0) <= above_top and (ihi + 3.0) >= above_bot for ilo, ihi in blocked_left_px
+        )
+        if above_blocked and (b_lo_px - gap_px - lbl_h_px) >= 4.0:
+            lbl_top_px = b_lo_px - gap_px
+            # Also clear any shifted leftmost value label directly below the baseline line
+            for ilo, ihi in leftmost_lbl_intervals:
+                if ilo <= lbl_top_px and ihi >= (lbl_top_px - lbl_h_px):
+                    cand = ilo - 4.0 * pt_to_px
+                    if cand - lbl_h_px >= 4.0:
+                        lbl_top_px = cand
+            lbl_y = y_lo + lbl_top_px / px_per_y
+            lbl_va = "top"
+        else:
+            lbl_y = y_lo + above_bot / px_per_y
+            lbl_va = "bottom"
+
+        ax.text(
+            x_min_val - left_pad * 0.55,
+            lbl_y,
+            b_text,
+            color=pal["text_muted"],
+            fontsize=8.2,
+            fontweight="bold",
+            va=lbl_va,
+            ha="left",
+            bbox=dict(boxstyle="round,pad=0.14", fc=pal["ax_bg"], ec="none", alpha=0.72),
+            zorder=3.6,
+        )
 
 
 _PARETO_MARKERS: tuple[str, ...] = ("o", "D", "^", "s", "P", "v", "X", "h")
@@ -3875,6 +4664,7 @@ def draw_chart(
         "vbars": _draw_vertical_bars,
         "range": _draw_range_plot,
         "scaling": _draw_scaling_curves,
+        "scaling_bands": _draw_scaling_bands,
         "waterfall": _draw_pipeline_waterfall,
         "pareto": _draw_pareto_frontier,
     }

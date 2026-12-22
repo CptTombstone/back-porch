@@ -741,6 +741,22 @@ def compute_pooled_ci95(stddev: float | None, count: int | None) -> float | None
     return float(student_t.ppf(0.975, df=n - 1) * (sd / math.sqrt(float(n))))
 
 
+def compute_series_ci95(
+    values: Sequence[float] | None = None,
+    *,
+    stddev: float | None = None,
+    count: int | None = None,
+) -> float | None:
+    """Compute a Student-t 95% CI half-width across independent run values (or summary stddev/count)."""
+    if values is not None:
+        arr = np.asarray(list(values), dtype=float)
+        arr = arr[np.isfinite(arr)]
+        if arr.size >= 2:
+            sd = float(np.std(arr, ddof=1))
+            return compute_pooled_ci95(sd, int(arr.size))
+    return compute_pooled_ci95(stddev, count)
+
+
 def _oneway_random_effects_anova(arrays: list[np.ndarray]) -> dict[str, float]:
     """Unbalanced-safe Satterthwaite / Searle one-way random-effects ANOVA over R >= 2 run arrays."""
     r_cnt = len(arrays)

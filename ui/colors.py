@@ -437,3 +437,82 @@ def resolve_vendor_colors(
             )
         )
     return out
+
+
+def resolve_scaling_series_colors(
+    series_list: list[tuple[str, str, list[dict[str, Any]]]],
+    *,
+    color_style: str = "vendor",
+    dark_mode: bool = True,
+    shift_enabled: bool = False,
+    shift_mode: str = "hue",
+    shift_magnitude: float = 0.45,
+    shift_direction: int = 1,
+    custom_series_colors: dict[str, str] | None = None,
+) -> list[str]:
+    """Resolve per-series hex colors for Scaling / Scaling CI Bands charts.
+
+    - ``vendor``: canonical vendor color per series (with optional procedural HSL shift
+      across same-vendor series, identical to Horizontal Bars).
+    - ``palette``: high-contrast categorical scaling palette (legacy/distinct mode).
+    - ``custom``: per-series custom hex overrides falling back to vendor colors.
+    """
+    style = str(color_style or "vendor").strip().lower()
+
+    if style == "palette":
+        palette = list(scaling_palette(dark_mode=dark_mode))
+        techs = {str(grp[2][0].get("fg_technology") or "").upper() for grp in series_list if grp[2]}
+        single_vendor = len(techs) <= 1
+        colors: list[str] = []
+        used: set[str] = set()
+        pal_idx = 0
+        for _, _, grp_cases in series_list:
+            if not single_vendor and grp_cases:
+                vendor_clr = contrast_vendor_color(bar_color_for_case(grp_cases[0]), dark_mode=dark_mode)
+                if vendor_clr not in used:
+                    colors.append(vendor_clr)
+                    used.add(vendor_clr)
+                    continue
+            while pal_idx < len(palette) and palette[pal_idx] in used:
+                pal_idx += 1
+            clr = palette[pal_idx % len(palette)]
+            pal_idx += 1
+            colors.append(clr)
+            used.add(clr)
+        return colors
+
+    # Base vendor colors (with optional procedural HSL shift across same-vendor series)
+    base_hexes: list[str] = [
+        bar_color_for_case(grp_cases[0]) if grp_cases else VENDOR_COLORS["OTHER"]
+        for _, _, grp_cases in series_list
+    ]
+    vendor_resolved: list[str] = list(base_hexes)
+    if shift_enabled and float(shift_magnitude) > 0.0:
+        indices_by_hex: dict[str, list[int]] = {}
+        for idx, bhex in enumerate(base_hexes):
+            indices_by_hex.setdefault(bhex.upper(), []).append(idx)
+        for idxs in indices_by_hex.values():
+            count = len(idxs)
+            if count <= 1:
+                continue
+            for v_pos, s_idx in enumerate(idxs):
+                vendor_resolved[s_idx] = shift_hex_color(
+                    base_hexes[s_idx],
+                    variant_idx=v_pos,
+                    variant_count=count,
+                    mode=shift_mode,
+                    magnitude=shift_magnitude,
+                    direction=shift_direction,
+                )
+
+    vendor_resolved = [contrast_vendor_color(c, dark_mode=dark_mode) for c in vendor_resolved]
+
+    if style == "custom":
+        overrides = custom_series_colors or {}
+        out: list[str] = []
+        for (s_key, _lbl, _grp_cases), fallback_clr in zip(series_list, vendor_resolved):
+            raw = str(overrides.get(s_key) or "").strip()
+            out.append(raw if raw.startswith("#") and len(raw) in (4, 7) else fallback_clr)
+        return out
+
+    return vendor_resolved

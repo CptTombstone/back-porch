@@ -193,7 +193,7 @@ class TestBundledRobotoCondensedFonts(unittest.TestCase):
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                for ctype in ("bars", "vbars", "range", "scaling", "waterfall", "pareto"):
+                for ctype in ("bars", "vbars", "range", "scaling", "scaling_bands", "waterfall", "pareto"):
                     cfg = ChartConfig(
                         chart_type=ctype,
                         title="Roboto Condensed Test — ±1 SD · Δ -10.6 ms → ★",

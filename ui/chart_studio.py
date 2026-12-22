@@ -28,6 +28,7 @@ from ui.chart_renderers import (
     figure_size,
     format_metric,
     get_combined_common_props,
+    list_scaling_series,
     pareto_uses_latency,
     pick_waterfall_case,
 )
@@ -63,6 +64,7 @@ def _snapshot_cfg(cfg: ChartConfig) -> ChartConfig:
         pill_groups=set(cfg.pill_groups),
         custom_labels=dict(cfg.custom_labels),
         custom_colors=dict(cfg.custom_colors),
+        custom_series_colors=dict(cfg.custom_series_colors),
     )
 
 
@@ -275,6 +277,9 @@ def build_default_chart_title(proj_name: str, cfg: ChartConfig) -> str:
     elif ct == "scaling":
         primary_name = _metric_title_name(cfg.metric, stage)
         suffix = f"{primary_name} Scaling"
+    elif ct == "scaling_bands":
+        primary_name = _metric_title_name(cfg.metric, stage)
+        suffix = f"{primary_name} Scaling (95% CI Bands)"
     elif ct == "range":
         primary_name = _metric_title_name(cfg.metric, stage)
         if cfg.overlay_metric and cfg.overlay_metric != "none":
@@ -306,7 +311,7 @@ def restore_or_init_studio_session(
     initial_chart_type: str | None = None,
 ) -> tuple[ChartConfig, dict[str, Any]]:
     """Restore a saved Chart Studio session for this project or initialize a fresh one."""
-    valid_chart_types = ("bars", "vbars", "range", "scaling", "waterfall", "pareto")
+    valid_chart_types = ("bars", "vbars", "range", "scaling", "scaling_bands", "waterfall", "pareto")
     measured_ids = {int(c["id"]) for c in measured}
     default_wf_case = pick_waterfall_case(measured)
 
@@ -608,6 +613,7 @@ def render_chart_studio_workspace(
                             "vbars": "Vertical Bars",
                             "range": "Range Plot",
                             "scaling": "Scaling Curves (vs Multiplier)",
+                            "scaling_bands": "Scaling CI Bands (vs Multiplier)",
                             "waterfall": "Pipeline Waterfall",
                             "pareto": "Pareto Frontier (2D Trade-off)",
                         },
@@ -712,6 +718,18 @@ def render_chart_studio_workspace(
                         on_change=lambda e: _update("bar_style", e.value),
                     ).props("dense outlined").classes("col-span-2")
 
+                    scaling_color_style_sel = ui.select(
+                        {
+                            "vendor": "Vendor Colors",
+                            "palette": "Distinct Palette",
+                            "custom": "Custom Colors",
+                        },
+                        value=cfg.scaling_color_style,
+                        label="Color Style",
+                        on_change=lambda e: _update("scaling_color_style", e.value),
+                    ).props("dense outlined").classes("col-span-2")
+                    scaling_color_style_sel.set_visibility(False)
+
                     bar_err_sel = ui.select(
                         {
                             "ci95": "95% CI (Cluster)",
@@ -738,8 +756,10 @@ def render_chart_studio_workspace(
 
                 @ui.refreshable
                 def color_shift_section() -> None:
-                    show_shift = (cfg.chart_type == "range") or (
-                        cfg.chart_type in ("bars", "vbars") and cfg.bar_style == "vendor"
+                    show_shift = (
+                        (cfg.chart_type == "range")
+                        or (cfg.chart_type in ("bars", "vbars") and cfg.bar_style == "vendor")
+                        or (cfg.chart_type in ("scaling", "scaling_bands") and cfg.scaling_color_style == "vendor")
                     )
                     if not show_shift:
                         return
@@ -822,6 +842,47 @@ def render_chart_studio_workspace(
                                 mag_slider.on("change", _on_mag_release)
 
                 color_shift_section()
+
+                @ui.refreshable
+                def scaling_custom_colors_section() -> None:
+                    if cfg.chart_type not in ("scaling", "scaling_bands") or cfg.scaling_color_style != "custom":
+                        return
+                    chosen = get_ordered_cases()
+                    if not chosen:
+                        return
+                    c_set, _ = get_combined_common_props(chosen, ref_data)
+                    series_entries = list_scaling_series(chosen, c_set, cfg)
+                    if not series_entries:
+                        return
+
+                    with ui.column().classes("w-full gap-2 p-2.5 rounded ll-surface-inset ll-border"):
+                        with ui.row().classes("w-full items-center justify-between"):
+                            ui.label("Series Colors").classes("ll-section-label")
+
+                            def _reset_series_colors() -> None:
+                                cfg.custom_series_colors.clear()
+                                scaling_custom_colors_section.refresh()
+                                schedule_preview(debounce=False)
+
+                            ui.button("Reset", on_click=_reset_series_colors).props("flat dense no-caps").classes(
+                                "ll-btn-ghost text-[0.6875rem] px-1.5"
+                            )
+
+                        for s_key, s_lbl, s_clr in series_entries:
+                            with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
+                                ui.label(s_lbl).classes("text-xs ll-text min-w-0 truncate")
+
+                                def _on_series_color(e: Any, sk: str = s_key) -> None:
+                                    if e.value:
+                                        cfg.custom_series_colors[sk] = str(e.value)
+                                        schedule_preview(debounce=True)
+
+                                ui.color_input(
+                                    value=cfg.custom_series_colors.get(s_key, s_clr),
+                                    on_change=_on_series_color,
+                                ).props("dense outlined").classes("w-32 shrink-0 ll-num text-xs")
+
+                scaling_custom_colors_section()
 
                 @ui.refreshable
                 def pareto_controls_section() -> None:
@@ -974,19 +1035,57 @@ def render_chart_studio_workspace(
                 ).props("dense").classes("text-xs ll-text")
                 connect_chk.set_visibility(False)
 
-                scaling_opts_row = ui.row().classes("w-full items-center gap-3 flex-wrap")
+                scaling_opts_row = ui.column().classes("w-full gap-1")
                 with scaling_opts_row:
                     ui.checkbox(
                         "Show point values",
                         value=cfg.scaling_show_values,
                         on_change=lambda e: _update("scaling_show_values", bool(e.value)),
                     ).props("dense").classes("text-xs ll-text")
+                    scaling_bands_ci_txt_chk = ui.checkbox(
+                        "Show ± 95% CI on data labels",
+                        value=cfg.scaling_bands_show_ci_text,
+                        on_change=lambda e: _update("scaling_bands_show_ci_text", bool(e.value)),
+                    ).props("dense").classes("text-xs ll-text")
+                    scaling_bands_center_chk = ui.checkbox(
+                        "Show center trend line",
+                        value=cfg.scaling_bands_show_center,
+                        on_change=lambda e: _update("scaling_bands_show_center", bool(e.value)),
+                    ).props("dense").classes("text-xs ll-text")
+                    scaling_bands_opacity_box = ui.column().classes("w-full gap-0.5 pt-1")
+                    with scaling_bands_opacity_box:
+                        cfg.scaling_bands_opacity = min(0.15, max(0.0, round(float(cfg.scaling_bands_opacity), 2)))
+                        ci_op_lbl = ui.label(
+                            f"CI Band Opacity: {int(round(cfg.scaling_bands_opacity * 100))}%"
+                        ).classes("text-[0.6875rem] ll-text-subtle ll-num")
+                        ci_op_slider = ui.slider(
+                            min=0.0,
+                            max=0.15,
+                            step=0.01,
+                            value=cfg.scaling_bands_opacity,
+                        ).props("dense color=primary").classes("w-full px-1")
+
+                        def _on_ci_op_move(e: Any) -> None:
+                            if e.value is not None:
+                                cfg.scaling_bands_opacity = round(float(e.value), 2)
+                                ci_op_lbl.text = f"CI Band Opacity: {int(round(cfg.scaling_bands_opacity * 100))}%"
+                                schedule_preview(debounce=True)
+
+                        def _on_ci_op_release(e: Any) -> None:
+                            val = e.args if isinstance(e.args, (int, float)) else ci_op_slider.value
+                            if val is not None:
+                                cfg.scaling_bands_opacity = round(float(val), 2)
+                                ci_op_lbl.text = f"CI Band Opacity: {int(round(cfg.scaling_bands_opacity * 100))}%"
+                                schedule_preview(debounce=False)
+
+                        ci_op_slider.on_value_change(_on_ci_op_move)
+                        ci_op_slider.on("change", _on_ci_op_release)
                 scaling_opts_row.set_visibility(False)
 
                 @ui.refreshable
                 def y_axis_range_section() -> None:
                     chosen = get_ordered_cases()
-                    if not chosen or cfg.chart_type not in ("vbars", "range", "scaling", "pareto"):
+                    if not chosen or cfg.chart_type not in ("vbars", "range", "scaling", "scaling_bands", "pareto"):
                         return
                     c_set, _ = get_combined_common_props(chosen, ref_data)
                     auto_lims = compute_auto_y_limits(chosen, c_set, cfg)
@@ -1180,6 +1279,8 @@ def render_chart_studio_workspace(
                         suffix = f"waterfall_{cfg_snap.waterfall_layout}"
                     elif cfg_snap.chart_type == "scaling":
                         suffix = f"scaling_{cfg_snap.metric}"
+                    elif cfg_snap.chart_type == "scaling_bands":
+                        suffix = f"scaling_bands_{cfg_snap.metric}"
                     elif cfg_snap.chart_type == "pareto":
                         suffix = f"pareto_{cfg_snap.pareto_x_metric}_vs_{cfg_snap.pareto_y_metric}"
                     else:
@@ -1291,7 +1392,7 @@ def render_chart_studio_workspace(
                     c_set, _ = get_combined_common_props(active_cases or filtered, ref_data)
                     show_colors = cfg.chart_type in ("bars", "vbars") and cfg.bar_style == "custom"
                     is_stepped_wf = cfg.chart_type == "waterfall" and cfg.waterfall_layout == "stepped"
-                    show_case_labels = not is_stepped_wf and cfg.chart_type != "scaling"
+                    show_case_labels = not is_stepped_wf and cfg.chart_type not in ("scaling", "scaling_bands")
 
                     with ui.row().classes("w-full items-center justify-between pb-1.5 ll-divider-b"):
                         ui.label(f"Matching Cases ({len(active_cases)}/{len(filtered)})").classes("ll-section-label")
@@ -1409,13 +1510,15 @@ def render_chart_studio_workspace(
                     state["suppress_update"] = False
             if refresh_filters:
                 filters_section.refresh()
+            scaling_custom_colors_section.refresh()
             y_axis_range_section.refresh()
             cases_editor.refresh()
             schedule_preview(debounce=refresh_filters)
 
         def _apply_control_visibility() -> None:
             is_waterfall = cfg.chart_type == "waterfall"
-            is_scaling = cfg.chart_type == "scaling"
+            is_scaling = cfg.chart_type in ("scaling", "scaling_bands")
+            is_scaling_bands = cfg.chart_type == "scaling_bands"
             is_pareto = cfg.chart_type == "pareto"
             is_bar_mode = cfg.chart_type in ("bars", "vbars")
             p_uses_lat = pareto_uses_latency(cfg)
@@ -1426,6 +1529,9 @@ def render_chart_studio_workspace(
             scaling_curve_sel.set_visibility(is_scaling)
             scaling_base_sel.set_visibility(is_scaling)
             scaling_opts_row.set_visibility(is_scaling)
+            scaling_bands_ci_txt_chk.set_visibility(is_scaling_bands and cfg.scaling_show_values)
+            scaling_bands_center_chk.set_visibility(is_scaling_bands)
+            scaling_bands_opacity_box.set_visibility(is_scaling_bands)
             sort_sel.set_visibility(
                 not is_scaling and not is_pareto and not (is_waterfall and cfg.waterfall_layout == "stepped")
             )
@@ -1435,6 +1541,7 @@ def render_chart_studio_workspace(
             )
             primary_sel.update()
             bar_style_sel.set_visibility(is_bar_mode)
+            scaling_color_style_sel.set_visibility(is_scaling)
             is_lat_metric = METRIC_SPECS[cfg.metric]["is_latency"]
             bar_err_sel.set_visibility(is_bar_mode and is_lat_metric)
             bar_ci_txt_chk.set_visibility((is_bar_mode or cfg.chart_type == "range") and is_lat_metric)
@@ -1501,8 +1608,24 @@ def render_chart_studio_workspace(
                 pill_groups_section.refresh()
             if key in {"chart_type", "pareto_x_metric", "pareto_y_metric", "pareto_third_dim", "pareto_error_bars"}:
                 pareto_controls_section.refresh()
-            if key in {"chart_type", "bar_style", "vendor_color_shift", "vendor_shift_mode", "vendor_shift_direction"}:
+            if key in {
+                "chart_type",
+                "bar_style",
+                "scaling_color_style",
+                "vendor_color_shift",
+                "vendor_shift_mode",
+                "vendor_shift_direction",
+            }:
                 color_shift_section.refresh()
+            if key in {
+                "chart_type",
+                "scaling_color_style",
+                "scaling_group_by",
+                "metric",
+                "latency_stage",
+                "dark_mode",
+            }:
+                scaling_custom_colors_section.refresh()
             if key in {
                 "chart_type",
                 "metric",

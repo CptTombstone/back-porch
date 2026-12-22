@@ -369,6 +369,10 @@ class TestSummaryCacheAndFastQueries(unittest.TestCase):
             "Lossless Scaling 3.3.0 Release — GPU Work Index Scaling",
         )
         self.assertEqual(
+            build_default_chart_title(proj_name, ChartConfig(chart_type="scaling_bands", metric="gpu_load_pct")),
+            "Lossless Scaling 3.3.0 Release — GPU Load Scaling (95% CI Bands)",
+        )
+        self.assertEqual(
             build_default_chart_title(proj_name, ChartConfig(chart_type="range", metric="geomean")),
             "Lossless Scaling 3.3.0 Release — Latency Distribution",
         )

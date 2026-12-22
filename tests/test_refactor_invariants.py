@@ -341,6 +341,251 @@ class RefactorInvariantTests(unittest.TestCase):
                 fig.savefig(buf, format="png", dpi=150)
                 self.assertTrue(buf.getvalue().startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_scaling_ci_bands_latency_telemetry_and_fallbacks(self) -> None:
+        from stats import compute_series_ci95
+        from ui.chart_renderers import active_metric_ci95, build_telemetry_omnibus_pills
+
+        self.assertIsNone(compute_series_ci95([50.0]))
+        ci_runs = compute_series_ci95([50.0, 52.0, 48.0, 51.0, 49.0])
+        self.assertIsNotNone(ci_runs)
+        assert ci_runs is not None
+        self.assertGreater(ci_runs, 0.5)
+
+        ref_data = {"system_profiles": [], "operating_systems": []}
+        base = {
+            "id": 100,
+            "tested_app": "Cyberpunk 2077",
+            "display_model": "OLED 240Hz",
+            "tested_resolution_w": 2560,
+            "tested_resolution_h": 1440,
+            "tested_refresh_rate_hz": 240,
+            "tested_v_sync_condition": "OFF",
+            "tested_vrr_condition": 1,
+            "tested_framerate_cap": 0,
+            "tested_latency_reduction_tech": "Reflex",
+            "input_stimulus": "MOVE",
+            "fg_technology": None,
+            "tech_stack": [{"technology_name": "Reflex", "generates_frames": 0}],
+            "latency_source": {"measurement_class": "HARDWARE_MEASUREMENT"},
+            "stats": {
+                "count": 120,
+                "geomean": 32.2,
+                "mean": 32.3,
+                "median": 32.1,
+                "stddev": 1.0,
+                "ci_95_moe_ms": 0.35,
+                "geomean_ci_low": 31.85,
+                "geomean_ci_high": 32.55,
+            },
+            "stage_stats": {},
+            "avg_gpu_load_pct": 52.0,
+            "avg_gpu_power_w": 310.0,
+            "avg_gpu_busy_pct": 50.0,
+            "gpu_work_index_pct": 54.0,
+            "telemetry_run_values": {
+                "gpu_load_pct": [51.5, 52.4, 51.8, 52.3],
+                "gpu_power_w": [306.0, 314.0, 309.0, 311.0],
+                "gpu_busy_pct": [49.4, 50.6, 49.8, 50.2],
+                "gpu_work_index_pct": [53.2, 54.8, 53.7, 54.3],
+            },
+            "telemetry_sources": {
+                "gpu_load_pct": ["PRESENTMON"],
+                "gpu_power_w": ["PRESENTMON"],
+                "gpu_busy_pct": ["PRESENTMON"],
+                "gpu_work_index_pct": ["PRESENTMON"],
+            },
+        }
+        self.assertTrue(ChartConfig().scaling_bands_show_center)
+        self.assertAlmostEqual(ChartConfig().scaling_bands_opacity, 0.05)
+        self.assertEqual(ChartConfig().scaling_color_style, "vendor")
+
+        cases = [base]
+        cid = 101
+        for m_ver, pts in (
+            (
+                "B",
+                [
+                    (2.0, 33.1, 0.25, 58.0, [57.6, 58.4, 57.9, 58.1]),
+                    (4.0, 35.0, 0.35, 71.0, [70.4, 71.6, 70.9, 71.1]),
+                    (5.0, 36.1, 0.42, 77.5, [76.8, 78.2, 77.2, 77.8]),
+                    (6.0, 37.4, 0.40, 84.0, [83.4, 84.6, 83.9, 84.1]),
+                ],
+            ),
+            (
+                "C",
+                [
+                    (2.0, 34.2, 0.45, 49.0, [47.2, 50.8, 48.5, 49.5]),
+                    (4.0, 34.4, 0.85, 56.5, [53.2, 59.8, 55.0, 58.0]),
+                    # Intentionally skips 5.0x to verify bridged dashed gap rendering
+                    (6.0, 33.7, 1.25, 59.0, [54.0, 64.0, 56.5, 61.5]),
+                ],
+            ),
+        ):
+            for mult, lat, moe, load, load_runs in pts:
+                cases.append(
+                    {
+                        **base,
+                        "id": cid,
+                        "fg_technology": "DLSS-FG",
+                        "fg_mode": "FIXED",
+                        "fg_multiplier": mult,
+                        "fg_app_version": "310.9.16.0",
+                        "fg_model_version": m_ver,
+                        "tech_stack": [
+                            {"technology_name": "Reflex", "generates_frames": 0},
+                            {
+                                "technology_name": "DLSS-FG",
+                                "vendor": "NVIDIA",
+                                "generates_frames": 1,
+                                "mode": "FIXED",
+                                "multiplier": mult,
+                                "app_version": "310.9.16.0",
+                                "model_version": m_ver,
+                            },
+                        ],
+                        "stats": {
+                            "count": 120,
+                            "geomean": lat,
+                            "mean": lat,
+                            "median": lat,
+                            "stddev": moe * 2.5,
+                            "ci_95_moe_ms": moe,
+                            "geomean_ci_low": lat - moe,
+                            "geomean_ci_high": lat + moe,
+                        },
+                        "avg_gpu_load_pct": load,
+                        "avg_gpu_power_w": 320.0 + mult * 10.0,
+                        "avg_gpu_busy_pct": load - 2.0,
+                        "gpu_work_index_pct": load + 2.0,
+                        "telemetry_run_values": {
+                            "gpu_load_pct": load_runs,
+                            "gpu_power_w": [320.0 + mult * 10.0],  # single-run fallback test
+                            "gpu_busy_pct": [v - 2.0 for v in load_runs],
+                            "gpu_work_index_pct": [v + 2.0 for v in load_runs],
+                        },
+                        "telemetry_sources": {
+                            "gpu_load_pct": ["PRESENTMON"],
+                            "gpu_power_w": ["PRESENTMON"],
+                            "gpu_busy_pct": ["PRESENTMON"],
+                            "gpu_work_index_pct": ["PRESENTMON"],
+                        },
+                    }
+                )
+                cid += 1
+
+        # Telemetry CI helper resolves run-level CI and returns None for single-run metrics
+        self.assertIsNotNone(active_metric_ci95(cases[1], "gpu_load_pct"))
+        self.assertIsNone(active_metric_ci95(cases[1], "gpu_power_w"))
+        self.assertIsNotNone(active_metric_ci95(cases[1], "geomean"))
+
+        # Telemetry omnibus pills include 95% CI MoE range pill
+        tel_pills = [p[0] for p in build_telemetry_omnibus_pills(cases, "gpu_load_pct", total_measured=len(cases))]
+        self.assertTrue(any(t.startswith("95% CI MoE: ±") and t.endswith("%") for t in tel_pills), tel_pills)
+
+        # Vendor colors + procedural shift + distinct palette + custom series colors
+        from ui.chart_renderers import list_scaling_series
+        from ui.colors import VENDOR_COLORS
+
+        comb_set, auto_pills = get_combined_common_props(cases, ref_data)
+        s_vendor_off = list_scaling_series(
+            cases, comb_set, ChartConfig(chart_type="scaling_bands", scaling_color_style="vendor", vendor_color_shift=False)
+        )
+        self.assertEqual(len(s_vendor_off), 2)
+        self.assertEqual(s_vendor_off[0][2], VENDOR_COLORS["NVIDIA"])
+        self.assertEqual(s_vendor_off[1][2], VENDOR_COLORS["NVIDIA"])
+
+        for mode in ("hue", "saturation", "luminosity"):
+            s_shifted = list_scaling_series(
+                cases,
+                comb_set,
+                ChartConfig(
+                    chart_type="scaling_bands",
+                    scaling_color_style="vendor",
+                    vendor_color_shift=True,
+                    vendor_shift_mode=mode,
+                    vendor_shift_magnitude=0.5,
+                ),
+            )
+            self.assertNotEqual(
+                s_shifted[0][2],
+                s_shifted[1][2],
+                f"Expected distinct procedurally shifted series colors for mode={mode}",
+            )
+
+        s_palette = list_scaling_series(
+            cases, comb_set, ChartConfig(chart_type="scaling_bands", scaling_color_style="palette")
+        )
+        self.assertNotEqual(s_palette[0][2], s_palette[1][2])
+
+        first_key = s_vendor_off[0][0]
+        s_custom = list_scaling_series(
+            cases,
+            comb_set,
+            ChartConfig(
+                chart_type="scaling_bands",
+                scaling_color_style="custom",
+                custom_series_colors={first_key: "#FF3399"},
+            ),
+        )
+        self.assertEqual(s_custom[0][2], "#FF3399")
+        self.assertEqual(s_custom[1][2], VENDOR_COLORS["NVIDIA"])
+
+        # Auto Y-limits for scaling_bands expand beyond point-only scaling curves to enclose CI bounds
+        lims_curves = compute_auto_y_limits(cases, comb_set, ChartConfig(chart_type="scaling", metric="geomean"))
+        lims_bands = compute_auto_y_limits(cases, comb_set, ChartConfig(chart_type="scaling_bands", metric="geomean"))
+        self.assertIsNotNone(lims_curves)
+        self.assertIsNotNone(lims_bands)
+        assert lims_curves is not None and lims_bands is not None
+        self.assertLess(lims_bands[0], lims_curves[0])
+        self.assertGreater(lims_bands[1], lims_curves[1])
+
+        # Render latency, multi-run telemetry, and single-run fallback telemetry across modes/themes (PNG + SVG)
+        for metric, base_mode, style, dark, show_center, show_ci_txt, band_op in (
+            ("geomean", "reference", "smooth", True, True, True, 0.05),
+            ("gpu_load_pct", "anchor", "smooth", True, True, True, 0.12),
+            ("gpu_busy_pct", "off", "linear", False, False, True, 0.0),
+            ("gpu_work_index_pct", "reference", "smooth", True, True, False, 0.08),
+            ("gpu_power_w", "reference", "smooth", True, True, False, 0.15),
+        ):
+            cfg = ChartConfig(
+                chart_type="scaling_bands",
+                metric=metric,
+                title=f"Scaling CI Bands ({metric})",
+                scaling_baseline_mode=base_mode,
+                scaling_curve_style=style,
+                scaling_bands_show_center=show_center,
+                scaling_bands_show_ci_text=show_ci_txt,
+                scaling_bands_opacity=band_op,
+                dark_mode=dark,
+            )
+            c_set, pills = build_grouped_subtitle_pills(cases, ref_data, cfg, total_measured=len(cases))
+            w, h = figure_size("scaling_bands", len(cases))
+            fig = Figure(figsize=(w, h), dpi=150)
+            FigureCanvasAgg(fig)
+            draw_chart(fig, cases, c_set, pills, cfg)
+            ax = fig.axes[0]
+            leg = ax.get_legend()
+            self.assertIsNotNone(leg)
+            assert leg is not None
+            leg_texts = [t.get_text() for t in leg.get_texts()]
+            self.assertIn("Estimate ± 95% CI", leg_texts)
+            if show_center:
+                self.assertIn("Bridged gap (unmeasured tick)", leg_texts)
+            if base_mode == "reference":
+                ax_texts = [t.get_text() for t in ax.texts]
+                self.assertTrue(
+                    any("Baseline (1×):" in txt and "±" in txt for txt in ax_texts),
+                    f"Expected baseline CI text for {metric}, got {ax_texts}",
+                )
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", dpi=150)
+            self.assertTrue(buf.getvalue().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertGreater(len(buf.getvalue()), 4000)
+            svg_buf = io.StringIO()
+            fig.savefig(svg_buf, format="svg")
+            self.assertIn("<svg", svg_buf.getvalue())
+            self.assertGreater(len(svg_buf.getvalue()), 4000)
+
     def test_per_tech_version_pills_and_multistage_rows(self) -> None:
         cases = [
             {
