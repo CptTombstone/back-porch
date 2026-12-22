@@ -519,6 +519,55 @@ def ensure_test_case_status_schema(db_path: Path = DB_PATH) -> bool:
     return True
 
 
+_OSLTT_WAVEFORM_LATENCY_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("t10_ms", "REAL"),
+    ("t50_ms", "REAL"),
+    ("t90_ms", "REAL"),
+    ("rise_time_ms", "REAL"),
+    ("contrast_adc", "REAL"),
+    ("waveform_flags", "TEXT"),
+)
+
+
+def ensure_osltt_waveform_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently create sat_osltt_waveform and add derived waveform columns to sat_osltt_latency."""
+    changed = False
+    tables = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        )
+    }
+    if "hub_capture" in tables and "sat_osltt_waveform" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sat_osltt_waveform (
+                capture_id         INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE CASCADE,
+                shot_index         INTEGER NOT NULL,
+                sample_count       INTEGER NOT NULL,
+                sample_interval_us REAL NOT NULL,
+                baseline_adc       REAL,
+                plateau_adc        REAL,
+                adc_min            INTEGER,
+                adc_max            INTEGER,
+                encoding           TEXT NOT NULL DEFAULT 'delta_i16_zlib',
+                adc_blob           BLOB NOT NULL,
+                PRIMARY KEY (capture_id, shot_index)
+            );
+            """
+        )
+        changed = True
+
+    lat_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sat_osltt_latency);")}
+    if lat_cols:
+        for col_name, col_type in _OSLTT_WAVEFORM_LATENCY_COLUMNS:
+            if col_name not in lat_cols:
+                conn.execute(f"ALTER TABLE sat_osltt_latency ADD COLUMN {col_name} {col_type};")
+                lat_cols.add(col_name)
+                changed = True
+    return changed
+
+
 def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing v2 SQLite database."""
     with get_connection(db_path) as conn:
@@ -527,6 +576,7 @@ def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         ensure_capframex_v192_schema(conn)
         ensure_system_profile_gpu_ref_columns(conn)
         ensure_gpu_clock_schema(conn)
+        ensure_osltt_waveform_schema(conn)
     res = migrate_application_presets(db_path)
     ensure_test_case_status_schema(db_path)
     with get_connection(db_path) as conn:

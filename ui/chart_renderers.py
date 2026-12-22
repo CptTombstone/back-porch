@@ -241,7 +241,7 @@ DEFAULT_PILL_GROUPS: tuple[str, ...] = tuple(k for k, _ in PILL_GROUPS)
 class ChartConfig:
     chart_type: str = "bars"
     metric: str = "geomean"
-    latency_stage: str = "AUTO"  # 'AUTO' | 'END_TO_END' | 'PC_LATENCY'
+    latency_stage: str = "AUTO"  # 'AUTO' | 'END_TO_END' | 'END_TO_END_T50' | 'PC_LATENCY'
     overlay_metric: str = "none"
     connect_overlay: bool = True
     bar_style: str = "vendor"
@@ -298,7 +298,7 @@ def active_latency_stats(tc: dict[str, Any], latency_stage: str = "AUTO") -> dic
 
 
 def _active_omnibus_group(tc: dict[str, Any], latency_stage: str = "AUTO") -> dict[str, Any] | None:
-    if latency_stage in ("END_TO_END", "PC_LATENCY"):
+    if latency_stage in ("END_TO_END", "END_TO_END_T50", "PC_LATENCY"):
         stage_groups = tc.get("_stage_omnibus_groups")
         if isinstance(stage_groups, dict):
             g = stage_groups.get(latency_stage)
@@ -306,6 +306,8 @@ def _active_omnibus_group(tc: dict[str, Any], latency_stage: str = "AUTO") -> di
                 return g
             if latency_stage in stage_groups:
                 return None
+        if latency_stage == "END_TO_END_T50":
+            return None
         want_cls = "HARDWARE_MEASUREMENT" if latency_stage == "END_TO_END" else "SOFTWARE_ESTIMATE"
         og = tc.get("_omnibus_group")
         if isinstance(og, dict) and og.get("measurement_class") == want_cls:
@@ -993,6 +995,14 @@ def build_omnibus_pills(
         lbl = f"Source: Hardware E2E (OSLTT) · {size_clause}" if size_clause else "Source: Hardware E2E (OSLTT)"
         pills.append((lbl, ok_style))
         n_in_source = bool(size_clause)
+    elif latency_stage == "END_TO_END_T50":
+        lbl = (
+            f"Source: Hardware E2E · 50% Rise (t50) · {size_clause}"
+            if size_clause
+            else "Source: Hardware E2E · 50% Rise (t50)"
+        )
+        pills.append((lbl, ok_style))
+        n_in_source = bool(size_clause)
     elif latency_stage == "PC_LATENCY":
         lbl = f"Source: PC Latency (Software) · {size_clause}" if size_clause else "Source: PC Latency (Software)"
         pills.append((lbl, info_style))
@@ -1024,7 +1034,7 @@ def build_omnibus_pills(
         _append_ci_pill()
         return pills
 
-    if latency_stage in ("END_TO_END", "PC_LATENCY"):
+    if latency_stage in ("END_TO_END", "END_TO_END_T50", "PC_LATENCY"):
         groups = [g for c in chosen if (g := _active_omnibus_group(c, latency_stage))]
         if len(groups) < 2:
             _append_ci_pill()

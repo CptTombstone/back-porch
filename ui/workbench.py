@@ -47,6 +47,7 @@ from ui.helpers import (
     short_run_label,
 )
 from ui.refresh_coalescer import guard_refreshable
+from ui.waveform_inspector import open_case_waveform_inspector, open_run_waveform_inspector
 
 
 @dataclass
@@ -439,7 +440,7 @@ def _open_import_csv_dialog(
         with ui.row().classes("w-full gap-2 pt-2 ll-divider-t"):
             ui.button("Import OSLTT CSV", icon="upload_file", color=None, on_click=pick_osltt).props("dense no-caps").classes(
                 "ll-btn-primary text-xs flex-1"
-            )
+            ).tooltip("Supports both *-PROCESSED-OSLTT.csv and *-RAW-OSLTT.csv (stores compressed waveforms)")
             ui.button("Import PresentMon CSV", icon="upload_file", color=None, on_click=pick_pm).props("dense no-caps").classes(
                 "ll-btn-secondary text-xs flex-1"
             )
@@ -1702,6 +1703,24 @@ def render_workbench(
                             ),
                         ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
 
+                        if any(r.get("has_osltt") for r in data["runs"]):
+                            any_case_wf = any(r.get("has_waveforms") for r in data["runs"])
+                            ui.button(
+                                "Waveforms",
+                                icon="waves",
+                                color=None,
+                                on_click=lambda xid=cid, xtitle=f"{tc['tested_app']} — {fg_title(tc)}": open_case_waveform_inspector(
+                                    xid,
+                                    xtitle,
+                                    dark_mode=dark_mode,
+                                    ui_density=str(pal.get("density") or "comfortable"),
+                                    on_mutated=lambda: _notify_case_mutated({xid}, structural=False),
+                                ),
+                            ).props("dense no-caps").classes(
+                                ("ll-btn-secondary ll-text-accent" if any_case_wf else "ll-btn-secondary")
+                                + " text-xs px-2.5"
+                            ).tooltip("Overlay raw OSLTT photodiode waveforms across runs of this case")
+
                         ui.button(
                             "Back to Group",
                             icon="arrow_back",
@@ -1865,7 +1884,7 @@ def render_workbench(
                                     ui.label("GPU Clock").classes("w-20 text-right shrink-0").tooltip(
                                         "Per-run average GPU frequency (MHz); amber flags drops ≥100 MHz below peak run"
                                     )
-                                    ui.label("Actions").classes("w-36 text-right shrink-0")
+                                    ui.label("Actions").classes("w-44 text-right shrink-0")
 
                                 first_agg_run = next((x for x in runs if x.get("included_in_aggregate", True) and x["stats"]["geomean"] is not None), None)
                                 first_gm = first_agg_run["stats"]["geomean"] if first_agg_run else None
@@ -1959,9 +1978,38 @@ def render_workbench(
                                                 "No GPU clock data recorded for this run"
                                             )
 
-                                        with ui.row().classes("w-36 justify-end items-center gap-1 shrink-0 flex-nowrap").on(
+                                        with ui.row().classes("w-44 justify-end items-center gap-1 shrink-0 flex-nowrap").on(
                                             "click.stop", lambda: None
                                         ):
+                                            if r.get("has_osltt"):
+                                                has_wf = bool(r.get("has_waveforms"))
+                                                wf_flags_n = int(r.get("waveform_flag_count") or 0)
+                                                wf_tip = (
+                                                    f"Inspect Photodiode Waveforms ({wf_flags_n} flagged)"
+                                                    if has_wf
+                                                    else "Waveform Inspector (no raw traces stored — click to view or attach RAW CSV)"
+                                                )
+                                                wf_cls = (
+                                                    "ll-text-warning"
+                                                    if (has_wf and wf_flags_n > 0)
+                                                    else ("ll-text-positive" if has_wf else "ll-text-subtle")
+                                                )
+                                                ui.button(
+                                                    icon="waves",
+                                                    color=None,
+                                                    on_click=lambda _e, xrid=rid, rtitle=(
+                                                        r["title"] or r["file_name"] or f"Run {idx + 1}"
+                                                    ): open_run_waveform_inspector(
+                                                        xrid,
+                                                        cid,
+                                                        rtitle,
+                                                        dark_mode=dark_mode,
+                                                        ui_density=str(pal.get("density") or "comfortable"),
+                                                        on_mutated=lambda: _notify_case_mutated({cid}, structural=False),
+                                                    ),
+                                                ).props("flat round dense size=xs").classes(
+                                                    f"ll-btn-ghost {wf_cls}"
+                                                ).tooltip(wf_tip)
                                             d_btn = ui.button(
                                                 "Discard & Re-arm",
                                                 color=None,
@@ -2243,6 +2291,37 @@ def render_workbench(
                             )
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
+                        if r.get("has_osltt"):
+                            has_wf = bool(r.get("has_waveforms"))
+                            wf_flags_n = int(r.get("waveform_flag_count") or 0)
+                            wf_lbl = (
+                                f"Waveforms ({wf_flags_n} flagged)"
+                                if (has_wf and wf_flags_n > 0)
+                                else ("Inspect Waveforms" if has_wf else "Waveforms")
+                            )
+                            wf_btn_cls = (
+                                "ll-btn-warn"
+                                if (has_wf and wf_flags_n > 0)
+                                else ("ll-btn-secondary ll-text-positive" if has_wf else "ll-btn-secondary")
+                            )
+                            ui.button(
+                                wf_lbl,
+                                icon="waves",
+                                color=None,
+                                on_click=lambda xrid=run_id, rtitle=(
+                                    r["title"] or r["file_name"] or f"Run #{run_id}"
+                                ): open_run_waveform_inspector(
+                                    xrid,
+                                    cid,
+                                    rtitle,
+                                    dark_mode=dark_mode,
+                                    ui_density=str(pal.get("density") or "comfortable"),
+                                    on_mutated=lambda: _notify_case_mutated({cid}, structural=False),
+                                ),
+                            ).props("dense no-caps").classes(f"{wf_btn_cls} text-xs px-2.5").tooltip(
+                                "Inspect raw OSLTT photodiode response curves, t10/t50/t90 thresholds, and Frame Gen staircases"
+                            )
+
                         l3_discard_btn = ui.button(
                             "Discard & Re-arm",
                             color=None,
@@ -2361,6 +2440,7 @@ def render_workbench(
                                     "You can still click individual dots on the chart above or use 'Exclude Hard Anomalies'."
                                 ).classes("text-[0.6875rem] ll-text-subtle")
                         else:
+                            show_wf_col = bool(is_hw_lat and r.get("has_waveforms"))
                             with ui.row().classes(
                                 "w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"
                             ):
@@ -2372,6 +2452,10 @@ def render_workbench(
                                 else:
                                     ui.label("Time (s)").classes("w-20 text-right shrink-0")
                                 ui.label("Total (ms)").classes("w-20 text-right shrink-0")
+                                if show_wf_col:
+                                    ui.label("t50 (ms)").classes("w-16 text-right shrink-0").tooltip(
+                                        "50% normalized photodiode rise crossing"
+                                    )
                                 ui.label("Flag").classes("flex-1 min-w-0")
                                 ui.label("Exclude").classes("w-14 text-right shrink-0")
 
@@ -2409,6 +2493,12 @@ def render_workbench(
                                         else ("ll-text-warning" if is_soft else ("ll-text-positive" if is_hw_lat else "ll-text-info"))
                                     )
                                     ui.label(fmt(m["latency_ms"], 3)).classes(f"w-20 text-right shrink-0 font-semibold {tot_cls}")
+                                    if show_wf_col:
+                                        t50_v = m.get("t50_ms")
+                                        ui.label(fmt(t50_v, 2) if t50_v is not None else "—").classes(
+                                            "w-16 text-right shrink-0 "
+                                            + ("ll-text-warning font-semibold" if m.get("waveform_flags") else "ll-text-info")
+                                        )
 
                                     with ui.element("div").classes("flex-1 min-w-0"):
                                         if is_excl:

@@ -8,7 +8,7 @@ import numpy as np
 
 from analysis.pareto import compute_pareto_frontier
 from stats import HARD_MIN_LATENCY_MS, classify_run_pooled_anomalies, detect_total_latency_outliers
-from ui.colors import contrast_vendor_color
+from ui.colors import contrast_vendor_color, waveform_trace_palette
 from ui.helpers import short_run_label
 from ui.theme import DEFAULT_UI_DENSITY, FONT_SANS, chart_font_sizes, get_chart_palette
 
@@ -1337,4 +1337,331 @@ def build_run_scatter_option(
                 "z": 6,
             },
         ],
+    }
+
+
+def build_waveform_overlay_option(
+    shots: list[dict[str, Any]],
+    summary: dict[str, Any],
+    pal: dict[str, Any],
+    *,
+    y_mode: str = "normalized",
+    selected_shot_id: int | None = None,
+    x_max_ms: float | None = None,
+    full_x_max_ms: float | None = None,
+    show_excluded: bool = True,
+    flagged_only: bool = False,
+) -> dict[str, Any]:
+    """Build an ECharts multi-trace photodiode waveform overlay option (Canvas-optimized).
+
+    Supports both Normalized (0-100%) and Raw ADC views, highlights flagged and selected shots,
+    and overlays bold vertical reference lines for Mean t50 and Mean Stock Latency.
+    """
+    is_dark = bool(pal.get("is_dark", True))
+    wf_colors = waveform_trace_palette(dark_mode=is_dark)
+    fs = _fonts(pal)
+    is_norm = y_mode != "raw"
+    pts_key = "norm_points" if is_norm else "raw_points"
+    run_pal = wf_colors["run_palette"]
+
+    series: list[dict[str, Any]] = []
+    selected_shot_obj: dict[str, Any] | None = None
+    data_y_min: float | None = None
+    data_y_max: float | None = None
+    data_x_max = 0.0
+
+    for sh in shots:
+        pts = sh.get(pts_key) or []
+        if not pts:
+            continue
+        is_excl = bool(sh.get("is_excluded"))
+        flags = sh.get("flags") or []
+        is_flagged = bool(flags)
+        s_id = int(sh.get("sample_row_id", sh.get("shot_number", 0)))
+        is_sel = selected_shot_id is not None and s_id == int(selected_shot_id)
+
+        if is_excl and not show_excluded and not is_sel:
+            continue
+        if flagged_only and not is_flagged and not is_sel:
+            continue
+
+        for pt in pts:
+            tx, ty = float(pt[0]), float(pt[1])
+            if tx > data_x_max:
+                data_x_max = tx
+            if data_y_min is None or ty < data_y_min:
+                data_y_min = ty
+            if data_y_max is None or ty > data_y_max:
+                data_y_max = ty
+
+        run_idx = sh.get("run_index")
+        run_tag = f"R{run_idx} " if run_idx is not None else ""
+        shot_name = f"{run_tag}Shot #{sh['shot_number']}"
+
+        if is_sel:
+            selected_shot_obj = sh
+            # Render selected trace last on top so it never gets buried
+            continue
+
+        if is_excl:
+            line_style: dict[str, Any] = {
+                "color": wf_colors["excluded"],
+                "width": 1.1,
+                "opacity": 0.34,
+                "type": "dashed",
+            }
+            z_lvl = 2
+        elif is_flagged:
+            line_style = {
+                "color": wf_colors["flagged"],
+                "width": 1.45,
+                "opacity": 0.62,
+            }
+            z_lvl = 5
+        else:
+            if run_idx is not None:
+                base_c = run_pal[(int(run_idx) - 1) % len(run_pal)]
+            else:
+                base_c = wf_colors["normal"]
+            line_style = {
+                "color": base_c,
+                "width": 1.15,
+                "opacity": 0.30,
+            }
+            z_lvl = 3
+
+        series.append(
+            {
+                "name": shot_name,
+                "type": "line",
+                "data": pts,
+                "showSymbol": False,
+                "smooth": False,
+                "silent": True,
+                "animation": False,
+                "lineStyle": line_style,
+                "z": z_lvl,
+            }
+        )
+
+    if selected_shot_obj is not None:
+        sel_pts = selected_shot_obj.get(pts_key) or []
+        run_idx = selected_shot_obj.get("run_index")
+        run_tag = f"R{run_idx} " if run_idx is not None else ""
+        series.append(
+            {
+                "name": f"{run_tag}Shot #{selected_shot_obj['shot_number']} (Selected)",
+                "type": "line",
+                "data": sel_pts,
+                "showSymbol": False,
+                "smooth": False,
+                "silent": False,
+                "animation": False,
+                "lineStyle": {
+                    "color": wf_colors["selected"],
+                    "width": 2.4,
+                    "opacity": 1.0,
+                },
+                "z": 18,
+            }
+        )
+
+    # Vertical reference lines: Mean t50, Mean Stock, and (when selected) selected shot t10/t50/t90/Stock
+    mark_lines: list[dict[str, Any]] = []
+    if is_norm:
+        for pct in (10, 50, 90):
+            mark_lines.append(
+                {
+                    "yAxis": pct,
+                    "lineStyle": {
+                        "type": "dotted",
+                        "color": wf_colors["threshold_guide"],
+                        "width": 1.0,
+                    },
+                    "label": {
+                        "show": True,
+                        "position": "insideEndTop",
+                        "formatter": f"{pct}%",
+                        "color": pal["text_subtle"],
+                        "fontFamily": MONO_FONT,
+                        "fontSize": max(9, fs["mark_label"] - 1),
+                    },
+                }
+            )
+
+    mean_t50 = summary.get("mean_t50_ms")
+    mean_stock = summary.get("mean_stock_ms")
+    if mean_t50 is not None:
+        mt50 = float(mean_t50)
+        mark_lines.append(
+            {
+                "xAxis": round(mt50, 3),
+                "lineStyle": {"type": "solid", "color": wf_colors["t50_line"], "width": 2.1},
+                "label": {
+                    "show": True,
+                    "position": "insideEndTop",
+                    "formatter": f"Mean t50  {mt50:.2f} ms",
+                    "color": wf_colors["t50_line"],
+                    "backgroundColor": pal["surface"],
+                    "padding": [2, 5],
+                    "borderRadius": 2,
+                    "fontFamily": MONO_FONT,
+                    "fontWeight": 700,
+                    "fontSize": fs["mark_label"],
+                },
+            }
+        )
+    if mean_stock is not None:
+        mst = float(mean_stock)
+        mark_lines.append(
+            {
+                "xAxis": round(mst, 3),
+                "lineStyle": {"type": "dashed", "color": wf_colors["stock_line"], "width": 1.8},
+                "label": {
+                    "show": True,
+                    "position": "insideStartTop",
+                    "formatter": f"Mean Stock  {mst:.2f} ms",
+                    "color": wf_colors["stock_line"],
+                    "backgroundColor": pal["surface"],
+                    "padding": [2, 5],
+                    "borderRadius": 2,
+                    "fontFamily": MONO_FONT,
+                    "fontWeight": 600,
+                    "fontSize": fs["mark_label"],
+                },
+            }
+        )
+
+    if selected_shot_obj is not None:
+        if selected_shot_obj.get("t10_ms") is not None:
+            v10 = float(selected_shot_obj["t10_ms"])
+            mark_lines.append(
+                {
+                    "xAxis": round(v10, 3),
+                    "lineStyle": {"type": "dotted", "color": wf_colors["t10_line"], "width": 1.4},
+                    "label": {
+                        "show": True,
+                        "position": "insideStartBottom",
+                        "formatter": f"t10 {v10:.2f}",
+                        "color": wf_colors["t10_line"],
+                        "fontFamily": MONO_FONT,
+                        "fontSize": max(9, fs["mark_label"] - 1),
+                    },
+                }
+            )
+        if selected_shot_obj.get("t50_ms") is not None:
+            v50 = float(selected_shot_obj["t50_ms"])
+            mark_lines.append(
+                {
+                    "xAxis": round(v50, 3),
+                    "lineStyle": {"type": "solid", "color": wf_colors["selected"], "width": 1.6, "opacity": 0.9},
+                    "label": {
+                        "show": True,
+                        "position": "insideMiddleTop",
+                        "formatter": f"Sel t50 {v50:.2f}",
+                        "color": wf_colors["selected"],
+                        "backgroundColor": pal["surface"],
+                        "padding": [1, 4],
+                        "fontFamily": MONO_FONT,
+                        "fontWeight": 600,
+                        "fontSize": max(9, fs["mark_label"] - 1),
+                    },
+                }
+            )
+        if selected_shot_obj.get("t90_ms") is not None:
+            v90 = float(selected_shot_obj["t90_ms"])
+            mark_lines.append(
+                {
+                    "xAxis": round(v90, 3),
+                    "lineStyle": {"type": "dotted", "color": wf_colors["t90_line"], "width": 1.4},
+                    "label": {
+                        "show": True,
+                        "position": "insideEndBottom",
+                        "formatter": f"t90 {v90:.2f}",
+                        "color": wf_colors["t90_line"],
+                        "fontFamily": MONO_FONT,
+                        "fontSize": max(9, fs["mark_label"] - 1),
+                    },
+                }
+            )
+
+    # Dedicated silent guide series carries all markLines cleanly
+    series.append(
+        {
+            "name": "_guides",
+            "type": "line",
+            "data": [],
+            "silent": True,
+            "animation": False,
+            "markLine": {"silent": True, "symbol": "none", "animation": False, "data": mark_lines},
+            "z": 25,
+        }
+    )
+
+    eff_full_x = max(
+        10.0,
+        float(full_x_max_ms) if full_x_max_ms else 0.0,
+        data_x_max,
+        float(mean_t50 or 0.0) + 10.0,
+        float(mean_stock or 0.0) + 10.0,
+    )
+    end_pct = 100.0
+    if x_max_ms is not None and eff_full_x > 0.0:
+        end_pct = max(5.0, min(100.0, (float(x_max_ms) / eff_full_x) * 100.0))
+
+    if is_norm:
+        y_lo = -10.0 if (data_y_min is None or data_y_min >= -10.0) else round(max(-40.0, data_y_min - 5.0), 1)
+        y_hi = 115.0 if (data_y_max is None or data_y_max <= 112.0) else round(min(220.0, data_y_max + 10.0), 1)
+    else:
+        lo_raw = data_y_min if data_y_min is not None else 0.0
+        hi_raw = data_y_max if data_y_max is not None else 4095.0
+        span = max(50.0, hi_raw - lo_raw)
+        y_lo = round(max(0.0, lo_raw - span * 0.06), 0)
+        y_hi = round(hi_raw + span * 0.08, 0)
+
+    return {
+        "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
+        "animation": False,
+        "grid": {"left": 58, "right": 24, "top": 34, "bottom": 60},
+        "tooltip": echart_tooltip(
+            pal,
+            trigger="axis",
+            axis_pointer={"type": "cross", "lineStyle": {"color": pal["text_subtle"], "width": 1}},
+        ),
+        "dataZoom": [
+            {"type": "inside", "xAxisIndex": 0, "start": 0, "end": round(end_pct, 2), "filterMode": "none"},
+            {
+                "type": "slider",
+                "xAxisIndex": 0,
+                "start": 0,
+                "end": round(end_pct, 2),
+                "height": 18,
+                "bottom": 8,
+                "borderColor": pal["grid"],
+                "backgroundColor": pal["bg"],
+                "fillerColor": "rgba(33, 150, 243, 0.16)",
+                "textStyle": {"color": pal["text_muted"], "fontFamily": MONO_FONT, "fontSize": 10},
+                "filterMode": "none",
+            },
+        ],
+        "xAxis": echart_value_axis(
+            pal,
+            name="Time Since Trigger (ms)",
+            min_val=0,
+            max_val=round(eff_full_x, 1),
+            show_grid=True,
+            show_axis_line=True,
+            name_location="middle",
+            name_gap=22,
+        ),
+        "yAxis": echart_value_axis(
+            pal,
+            name="Normalized Response (%)" if is_norm else "Raw Photodiode ADC",
+            min_val=y_lo,
+            max_val=y_hi,
+            show_grid=True,
+            show_axis_line=True,
+        ),
+        "series": series,
     }

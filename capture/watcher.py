@@ -737,6 +737,7 @@ class CaptureManager:
                     file_name=payload["file_name"],
                     file_hash=payload["file_hash"],
                     measurements=payload["measurements"],
+                    waveforms=payload.get("waveforms"),
                     title=payload["title"],
                     note=payload["note"],
                     trigger_mode=payload["trigger_mode"],
@@ -933,20 +934,47 @@ class CaptureManager:
 
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, source)
-                if source in ("OSLTT", "PRESENTMON"):
-                    importer, label = (
-                        (services.import_osltt_bytes, "OSLTT")
-                        if source == "OSLTT"
-                        else (services.import_presentmon_bytes, "PresentMon")
+                if source == "OSLTT":
+                    raw_sibling_bytes: bytes | None = None
+                    raw_sib_name = re.sub(r"-PROCESSED-", "-RAW-", path.name, flags=re.IGNORECASE)
+                    if raw_sib_name != path.name:
+                        raw_sib_path = path.with_name(raw_sib_name)
+                        if raw_sib_path.is_file():
+                            try:
+                                raw_sibling_bytes = _wait_until_file_stable(
+                                    raw_sib_path, timeout_s=10.0, interval_s=0.25, stop_event=self._stop_poll
+                                )
+                            except Exception:
+                                raw_sibling_bytes = None
+                    run_id = services.import_osltt_bytes(
+                        case_id,
+                        raw,
+                        filename=path.name,
+                        run_id=pair_run_id,
+                        ingest_method="FOLDER_WATCH",
+                        raw_waveform_bytes=raw_sibling_bytes,
                     )
-                    run_id = importer(
+                    self._record_run_activity(case_id, run_id, source)
+                    tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
+                    self._emit_ui(
+                        "ingested",
+                        f"Auto-imported OSLTT '{path.name}' → Case #{case_id} ({tag})",
+                        refresh=True,
+                        level="positive",
+                        case_id=case_id,
+                        run_id=run_id,
+                        ingest_source=source,
+                        paired=bool(pair_run_id),
+                    )
+                elif source == "PRESENTMON":
+                    run_id = services.import_presentmon_bytes(
                         case_id, raw, filename=path.name, run_id=pair_run_id, ingest_method="FOLDER_WATCH"
                     )
                     self._record_run_activity(case_id, run_id, source)
                     tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
                     self._emit_ui(
                         "ingested",
-                        f"Auto-imported {label} '{path.name}' → Case #{case_id} ({tag})",
+                        f"Auto-imported PresentMon '{path.name}' → Case #{case_id} ({tag})",
                         refresh=True,
                         level="positive",
                         case_id=case_id,
