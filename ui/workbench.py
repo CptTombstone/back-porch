@@ -1738,6 +1738,7 @@ def render_workbench(
                         cid,
                         dark_mode=dark_mode,
                         ui_density=str(pal.get("density") or "comfortable"),
+                        on_mutated=lambda: _notify_case_mutated({cid}, structural=False),
                     )
                 elif not runs_with_vals:
                     with ui.column().classes("w-full h-full items-center justify-center gap-2"):
@@ -1986,7 +1987,7 @@ def render_workbench(
                                                 has_wf = bool(r.get("has_waveforms"))
                                                 wf_flags_n = int(r.get("waveform_flag_count") or 0)
                                                 wf_tip = (
-                                                    f"Inspect Photodiode Waveforms ({wf_flags_n} flagged)"
+                                                    f"Inspect Photodiode Waveforms ({wf_flags_n} fault{'s' if wf_flags_n != 1 else ''})"
                                                     if has_wf
                                                     else "Waveform Inspector (no raw traces stored — click to view or attach RAW CSV)"
                                                 )
@@ -2466,8 +2467,8 @@ def render_workbench(
                                         ui.label("Time (s)").classes("w-20 text-right shrink-0")
                                     ui.label("Total (ms)").classes("w-20 text-right shrink-0")
                                     if show_wf_col:
-                                        ui.label("t50 (ms)").classes("w-16 text-right shrink-0").tooltip(
-                                            "50% normalized photodiode rise crossing"
+                                        ui.label("Centroid").classes("w-16 text-right shrink-0").tooltip(
+                                            "Integrated effective response time (ms)"
                                         )
                                     ui.label("Flag").classes("flex-1 min-w-0")
                                     ui.label("Exclude").classes("w-14 text-right shrink-0")
@@ -2521,11 +2522,18 @@ def render_workbench(
                                         )
                                         ui.label(fmt(m["latency_ms"], 3)).classes(f"w-20 text-right shrink-0 font-semibold {tot_cls}")
                                         if show_wf_col:
+                                            cent_v = m.get("t_centroid_ms")
                                             t50_v = m.get("t50_ms")
-                                            ui.label(fmt(t50_v, 2) if t50_v is not None else "—").classes(
+                                            steps_n = int(m.get("interp_step_count") or 0)
+                                            wf_cell_v = cent_v if cent_v is not None else t50_v
+                                            wf_tip_s = (
+                                                f"Centroid: {fmt(cent_v, 2)} ms · t50: {fmt(t50_v, 2)} ms · "
+                                                f"t90: {fmt(m.get('t90_ms'), 2)} ms · Steps: {steps_n}"
+                                            )
+                                            ui.label(fmt(wf_cell_v, 2) if wf_cell_v is not None else "—").classes(
                                                 "w-16 text-right shrink-0 "
                                                 + ("ll-text-warning font-semibold" if m.get("waveform_flags") else "ll-text-info")
-                                            )
+                                            ).tooltip(wf_tip_s)
 
                                         with ui.row().classes("flex-1 min-w-0 items-center gap-1 flex-wrap"):
                                             if is_excl:

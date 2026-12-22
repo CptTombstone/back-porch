@@ -6,24 +6,29 @@ import math
 import zlib
 
 import numpy as np
+from scipy.ndimage import median_filter
 
 
 WAVEFORM_ENCODING = "delta_i16_zlib"
 
-# Signal analysis thresholds (tuned for 12-bit OSLTT photodiode ADC & synthetic traces)
+# Signal analysis thresholds (tuned for 12/14-bit OSLTT photodiode ADC & synthetic traces)
 LOW_CONTRAST_MIN_ADC = 80.0
 LOW_CONTRAST_MIN_SNR = 6.0
 NO_SIGNAL_MIN_ADC = 15.0
 NO_SIGNAL_MIN_SNR = 4.0
 HOLD_WINDOW_MS = 0.6
+END_HOLD_WINDOW_MS = 0.5
 COLLAPSE_WINDOW_MS = 1.5
 SPIKE_MIN_DURATION_MS = 0.25
-SHELF_MIN_DURATION_MS = 2.0
-SHELF_LOW_NORM = 0.12
-SHELF_HIGH_NORM = 0.65
-SHELF_MAX_SPREAD = 0.14
-STOCK_EARLY_MIN_MS = 3.0
-STOCK_EARLY_RISE_FACTOR = 1.5
+STEP_MIN_DURATION_MS = 1.5
+STEP_LOW_NORM = 0.12
+STEP_HIGH_NORM = 0.88
+STEP_LEVEL_TOL = 0.055
+STEP_MIN_SEPARATION = 0.06
+STEP_MAX_DRIFT = 0.045
+STEP_MAX_SPREAD = 0.085
+
+_TRAPEZOID = getattr(np, "trapezoid", None) or getattr(np, "trapz")
 
 
 @dataclass(frozen=True)
@@ -38,10 +43,11 @@ class WaveformAnalysis:
     t10_ms: float | None
     t50_ms: float | None
     t90_ms: float | None
+    t_centroid_ms: float | None
     rise_time_ms: float | None
+    interp_step_count: int
     flags: tuple[str, ...]
     stock_delta_ms: float | None = None
-    shelf_duration_ms: float | None = None
 
     @property
     def flags_csv(self) -> str | None:
@@ -136,7 +142,6 @@ def _find_sustained_crossing(
     above = norm >= threshold
     above_tol = norm >= low_bound
 
-    # Prefix sum over above_tol gives O(1) fraction checks for every candidate crossing
     csum_tol = np.empty(n + 1, dtype=np.int64)
     csum_tol[0] = 0
     np.cumsum(above_tol, dtype=np.int64, out=csum_tol[1:])
@@ -204,8 +209,6 @@ def _find_transition_floor(
     hits = np.flatnonzero(counts >= needed)
     if hits.size == 0:
         return 0
-    # Return the last sample actually <= floor_thresh inside the final baseline window
-    # so we never overshoot past a fast (<1 sample) OLED step edge.
     win_start = int(hits[-1])
     win_end = min(idx90, win_start + hold_samples)
     in_win = np.flatnonzero(below[win_start:win_end])
@@ -244,73 +247,86 @@ def _has_sustained_spike(
     return bool(np.any((rcsum[rebound_hold_samples:] - rcsum[:-rebound_hold_samples]) >= needed))
 
 
-def _detect_prestep_shelf(
+def _count_interp_steps(
     norm: np.ndarray,
     start_idx: int,
-    idx85: int,
+    end_idx: int,
     sample_interval_us: float,
     *,
-    min_duration_ms: float = SHELF_MIN_DURATION_MS,
-) -> float | None:
-    """Detect a Frame-Gen style intermediate partial-rise shelf (>= 2 ms stalled in ~12-65% before >=85%).
+    min_duration_ms: float = STEP_MIN_DURATION_MS,
+) -> int:
+    """Count distinct monotonic intermediate plateaus/shelves in [12%, 88%] sustained for >= 1.5 ms.
 
-    Returns the shelf duration in ms if detected, else None.
+    Returns 0 for clean native single-step transitions and smooth linear ramps;
+    1 for typical X2, 3 for X4, 5 for X6 Frame Gen staircases.
     """
-    if idx85 <= start_idx:
-        return None
+    if end_idx <= start_idx:
+        return 0
     min_samples = max(4, int(round((min_duration_ms * 1000.0) / sample_interval_us)))
-    if (idx85 - start_idx) < min_samples:
-        return None
+    if (end_idx - start_idx) < min_samples:
+        return 0
 
-    seg = norm[start_idx:idx85]
-    in_band = (seg >= SHELF_LOW_NORM) & (seg <= SHELF_HIGH_NORM)
-    if int(np.count_nonzero(in_band)) < min_samples:
-        return None
+    seg = norm[start_idx:end_idx]
+    # Brief median filter (~0.25 ms) suppresses 0.08 ms OLED scanline dips without blurring >= 1.5 ms shelves
+    med_k = int(round(250.0 / sample_interval_us)) | 1
+    med_k = max(3, min(med_k, max(3, (min_samples // 3) | 1)))
+    seg_s = median_filter(seg, size=med_k, mode="nearest") if seg.size >= med_k else seg
 
-    # Allow tiny 1-2 sample noise blips inside a shelf run by checking rolling density
-    best_stall_samples = 0
-    seg_n = int(seg.size)
-    # Find contiguous (allowing <= 2 sample gaps) runs in band
+    n = int(seg_s.size)
+    counted_levels: list[float] = []
     i = 0
-    while i < seg_n:
-        if not in_band[i]:
+    while i <= n - min_samples:
+        v0 = float(seg_s[i])
+        if v0 < STEP_LOW_NORM or v0 > STEP_HIGH_NORM:
             i += 1
             continue
-        j = i
-        gap = 0
-        last_in = i
-        while j < seg_n:
-            if in_band[j]:
-                last_in = j
-                gap = 0
-            else:
-                gap += 1
-                if gap > 2:
-                    break
-            j += 1
-        run_len = last_in - i + 1
-        if run_len >= min_samples:
-            # Verify the signal actually stalls inside this band rather than smoothly ramping linearly
-            sub = seg[i : last_in + 1]
-            # Slide a window of size `min_samples` across `sub` to check flatness (p90 - p10)
-            step = max(1, min_samples // 6)
-            stalled_start: int | None = None
-            stalled_end: int | None = None
-            for w0 in range(0, sub.size - min_samples + 1, step):
-                w = sub[w0 : w0 + min_samples]
-                p10, p90 = np.percentile(w, [10, 90])
-                net_delta = abs(float(np.median(w[-max(2, w.size // 5) :])) - float(np.median(w[: max(2, w.size // 5)])))
-                if (float(p90 - p10) <= SHELF_MAX_SPREAD) and (net_delta <= 0.12):
-                    if stalled_start is None:
-                        stalled_start = w0
-                    stalled_end = w0 + min_samples
-            if stalled_start is not None and stalled_end is not None:
-                best_stall_samples = max(best_stall_samples, stalled_end - stalled_start)
-        i = last_in + 1
 
-    if best_stall_samples >= min_samples:
-        return (best_stall_samples * sample_interval_us) / 1000.0
-    return None
+        # Check if the initial window [i, i + min_samples) forms a flat shelf
+        w_init = seg_s[i : i + min_samples]
+        if float(np.min(w_init)) < STEP_LOW_NORM - 0.02 or float(np.max(w_init)) > STEP_HIGH_NORM + 0.02:
+            i += 1
+            continue
+        p10, p50, p90 = np.percentile(w_init, [10, 50, 90])
+        if float(p90 - p10) > STEP_MAX_SPREAD:
+            i += 1
+            continue
+        q = max(2, min_samples // 4)
+        drift = abs(float(np.median(w_init[-q:])) - float(np.median(w_init[:q])))
+        if drift > STEP_MAX_DRIFT:
+            i += 1
+            continue
+
+        # Expand shelf forward as long as samples stay near the plateau level p50
+        lvl = float(p50)
+        j = i + min_samples
+        while j < n:
+            vj = float(seg_s[j])
+            if abs(vj - lvl) <= STEP_LEVEL_TOL and (STEP_LOW_NORM - 0.02) <= vj <= (STEP_HIGH_NORM + 0.02):
+                j += 1
+            else:
+                break
+
+        shelf_slice = seg_s[i:j]
+        shelf_lvl = float(np.median(shelf_slice))
+        # Verify overall flatness over the full expanded plateau (rejects slow linear ramps)
+        sq = max(2, shelf_slice.size // 5)
+        full_drift = abs(float(np.median(shelf_slice[-sq:])) - float(np.median(shelf_slice[:sq])))
+        sp10, sp90 = np.percentile(shelf_slice, [10, 90])
+        if (
+            STEP_LOW_NORM <= shelf_lvl <= STEP_HIGH_NORM
+            and full_drift <= STEP_MAX_DRIFT * 1.4
+            and float(sp90 - sp10) <= STEP_MAX_SPREAD * 1.3
+        ):
+            if not counted_levels or (shelf_lvl - counted_levels[-1]) >= STEP_MIN_SEPARATION:
+                counted_levels.append(shelf_lvl)
+        i = j
+
+    return len(counted_levels)
+
+
+def _estimate_plateau_quantile(slice_arr: np.ndarray, *, rising: bool) -> float:
+    """OLED-dip-resilient steady-state plateau estimator (90th pct rising / 10th pct falling)."""
+    return float(np.percentile(slice_arr, 90 if rising else 10))
 
 
 def analyze_waveform(
@@ -320,28 +336,22 @@ def analyze_waveform(
     *,
     click_time_ms: float = 0.0,
 ) -> WaveformAnalysis:
-    """Analyze a raw OSLTT photodiode ADC waveform to extract t10/t50/t90 thresholds & diagnostic flags.
+    """Analyze a raw OSLTT photodiode ADC waveform to extract thresholds, centroid response time,
+    monotonic staircase step count, and genuine fault flags.
 
-    Parameters
-    ----------
-    samples:
-        1-D sequence of raw integer ADC counts.
-    sample_interval_us:
-        Microsecond interval between consecutive ADC samples.
-    stock_latency_ms:
-        Optional OSLTT stock total latency (ms) used to flag early stock triggers.
-    click_time_ms:
-        Optional pre-capture click latency offset (ms) added to t10/t50/t90 so they share
-        the exact same E2E time origin as `stock_latency_ms`. Defaults to 0.0.
+    Fault flags (`flags`) are reserved exclusively for genuine measurement faults:
+    `low_contrast`, `no_transition`, and `spike_rebound`. Valid monotonic Frame Gen staircases
+    are reported via `interp_step_count` with zero fault flags.
     """
     arr = np.asarray(samples, dtype=np.float64)
     if arr.ndim != 1 or arr.size < 16 or not math.isfinite(sample_interval_us) or sample_interval_us <= 0.0:
         adc_min = int(arr.min()) if arr.size else 0
         adc_max = int(arr.max()) if arr.size else 0
+        med_val = float(np.median(arr)) if arr.size else 0.0
         return WaveformAnalysis(
             polarity="flat",
-            baseline_adc=float(np.median(arr)) if arr.size else 0.0,
-            plateau_adc=float(np.median(arr)) if arr.size else 0.0,
+            baseline_adc=med_val,
+            plateau_adc=med_val,
             baseline_mad=0.0,
             contrast_adc=0.0,
             adc_min=adc_min,
@@ -349,13 +359,16 @@ def analyze_waveform(
             t10_ms=None,
             t50_ms=None,
             t90_ms=None,
+            t_centroid_ms=None,
             rise_time_ms=None,
+            interp_step_count=0,
             flags=("low_contrast", "no_transition"),
         )
 
     n = int(arr.size)
     adc_min = int(np.min(arr))
     adc_max = int(np.max(arr))
+    dt_ms = float(sample_interval_us) / 1000.0
 
     # 1. Robust pre-transition baseline & MAD noise floor (~first 2.0 ms, bounded to [10, n//10])
     base_target = int(round(2000.0 / sample_interval_us))
@@ -365,14 +378,21 @@ def analyze_waveform(
     baseline_mad = float(np.median(np.abs(base_slice - baseline_adc)))
     sigma_noise = max(1.0, 1.4826 * baseline_mad)
 
-    # 2. Steady-state plateau from post-transition tail (~last 15 ms, bounded to [12, n//5])
+    # 2. OLED-dip-resilient steady-state plateau from post-transition tail (~last 15 ms, bounded to [12, n//5])
     tail_target = int(round(15000.0 / sample_interval_us))
     tail_n = max(12, min(tail_target, max(12, n // 5)))
-    tail_med = float(np.median(arr[n - tail_n :]))
-    tail_diff = tail_med - baseline_adc
+    tail_slice = arr[n - tail_n :]
+    tail_med = float(np.median(tail_slice))
+    tail_med_diff = tail_med - baseline_adc
 
     is_pulse = False
-    plateau_adc = tail_med
+    if abs(tail_med_diff) >= max(30.0, 5.0 * sigma_noise):
+        rising_hint = tail_med_diff > 0.0
+        plateau_adc = _estimate_plateau_quantile(tail_slice, rising=rising_hint)
+    else:
+        plateau_adc = tail_med
+
+    tail_diff = plateau_adc - baseline_adc
     pulse_win = max(6, int(round(5000.0 / sample_interval_us)))
     if n > base_n + pulse_win + 4:
         csum_a = np.empty(n + 1, dtype=np.float64)
@@ -380,20 +400,23 @@ def analyze_waveform(
         np.cumsum(arr, out=csum_a[1:])
         rmean = (csum_a[pulse_win:] - csum_a[:-pulse_win]) / float(pulse_win)
         dev = rmean - baseline_adc
-        if abs(tail_diff) < max(30.0, 5.0 * sigma_noise):
+        if abs(tail_med_diff) < max(30.0, 5.0 * sigma_noise):
             # Tail returned near baseline: check for a genuine sustained pulse (>= 5 ms)
             best_i = int(np.argmax(np.abs(dev)))
             if abs(float(dev[best_i])) >= max(LOW_CONTRAST_MIN_ADC, 8.0 * sigma_noise):
-                plateau_adc = float(np.median(arr[best_i : best_i + pulse_win]))
+                win_slice = arr[best_i : best_i + pulse_win]
+                plateau_adc = _estimate_plateau_quantile(win_slice, rising=(float(dev[best_i]) > 0.0))
                 is_pulse = True
         else:
             # Handle OLED Auto Brightness Limiter (ABL) droop: if the sustained (>= 5 ms)
             # same-polarity post-transition level is >25% stronger than the late tail, anchor
             # plateau to that sustained peak rather than the ABL-dimmed tail.
-            same_pol = dev if tail_diff > 0.0 else -dev
+            rising_hint = tail_diff > 0.0
+            same_pol = dev if rising_hint else -dev
             best_i = int(np.argmax(same_pol))
             if float(same_pol[best_i]) > abs(tail_diff) * 1.25:
-                plateau_adc = float(np.median(arr[best_i : best_i + pulse_win]))
+                win_slice = arr[best_i : best_i + pulse_win]
+                plateau_adc = _estimate_plateau_quantile(win_slice, rising=rising_hint)
 
     span = plateau_adc - baseline_adc
     contrast_adc = abs(span)
@@ -416,7 +439,9 @@ def analyze_waveform(
             t10_ms=None,
             t50_ms=None,
             t90_ms=None,
+            t_centroid_ms=None,
             rise_time_ms=None,
+            interp_step_count=0,
             flags=tuple(flags),
         )
 
@@ -425,6 +450,7 @@ def analyze_waveform(
     sigma_norm = sigma_noise / contrast_adc
 
     hold_samples = max(2, int(round((HOLD_WINDOW_MS * 1000.0) / sample_interval_us)))
+    end_hold_samples = max(2, int(round((END_HOLD_WINDOW_MS * 1000.0) / sample_interval_us)))
     collapse_samples = max(hold_samples, int(round((COLLAPSE_WINDOW_MS * 1000.0) / sample_interval_us)))
 
     # 3. Locate the sustained 90% crossing belonging to the true plateau (skipping earlier spike+collapse)
@@ -455,7 +481,9 @@ def analyze_waveform(
             t10_ms=None,
             t50_ms=None,
             t90_ms=None,
+            t_centroid_ms=None,
             rise_time_ms=None,
+            interp_step_count=0,
             flags=tuple(flags),
         )
 
@@ -463,9 +491,9 @@ def analyze_waveform(
     floor_thresh = min(0.09, max(0.05, 3.0 * sigma_norm))
     trans_floor_idx = _find_transition_floor(norm, idx90, hold_samples, floor_thresh)
 
-    # 5. Detect earlier spike_rebound before the true transition floor
-    # Require >= SPIKE_MIN_DURATION_MS so periodic ~0.08 ms OLED refresh dips do not false-trigger.
-    min_spike_samples = max(2, int(round((SPIKE_MIN_DURATION_MS * 1000.0) / sample_interval_us)))
+    # 5. Detect genuine non-monotonic spike_rebound before the true transition floor
+    # Require >= SPIKE_MIN_DURATION_MS so 1-2 sample glitches and ~0.08 ms OLED refresh dips do not false-trigger.
+    min_spike_samples = max(2, int(math.ceil((SPIKE_MIN_DURATION_MS * 1000.0) / sample_interval_us)))
     if trans_floor_idx > hold_samples:
         pre = norm[:trans_floor_idx]
         spike_thresh = max(0.15, 5.0 * sigma_norm)
@@ -475,7 +503,6 @@ def analyze_waveform(
     # 6. Compute linear-interpolated t10, t50, t90 within [trans_floor_idx, idx90]
     idx10 = _find_sustained_crossing(norm, 0.10, trans_floor_idx, idx90 + hold_samples, hold_samples)
     if idx10 is None:
-        # Fallback: first crossing >= 0.10 inside transition window
         sub10 = np.flatnonzero(norm[trans_floor_idx : idx90 + 1] >= 0.10)
         idx10 = (trans_floor_idx + int(sub10[0])) if sub10.size else trans_floor_idx
 
@@ -489,27 +516,25 @@ def analyze_waveform(
     t90_ms = max(t50_ms, click_time_ms + (_interpolated_crossing_idx(norm, idx90, 0.90) * sample_interval_us) / 1000.0)
     rise_time_ms = max(0.0, t90_ms - t10_ms)
 
-    # 7. Detect prestep_shelf (Frame Gen blended-frame staircase) before arrival at >= 85%
-    idx85 = _find_sustained_crossing(norm, 0.85, idx10, idx90 + hold_samples, hold_samples)
-    if idx85 is None:
-        idx85 = idx90
-    shelf_dur_ms = _detect_prestep_shelf(norm, trans_floor_idx, idx85, sample_interval_us)
-    if shelf_dur_ms is not None:
-        flags.append("prestep_shelf")
+    # 7. Integrated / Centroid Response Time: integral_0^{t_end} (1 - y_norm(t)) dt
+    # Integrate [0, trans_floor_idx] as pure dead time (immune to pre-transition OLED scanline dips
+    # and rejected glitches) and stop at the first sustained >= 0.95 crossing so post-plateau dips add 0 error.
+    y_norm = np.clip(norm, 0.0, 1.0)
+    idx_end = _find_sustained_crossing(
+        norm, 0.95, idx90, n, end_hold_samples, dip_tol=0.05, min_fraction=0.80
+    )
+    if idx_end is None:
+        idx_end = min(n - 1, idx90 + end_hold_samples)
+    dead_time_ms = float(trans_floor_idx) * dt_ms
+    trans_area_ms = float(_TRAPEZOID(1.0 - y_norm[trans_floor_idx : idx_end + 1], dx=dt_ms))
+    t_centroid_ms = click_time_ms + dead_time_ms + trans_area_ms
 
-    # 8. Optional stock_early_trigger diagnostic when stock_latency_ms is provided
+    # 8. Informational monotonic interpolation step count (0 for native, 1 for X2, 3 for X4, 5 for X6)
+    interp_step_count = _count_interp_steps(norm, trans_floor_idx, idx90 + 1, sample_interval_us)
+
     stock_delta_ms: float | None = None
     if stock_latency_ms is not None and math.isfinite(float(stock_latency_ms)):
-        stock_delta_ms = t50_ms - float(stock_latency_ms)
-        if shelf_dur_ms is not None:
-            # When a prestep shelf exists, rise_time_ms includes the shelf itself, so compare
-            # against the main final step's estimated rise time (2 * (t90 - t50))
-            eff_rise_ms = max(0.0, 2.0 * (t90_ms - t50_ms))
-        else:
-            eff_rise_ms = rise_time_ms
-        early_margin = max(STOCK_EARLY_MIN_MS, STOCK_EARLY_RISE_FACTOR * eff_rise_ms)
-        if stock_delta_ms > early_margin:
-            flags.append("stock_early_trigger")
+        stock_delta_ms = t_centroid_ms - float(stock_latency_ms)
 
     return WaveformAnalysis(
         polarity=polarity,
@@ -522,10 +547,11 @@ def analyze_waveform(
         t10_ms=round(t10_ms, 3),
         t50_ms=round(t50_ms, 3),
         t90_ms=round(t90_ms, 3),
+        t_centroid_ms=round(t_centroid_ms, 3),
         rise_time_ms=round(rise_time_ms, 3),
+        interp_step_count=int(interp_step_count),
         flags=tuple(flags),
         stock_delta_ms=round(stock_delta_ms, 3) if stock_delta_ms is not None else None,
-        shelf_duration_ms=round(shelf_dur_ms, 3) if shelf_dur_ms is not None else None,
     )
 
 

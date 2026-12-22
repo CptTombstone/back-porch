@@ -247,8 +247,12 @@ def _metric_title_name(metric_key: str, latency_stage: str = "AUTO") -> str:
     if spec and spec.get("is_latency"):
         if latency_stage == "PC_LATENCY":
             return "PC Latency"
+        if latency_stage == "END_TO_END_CENTROID":
+            return "Effective / Centroid Latency"
         if latency_stage == "END_TO_END_T50":
             return "50% Rise Latency (t50)"
+        if latency_stage == "END_TO_END_T90":
+            return "90% Complete Latency (t90)"
         return "Latency"
     if metric_key in _METRIC_TITLE_NAMES:
         return _METRIC_TITLE_NAMES[metric_key]
@@ -413,16 +417,15 @@ def render_chart_studio_workspace(
     overlay_opts = {"none": "None"} | {k: METRIC_SPECS[k]["label"] for k in TELEMETRY_KEYS}
     stage_opts = {
         "AUTO": "Auto (Best Available)",
-        "END_TO_END": "Hardware E2E (OSLTT Stock)",
-        "PC_LATENCY": "Software PC Latency (PM / CFX)",
+        "END_TO_END": "Hardware E2E · Stock (First Change)",
     }
+    if any((c.get("stage_stats") or {}).get("END_TO_END_CENTROID") for c in measured):
+        stage_opts["END_TO_END_CENTROID"] = "Effective / Centroid (OSLTT)"
     if any((c.get("stage_stats") or {}).get("END_TO_END_T50") for c in measured):
-        stage_opts = {
-            "AUTO": "Auto (Best Available)",
-            "END_TO_END": "Hardware E2E (OSLTT Stock)",
-            "END_TO_END_T50": "Hardware E2E · 50% Rise (t50)",
-            "PC_LATENCY": "Software PC Latency (PM / CFX)",
-        }
+        stage_opts["END_TO_END_T50"] = "50% Rise (t50)"
+    if any((c.get("stage_stats") or {}).get("END_TO_END_T90") for c in measured):
+        stage_opts["END_TO_END_T90"] = "90% Complete (t90)"
+    stage_opts["PC_LATENCY"] = "Software PC Latency (PM / CFX)"
 
     cfg, state = restore_or_init_studio_session(
         session_store,

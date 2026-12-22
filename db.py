@@ -523,7 +523,9 @@ _OSLTT_WAVEFORM_LATENCY_COLUMNS: tuple[tuple[str, str], ...] = (
     ("t10_ms", "REAL"),
     ("t50_ms", "REAL"),
     ("t90_ms", "REAL"),
+    ("t_centroid_ms", "REAL"),
     ("rise_time_ms", "REAL"),
+    ("interp_step_count", "INTEGER"),
     ("contrast_adc", "REAL"),
     ("waveform_flags", "TEXT"),
 )

@@ -78,11 +78,23 @@ _METRIC_META: dict[str, dict[str, str]] = {
         "source_system": "OSLTT",
         "label": "OSLTT E2E (HW)",
     },
+    "OSLTT_CENTROID": {
+        "stage": "END_TO_END_CENTROID",
+        "measurement_class": "HARDWARE_MEASUREMENT",
+        "source_system": "OSLTT",
+        "label": "Effective / Centroid (OSLTT)",
+    },
     "OSLTT_T50": {
         "stage": "END_TO_END_T50",
         "measurement_class": "HARDWARE_MEASUREMENT",
         "source_system": "OSLTT",
-        "label": "OSLTT E2E · 50% Rise (t50)",
+        "label": "50% Rise (t50)",
+    },
+    "OSLTT_T90": {
+        "stage": "END_TO_END_T90",
+        "measurement_class": "HARDWARE_MEASUREMENT",
+        "source_system": "OSLTT",
+        "label": "90% Complete (t90)",
     },
     "PM_PC_LATENCY": {
         "stage": "PC_LATENCY",
@@ -718,21 +730,23 @@ def _ensure_captures_cached(
     cur.row_factory = None
     newly_loaded: dict[tuple[int, str], dict[str, Any]] = {}
 
-    # 1. OSLTT captures (single pass: valid totals + optional t50_ms + breakdown means; NEVER joins sat_osltt_waveform)
+    # 1. OSLTT captures (single pass: valid totals + derived t_centroid/t50/t90 + breakdown means; NEVER joins sat_osltt_waveform)
     osltt_ids = sorted(missing_by_src.get("OSLTT") or ())
     if osltt_ids:
         o_totals: dict[int, list[float]] = {c: [] for c in osltt_ids}
+        o_centroids: dict[int, list[float]] = {c: [] for c in osltt_ids}
         o_t50s: dict[int, list[float]] = {c: [] for c in osltt_ids}
+        o_t90s: dict[int, list[float]] = {c: [] for c in osltt_ids}
         o_clicks: dict[int, list[float]] = {c: [] for c in osltt_ids}
         o_procs: dict[int, list[float]] = {c: [] for c in osltt_ids}
         o_disps: dict[int, list[float]] = {c: [] for c in osltt_ids}
         for i in range(0, len(osltt_ids), 500):
             chunk = osltt_ids[i : i + 500]
             ph = ", ".join("?" for _ in chunk)
-            for cap_id, clk, proc, disp, tot, t50 in cur.execute(
+            for cap_id, clk, proc, disp, tot, t50, t90, tcent in cur.execute(
                 f"""
                 SELECT capture_id, click_time_ms, processing_latency_ms, display_latency_ms,
-                       total_system_input_lag_ms, t50_ms
+                       total_system_input_lag_ms, t50_ms, t90_ms, t_centroid_ms
                 FROM sat_osltt_latency
                 WHERE capture_id IN ({ph}) AND is_excluded = 0 AND total_system_input_lag_ms IS NOT NULL
                 ORDER BY capture_id ASC, shot_number ASC;
@@ -740,8 +754,12 @@ def _ensure_captures_cached(
                 chunk,
             ):
                 o_totals[cap_id].append(float(tot))
+                if tcent is not None:
+                    o_centroids[cap_id].append(float(tcent))
                 if t50 is not None:
                     o_t50s[cap_id].append(float(t50))
+                if t90 is not None:
+                    o_t90s[cap_id].append(float(t90))
                 if clk is not None:
                     o_clicks[cap_id].append(float(clk))
                 if proc is not None:
@@ -750,7 +768,9 @@ def _ensure_captures_cached(
                     o_disps[cap_id].append(float(disp))
         for cap_id in osltt_ids:
             tots = o_totals[cap_id]
+            cents = o_centroids[cap_id]
             t50s = o_t50s[cap_id]
+            t90s = o_t90s[cap_id]
             bd = None
             if tots:
                 n = len(tots)
@@ -764,8 +784,12 @@ def _ensure_captures_cached(
             m_out: dict[str, list[float]] = {}
             if tots:
                 m_out["OSLTT_TOTAL"] = tots
+            if cents:
+                m_out["OSLTT_CENTROID"] = cents
             if t50s:
                 m_out["OSLTT_T50"] = t50s
+            if t90s:
+                m_out["OSLTT_T90"] = t90s
             newly_loaded[(cap_id, "OSLTT")] = {
                 "metrics": m_out,
                 "valid_count": len(tots),
@@ -1950,8 +1974,14 @@ def list_test_cases_with_stats(
         primary_stats, all_shots, run_medians = _summarize_metric(primary_metric)
         pc_stats, pc_shots, pc_run_medians = _summarize_metric(pc_metric)
         e2e_stats, e2e_shots, e2e_run_medians = _summarize_metric("OSLTT_TOTAL" if "OSLTT_TOTAL" in avail_keys else None)
+        e2e_cent_stats, e2e_cent_shots, e2e_cent_run_medians = _summarize_metric(
+            "OSLTT_CENTROID" if "OSLTT_CENTROID" in avail_keys else None
+        )
         e2e_t50_stats, e2e_t50_shots, e2e_t50_run_medians = _summarize_metric(
             "OSLTT_T50" if "OSLTT_T50" in avail_keys else None
+        )
+        e2e_t90_stats, e2e_t90_shots, e2e_t90_run_medians = _summarize_metric(
+            "OSLTT_T90" if "OSLTT_T90" in avail_keys else None
         )
 
         run_summaries: list[dict[str, Any]] = []
@@ -2004,7 +2034,9 @@ def list_test_cases_with_stats(
         )
         tc["stage_stats"] = {
             "END_TO_END": e2e_stats if e2e_stats["count"] > 0 else None,
+            "END_TO_END_CENTROID": e2e_cent_stats if e2e_cent_stats["count"] > 0 else None,
             "END_TO_END_T50": e2e_t50_stats if e2e_t50_stats["count"] > 0 else None,
+            "END_TO_END_T90": e2e_t90_stats if e2e_t90_stats["count"] > 0 else None,
             "PC_LATENCY": pc_stats if pc_stats["count"] > 0 else None,
         }
         tc["pc_latency_metric"] = pc_metric
@@ -2022,6 +2054,17 @@ def list_test_cases_with_stats(
                 if e2e_shots
                 else None
             ),
+            "END_TO_END_CENTROID": (
+                {
+                    "test_case_id": cid,
+                    "run_count": len(e2e_cent_run_medians),
+                    "shots": e2e_cent_shots,
+                    "run_medians": e2e_cent_run_medians,
+                    "measurement_class": "HARDWARE_MEASUREMENT",
+                }
+                if e2e_cent_shots
+                else None
+            ),
             "END_TO_END_T50": (
                 {
                     "test_case_id": cid,
@@ -2031,6 +2074,17 @@ def list_test_cases_with_stats(
                     "measurement_class": "HARDWARE_MEASUREMENT",
                 }
                 if e2e_t50_shots
+                else None
+            ),
+            "END_TO_END_T90": (
+                {
+                    "test_case_id": cid,
+                    "run_count": len(e2e_t90_run_medians),
+                    "shots": e2e_t90_shots,
+                    "run_medians": e2e_t90_run_medians,
+                    "measurement_class": "HARDWARE_MEASUREMENT",
+                }
+                if e2e_t90_shots
                 else None
             ),
             "PC_LATENCY": (
@@ -2939,23 +2993,38 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         if is_hw:
             o_shots = osltt_shots_by_run.get(rid, [])
             run["has_waveforms"] = any(
-                m.get("t50_ms") is not None
+                m.get("t_centroid_ms") is not None
+                or m.get("t50_ms") is not None
                 or m.get("contrast_adc") is not None
                 or bool(m.get("waveform_flags"))
                 for m in o_shots
             )
+            cent_valid = [
+                float(m["t_centroid_ms"])
+                for m in o_shots
+                if not m.get("is_excluded") and m.get("t_centroid_ms") is not None
+            ]
             t50_valid = [
                 float(m["t50_ms"])
                 for m in o_shots
                 if not m.get("is_excluded") and m.get("t50_ms") is not None
             ]
+            step_valid = [
+                int(m["interp_step_count"])
+                for m in o_shots
+                if not m.get("is_excluded") and m.get("interp_step_count") is not None
+            ]
+            run["centroid_stats"] = compute_latency_stats(cent_valid) if cent_valid else None
             run["t50_stats"] = compute_latency_stats(t50_valid) if t50_valid else None
+            run["avg_interp_steps"] = round(float(np.mean(step_valid)), 2) if step_valid else None
             run["waveform_flag_count"] = sum(
                 1 for m in o_shots if not m.get("is_excluded") and bool(m.get("waveform_flags"))
             )
         else:
             run["has_waveforms"] = False
+            run["centroid_stats"] = None
             run["t50_stats"] = None
+            run["avg_interp_steps"] = None
             run["waveform_flag_count"] = 0
         run_pat = classify_run_pattern(valid_totals)
         run["pattern"] = run_pat.to_dict()
@@ -3338,7 +3407,9 @@ def _persist_osltt_capture(
                 t10_ms = m.get("t10_ms")
                 t50_ms = m.get("t50_ms")
                 t90_ms = m.get("t90_ms")
+                t_centroid_ms = m.get("t_centroid_ms")
                 rise_time_ms = m.get("rise_time_ms")
+                interp_step_count = m.get("interp_step_count")
                 contrast_adc = m.get("contrast_adc")
                 waveform_flags = m.get("waveform_flags")
 
@@ -3379,7 +3450,9 @@ def _persist_osltt_capture(
                         t10_ms = analysis.t10_ms
                         t50_ms = analysis.t50_ms
                         t90_ms = analysis.t90_ms
+                        t_centroid_ms = analysis.t_centroid_ms
                         rise_time_ms = analysis.rise_time_ms
+                        interp_step_count = analysis.interp_step_count
                         contrast_adc = analysis.contrast_adc
                         waveform_flags = analysis.flags_csv
                         waveform_rows_to_insert.append(
@@ -3409,7 +3482,9 @@ def _persist_osltt_capture(
                         t10_ms,
                         t50_ms,
                         t90_ms,
+                        t_centroid_ms,
                         rise_time_ms,
+                        interp_step_count,
                         contrast_adc,
                         waveform_flags,
                     )
@@ -3419,8 +3494,9 @@ def _persist_osltt_capture(
                 INSERT INTO sat_osltt_latency (
                     capture_id, shot_number, click_time_ms, processing_latency_ms,
                     display_latency_ms, total_system_input_lag_ms, is_excluded,
-                    t10_ms, t50_ms, t90_ms, rise_time_ms, contrast_adc, waveform_flags
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    t10_ms, t50_ms, t90_ms, t_centroid_ms, rise_time_ms,
+                    interp_step_count, contrast_adc, waveform_flags
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 rows_to_insert,
             )
@@ -3554,7 +3630,9 @@ def _decode_run_waveform_rows(
                s.t10_ms,
                s.t50_ms,
                s.t90_ms,
+               s.t_centroid_ms,
                s.rise_time_ms,
+               s.interp_step_count,
                s.contrast_adc,
                s.waveform_flags
         FROM lnk_run_capture lrc
@@ -3588,10 +3666,12 @@ def _decode_run_waveform_rows(
     wf_map = {(int(r["capture_id"]), int(r["shot_index"])): r for r in wf_rows}
     shots_out: list[dict[str, Any]] = []
     stock_valid: list[float] = []
+    cent_valid: list[float] = []
     t50_valid: list[float] = []
     t10_valid: list[float] = []
     t90_valid: list[float] = []
     rise_valid: list[float] = []
+    steps_valid: list[int] = []
     flagged_count = 0
     excluded_count = 0
     total_blob_bytes = 0
@@ -3610,6 +3690,8 @@ def _decode_run_waveform_rows(
             excluded_count += 1
         else:
             stock_valid.append(stock_ms)
+            if lr["t_centroid_ms"] is not None:
+                cent_valid.append(float(lr["t_centroid_ms"]))
             if lr["t50_ms"] is not None:
                 t50_valid.append(float(lr["t50_ms"]))
             if lr["t10_ms"] is not None:
@@ -3618,12 +3700,16 @@ def _decode_run_waveform_rows(
                 t90_valid.append(float(lr["t90_ms"]))
             if lr["rise_time_ms"] is not None:
                 rise_valid.append(float(lr["rise_time_ms"]))
+            if lr["interp_step_count"] is not None:
+                steps_valid.append(int(lr["interp_step_count"]))
             if flags_list:
                 flagged_count += 1
 
         max_transition_ms = max(max_transition_ms, stock_ms)
         if lr["t90_ms"] is not None:
             max_transition_ms = max(max_transition_ms, float(lr["t90_ms"]))
+        elif lr["t_centroid_ms"] is not None:
+            max_transition_ms = max(max_transition_ms, float(lr["t_centroid_ms"]))
         elif lr["t50_ms"] is not None:
             max_transition_ms = max(max_transition_ms, float(lr["t50_ms"]))
 
@@ -3674,7 +3760,9 @@ def _decode_run_waveform_rows(
                 "t10_ms": round(float(lr["t10_ms"]), 3) if lr["t10_ms"] is not None else None,
                 "t50_ms": round(float(lr["t50_ms"]), 3) if lr["t50_ms"] is not None else None,
                 "t90_ms": round(float(lr["t90_ms"]), 3) if lr["t90_ms"] is not None else None,
+                "t_centroid_ms": round(float(lr["t_centroid_ms"]), 3) if lr["t_centroid_ms"] is not None else None,
                 "rise_time_ms": round(float(lr["rise_time_ms"]), 3) if lr["rise_time_ms"] is not None else None,
+                "interp_step_count": int(lr["interp_step_count"]) if lr["interp_step_count"] is not None else 0,
                 "contrast_adc": round(float(lr["contrast_adc"]), 1) if lr["contrast_adc"] is not None else None,
                 "flags": flags_list,
                 "is_excluded": is_excl,
@@ -3707,17 +3795,21 @@ def _decode_run_waveform_rows(
         "valid_count": len(stock_valid),
         "excluded_count": excluded_count,
         "flagged_count": flagged_count,
+        "fault_count": flagged_count,
         "total_blob_bytes": total_blob_bytes,
         "max_capture_ms": round(max_capture_ms, 2) if max_capture_ms > 0.0 else None,
         "suggested_x_max_ms": round(suggested_x_max, 1) if suggested_x_max is not None else None,
         "summary": {
             "mean_stock_ms": round(float(np.mean(stock_valid)), 3) if stock_valid else None,
             "median_stock_ms": round(float(np.median(stock_valid)), 3) if stock_valid else None,
+            "mean_centroid_ms": round(float(np.mean(cent_valid)), 3) if cent_valid else None,
+            "median_centroid_ms": round(float(np.median(cent_valid)), 3) if cent_valid else None,
             "mean_t50_ms": round(float(np.mean(t50_valid)), 3) if t50_valid else None,
             "median_t50_ms": round(float(np.median(t50_valid)), 3) if t50_valid else None,
             "mean_t10_ms": round(float(np.mean(t10_valid)), 3) if t10_valid else None,
             "mean_t90_ms": round(float(np.mean(t90_valid)), 3) if t90_valid else None,
             "mean_rise_ms": round(float(np.mean(rise_valid)), 3) if rise_valid else None,
+            "avg_interp_steps": round(float(np.mean(steps_valid)), 2) if steps_valid else None,
         },
         "shots": shots_out,
     }
@@ -3753,8 +3845,11 @@ def get_case_waveforms(
         ).fetchall()
         runs_out: list[dict[str, Any]] = []
         all_stock: list[float] = []
+        all_cent: list[float] = []
         all_t50: list[float] = []
+        all_t90: list[float] = []
         all_rise: list[float] = []
+        all_steps: list[int] = []
         total_wf = 0
         total_flagged = 0
         max_cap_ms = 0.0
@@ -3778,10 +3873,16 @@ def get_case_waveforms(
                 if sh["is_excluded"]:
                     continue
                 all_stock.append(float(sh["stock_ms"]))
+                if sh.get("t_centroid_ms") is not None:
+                    all_cent.append(float(sh["t_centroid_ms"]))
                 if sh["t50_ms"] is not None:
                     all_t50.append(float(sh["t50_ms"]))
+                if sh.get("t90_ms") is not None:
+                    all_t90.append(float(sh["t90_ms"]))
                 if sh["rise_time_ms"] is not None:
                     all_rise.append(float(sh["rise_time_ms"]))
+                if sh.get("has_waveform") and sh.get("interp_step_count") is not None:
+                    all_steps.append(int(sh["interp_step_count"]))
 
     return {
         "test_case_id": int(test_case_id),
@@ -3789,26 +3890,160 @@ def get_case_waveforms(
         "run_count": len(runs_out),
         "waveform_count": total_wf,
         "flagged_count": total_flagged,
+        "fault_count": total_flagged,
         "max_capture_ms": round(max_cap_ms, 2) if max_cap_ms > 0.0 else None,
         "suggested_x_max_ms": round(max_sugg_ms, 1) if max_sugg_ms > 0.0 else None,
         "summary": {
             "mean_stock_ms": round(float(np.mean(all_stock)), 3) if all_stock else None,
             "median_stock_ms": round(float(np.median(all_stock)), 3) if all_stock else None,
+            "mean_centroid_ms": round(float(np.mean(all_cent)), 3) if all_cent else None,
+            "median_centroid_ms": round(float(np.median(all_cent)), 3) if all_cent else None,
             "mean_t50_ms": round(float(np.mean(all_t50)), 3) if all_t50 else None,
             "median_t50_ms": round(float(np.median(all_t50)), 3) if all_t50 else None,
+            "mean_t90_ms": round(float(np.mean(all_t90)), 3) if all_t90 else None,
             "mean_rise_ms": round(float(np.mean(all_rise)), 3) if all_rise else None,
+            "avg_interp_steps": round(float(np.mean(all_steps)), 2) if all_steps else None,
         },
         "runs": runs_out,
     }
 
 
+def _recompute_captures_waveforms(
+    capture_ids: Sequence[int],
+    *,
+    batch_size: int = 16,
+) -> dict[str, Any]:
+    """Re-analyze stored waveform BLOBs in clean batched commits without touching stock latency."""
+    uniq_caps = sorted({int(c) for c in capture_ids if c is not None})
+    if not uniq_caps:
+        return {"captures": 0, "recomputed": 0, "flagged": 0, "faults": 0, "projects": 0}
+
+    total_updated = 0
+    total_flagged = 0
+    touched_caps: set[int] = set()
+    touched_projects: set[int] = set()
+
+    for i in range(0, len(uniq_caps), max(1, int(batch_size))):
+        chunk = uniq_caps[i : i + max(1, int(batch_size))]
+        ph = ", ".join("?" for _ in chunk)
+        with get_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT w.capture_id,
+                       w.shot_index,
+                       w.sample_count,
+                       w.sample_interval_us,
+                       w.encoding,
+                       w.adc_blob,
+                       s.id AS latency_row_id,
+                       s.click_time_ms,
+                       s.total_system_input_lag_ms
+                FROM sat_osltt_waveform w
+                LEFT JOIN sat_osltt_latency s
+                       ON s.capture_id = w.capture_id AND s.shot_number = w.shot_index
+                WHERE w.capture_id IN ({ph})
+                ORDER BY w.capture_id ASC, w.shot_index ASC;
+                """,
+                chunk,
+            ).fetchall()
+
+            wf_updates = []
+            lat_updates = []
+            chunk_caps: set[int] = set()
+            for r in rows:
+                cap_id = int(r["capture_id"])
+                shot_idx = int(r["shot_index"])
+                decoded = decode_waveform(bytes(r["adc_blob"]), int(r["sample_count"]), str(r["encoding"]))
+                stock_ms = float(r["total_system_input_lag_ms"]) if r["total_system_input_lag_ms"] is not None else None
+                click_ms = float(r["click_time_ms"] or 0.0)
+                analysis = analyze_waveform(
+                    decoded,
+                    float(r["sample_interval_us"]),
+                    stock_latency_ms=stock_ms,
+                    click_time_ms=click_ms,
+                )
+                wf_updates.append(
+                    (
+                        analysis.baseline_adc,
+                        analysis.plateau_adc,
+                        analysis.adc_min,
+                        analysis.adc_max,
+                        cap_id,
+                        shot_idx,
+                    )
+                )
+                if r["latency_row_id"] is not None:
+                    lat_updates.append(
+                        (
+                            analysis.t10_ms,
+                            analysis.t50_ms,
+                            analysis.t90_ms,
+                            analysis.t_centroid_ms,
+                            analysis.rise_time_ms,
+                            analysis.interp_step_count,
+                            analysis.contrast_adc,
+                            analysis.flags_csv,
+                            int(r["latency_row_id"]),
+                        )
+                    )
+                chunk_caps.add(cap_id)
+                total_updated += 1
+                if analysis.flags:
+                    total_flagged += 1
+
+            if wf_updates:
+                conn.executemany(
+                    """
+                    UPDATE sat_osltt_waveform
+                    SET baseline_adc = ?, plateau_adc = ?, adc_min = ?, adc_max = ?
+                    WHERE capture_id = ? AND shot_index = ?;
+                    """,
+                    wf_updates,
+                )
+            if lat_updates:
+                conn.executemany(
+                    """
+                    UPDATE sat_osltt_latency
+                    SET t10_ms = ?, t50_ms = ?, t90_ms = ?, t_centroid_ms = ?,
+                        rise_time_ms = ?, interp_step_count = ?, contrast_adc = ?, waveform_flags = ?
+                    WHERE id = ?;
+                    """,
+                    lat_updates,
+                )
+            if chunk_caps:
+                cph = ", ".join("?" for _ in chunk_caps)
+                p_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT tc.project_id
+                    FROM lnk_run_capture lrc
+                    JOIN test_run tr ON tr.id = lrc.test_run_id
+                    JOIN test_case tc ON tc.id = tr.test_case_id
+                    WHERE lrc.capture_id IN ({cph});
+                    """,
+                    sorted(chunk_caps),
+                ).fetchall()
+                for pr in p_rows:
+                    pid_i = int(pr["project_id"])
+                    touched_projects.add(pid_i)
+                    _touch_project(conn, pid_i)
+                touched_caps.update(chunk_caps)
+
+    if total_updated > 0:
+        _mark_services_mutation(
+            affected_project_ids=touched_projects,
+            evicted_capture_ids=touched_caps,
+        )
+    return {
+        "captures": len(touched_caps),
+        "recomputed": total_updated,
+        "flagged": total_flagged,
+        "faults": total_flagged,
+        "projects": len(touched_projects),
+    }
+
+
 def recompute_run_waveforms(test_run_id: int) -> dict[str, Any]:
     """Re-analyze stored waveform BLOBs for a run and update derived columns without touching stock latency."""
-    updated = 0
-    flagged = 0
-    touched_caps: set[int] = set()
-    proj_id: int | None = None
-
     with get_connection() as conn:
         run_row = conn.execute(
             "SELECT test_case_id FROM test_run WHERE id = ?;",
@@ -3816,102 +4051,55 @@ def recompute_run_waveforms(test_run_id: int) -> dict[str, Any]:
         ).fetchone()
         if not run_row:
             raise ValueError(f"Test run #{test_run_id} not found.")
-        proj_id = _project_id_for_case(conn, int(run_row["test_case_id"]))
-
-        rows = conn.execute(
-            """
-            SELECT w.capture_id,
-                   w.shot_index,
-                   w.sample_count,
-                   w.sample_interval_us,
-                   w.encoding,
-                   w.adc_blob,
-                   s.id AS latency_row_id,
-                   s.click_time_ms,
-                   s.total_system_input_lag_ms
-            FROM lnk_run_capture lrc
-            JOIN sat_osltt_waveform w ON w.capture_id = lrc.capture_id
-            LEFT JOIN sat_osltt_latency s
-                   ON s.capture_id = w.capture_id AND s.shot_number = w.shot_index
-            WHERE lrc.test_run_id = ?
-            ORDER BY w.capture_id ASC, w.shot_index ASC;
-            """,
-            (int(test_run_id),),
-        ).fetchall()
-
-        wf_updates = []
-        lat_updates = []
-        for r in rows:
-            cap_id = int(r["capture_id"])
-            shot_idx = int(r["shot_index"])
-            decoded = decode_waveform(bytes(r["adc_blob"]), int(r["sample_count"]), str(r["encoding"]))
-            stock_ms = float(r["total_system_input_lag_ms"]) if r["total_system_input_lag_ms"] is not None else None
-            click_ms = float(r["click_time_ms"] or 0.0)
-            analysis = analyze_waveform(
-                decoded,
-                float(r["sample_interval_us"]),
-                stock_latency_ms=stock_ms,
-                click_time_ms=click_ms,
-            )
-            wf_updates.append(
-                (
-                    analysis.baseline_adc,
-                    analysis.plateau_adc,
-                    analysis.adc_min,
-                    analysis.adc_max,
-                    cap_id,
-                    shot_idx,
-                )
-            )
-            if r["latency_row_id"] is not None:
-                lat_updates.append(
-                    (
-                        analysis.t10_ms,
-                        analysis.t50_ms,
-                        analysis.t90_ms,
-                        analysis.rise_time_ms,
-                        analysis.contrast_adc,
-                        analysis.flags_csv,
-                        int(r["latency_row_id"]),
-                    )
-                )
-            touched_caps.add(cap_id)
-            updated += 1
-            if analysis.flags:
-                flagged += 1
-
-        if wf_updates:
-            conn.executemany(
+        cap_ids = [
+            int(r[0])
+            for r in conn.execute(
                 """
-                UPDATE sat_osltt_waveform
-                SET baseline_adc = ?, plateau_adc = ?, adc_min = ?, adc_max = ?
-                WHERE capture_id = ? AND shot_index = ?;
+                SELECT DISTINCT w.capture_id
+                FROM lnk_run_capture lrc
+                JOIN sat_osltt_waveform w ON w.capture_id = lrc.capture_id
+                WHERE lrc.test_run_id = ?;
                 """,
-                wf_updates,
-            )
-        if lat_updates:
-            conn.executemany(
-                """
-                UPDATE sat_osltt_latency
-                SET t10_ms = ?, t50_ms = ?, t90_ms = ?, rise_time_ms = ?,
-                    contrast_adc = ?, waveform_flags = ?
-                WHERE id = ?;
-                """,
-                lat_updates,
-            )
-        if updated > 0 and proj_id is not None:
-            _touch_project(conn, proj_id)
+                (int(test_run_id),),
+            ).fetchall()
+        ]
+    res = _recompute_captures_waveforms(cap_ids)
+    return {"run_id": int(test_run_id), **res}
 
-    if updated > 0:
-        _mark_services_mutation(
-            affected_project_ids=[proj_id] if proj_id is not None else [],
-            evicted_capture_ids=touched_caps,
-        )
-    return {
-        "run_id": int(test_run_id),
-        "recomputed": updated,
-        "flagged": flagged,
-    }
+
+def recompute_case_waveforms(test_case_id: int) -> dict[str, Any]:
+    """Re-analyze all stored waveform BLOBs across all runs of a test case without touching stock latency."""
+    with get_connection() as conn:
+        tc_row = conn.execute("SELECT id FROM test_case WHERE id = ?;", (int(test_case_id),)).fetchone()
+        if not tc_row:
+            raise ValueError(f"Test case #{test_case_id} not found.")
+        cap_ids = [
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT w.capture_id
+                FROM test_run tr
+                JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
+                JOIN sat_osltt_waveform w ON w.capture_id = lrc.capture_id
+                WHERE tr.test_case_id = ?;
+                """,
+                (int(test_case_id),),
+            ).fetchall()
+        ]
+    res = _recompute_captures_waveforms(cap_ids)
+    return {"test_case_id": int(test_case_id), **res}
+
+
+def recompute_all_waveforms(*, batch_size: int = 16) -> dict[str, Any]:
+    """Re-analyze every capture with rows in sat_osltt_waveform in clean batched commits."""
+    with get_connection() as conn:
+        cap_ids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT capture_id FROM sat_osltt_waveform ORDER BY capture_id ASC;"
+            ).fetchall()
+        ]
+    return _recompute_captures_waveforms(cap_ids, batch_size=batch_size)
 
 
 def attach_raw_osltt_waveforms_to_run(
@@ -3988,7 +4176,9 @@ def attach_raw_osltt_waveforms_to_run(
                     analysis.t10_ms,
                     analysis.t50_ms,
                     analysis.t90_ms,
+                    analysis.t_centroid_ms,
                     analysis.rise_time_ms,
+                    analysis.interp_step_count,
                     analysis.contrast_adc,
                     analysis.flags_csv,
                     int(lr["id"]),
@@ -4011,8 +4201,8 @@ def attach_raw_osltt_waveforms_to_run(
             conn.executemany(
                 """
                 UPDATE sat_osltt_latency
-                SET t10_ms = ?, t50_ms = ?, t90_ms = ?, rise_time_ms = ?,
-                    contrast_adc = ?, waveform_flags = ?
+                SET t10_ms = ?, t50_ms = ?, t90_ms = ?, t_centroid_ms = ?,
+                    rise_time_ms = ?, interp_step_count = ?, contrast_adc = ?, waveform_flags = ?
                 WHERE id = ?;
                 """,
                 lat_updates,

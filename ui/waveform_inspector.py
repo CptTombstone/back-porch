@@ -10,20 +10,10 @@ from ui.helpers import create_hidden_uploader, current_client, fmt, safe_notify,
 
 
 _FLAG_META: dict[str, tuple[str, str, str]] = {
-    "prestep_shelf": (
-        "SHELF",
-        "ll-badge-warn",
-        "Intermediate partial-rise shelf (>= 2 ms stall before full transition — classic Frame Gen blended-frame staircase)",
-    ),
     "spike_rebound": (
         "SPIKE",
         "ll-badge-warn",
-        "Earlier transient spike crossed threshold and rebounded to baseline before the true transition",
-    ),
-    "stock_early_trigger": (
-        "EARLY",
-        "ll-badge-danger",
-        "OSLTT stock latency triggered significantly earlier than t50 (likely caught on a prestep shelf or early glitch)",
+        "Non-monotonic transient spike crossed threshold and rebounded back toward baseline before the true transition",
     ),
     "low_contrast": (
         "LOW-C",
@@ -39,7 +29,7 @@ _FLAG_META: dict[str, tuple[str, str, str]] = {
 
 
 def render_waveform_flag_pills(flags: list[str] | tuple[str, ...] | str | None, *, compact: bool = False) -> None:
-    """Render concise diagnostic flag pills for a single OSLTT waveform shot."""
+    """Render concise fault flag pills for a single OSLTT waveform shot."""
     if isinstance(flags, str):
         parsed = [tok.strip() for tok in flags.split(",") if tok.strip()]
     else:
@@ -67,13 +57,23 @@ def _format_bytes(n_bytes: int) -> str:
 
 
 def _compute_live_summary(shots: list[dict[str, Any]]) -> dict[str, float | None]:
-    """Recompute active (non-excluded) summary means/medians immediately after a toggle."""
+    """Recompute active (non-excluded) summary means/medians immediately after filtering or toggling."""
     stock_vals = [float(s["stock_ms"]) for s in shots if not s.get("is_excluded")]
+    cent_vals = [
+        float(s["t_centroid_ms"])
+        for s in shots
+        if not s.get("is_excluded") and s.get("t_centroid_ms") is not None
+    ]
     t50_vals = [float(s["t50_ms"]) for s in shots if not s.get("is_excluded") and s.get("t50_ms") is not None]
     t10_vals = [float(s["t10_ms"]) for s in shots if not s.get("is_excluded") and s.get("t10_ms") is not None]
     t90_vals = [float(s["t90_ms"]) for s in shots if not s.get("is_excluded") and s.get("t90_ms") is not None]
     rise_vals = [
         float(s["rise_time_ms"]) for s in shots if not s.get("is_excluded") and s.get("rise_time_ms") is not None
+    ]
+    step_vals = [
+        int(s["interp_step_count"])
+        for s in shots
+        if not s.get("is_excluded") and s.get("has_waveform") and s.get("interp_step_count") is not None
     ]
 
     def _mean(xs: list[float]) -> float | None:
@@ -89,39 +89,58 @@ def _compute_live_summary(shots: list[dict[str, Any]]) -> dict[str, float | None
     return {
         "mean_stock_ms": _mean(stock_vals),
         "median_stock_ms": _med(stock_vals),
+        "mean_centroid_ms": _mean(cent_vals),
+        "median_centroid_ms": _med(cent_vals),
         "mean_t50_ms": _mean(t50_vals),
         "median_t50_ms": _med(t50_vals),
         "mean_t10_ms": _mean(t10_vals),
         "mean_t90_ms": _mean(t90_vals),
         "mean_rise_ms": _mean(rise_vals),
+        "avg_interp_steps": round(sum(step_vals) / len(step_vals), 2) if step_vals else None,
     }
 
 
 def _render_summary_badges(
     sm: dict[str, Any],
     *,
-    flagged_count: int | None = None,
+    fault_count: int | None = None,
     meta_label: str = "",
 ) -> None:
     m_stock = sm.get("mean_stock_ms")
+    m_cent = sm.get("mean_centroid_ms")
     m_t50 = sm.get("mean_t50_ms")
-    m_rise = sm.get("mean_rise_ms")
-    delta = (float(m_t50) - float(m_stock)) if (m_t50 is not None and m_stock is not None) else None
-    delta_cls = "ll-badge-warn" if (delta is not None and abs(delta) >= 1.5) else "ll-badge-neutral"
+    m_t90 = sm.get("mean_t90_ms")
+    avg_steps = sm.get("avg_interp_steps")
+    delta = (float(m_cent) - float(m_stock)) if (m_cent is not None and m_stock is not None) else None
 
     with ui.row().classes("items-center gap-1.5 flex-wrap ll-num text-[0.72rem]"):
-        ui.label(f"Stock: {fmt(m_stock)} ms").classes("ll-badge ll-badge-neutral")
-        ui.label(f"t50: {fmt(m_t50)} ms").classes("ll-badge ll-badge-ok")
-        if delta is not None:
-            ui.label(f"Δ {delta:+.2f} ms").classes(f"ll-badge {delta_cls}").tooltip(
-                "Mean t50 minus Mean Stock (positive = stock triggered early on partial rise / shelf)"
-            )
-        ui.label(f"Rise: {fmt(m_rise)} ms").classes("ll-badge ll-badge-info").tooltip(
-            "Mean 10%→90% optical rise time"
+        ui.label(f"Stock (Onset): {fmt(m_stock)} ms").classes("ll-badge ll-badge-neutral").tooltip(
+            "OSLTT native first-change latency"
         )
-        if flagged_count is not None:
-            ui.label(f"Flagged: {flagged_count}").classes(
-                "ll-badge ll-badge-warn" if flagged_count > 0 else "ll-badge ll-badge-ok"
+        if m_cent is not None:
+            cent_txt = f"Centroid: {fmt(m_cent)} ms"
+            if delta is not None:
+                cent_txt += f" ({delta:+.2f})"
+            ui.label(cent_txt).classes("ll-badge ll-badge-ok").tooltip(
+                "Integrated effective response time ∫(1 − y_norm) dt up to steady plateau (cliff-free across Frame Gen staircases)"
+            )
+        if m_t50 is not None:
+            ui.label(f"t50: {fmt(m_t50)} ms").classes("ll-badge ll-badge-neutral").tooltip(
+                "50% normalized optical rise crossing"
+            )
+        if m_t90 is not None:
+            ui.label(f"t90: {fmt(m_t90)} ms").classes("ll-badge ll-badge-neutral").tooltip(
+                "90% optical completion crossing"
+            )
+        if avg_steps is not None and float(avg_steps) > 0.05:
+            ui.label(f"Steps: ~{float(avg_steps):.1f}").classes("ll-badge ll-badge-info").tooltip(
+                "Average monotonic intermediate Frame Gen shelves detected per shot (informational, not a fault)"
+            )
+        if fault_count is not None:
+            ui.label(f"Faults: {fault_count}").classes(
+                "ll-badge ll-badge-warn" if fault_count > 0 else "ll-badge ll-badge-ok"
+            ).tooltip(
+                "Genuine measurement faults only (low_contrast, no_transition, spike_rebound)"
             )
         if meta_label:
             ui.label(meta_label).classes("text-[0.6875rem] ll-text-subtle")
@@ -132,6 +151,7 @@ def render_case_waveform_pane(
     *,
     dark_mode: bool = True,
     ui_density: str = "comfortable",
+    on_mutated: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Render the full-width inline Case Waveform Inspector inside Workbench Level 2's upper chart pane.
 
@@ -145,11 +165,14 @@ def render_case_waveform_pane(
         "bundle": None,
         "y_mode": "normalized",
         "zoom_mode": "transition",
-        "flagged_only": False,
+        "faults_only": False,
+        "show_t50_t90": False,
         "hidden_runs": set(),
+        "busy": False,
         "load_seq": 0,
     }
     chart_holder: dict[str, Any] = {"chart": None}
+    client = current_client()
     root_el = ui.element("div").classes("w-full h-full flex flex-col overflow-hidden")
 
     def _is_alive() -> bool:
@@ -182,7 +205,8 @@ def render_case_waveform_pane(
             x_max_ms=x_max,
             full_x_max_ms=b.get("max_capture_ms"),
             show_excluded=False,
-            flagged_only=state["flagged_only"],
+            flagged_only=state["faults_only"],
+            show_t50_t90=state["show_t50_t90"],
         )
 
     def _update_chart_in_place() -> None:
@@ -194,6 +218,28 @@ def render_case_waveform_pane(
         ch.options.update(opt)
         ch.update()
 
+    async def _recompute_case() -> None:
+        if state["busy"]:
+            return
+        state["busy"] = True
+        try:
+            res = await run.io_bound(services.recompute_case_waveforms, int(case_id))
+            bundle = await run.io_bound(services.get_case_waveforms, int(case_id))
+            if _is_alive():
+                state["bundle"] = bundle
+                body.refresh()
+            safe_notify(
+                f"Recomputed {res['recomputed']} waveform(s) across {res['captures']} capture(s) ({res['faults']} fault(s))",
+                client=client,
+                type="positive",
+            )
+            if on_mutated is not None:
+                on_mutated()
+        except Exception as exc:
+            safe_notify(f"Recompute failed: {exc}", client=client, type="negative")
+        finally:
+            state["busy"] = False
+
     with root_el:
         @ui.refreshable
         def summary_and_runs_bar() -> None:
@@ -202,11 +248,11 @@ def render_case_waveform_pane(
                 return
             shots = _visible_shots()
             sm = _compute_live_summary(shots) if shots else b["summary"]
-            vis_flagged = sum(1 for s in shots if not s.get("is_excluded") and bool(s.get("flags")))
+            vis_faults = sum(1 for s in shots if not s.get("is_excluded") and bool(s.get("flags")))
             with ui.row().classes("items-center gap-1.5 flex-wrap min-w-0"):
                 _render_summary_badges(
                     sm,
-                    flagged_count=vis_flagged,
+                    fault_count=vis_faults,
                     meta_label=f"{len(shots)}/{b['waveform_count']} traces",
                 )
                 wf_runs = [rb for rb in b["runs"] if rb.get("has_waveforms")]
@@ -228,8 +274,8 @@ def render_case_waveform_pane(
                         tip = (
                             f"Run {rb['run_index']} ({rb['title']}): "
                             f"Stock {fmt(r_sm.get('mean_stock_ms'), 1)} ms · "
-                            f"t50 {fmt(r_sm.get('mean_t50_ms'), 1)} ms · "
-                            f"{rb['flagged_count']} flagged"
+                            f"Centroid {fmt(r_sm.get('mean_centroid_ms'), 1)} ms · "
+                            f"{rb['flagged_count']} fault(s)"
                         )
                         ui.button(
                             f"Run {rb['run_index']}",
@@ -282,10 +328,25 @@ def render_case_waveform_pane(
                         lambda m: (state.__setitem__("zoom_mode", m), _update_chart_in_place()),
                     )
                     ui.checkbox(
-                        "Flagged Only",
-                        value=state["flagged_only"],
-                        on_change=lambda e: (state.__setitem__("flagged_only", bool(e.value)), _update_chart_in_place()),
+                        "t50/t90",
+                        value=state["show_t50_t90"],
+                        on_change=lambda e: (state.__setitem__("show_t50_t90", bool(e.value)), _update_chart_in_place()),
+                    ).props("dense").classes("text-xs ll-text-muted").tooltip(
+                        "Show Mean t50 & Mean t90 vertical guide lines"
+                    )
+                    ui.checkbox(
+                        "Faults Only",
+                        value=state["faults_only"],
+                        on_change=lambda e: (state.__setitem__("faults_only", bool(e.value)), _update_chart_in_place()),
                     ).props("dense").classes("text-xs ll-text-muted")
+                    ui.button(
+                        "Recompute Waveforms",
+                        icon="refresh",
+                        color=None,
+                        on_click=lambda: background_tasks.create(_recompute_case()),
+                    ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2").tooltip(
+                        "Re-analyze stored ADC blobs for all runs in this case without altering stock latency"
+                    )
 
             with ui.element("div").classes("w-full flex-1 min-h-0 relative"):
                 chart_holder["chart"] = ui.echart(_chart_option(), renderer="canvas").classes("ll-echart-box")
@@ -346,7 +407,8 @@ def render_run_waveform_pane(
         "y_mode": "normalized",
         "zoom_mode": "transition",
         "show_excluded": True,
-        "flagged_only": False,
+        "faults_only": False,
+        "show_t50_t90": False,
         "selected_shot_id": None,
         "busy": False,
         "load_seq": 0,
@@ -370,7 +432,8 @@ def render_run_waveform_pane(
             x_max_ms=x_max,
             full_x_max_ms=b.get("max_capture_ms"),
             show_excluded=state["show_excluded"],
-            flagged_only=state["flagged_only"],
+            flagged_only=state["faults_only"],
+            show_t50_t90=state["show_t50_t90"],
         )
 
     def _update_chart_in_place() -> None:
@@ -393,7 +456,7 @@ def render_run_waveform_pane(
                 state["bundle"] = bundle
                 body.refresh()
             safe_notify(
-                f"Recomputed {res['recomputed']} waveform(s) ({res['flagged']} flagged)",
+                f"Recomputed {res['recomputed']} waveform(s) ({res['faults']} fault(s))",
                 client=client,
                 type="positive",
             )
@@ -447,25 +510,23 @@ def render_run_waveform_pane(
             shot = next((s for s in b["shots"] if int(s["sample_row_id"]) == int(sel_id)), None)
             if shot is None:
                 return
-            d_shot = (
-                (float(shot["t50_ms"]) - float(shot["stock_ms"]))
-                if shot.get("t50_ms") is not None
-                else None
-            )
+            cent_v = shot.get("t_centroid_ms")
+            d_shot = (float(cent_v) - float(shot["stock_ms"])) if cent_v is not None else None
+            steps_n = int(shot.get("interp_step_count") or 0)
             with ui.row().classes(
                 "w-full items-center justify-between px-3 py-1 ll-surface-alt ll-divider-t text-[0.72rem] ll-num gap-2 flex-wrap shrink-0"
             ):
                 with ui.row().classes("items-center gap-2.5 flex-wrap"):
                     ui.label(f"Selected Shot #{shot['shot_number']}").classes("font-semibold ll-text")
                     ui.label(f"Stock {fmt(shot['stock_ms'], 2)} ms").classes("ll-text-warning")
-                    ui.label(f"t10 {fmt(shot['t10_ms'], 2)}").classes("ll-text-info")
-                    ui.label(f"t50 {fmt(shot['t50_ms'], 2)} ms").classes("ll-text-positive font-semibold")
-                    ui.label(f"t90 {fmt(shot['t90_ms'], 2)}").classes("ll-text-muted")
-                    ui.label(f"Rise {fmt(shot['rise_time_ms'], 2)} ms").classes("ll-text-muted")
+                    ui.label(f"Centroid {fmt(cent_v, 2)} ms").classes("ll-text-positive font-semibold")
                     if d_shot is not None:
-                        ui.label(f"Δ {d_shot:+.2f} ms").classes(
-                            "ll-text-warning font-semibold" if abs(d_shot) >= 1.5 else "ll-text-muted"
-                        )
+                        ui.label(f"Δ {d_shot:+.2f} ms").classes("ll-text-muted")
+                    ui.label(f"t10 {fmt(shot['t10_ms'], 2)}").classes("ll-text-info")
+                    ui.label(f"t50 {fmt(shot['t50_ms'], 2)}").classes("ll-text-muted")
+                    ui.label(f"t90 {fmt(shot['t90_ms'], 2)}").classes("ll-text-muted")
+                    if steps_n > 0:
+                        ui.label(f"{steps_n} step{'s' if steps_n != 1 else ''}").classes("ll-badge ll-badge-info")
                     ui.label(
                         f"ADC {fmt(shot['baseline_adc'], 0)}→{fmt(shot['plateau_adc'], 0)} (Δ {fmt(shot['contrast_adc'], 0)})"
                     ).classes("ll-text-subtle")
@@ -519,7 +580,7 @@ def render_run_waveform_pane(
             ):
                 _render_summary_badges(
                     b["summary"],
-                    flagged_count=int(b["flagged_count"]),
+                    fault_count=int(b["flagged_count"]),
                     meta_label=f"{b['waveform_count']} traces · {_format_bytes(int(b['total_blob_bytes']))}",
                 )
 
@@ -535,22 +596,29 @@ def render_run_waveform_pane(
                         lambda m: (state.__setitem__("zoom_mode", m), _update_chart_in_place()),
                     )
                     ui.checkbox(
+                        "t50/t90",
+                        value=state["show_t50_t90"],
+                        on_change=lambda e: (state.__setitem__("show_t50_t90", bool(e.value)), _update_chart_in_place()),
+                    ).props("dense").classes("text-xs ll-text-muted").tooltip(
+                        "Show Mean t50 & Mean t90 vertical guide lines"
+                    )
+                    ui.checkbox(
                         "Excluded",
                         value=state["show_excluded"],
                         on_change=lambda e: (state.__setitem__("show_excluded", bool(e.value)), _update_chart_in_place()),
                     ).props("dense").classes("text-xs ll-text-muted")
                     ui.checkbox(
-                        "Flagged Only",
-                        value=state["flagged_only"],
-                        on_change=lambda e: (state.__setitem__("flagged_only", bool(e.value)), _update_chart_in_place()),
+                        "Faults Only",
+                        value=state["faults_only"],
+                        on_change=lambda e: (state.__setitem__("faults_only", bool(e.value)), _update_chart_in_place()),
                     ).props("dense").classes("text-xs ll-text-muted")
                     ui.button(
-                        "Recompute",
+                        "Recompute Waveforms",
                         icon="refresh",
                         color=None,
                         on_click=lambda: background_tasks.create(_recompute_thresholds()),
                     ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2").tooltip(
-                        "Re-analyze stored ADC blobs and update t10/t50/t90 & flags without altering stock latency"
+                        "Re-analyze stored ADC blobs and update centroid/thresholds without altering stock latency"
                     )
 
             with ui.element("div").classes("w-full flex-1 min-h-0 relative"):

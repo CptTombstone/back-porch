@@ -1351,11 +1351,14 @@ def build_waveform_overlay_option(
     full_x_max_ms: float | None = None,
     show_excluded: bool = True,
     flagged_only: bool = False,
+    show_t50_t90: bool = False,
 ) -> dict[str, Any]:
     """Build an ECharts multi-trace photodiode waveform overlay option (Canvas-optimized).
 
-    Supports both Normalized (0-100%) and Raw ADC views, highlights flagged and selected shots,
-    and overlays bold vertical reference lines for Mean t50 and Mean Stock Latency.
+    Clean monotonic staircases render in normal blue/teal; amber/coral is reserved strictly
+    for genuine measurement faults (`low_contrast`, `no_transition`, `spike_rebound`).
+    Primary reference lines show Mean Stock (dashed) and Mean Centroid (solid), with optional
+    Mean t50/t90 guides.
     """
     is_dark = bool(pal.get("is_dark", True))
     wf_colors = waveform_trace_palette(dark_mode=is_dark)
@@ -1515,25 +1518,29 @@ def build_waveform_overlay_option(
                 }
             )
 
+    mean_cent = summary.get("mean_centroid_ms")
     mean_t50 = summary.get("mean_t50_ms")
+    mean_t90 = summary.get("mean_t90_ms")
     mean_stock = summary.get("mean_stock_ms")
-    t50_is_right = (
-        mean_t50 is not None
+    primary_derived = mean_cent if mean_cent is not None else mean_t50
+    primary_lbl = "Mean Centroid" if mean_cent is not None else "Mean t50"
+    derived_is_right = (
+        primary_derived is not None
         and mean_stock is not None
-        and float(mean_t50) >= float(mean_stock)
+        and float(primary_derived) >= float(mean_stock)
     )
-    if mean_t50 is not None:
-        mt50 = float(mean_t50)
+    if primary_derived is not None:
+        m_der = float(primary_derived)
         mark_lines.append(
             {
-                "xAxis": round(mt50, 3),
+                "xAxis": round(m_der, 3),
                 "lineStyle": {"type": "solid", "color": wf_colors["t50_line"], "width": 2.1},
                 "label": {
                     "show": True,
                     "position": "end",
                     "distance": 4,
-                    "align": "left" if t50_is_right else "right",
-                    "formatter": f"Mean t50 {mt50:.2f} ms",
+                    "align": "left" if derived_is_right else "right",
+                    "formatter": f"{primary_lbl} {m_der:.2f} ms",
                     "color": wf_colors["t50_line"],
                     "backgroundColor": pal["surface"],
                     "padding": [2, 5],
@@ -1554,7 +1561,7 @@ def build_waveform_overlay_option(
                     "show": True,
                     "position": "end",
                     "distance": 4,
-                    "align": "right" if t50_is_right else "left",
+                    "align": "right" if derived_is_right else "left",
                     "formatter": f"Mean Stock {mst:.2f} ms",
                     "color": wf_colors["stock_line"],
                     "backgroundColor": pal["surface"],
@@ -1566,8 +1573,48 @@ def build_waveform_overlay_option(
                 },
             }
         )
+    if show_t50_t90:
+        if mean_t50 is not None:
+            v50m = float(mean_t50)
+            mark_lines.append(
+                {
+                    "xAxis": round(v50m, 3),
+                    "lineStyle": {"type": "dotted", "color": wf_colors["t10_line"], "width": 1.4},
+                    "label": {
+                        "show": True,
+                        "position": "insideStartBottom",
+                        "formatter": f"t50 {v50m:.2f}",
+                        "color": wf_colors["t10_line"],
+                        "backgroundColor": pal["surface"],
+                        "padding": [1, 4],
+                        "fontFamily": MONO_FONT,
+                        "fontSize": max(9, fs["mark_label"] - 1),
+                    },
+                }
+            )
+        if mean_t90 is not None:
+            v90m = float(mean_t90)
+            mark_lines.append(
+                {
+                    "xAxis": round(v90m, 3),
+                    "lineStyle": {"type": "dotted", "color": wf_colors["t90_line"], "width": 1.4},
+                    "label": {
+                        "show": True,
+                        "position": "insideEndBottom",
+                        "formatter": f"t90 {v90m:.2f}",
+                        "color": wf_colors["t90_line"],
+                        "backgroundColor": pal["surface"],
+                        "padding": [1, 4],
+                        "fontFamily": MONO_FONT,
+                        "fontSize": max(9, fs["mark_label"] - 1),
+                    },
+                }
+            )
 
     if selected_shot_obj is not None:
+        sel_c = selected_shot_obj.get("t_centroid_ms")
+        sel_primary = sel_c if sel_c is not None else selected_shot_obj.get("t50_ms")
+        sel_primary_lbl = "Sel Cent" if sel_c is not None else "Sel t50"
         if selected_shot_obj.get("t10_ms") is not None:
             v10 = float(selected_shot_obj["t10_ms"])
             mark_lines.append(
@@ -1584,16 +1631,16 @@ def build_waveform_overlay_option(
                     },
                 }
             )
-        if selected_shot_obj.get("t50_ms") is not None:
-            v50 = float(selected_shot_obj["t50_ms"])
+        if sel_primary is not None:
+            vp = float(sel_primary)
             mark_lines.append(
                 {
-                    "xAxis": round(v50, 3),
+                    "xAxis": round(vp, 3),
                     "lineStyle": {"type": "solid", "color": wf_colors["selected"], "width": 1.6, "opacity": 0.9},
                     "label": {
                         "show": True,
                         "position": "insideMiddleTop",
-                        "formatter": f"Sel t50 {v50:.2f}",
+                        "formatter": f"{sel_primary_lbl} {vp:.2f}",
                         "color": wf_colors["selected"],
                         "backgroundColor": pal["surface"],
                         "padding": [1, 4],

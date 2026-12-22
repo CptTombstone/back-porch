@@ -4,12 +4,12 @@ from dataclasses import dataclass
 import json
 from typing import Any, Callable
 
-from nicegui import ui
+from nicegui import background_tasks, run, ui
 
 from analysis.case_matrix import detect_vendor_casing_duplicates
 import services
 from ui.colors import VENDOR_COLORS, vendor_family_for_tech
-from ui.helpers import fg_factor_label, is_warp_tech, parse_extra
+from ui.helpers import current_client, fg_factor_label, is_warp_tech, parse_extra, safe_notify
 
 
 _TABS_CONFIG = [
@@ -975,6 +975,52 @@ def _render_technologies_tab(
                     ui.button("Merge / Rename Vendor", icon="merge_type", on_click=_do_manual_merge).props(
                         "dense no-caps"
                     ).classes("ll-btn-primary text-xs px-3 shrink-0")
+
+        # 1B. Waveform Database Maintenance Strip (non-blocking bulk recompute)
+        with ui.row().classes("w-full ll-panel px-3 py-2 items-center justify-between gap-2 flex-wrap shrink-0"):
+            with ui.row().classes("items-center gap-2 min-w-0 flex-1"):
+                ui.icon("waves", size="16px").classes("ll-text-accent shrink-0")
+                with ui.column().classes("gap-0 min-w-0"):
+                    ui.label("Photodiode Waveform Maintenance").classes("ll-section-label")
+                    ui.label(
+                        "Re-analyze all stored raw OSLTT blobs to refresh Centroid (Effective), t10/t50/t90, step counts, and fault flags without modifying stock latency."
+                    ).classes("text-[0.6875rem] ll-text-muted")
+
+            recomp_busy = {"active": False}
+            recomp_btn_ref: dict[str, Any] = {"btn": None}
+            client_ref = current_client()
+
+            async def _recompute_all_waveforms() -> None:
+                if recomp_busy["active"]:
+                    return
+                recomp_busy["active"] = True
+                btn = recomp_btn_ref.get("btn")
+                if btn is not None:
+                    btn.props("loading")
+                    btn.disable()
+                try:
+                    res = await run.io_bound(services.recompute_all_waveforms)
+                    safe_notify(
+                        f"Recomputed {res['recomputed']} waveform shot(s) across {res['captures']} capture(s) ({res['faults']} fault(s))",
+                        client=client_ref,
+                        type="positive",
+                    )
+                    on_changed()
+                except Exception as exc:
+                    safe_notify(f"Waveform recompute failed: {exc}", client=client_ref, type="negative")
+                finally:
+                    recomp_busy["active"] = False
+                    if btn is not None and not getattr(btn, "is_deleted", False):
+                        btn.props(remove="loading")
+                        btn.enable()
+
+            recomp_btn = ui.button(
+                "Recompute All Stored Waveforms",
+                icon="refresh",
+                color=None,
+                on_click=lambda: background_tasks.create(_recompute_all_waveforms()),
+            ).props("dense no-caps").classes("ll-btn-secondary text-xs px-3 shrink-0")
+            recomp_btn_ref["btn"] = recomp_btn
 
         # 2. Compact "+ Add Technology" Strip
         with ui.expansion("Add New Technology", icon="add").props("dense header-class='text-xs font-semibold ll-text'").classes(

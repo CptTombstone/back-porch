@@ -227,7 +227,9 @@ CREATE TABLE IF NOT EXISTS sat_osltt_latency (
     t10_ms                    REAL,
     t50_ms                    REAL,
     t90_ms                    REAL,
+    t_centroid_ms             REAL,
     rise_time_ms              REAL,
+    interp_step_count         INTEGER,
     contrast_adc              REAL,
     waveform_flags            TEXT,
     UNIQUE (capture_id, shot_number)
