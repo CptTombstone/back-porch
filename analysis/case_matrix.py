@@ -43,6 +43,7 @@ VSYNC_CONDITIONS: tuple[str, ...] = ("OFF", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "M
 VSYNC_PROVIDERS: tuple[str | None, ...] = (None, "APP", "DRIVER")
 CAP_PROVIDERS: tuple[str | None, ...] = (None, "APP", "DRIVER", "RTSS", "SPECIALK")
 INPUT_STIMULI: tuple[str, ...] = ("CLICK", "MOUSE_MOVE", "HOLD_CLICK", "KEY_PRESS", "GAMEPAD", "AUDIO")
+SCENE_LOAD_PROFILES: tuple[str, ...] = ("CPU-Heavy", "GPU-Heavy", "Mixed", "Traversal", "Built-in")
 CASE_STATUSES: tuple[str, ...] = ("PLANNED", "IN-PROGRESS", "COMPLETED", "COMPLETED-PRIVATE")
 COMPLETED_STATUSES: frozenset[str] = frozenset({"COMPLETED", "COMPLETED-PRIVATE"})
 EXCLUDED_FROM_PUBLISH_STATUSES: frozenset[str] = frozenset({"COMPLETED-PRIVATE"})
@@ -1125,6 +1126,25 @@ def _load_presets(ref_data: dict[str, Any], parent_app_ids: Any = None) -> list[
     return out
 
 
+def _load_scenes(ref_data: dict[str, Any], parent_app_ids: Any = None) -> list[tuple[Any, str]]:
+    out: list[tuple[Any, str]] = [(None, "None (No Scene)")]
+    allowed: set[int] | None = None
+    if isinstance(parent_app_ids, (list, tuple, set)):
+        allowed = {int(x) for x in parent_app_ids if x is not None}
+    elif parent_app_ids is not None:
+        allowed = {int(parent_app_ids)}
+    multi_app = allowed is None or len(allowed) > 1
+    for sc in ref_data.get("application_scenes") or []:
+        aid = int(sc["application_id"])
+        if allowed is not None and aid not in allowed:
+            continue
+        lp = str(sc.get("load_profile") or "").strip()
+        sc_name = f"{sc['name']} ({lp})" if lp else str(sc["name"])
+        lbl = f"{sc.get('app_title', f'App #{aid}')}: {sc_name}" if multi_app else sc_name
+        out.append((int(sc["id"]), lbl))
+    return out
+
+
 def _load_displays(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
     return [
         (int(d["id"]), f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)")
@@ -1199,6 +1219,16 @@ CASE_FIELD_REGISTRY: tuple[CaseFieldSpec, ...] = (
         nullable=True,
         options_loader=_load_presets,
         formatter=lambda v, rd: _format_entity(v, (rd or {}).get("application_presets") or [], lambda p: str(p["name"]), none_txt="None"),
+    ),
+    CaseFieldSpec(
+        key="scene_id",
+        label="Scene",
+        kind="coupled_entity",
+        default_mode="const",
+        parent_key="application_id",
+        nullable=True,
+        options_loader=_load_scenes,
+        formatter=lambda v, rd: _format_entity(v, (rd or {}).get("application_scenes") or [], lambda sc: str(sc["name"]), none_txt="None"),
     ),
     CaseFieldSpec(
         key="display_id",
@@ -1384,6 +1414,7 @@ def _extract_case_field_value(tc: dict[str, Any], key: str) -> Any:
         "application_id",
         "application_version_id",
         "application_preset_id",
+        "scene_id",
         "display_id",
         "system_profile_id",
         "operating_system_id",
@@ -1404,6 +1435,8 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
     ver_id = int(ver_raw) if ver_raw not in (None, "") else None
     preset_raw = row.get("application_preset_id")
     preset_id = int(preset_raw) if preset_raw not in (None, "") else None
+    scene_raw = row.get("scene_id")
+    scene_id = int(scene_raw) if scene_raw not in (None, "") else None
     overrides_str = canonical_overrides_json(row.get("setting_overrides_json"))
     os_raw = row.get("operating_system_id")
     os_id = int(os_raw) if os_raw not in (None, "") else None
@@ -1426,6 +1459,7 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
         int(row["application_id"]),
         ver_id,
         preset_id,
+        scene_id,
         overrides_str,
         os_id,
         sys_id,
@@ -1534,10 +1568,14 @@ def build_bulk_patch(
         elif k == "input_action":
             s = str(new_val).strip() if new_val is not None else ""
             new_val = s or None
+        elif k == "input_stimulus":
+            s = str(new_val).strip().upper() if new_val not in (None, "") else ""
+            new_val = s or None
         elif k in (
             "application_id",
             "application_version_id",
             "application_preset_id",
+            "scene_id",
             "display_id",
             "system_profile_id",
             "operating_system_id",
@@ -1578,6 +1616,35 @@ def build_bulk_patch(
                 pr = presets_by_id.get(int(pid))
                 if pr is None or int(pr["application_id"]) != int(init_app):
                     raise ValueError("Selected Settings Preset belongs to a different Application.")
+
+    # 1B. application_id <-> scene_id
+    scenes_by_id = (
+        {int(sc["id"]): sc for sc in (ref_data.get("application_scenes") or [])}
+        if ref_data is not None
+        else None
+    )
+    if "application_id" in normalized_changes:
+        new_app_id = normalized_changes["application_id"]
+        if "scene_id" in normalized_changes:
+            sid = normalized_changes["scene_id"]
+            if sid is not None and scenes_by_id is not None:
+                sc = scenes_by_id.get(int(sid))
+                if sc is None or int(sc["application_id"]) != int(new_app_id):
+                    raise ValueError("Selected Benchmark Scene does not belong to the chosen Application.")
+        else:
+            normalized_changes["scene_id"] = None
+            if "scene_id" not in changed_keys:
+                changed_keys.append("scene_id")
+    elif "scene_id" in normalized_changes:
+        sid = normalized_changes["scene_id"]
+        if sid is not None:
+            init_app = initial_summary.get("application_id", MIXED_SENTINEL)
+            if init_app is MIXED_SENTINEL:
+                raise ValueError("Cannot assign a Benchmark Scene across cases with mixed Applications.")
+            if scenes_by_id is not None:
+                sc = scenes_by_id.get(int(sid))
+                if sc is None or int(sc["application_id"]) != int(init_app):
+                    raise ValueError("Selected Benchmark Scene belongs to a different Application.")
 
     # 2. tested_v_sync_condition == 'OFF' clears tested_v_sync_provider
     if normalized_changes.get("tested_v_sync_condition") == "OFF":
@@ -1630,6 +1697,7 @@ def generate_matrix_permutations(
     tech_vary_axes: Sequence[dict[str, Any]] | None = None,
     tech_configs_by_id: dict[int, dict[str, Any]] | None = None,
     versions_by_app: dict[int, Sequence[int]] | None = None,
+    scenes_by_app: dict[int, Sequence[int]] | None = None,
     setting_sweeps: dict[str, Sequence[Any]] | None = None,
     preset_settings_by_id: dict[int, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1671,8 +1739,14 @@ def generate_matrix_permutations(
         raw_presets = [constants.get("application_preset_id")]
     selected_presets = [int(p) if p not in (None, "") else None for p in raw_presets]
 
-    app_ver_preset_tuples: list[tuple[int, int | None, int | None]] = []
-    seen_avp: set[tuple[int, int | None, int | None]] = set()
+    if "scene_id" in variables:
+        raw_scenes = list(variables["scene_id"])
+    else:
+        raw_scenes = [constants.get("scene_id")]
+    selected_scenes = [int(s) if s not in (None, "") else None for s in raw_scenes]
+
+    app_ver_preset_tuples: list[tuple[int, int | None, int | None, int | None]] = []
+    seen_avp: set[tuple[int, int | None, int | None, int | None]] = set()
     for aid in app_ids:
         if versions_by_app is not None:
             valid_vers = {int(vid) for vid in (versions_by_app.get(aid) or ())}
@@ -1687,14 +1761,23 @@ def generate_matrix_permutations(
         if not matching_presets:
             matching_presets = [None]
 
+        if scenes_by_app is not None:
+            valid_scenes = {int(sid) for sid in (scenes_by_app.get(aid) or ())}
+            matching_scenes = [sid for sid in selected_scenes if sid is None or sid in valid_scenes]
+        else:
+            matching_scenes = list(selected_scenes)
+        if not matching_scenes:
+            matching_scenes = [None]
+
         for vid in matching_vers:
             for pid in matching_presets:
-                tup = (aid, vid, pid)
-                if tup not in seen_avp:
-                    seen_avp.add(tup)
-                    app_ver_preset_tuples.append(tup)
+                for sid in matching_scenes:
+                    tup = (aid, vid, pid, sid)
+                    if tup not in seen_avp:
+                        seen_avp.add(tup)
+                        app_ver_preset_tuples.append(tup)
 
-    # 2. Collect all other axes (excluding coupled app/version/preset keys)
+    # 2. Collect all other axes (excluding coupled app/version/preset/scene keys)
     use_composable_tech = (
         pinned_tech_ids is not None
         or varied_tech_stacks is not None
@@ -1703,7 +1786,7 @@ def generate_matrix_permutations(
     other_keys = [
         spec.key
         for spec in CASE_FIELD_REGISTRY
-        if spec.key not in ("application_id", "application_version_id", "application_preset_id")
+        if spec.key not in ("application_id", "application_version_id", "application_preset_id", "scene_id")
     ]
     axis_keys: list[str] = []
     axis_values: list[list[Any]] = []
@@ -1761,7 +1844,7 @@ def generate_matrix_permutations(
     n_field_axes = len(axis_keys)
 
     for combo in product(*all_product_axes):
-        aid, vid, pid = combo[0]
+        aid, vid, pid, sid = combo[0]
         merged: dict[str, Any] = dict(fixed_other)
         for idx, k in enumerate(axis_keys):
             merged[k] = combo[idx + 1]
@@ -1826,6 +1909,7 @@ def generate_matrix_permutations(
             "application_id": int(aid),
             "application_version_id": vid,
             "application_preset_id": pid,
+            "scene_id": sid,
             "setting_overrides_json": overrides_json,
             "setting_sweep_values": sweep_map,
             "display_id": int(disp_raw),
@@ -1953,6 +2037,25 @@ def apply_bulk_patch(
         # Changing application_id without an explicit preset clears incompatible presets automatically
         fields["application_preset_id"] = None
 
+    if "scene_id" in fields and fields["scene_id"] is not None:
+        sid = int(fields["scene_id"])
+        sc_row = conn.execute(
+            "SELECT application_id FROM application_scene WHERE id = ?;",
+            (sid,),
+        ).fetchone()
+        if not sc_row:
+            raise ValueError(f"Benchmark Scene #{sid} does not exist.")
+        scene_app_id = int(sc_row["application_id"])
+        target_app_override = int(fields["application_id"]) if "application_id" in fields else None
+        for r in rows:
+            eff_app = target_app_override if target_app_override is not None else int(r["application_id"])
+            if eff_app != scene_app_id:
+                raise ValueError(
+                    f"Cannot assign Benchmark Scene #{sid} to Case #{r['id']} (different Application)."
+                )
+    elif "application_id" in fields and "scene_id" not in fields:
+        fields["scene_id"] = None
+
     if tech_ids is not None:
         norm_tech = list(normalize_tech_stack(tech_ids))
         fields["tech_stack_key"] = tech_stack_key(norm_tech)
@@ -2015,6 +2118,8 @@ def create_planned_cases(
         ver_id = int(ver_raw) if ver_raw not in (None, "") else None
         preset_raw = row.get("application_preset_id")
         preset_id = int(preset_raw) if preset_raw not in (None, "") else None
+        scene_raw = row.get("scene_id")
+        scene_id = int(scene_raw) if scene_raw not in (None, "") else None
         overrides_str = canonical_overrides_json(row.get("setting_overrides_json"))
         app_id = int(row["application_id"])
         if ver_id is not None:
@@ -2034,6 +2139,15 @@ def create_planned_cases(
             if not p_row or int(p_row["application_id"]) != app_id:
                 raise ValueError(
                     f"Invalid permutation: preset #{preset_id} does not belong to application #{app_id}."
+                )
+        if scene_id is not None:
+            sc_row = conn.execute(
+                "SELECT application_id FROM application_scene WHERE id = ?;",
+                (scene_id,),
+            ).fetchone()
+            if not sc_row or int(sc_row["application_id"]) != app_id:
+                raise ValueError(
+                    f"Invalid permutation: scene #{scene_id} does not belong to application #{app_id}."
                 )
 
         tech_ids = list(normalize_tech_stack(row.get("tech_config_ids")))
@@ -2072,19 +2186,20 @@ def create_planned_cases(
             """
             INSERT INTO test_case (
                 project_id, application_id, application_version_id, application_preset_id,
-                setting_overrides_json,
+                scene_id, setting_overrides_json,
                 operating_system_id, system_profile_id, gpu_driver_version, display_id, peripheral_id,
                 tested_resolution_w, tested_resolution_h, tested_refresh_rate_hz,
                 tested_v_sync_condition, tested_v_sync_provider, tested_vrr_condition,
                 tested_framerate_cap, tested_framerate_cap_provider,
                 input_stimulus, input_action, tech_stack_key, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 pid_int,
                 app_id,
                 ver_id,
                 preset_id,
+                scene_id,
                 overrides_str,
                 row.get("operating_system_id"),
                 row.get("system_profile_id"),

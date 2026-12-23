@@ -39,6 +39,7 @@ from ui.helpers import bar_color_for_case, fg_title
 
 _FACET_SPECS = [
     ("app", "Application"),
+    ("scene", "Scene"),
     ("stimulus", "Input Stimulus"),
     ("fg_tech", "FG / Warp Tech"),
     ("app_version", "App Version"),
@@ -47,7 +48,7 @@ _FACET_SPECS = [
     ("capture_api", "Capture API"),
     ("queue_target", "Queue Target"),
 ]
-_FG_FACET_KEYS = tuple(k for k, _ in _FACET_SPECS if k not in ("app", "stimulus"))
+_FG_FACET_KEYS = tuple(k for k, _ in _FACET_SPECS if k not in ("app", "scene", "stimulus"))
 
 _BD_BADGE = {
     "PAIRED": "OSLTT+PM",
@@ -453,11 +454,14 @@ def render_chart_studio_workspace(
 
     def get_filtered_cases() -> list[dict[str, Any]]:
         app_filter = state["filters"]["app"]
+        scene_filter = state["filters"]["scene"]
         stim_filter = state["filters"]["stimulus"]
         result = []
         for c in measured:
             cf = facets_by_id[c["id"]]
             if app_filter and cf.get("app") not in app_filter:
+                continue
+            if scene_filter and cf.get("scene") not in scene_filter:
                 continue
             if stim_filter and cf.get("stimulus") not in stim_filter:
                 continue

@@ -12,6 +12,7 @@ from analysis.case_matrix import (
     FACET_NONE_TOKEN,
     INPUT_STIMULI,
     MIXED_SENTINEL,
+    SCENE_LOAD_PROFILES,
     TECH_MODES,
     VSYNC_CONDITIONS,
     VSYNC_PROVIDERS,
@@ -77,6 +78,13 @@ def _versions_by_app_map(ref_data: dict[str, Any]) -> dict[int, list[int]]:
     out: dict[int, list[int]] = {}
     for v in ref_data.get("application_versions") or []:
         out.setdefault(int(v["application_id"]), []).append(int(v["id"]))
+    return out
+
+
+def _scenes_by_app_map(ref_data: dict[str, Any]) -> dict[int, list[int]]:
+    out: dict[int, list[int]] = {}
+    for sc in ref_data.get("application_scenes") or []:
+        out.setdefault(int(sc["application_id"]), []).append(int(sc["id"]))
     return out
 
 
@@ -575,6 +583,99 @@ def open_inline_new_version_dialog(
     dlg.open()
 
 
+def open_inline_new_scene_dialog(
+    ref_data: dict[str, list[dict[str, Any]]],
+    *,
+    default_app_id: int | None = None,
+    editing_scene: dict[str, Any] | None = None,
+    on_created: Callable[[int, int], None],
+) -> None:
+    """Compact flat modal to create or edit an application_scene row inline."""
+    apps = ref_data.get("applications") or []
+    if not apps:
+        ui.notify("Create at least one Application in '5. Library & DB' first.", type="warning")
+        return
+    app_opts = {int(a["id"]): app_option(a) for a in apps}
+    is_edit = editing_scene is not None
+    init_app = (
+        int(editing_scene["application_id"])
+        if is_edit and editing_scene.get("application_id") in app_opts
+        else (default_app_id if default_app_id in app_opts else next(iter(app_opts)))
+    )
+    init_name = str((editing_scene or {}).get("name") or "")
+    init_profile = str((editing_scene or {}).get("load_profile") or "").strip() or None
+    init_notes = str((editing_scene or {}).get("route_notes") or "")
+    profile_opts = list(SCENE_LOAD_PROFILES)
+    if init_profile and init_profile not in profile_opts:
+        profile_opts.append(init_profile)
+
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog p-4 gap-3").style("width: 32rem; max-width: 92vw;"):
+        with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+            ui.label(
+                f"Edit Benchmark Scene #{editing_scene['id']}" if is_edit else "New Benchmark Scene"
+            ).classes("text-sm font-semibold ll-text")
+            ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+
+        app_sel = ui.select(app_opts, value=init_app, label="Application *").props("dense outlined").classes("w-full")
+        if is_edit:
+            app_sel.disable()
+        name_in = ui.input(
+            "Scene Name *",
+            value=init_name,
+            placeholder="e.g. Lorville, Deep Space, Rostok, Built-in Benchmark",
+        ).props("dense outlined").classes("w-full")
+        profile_in = ui.select(
+            profile_opts,
+            value=init_profile,
+            label="Load Profile (optional)",
+            with_input=True,
+            new_value_mode="add-unique",
+        ).props("dense outlined clearable").classes("w-full")
+        notes_in = ui.textarea(
+            "Route / Save Notes (optional)",
+            value=init_notes,
+            placeholder="Reproducible walk/fly path, savegame slot, weather, or camera position",
+        ).props("dense outlined rows=3").classes("w-full")
+
+        def save() -> None:
+            sc_name = (name_in.value or "").strip()
+            if not sc_name or not app_sel.value:
+                ui.notify("Application and Scene Name are required.", type="warning")
+                return
+            lp_val = str(profile_in.value or "").strip() or None
+            rn_val = (notes_in.value or "").strip() or None
+            try:
+                aid = int(app_sel.value)
+                if is_edit:
+                    saved_id = services.update_application_scene(
+                        int(editing_scene["id"]),
+                        name=sc_name,
+                        load_profile=lp_val,
+                        route_notes=rn_val,
+                    )
+                    ui.notify(f"Updated scene '{sc_name}'", type="positive")
+                else:
+                    saved_id = services.create_application_scene(
+                        aid,
+                        name=sc_name,
+                        load_profile=lp_val,
+                        route_notes=rn_val,
+                    )
+                    ui.notify(f"Created scene '{sc_name}'", type="positive")
+                dlg.close()
+                on_created(int(saved_id), aid)
+            except Exception as exc:
+                ui.notify(f"Failed saving scene: {exc}", type="negative")
+
+        with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
+            ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+            ui.button("Save Changes" if is_edit else "Create Scene", on_click=save).props("dense no-caps").classes(
+                "ll-btn-primary px-3.5"
+            )
+
+    dlg.open()
+
+
 def open_inline_new_tech_config_dialog(
     ref_data: dict[str, list[dict[str, Any]]],
     *,
@@ -796,6 +897,177 @@ def open_inline_new_tech_config_dialog(
 # =============================================================================
 
 
+def _bulk_select_opts(
+    raw_pairs: list[tuple[Any, str]],
+    *,
+    allow_mixed: bool,
+    allow_none: bool = False,
+    none_label: str = "None",
+) -> dict[Any, str]:
+    opts: dict[Any, str] = {}
+    if allow_mixed:
+        opts[_KEEP_TOKEN] = "(Mixed — keep existing)"
+    if allow_none:
+        opts[_NONE_TOKEN] = none_label
+    for k, lbl in raw_pairs:
+        if k is None:
+            continue
+        opts[k] = lbl
+    return opts
+
+
+def _to_bulk_sel(val: Any) -> Any:
+    if val is MIXED_SENTINEL:
+        return _KEEP_TOKEN
+    if val is None:
+        return _NONE_TOKEN
+    return val
+
+
+def _from_bulk_sel(val: Any) -> Any:
+    if val == _KEEP_TOKEN:
+        return MIXED_SENTINEL
+    if val == _NONE_TOKEN:
+        return None
+    return val
+
+
+def _safe_bulk_sel_val(opts: dict[Any, str], raw_val: Any) -> Any:
+    sel_val = _to_bulk_sel(raw_val)
+    if sel_val in opts:
+        return sel_val
+    if _NONE_TOKEN in opts:
+        return _NONE_TOKEN
+    if _KEEP_TOKEN in opts:
+        return _KEEP_TOKEN
+    return next(iter(opts)) if opts else None
+
+
+def build_bulk_edit_select_options(
+    initial_summary: dict[str, Any],
+    edited: dict[str, Any],
+    ref_data: dict[str, Any],
+) -> dict[str, tuple[dict[Any, str], Any]]:
+    """Build validated `(options, value)` pairs for every select in Bulk Edit Group."""
+    rd = ref_data or {}
+    cur_app = edited.get("application_id")
+
+    app_opts = _bulk_select_opts(
+        [(int(a["id"]), app_option(a)) for a in (rd.get("applications") or [])],
+        allow_mixed=(initial_summary.get("application_id") is MIXED_SENTINEL),
+    )
+
+    if cur_app is MIXED_SENTINEL or cur_app is None:
+        preset_opts: dict[Any, str] = {
+            _KEEP_TOKEN: "(Mixed — select an Application first)",
+            _NONE_TOKEN: "None (Clear Preset)",
+        }
+    else:
+        app_presets = [p for p in (rd.get("application_presets") or []) if int(p["application_id"]) == int(cur_app)]
+        preset_opts = _bulk_select_opts(
+            [(int(pr["id"]), str(pr["name"])) for pr in app_presets],
+            allow_mixed=(
+                initial_summary.get("application_preset_id") is MIXED_SENTINEL
+                and cur_app == initial_summary.get("application_id")
+            ),
+            allow_none=True,
+            none_label="None (No Preset)",
+        )
+
+    if cur_app is MIXED_SENTINEL or cur_app is None:
+        scene_opts: dict[Any, str] = {
+            _KEEP_TOKEN: "(Mixed — select an Application first)",
+            _NONE_TOKEN: "None (Clear Scene)",
+        }
+    else:
+        app_scenes = [sc for sc in (rd.get("application_scenes") or []) if int(sc["application_id"]) == int(cur_app)]
+        scene_opts = _bulk_select_opts(
+            [
+                (
+                    int(sc["id"]),
+                    f"{sc['name']} ({str(sc.get('load_profile') or '').strip()})"
+                    if str(sc.get("load_profile") or "").strip()
+                    else str(sc["name"]),
+                )
+                for sc in app_scenes
+            ],
+            allow_mixed=(
+                initial_summary.get("scene_id") is MIXED_SENTINEL
+                and cur_app == initial_summary.get("application_id")
+            ),
+            allow_none=True,
+            none_label="None (No Scene)",
+        )
+
+    disp_opts = _bulk_select_opts(
+        [
+            (int(d["id"]), f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)")
+            for d in (rd.get("displays") or [])
+        ],
+        allow_mixed=(initial_summary.get("display_id") is MIXED_SENTINEL),
+    )
+    sys_opts = _bulk_select_opts(
+        [
+            (int(s["id"]), format_system_profile_label(s) or f"Profile #{s['id']}")
+            for s in (rd.get("system_profiles") or [])
+        ],
+        allow_mixed=(initial_summary.get("system_profile_id") is MIXED_SENTINEL),
+        allow_none=True,
+    )
+    os_opts = _bulk_select_opts(
+        [
+            (int(o["id"]), " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p))
+            for o in (rd.get("operating_systems") or [])
+        ],
+        allow_mixed=(initial_summary.get("operating_system_id") is MIXED_SENTINEL),
+        allow_none=True,
+    )
+    periph_opts = _bulk_select_opts(
+        [(int(p["id"]), f"{p['model']} ({p['type']})") for p in (rd.get("peripherals") or [])],
+        allow_mixed=(initial_summary.get("peripheral_id") is MIXED_SENTINEL),
+        allow_none=True,
+    )
+    vsync_opts = _bulk_select_opts(
+        [(v, v) for v in VSYNC_CONDITIONS],
+        allow_mixed=(initial_summary.get("tested_v_sync_condition") is MIXED_SENTINEL),
+    )
+    vsync_prov_opts = _bulk_select_opts(
+        [(v, v) for v in VSYNC_PROVIDERS if v is not None],
+        allow_mixed=(initial_summary.get("tested_v_sync_provider") is MIXED_SENTINEL),
+        allow_none=True,
+    )
+    vrr_opts = _bulk_select_opts(
+        [(True, "ON"), (False, "OFF")],
+        allow_mixed=(initial_summary.get("tested_vrr_condition") is MIXED_SENTINEL),
+    )
+    stim_opts = _bulk_select_opts(
+        [(s, s) for s in INPUT_STIMULI],
+        allow_mixed=(initial_summary.get("input_stimulus") is MIXED_SENTINEL),
+        allow_none=True,
+        none_label="None (Not Applicable)",
+    )
+    status_opts = _bulk_select_opts(
+        [(s, CASE_STATUS_LABELS.get(s, s)) for s in CASE_STATUSES],
+        allow_mixed=(initial_summary.get("status") is MIXED_SENTINEL),
+    )
+
+    pairs: dict[str, dict[Any, str]] = {
+        "application_id": app_opts,
+        "application_preset_id": preset_opts,
+        "scene_id": scene_opts,
+        "display_id": disp_opts,
+        "system_profile_id": sys_opts,
+        "operating_system_id": os_opts,
+        "peripheral_id": periph_opts,
+        "tested_v_sync_condition": vsync_opts,
+        "tested_v_sync_provider": vsync_prov_opts,
+        "tested_vrr_condition": vrr_opts,
+        "input_stimulus": stim_opts,
+        "status": status_opts,
+    }
+    return {k: (opts, _safe_bulk_sel_val(opts, edited.get(k))) for k, opts in pairs.items()}
+
+
 def open_bulk_edit_group_dialog(
     group_label: str,
     group_cases: list[dict[str, Any]],
@@ -869,90 +1141,34 @@ def open_bulk_edit_group_dialog(
             rd = state["ref_data"]
             ed = state["edited"]
             preset_by_id = {int(p["id"]): p for p in (rd.get("application_presets") or [])}
+            scene_by_id = {int(sc["id"]): sc for sc in (rd.get("application_scenes") or [])}
             tech_by_id = {int(c["id"]): c for c in (rd.get("pipeline_tech_configs") or [])}
 
-            def _select_opts(raw_pairs: list[tuple[Any, str]], *, allow_mixed: bool, allow_none: bool = False) -> dict[Any, str]:
-                opts: dict[Any, str] = {}
-                if allow_mixed:
-                    opts[_KEEP_TOKEN] = "(Mixed — keep existing)"
-                if allow_none:
-                    opts[_NONE_TOKEN] = "None"
-                for k, lbl in raw_pairs:
-                    if k is None:
-                        continue
-                    opts[k] = lbl
-                return opts
-
-            def _to_sel(val: Any) -> Any:
-                if val is MIXED_SENTINEL:
-                    return _KEEP_TOKEN
-                if val is None:
-                    return _NONE_TOKEN
-                return val
-
-            def _from_sel(val: Any) -> Any:
-                if val == _KEEP_TOKEN:
-                    return MIXED_SENTINEL
-                if val == _NONE_TOKEN:
-                    return None
-                return val
-
-            app_opts = _select_opts(
-                [(int(a["id"]), app_option(a)) for a in (rd.get("applications") or [])],
-                allow_mixed=(initial_summary["application_id"] is MIXED_SENTINEL),
-            )
+            _from_sel = _from_bulk_sel
             cur_app = ed["application_id"]
-            if cur_app is MIXED_SENTINEL:
-                preset_opts: dict[Any, str] = {_KEEP_TOKEN: "(Mixed — select an Application first)", _NONE_TOKEN: "None (Clear Preset)"}
-            else:
-                app_presets = [p for p in (rd.get("application_presets") or []) if int(p["application_id"]) == int(cur_app)]
-                preset_opts = {}
-                if initial_summary["application_preset_id"] is MIXED_SENTINEL and cur_app == initial_summary["application_id"]:
-                    preset_opts[_KEEP_TOKEN] = "(Mixed — keep existing)"
-                preset_opts[_NONE_TOKEN] = "None (No Preset)"
-                for pr in app_presets:
-                    preset_opts[int(pr["id"])] = str(pr["name"])
-
-            disp_opts = _select_opts(
-                [(int(d["id"]), f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)") for d in (rd.get("displays") or [])],
-                allow_mixed=(initial_summary["display_id"] is MIXED_SENTINEL),
-            )
-            sys_opts = _select_opts(
-                [(int(s["id"]), format_system_profile_label(s) or f"Profile #{s['id']}") for s in (rd.get("system_profiles") or [])],
-                allow_mixed=(initial_summary["system_profile_id"] is MIXED_SENTINEL),
-                allow_none=True,
-            )
-            os_opts = _select_opts(
-                [(int(o["id"]), " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p)) for o in (rd.get("operating_systems") or [])],
-                allow_mixed=(initial_summary["operating_system_id"] is MIXED_SENTINEL),
-                allow_none=True,
-            )
-            periph_opts = _select_opts(
-                [(int(p["id"]), f"{p['model']} ({p['type']})") for p in (rd.get("peripherals") or [])],
-                allow_mixed=(initial_summary["peripheral_id"] is MIXED_SENTINEL),
-                allow_none=True,
-            )
-            vsync_opts = _select_opts([(v, v) for v in VSYNC_CONDITIONS], allow_mixed=(initial_summary["tested_v_sync_condition"] is MIXED_SENTINEL))
-            vsync_prov_opts = _select_opts(
-                [(v, v) for v in VSYNC_PROVIDERS if v is not None],
-                allow_mixed=(initial_summary["tested_v_sync_provider"] is MIXED_SENTINEL),
-                allow_none=True,
-            )
-            vrr_opts = _select_opts([(True, "ON"), (False, "OFF")], allow_mixed=(initial_summary["tested_vrr_condition"] is MIXED_SENTINEL))
-            stim_opts = _select_opts([(s, s) for s in INPUT_STIMULI], allow_mixed=(initial_summary["input_stimulus"] is MIXED_SENTINEL))
-            status_opts = _select_opts(
-                [(s, CASE_STATUS_LABELS.get(s, s)) for s in CASE_STATUSES],
-                allow_mixed=(initial_summary["status"] is MIXED_SENTINEL),
-            )
+            sel_specs = build_bulk_edit_select_options(initial_summary, ed, rd)
+            app_opts, app_sel_val = sel_specs["application_id"]
+            preset_opts, p_sel_val = sel_specs["application_preset_id"]
+            scene_opts, sc_sel_val = sel_specs["scene_id"]
+            disp_opts, disp_sel_val = sel_specs["display_id"]
+            sys_opts, sys_sel_val = sel_specs["system_profile_id"]
+            os_opts, os_sel_val = sel_specs["operating_system_id"]
+            periph_opts, periph_sel_val = sel_specs["peripheral_id"]
+            vsync_opts, vsync_sel_val = sel_specs["tested_v_sync_condition"]
+            vsync_prov_opts, vsync_prov_sel_val = sel_specs["tested_v_sync_provider"]
+            vrr_opts, vrr_sel_val = sel_specs["tested_vrr_condition"]
+            stim_opts, stim_sel_val = sel_specs["input_stimulus"]
+            status_opts, status_sel_val = sel_specs["status"]
 
             with ui.column().classes("w-full overflow-y-auto max-h-[62vh] pr-2 gap-3"):
                 with ui.grid(columns=2).classes("w-full gap-2.5"):
                     def on_app_chg(e: Any) -> None:
                         new_app = _from_sel(e.value)
                         ed["application_id"] = new_app
-                        # Coupled reset: if app changed, ensure preset stays relationally valid
+                        # Coupled reset: if app changed, ensure preset and scene stay relationally valid
                         if new_app is MIXED_SENTINEL:
                             ed["application_preset_id"] = MIXED_SENTINEL
+                            ed["scene_id"] = MIXED_SENTINEL
                         else:
                             cur_pid = ed.get("application_preset_id")
                             if cur_pid not in (None, MIXED_SENTINEL):
@@ -961,21 +1177,24 @@ def open_bulk_edit_group_dialog(
                                     ed["application_preset_id"] = None
                             elif new_app != initial_summary.get("application_id"):
                                 ed["application_preset_id"] = None
+                            cur_sid = ed.get("scene_id")
+                            if cur_sid not in (None, MIXED_SENTINEL):
+                                sc = scene_by_id.get(int(cur_sid))
+                                if not sc or int(sc["application_id"]) != int(new_app):
+                                    ed["scene_id"] = None
+                            elif new_app != initial_summary.get("application_id"):
+                                ed["scene_id"] = None
                         form_body.refresh()
                         patch_footer.refresh()
 
                     ui.select(
                         app_opts,
-                        value=_to_sel(ed["application_id"]),
+                        value=app_sel_val,
                         label="Application",
                         on_change=on_app_chg,
                     ).props("dense outlined")
 
                     with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
-                        p_sel_val = _to_sel(ed["application_preset_id"])
-                        if p_sel_val not in preset_opts:
-                            p_sel_val = _NONE_TOKEN if _NONE_TOKEN in preset_opts else next(iter(preset_opts))
-
                         def on_preset_chg(e: Any) -> None:
                             ed["application_preset_id"] = _from_sel(e.value)
                             form_body.refresh()
@@ -1026,9 +1245,42 @@ def open_bulk_edit_group_dialog(
                                 else:
                                     ui.label("No settings_json keys defined.").classes("text-[0.6875rem] ll-text-subtle")
 
+                    # Benchmark Scene (coupled with Application)
+                    with ui.row().classes("col-span-2 w-full items-center gap-1 flex-nowrap"):
+                        def on_scene_chg(e: Any) -> None:
+                            ed["scene_id"] = _from_sel(e.value)
+                            patch_footer.refresh()
+
+                        ui.select(
+                            scene_opts,
+                            value=sc_sel_val,
+                            label="Benchmark Scene",
+                            on_change=on_scene_chg,
+                        ).props("dense outlined").classes("flex-1 min-w-0")
+
+                        def _new_scene_cb(new_sid: int, app_id_int: int) -> None:
+                            state["ref_data"] = services.get_reference_data()
+                            if ed["application_id"] is MIXED_SENTINEL or int(ed["application_id"]) != app_id_int:
+                                ed["application_id"] = app_id_int
+                            ed["scene_id"] = new_sid
+                            form_body.refresh()
+                            patch_footer.refresh()
+
+                        ui.button(
+                            "+ New",
+                            color=None,
+                            on_click=lambda: open_inline_new_scene_dialog(
+                                state["ref_data"],
+                                default_app_id=int(cur_app) if cur_app not in (None, MIXED_SENTINEL) else None,
+                                on_created=_new_scene_cb,
+                            ),
+                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0").tooltip(
+                            "Create a new Benchmark Scene for this Application"
+                        )
+
                     ui.select(
                         disp_opts,
-                        value=_to_sel(ed["display_id"]),
+                        value=disp_sel_val,
                         label="Display",
                         on_change=lambda e: (ed.__setitem__("display_id", _from_sel(e.value)), patch_footer.refresh()),
                     ).props("dense outlined")
@@ -1059,14 +1311,14 @@ def open_bulk_edit_group_dialog(
 
                     ui.select(
                         vsync_opts,
-                        value=_to_sel(ed["tested_v_sync_condition"]),
+                        value=vsync_sel_val,
                         label="V-Sync Condition",
                         on_change=on_vsync_chg,
                     ).props("dense outlined")
 
                     vp_sel = ui.select(
                         vsync_prov_opts,
-                        value=_to_sel(ed["tested_v_sync_provider"]),
+                        value=vsync_prov_sel_val,
                         label="V-Sync Provider",
                         on_change=lambda e: (ed.__setitem__("tested_v_sync_provider", _from_sel(e.value)), patch_footer.refresh()),
                     ).props("dense outlined")
@@ -1076,13 +1328,13 @@ def open_bulk_edit_group_dialog(
                     # VRR & Status
                     ui.select(
                         vrr_opts,
-                        value=_to_sel(ed["tested_vrr_condition"]),
+                        value=vrr_sel_val,
                         label="VRR",
                         on_change=lambda e: (ed.__setitem__("tested_vrr_condition", _from_sel(e.value)), patch_footer.refresh()),
                     ).props("dense outlined")
                     ui.select(
                         status_opts,
-                        value=_to_sel(ed["status"]),
+                        value=status_sel_val,
                         label="Status",
                         on_change=lambda e: (ed.__setitem__("status", _from_sel(e.value)), patch_footer.refresh()),
                     ).props("dense outlined")
@@ -1155,7 +1407,7 @@ def open_bulk_edit_group_dialog(
                     # Input Stimulus & Action
                     ui.select(
                         stim_opts,
-                        value=_to_sel(ed["input_stimulus"]),
+                        value=stim_sel_val,
                         label="Input Stimulus",
                         on_change=lambda e: (ed.__setitem__("input_stimulus", _from_sel(e.value)), patch_footer.refresh()),
                     ).props("dense outlined")
@@ -1180,19 +1432,19 @@ def open_bulk_edit_group_dialog(
                     # System / OS / Peripheral
                     ui.select(
                         sys_opts,
-                        value=_to_sel(ed["system_profile_id"]),
+                        value=sys_sel_val,
                         label="System Profile",
                         on_change=lambda e: (ed.__setitem__("system_profile_id", _from_sel(e.value)), patch_footer.refresh()),
                     ).props("dense outlined")
                     ui.select(
                         os_opts,
-                        value=_to_sel(ed["operating_system_id"]),
+                        value=os_sel_val,
                         label="Operating System",
                         on_change=lambda e: (ed.__setitem__("operating_system_id", _from_sel(e.value)), patch_footer.refresh()),
                     ).props("dense outlined")
                     ui.select(
                         periph_opts,
-                        value=_to_sel(ed["peripheral_id"]),
+                        value=periph_sel_val,
                         label="Peripheral",
                         on_change=lambda e: (ed.__setitem__("peripheral_id", _from_sel(e.value)), patch_footer.refresh()),
                     ).props("dense outlined").classes("col-span-2")

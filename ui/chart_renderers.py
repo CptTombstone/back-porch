@@ -561,6 +561,9 @@ def case_facets(tc: dict[str, Any]) -> dict[str, str]:
         "app": str(tc.get("tested_app") or "Unknown"),
         "stimulus": stimulus_label(tc.get("input_stimulus"), tc.get("input_action")),
     }
+    sc_name = str(tc.get("scene_name") or "").strip()
+    if sc_name:
+        facets["scene"] = sc_name
     if not tc.get("fg_technology"):
         return facets
 
@@ -646,6 +649,10 @@ def case_label_lines(
     app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
     if app_ver and "app_version" not in common_set:
         lines.append(f"v{app_ver}")
+
+    sc_name = str(tc.get("scene_name") or "").strip()
+    if sc_name and "scene_name" not in common_set:
+        lines.append(sc_name)
 
     stages = _case_fg_stages_or_fallback(tc)
     multi_stage = len(stages) > 1
@@ -750,7 +757,7 @@ def build_grouped_subtitle_pills(
     os_by_id = {o["id"]: o for o in ref_data.get("operating_systems", [])}
     pills: list[PillItem] = []
 
-    # 1. workload: App title + version + preset + Input stimulus
+    # 1. workload: App title + version + preset + Scene + Input stimulus
     if "workload" in enabled:
         parts: list[str] = []
         if "tested_app" in proj_set and first.get("tested_app"):
@@ -760,6 +767,8 @@ def build_grouped_subtitle_pills(
             parts.append(app_part)
         elif "app_version" in proj_set and inv.get("common_app_version"):
             parts.append(f"Version: v{inv['common_app_version']}")
+        if "scene_name" in proj_set and inv.get("common_scene"):
+            parts.append(f"Scene: {inv['common_scene']}")
         if "input_stimulus" in proj_set:
             parts.append(f"Input: {stimulus_label(first.get('input_stimulus'), first.get('input_action'))}")
         if parts:

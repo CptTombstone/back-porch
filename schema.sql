@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS project (
     ts_last_modified              TEXT NOT NULL,
     is_published                  INTEGER NOT NULL DEFAULT 0 CHECK (is_published IN (0, 1)),
     require_restart_between_cases INTEGER NOT NULL DEFAULT 1 CHECK (require_restart_between_cases IN (0, 1)),
+    block_queue_by_scene          INTEGER NOT NULL DEFAULT 1 CHECK (block_queue_by_scene IN (0, 1)),
     target_game_exe               TEXT
 );
 
@@ -109,6 +110,18 @@ CREATE TABLE IF NOT EXISTS application_presets (
 
 CREATE INDEX IF NOT EXISTS idx_application_presets_app ON application_presets(application_id);
 
+CREATE TABLE IF NOT EXISTS application_scene (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+    name           TEXT NOT NULL,
+    load_profile   TEXT,
+    route_notes    TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(application_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_application_scene_app ON application_scene(application_id);
+
 -- Composable Pipeline Technologies (unifies Reconstruction, Frame Gen, and Latency Reduction)
 CREATE TABLE IF NOT EXISTS pipeline_technology (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -165,6 +178,7 @@ CREATE TABLE IF NOT EXISTS test_case (
     application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
     application_version_id        INTEGER REFERENCES application_version(id) ON DELETE SET NULL,
     application_preset_id         INTEGER REFERENCES application_presets(id) ON DELETE SET NULL,
+    scene_id                      INTEGER REFERENCES application_scene(id) ON DELETE SET NULL,
     setting_overrides_json        TEXT NOT NULL DEFAULT '{}',
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
@@ -199,6 +213,7 @@ CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);
+CREATE INDEX IF NOT EXISTS idx_test_case_scene ON test_case(scene_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);

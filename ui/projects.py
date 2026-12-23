@@ -25,6 +25,7 @@ from stats import DEFAULT_TARGET_MOE_MS
 from ui.app_compat_picker import render_app_tech_compat_picker
 from ui.case_matrix_dialogs import (
     open_inline_new_preset_dialog,
+    open_inline_new_scene_dialog,
     open_inline_new_version_dialog,
 )
 from ui.matrix_planner import (
@@ -303,6 +304,7 @@ def open_new_project_wizard(
         "selected_app_id": init_app_id,
         "selected_version_id": None,
         "selected_preset_id": None,
+        "selected_scene_ids": [],
         "show_new_app_form": not bool(init_apps),
         "m_state": None,
     }
@@ -541,6 +543,7 @@ def open_new_project_wizard(
                                             wiz["ref_data"] = fresh_rd
                                             wiz["selected_app_id"] = int(new_aid)
                                             wiz["selected_preset_id"] = None
+                                            wiz["selected_scene_ids"] = []
                                             init_v_row = next(
                                                 (
                                                     av
@@ -578,6 +581,7 @@ def open_new_project_wizard(
                                         wiz["selected_app_id"] = new_aid
                                         wiz["selected_version_id"] = None
                                         wiz["selected_preset_id"] = None
+                                        wiz["selected_scene_ids"] = []
                                         step2_body.refresh()
 
                                 ui.select(
@@ -626,7 +630,18 @@ def open_new_project_wizard(
                             if wiz["selected_preset_id"] not in preset_opts:
                                 wiz["selected_preset_id"] = None
 
-                            with ui.grid(columns=2).classes("w-full gap-3"):
+                            app_scenes = [
+                                sc
+                                for sc in (rd.get("application_scenes") or [])
+                                if int(sc["application_id"]) == int(cur_aid)
+                            ]
+                            valid_scene_ids = {int(sc["id"]) for sc in app_scenes}
+                            wiz["selected_scene_ids"] = [
+                                int(sid) for sid in (wiz.get("selected_scene_ids") or []) if int(sid) in valid_scene_ids
+                            ]
+                            sel_scene_set = set(wiz["selected_scene_ids"])
+
+                            with ui.grid(columns=3).classes("w-full gap-3"):
                                 with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
                                     with ui.row().classes("w-full items-center justify-between"):
                                         ui.label("App Version").classes("text-xs font-semibold ll-text")
@@ -676,6 +691,65 @@ def open_new_project_wizard(
                                         value=wiz["selected_preset_id"],
                                         on_change=lambda e: wiz.__setitem__("selected_preset_id", e.value),
                                     ).props("dense outlined").classes("w-full")
+
+                                with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
+                                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap"):
+                                        with ui.row().classes("items-center gap-1 min-w-0 flex-nowrap"):
+                                            ui.label("Benchmark Scene(s)").classes("text-xs font-semibold ll-text truncate")
+                                            if len(sel_scene_set) >= 2:
+                                                ui.label(f"{len(sel_scene_set)} · Sweep").classes(
+                                                    "ll-badge ll-badge-info ll-num shrink-0"
+                                                )
+                                            elif len(sel_scene_set) == 1:
+                                                ui.label("1 · Const").classes(
+                                                    "ll-badge ll-badge-neutral ll-num shrink-0"
+                                                )
+
+                                        def _on_new_scene(new_sid: int, _aid: int) -> None:
+                                            wiz["ref_data"] = services.get_reference_data()
+                                            if int(new_sid) not in wiz["selected_scene_ids"]:
+                                                wiz["selected_scene_ids"].append(int(new_sid))
+                                            step2_body.refresh()
+
+                                        ui.button(
+                                            "+ New Scene",
+                                            color=None,
+                                            on_click=lambda: open_inline_new_scene_dialog(
+                                                wiz["ref_data"],
+                                                default_app_id=int(cur_aid),
+                                                on_created=_on_new_scene,
+                                            ),
+                                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5 shrink-0")
+
+                                    if app_scenes:
+                                        with ui.row().classes("w-full items-center gap-1 flex-wrap"):
+                                            for sc in app_scenes:
+                                                sid_i = int(sc["id"])
+                                                is_sc_on = sid_i in sel_scene_set
+                                                lp = str(sc.get("load_profile") or "").strip()
+                                                sc_lbl = f"{sc['name']} ({lp})" if lp else str(sc["name"])
+
+                                                def _toggle_wiz_scene(xid: int = sid_i) -> None:
+                                                    cur_l: list[int] = wiz["selected_scene_ids"]
+                                                    if xid in cur_l:
+                                                        cur_l.remove(xid)
+                                                    else:
+                                                        cur_l.append(xid)
+                                                    step2_body.refresh()
+
+                                                btn_sc = ui.button(
+                                                    sc_lbl,
+                                                    color=None,
+                                                    on_click=_toggle_wiz_scene,
+                                                ).props("flat dense no-caps").classes(
+                                                    "ll-chip-on" if is_sc_on else "ll-chip-off"
+                                                )
+                                                if sc.get("route_notes"):
+                                                    btn_sc.tooltip(str(sc["route_notes"]))
+                                    else:
+                                        ui.label(
+                                            "Optional — leave empty or add locations (e.g. Lorville, Deep Space)."
+                                        ).classes("text-[0.6875rem] ll-text-subtle leading-snug")
 
                             # Tracked Settings Snapshot + "+ Add Common Knobs"
                             _RECON_SKIP = {"upscaling", "upscaler", "ray_reconstruction"}
@@ -762,6 +836,26 @@ def open_new_project_wizard(
                             ms["modes"]["application_preset_id"] = "const"
                             ms["const_vals"]["application_preset_id"] = wiz.get("selected_preset_id")
                             ms["var_vals"]["application_preset_id"] = [wiz.get("selected_preset_id")]
+                            valid_sids = {
+                                int(sc["id"])
+                                for sc in (fresh_rd.get("application_scenes") or [])
+                                if int(sc["application_id"]) == int(wiz["selected_app_id"])
+                            }
+                            chosen_scenes = [
+                                int(sid) for sid in (wiz.get("selected_scene_ids") or []) if int(sid) in valid_sids
+                            ]
+                            if len(chosen_scenes) >= 2:
+                                ms["modes"]["scene_id"] = "var"
+                                ms["const_vals"]["scene_id"] = chosen_scenes[0]
+                                ms["var_vals"]["scene_id"] = list(chosen_scenes)
+                            elif len(chosen_scenes) == 1:
+                                ms["modes"]["scene_id"] = "const"
+                                ms["const_vals"]["scene_id"] = chosen_scenes[0]
+                                ms["var_vals"]["scene_id"] = [chosen_scenes[0]]
+                            else:
+                                ms["modes"]["scene_id"] = "const"
+                                ms["const_vals"]["scene_id"] = None
+                                ms["var_vals"]["scene_id"] = [None]
                             ms["show_unsupported_techs"] = False
                             wiz["m_state"] = ms
                             step3_body.refresh()
@@ -817,12 +911,26 @@ def open_new_project_wizard(
                         if pid_pr is not None
                         else None
                     )
+                    scene_by_id = {int(sc["id"]): sc for sc in (rd.get("application_scenes") or [])}
                     app_title = str((app_row or {}).get("title") or f"App #{aid}")
                     ctx_bits = [app_title]
                     if ver_row:
                         ctx_bits.append(f"v{ver_row['version_label']}")
                     if pr_row:
                         ctx_bits.append(f"Preset: {pr_row['name']}")
+                    if ms["modes"].get("scene_id") == "var":
+                        var_sc_names = [
+                            str(scene_by_id[int(sid)]["name"])
+                            for sid in (ms["var_vals"].get("scene_id") or [])
+                            if sid is not None and int(sid) in scene_by_id
+                        ]
+                        if var_sc_names:
+                            sc_sum = ", ".join(var_sc_names) if len(var_sc_names) <= 3 else f"{len(var_sc_names)} scenes"
+                            ctx_bits.append(f"Scenes: {sc_sum}")
+                    else:
+                        const_sid = ms["const_vals"].get("scene_id")
+                        if const_sid is not None and int(const_sid) in scene_by_id:
+                            ctx_bits.append(f"Scene: {scene_by_id[int(const_sid)]['name']}")
 
                     def _back_to_step2() -> None:
                         wiz["ref_data"] = services.get_reference_data()
@@ -863,6 +971,7 @@ def open_new_project_wizard(
                                     wiz["ref_data"] = services.get_reference_data()
                                     wiz["selected_version_id"] = None
                                     wiz["selected_preset_id"] = None
+                                    wiz["selected_scene_ids"] = []
                                     step2_body.refresh()
                                     stepper.previous()
                                     dlg_card.style(replace=_step2_style)

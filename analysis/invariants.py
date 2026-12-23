@@ -543,6 +543,8 @@ def analyze_case_invariants(
             "gpu_driver_varies": False,
             "common_app_version": None,
             "app_version_varies": False,
+            "common_scene": None,
+            "scene_varies": False,
             "common_upscaling": None,
             "upscaling_varies": False,
             "common_denoiser": None,
@@ -613,6 +615,10 @@ def analyze_case_invariants(
         v = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
         return v or None
 
+    def _scene_name(tc: dict[str, Any]) -> str | None:
+        v = str(tc.get("scene_name") or "").strip()
+        return v or None
+
     def _upscaling_summary(tc: dict[str, Any]) -> str | None:
         ups = upscaling_stages_for_case(tc)
         if not ups:
@@ -628,6 +634,7 @@ def analyze_case_invariants(
     proj_specs: list[tuple[str, str | None, Callable[[dict[str, Any]], str | None]]] = [
         ("tested_app", "App", lambda tc: str(tc["tested_app"]) if tc.get("tested_app") else None),
         ("app_version", "Version", lambda tc: f"v{v}" if (v := _app_ver(tc)) else None),
+        ("scene_name", "Scene", _scene_name),
         ("display_hz", "Display", lambda tc: _display_hz(tc) or None),
         ("vsync", "V-Sync", _vsync),
         ("vrr", "VRR", lambda tc: ("ON" if tc.get("tested_vrr_condition") else "OFF") if "tested_vrr_condition" in tc else None),
@@ -653,6 +660,10 @@ def analyze_case_invariants(
     app_ver_vals = [_app_ver(tc) for tc in cases]
     common_app_version = app_ver_vals[0] if (all(app_ver_vals) and len(set(app_ver_vals)) == 1) else None
     app_version_varies = len(set(app_ver_vals)) > 1
+
+    scene_vals = [_scene_name(tc) for tc in cases]
+    common_scene = scene_vals[0] if (all(scene_vals) and len(set(scene_vals)) == 1) else None
+    scene_varies = len(set(scene_vals)) > 1
 
     ups_vals = [_upscaling_summary(tc) for tc in cases]
     common_upscaling = ups_vals[0] if (all(ups_vals) and len(set(ups_vals)) == 1) else None
@@ -950,11 +961,14 @@ def analyze_case_invariants(
     os_val = _shared(_os)
 
     title_has_app_cap_hz_vrr = group_by == "app-cap-tech"
+    title_has_scene = group_by == "app-scene-tech"
     header_bits: list[str] = []
-    if app_val and not title_has_app_cap_hz_vrr:
+    if app_val and not title_has_app_cap_hz_vrr and not title_has_scene:
         header_bits.append(f"App: {app_val}")
     if common_app_version:
         header_bits.append(f"v{common_app_version}")
+    if common_scene and not title_has_scene:
+        header_bits.append(f"Scene: {common_scene}")
     if common_upscaling:
         header_bits.append(f"Reconstruction: {common_upscaling}")
     elif reconstruction_invariants and reconstruction_invariants.get("header_summary"):
@@ -984,6 +998,8 @@ def analyze_case_invariants(
         core_constants.append(f"App: {app_val}")
     if common_app_version:
         core_constants.append(f"Version: v{common_app_version}")
+    if common_scene:
+        core_constants.append(f"Scene: {common_scene}")
     if common_upscaling:
         core_constants.append(f"Reconstruction: {common_upscaling}")
     elif reconstruction_invariants and reconstruction_invariants.get("header_summary"):
@@ -1021,6 +1037,8 @@ def analyze_case_invariants(
         "gpu_driver_varies": gpu_driver_varies,
         "common_app_version": common_app_version,
         "app_version_varies": app_version_varies,
+        "common_scene": common_scene,
+        "scene_varies": scene_varies,
         "common_upscaling": common_upscaling,
         "upscaling_varies": upscaling_varies,
         "common_denoiser": common_denoiser,

@@ -1165,7 +1165,7 @@ def create_capture_drawer(
                         src_title, src_icon, src_desc = CAPTURE_SOURCE_DESCRIPTIONS[src_key]
                         active = cur_source == src_key
                         row_cls = (
-                            "w-full items-center gap-2 px-2.5 py-1.5 cursor-pointer select-none flex-nowrap "
+                            "w-full items-center gap-2.5 px-2.5 py-2 cursor-pointer select-none flex-nowrap "
                             + ("ll-panel" if active else "ll-surface-inset ll-border")
                         )
                         row_style = (
@@ -1177,13 +1177,13 @@ def create_capture_drawer(
                             "click", lambda _e, k=src_key: _set_capture_source(k)
                         ):
                             ui.icon(src_icon, size="16px").classes(
-                                "ll-text-accent shrink-0" if active else "ll-text-muted shrink-0"
+                                ("ll-text-accent" if active else "ll-text-muted") + " shrink-0"
                             )
-                            with ui.column().classes("min-w-0 flex-1 gap-0"):
+                            with ui.column().classes("min-w-0 flex-1 gap-0.5"):
                                 ui.label(src_title).classes(
-                                    "text-xs font-semibold " + ("ll-text" if active else "ll-text-muted")
+                                    "w-full text-xs font-semibold " + ("ll-text" if active else "ll-text-muted")
                                 )
-                                ui.label(src_desc).classes("text-[0.65rem] ll-text-subtle leading-tight truncate")
+                                ui.label(src_desc).classes("w-full text-[0.65rem] ll-text-subtle leading-snug")
                             if active:
                                 ui.label("Active").classes("ll-badge ll-badge-info text-[0.6rem] shrink-0")
 

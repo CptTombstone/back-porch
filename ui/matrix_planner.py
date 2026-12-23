@@ -43,8 +43,10 @@ from ui.case_matrix_dialogs import (
     _collect_scoped_leaf_ids,
     _presets_by_app_map,
     _render_tech_tree_browser,
+    _scenes_by_app_map,
     _versions_by_app_map,
     open_inline_new_preset_dialog,
+    open_inline_new_scene_dialog,
     open_inline_new_tech_config_dialog,
     open_inline_new_version_dialog,
 )
@@ -56,6 +58,7 @@ MATRIX_DIM_ORDER: tuple[str, ...] = (
     "application_id",
     "application_version_id",
     "application_preset_id",
+    "scene_id",
     "tech_config_ids",
     "resolution",
     "framerate_cap_pair",
@@ -157,6 +160,7 @@ def build_matrix_planner_state(
             "application_id": default_app_id,
             "application_version_id": None,
             "application_preset_id": None,
+            "scene_id": None,
             "display_id": default_disp_id,
             "tested_refresh_rate_hz": default_hz,
             "resolution": default_res,
@@ -180,6 +184,7 @@ def build_matrix_planner_state(
     nullable_var_dims = (
         "application_version_id",
         "application_preset_id",
+        "scene_id",
         "framerate_cap_pair",
         "tested_v_sync_provider",
         "system_profile_id",
@@ -359,6 +364,7 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
 
     versions_map = _versions_by_app_map(rd)
     presets_map = _presets_by_app_map(rd)
+    scenes_map = _scenes_by_app_map(rd)
     preset_settings_map = _preset_settings_by_id_map(rd)
     tech_configs_by_id = {int(c["id"]): c for c in (rd.get("pipeline_tech_configs") or [])}
 
@@ -373,6 +379,7 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
             varied_tech_stacks=m_state["varied_tech_stacks"],
             tech_configs_by_id=tech_configs_by_id,
             versions_by_app=versions_map,
+            scenes_by_app=scenes_map,
             setting_sweeps=ordered_setting_sweeps or None,
             preset_settings_by_id=preset_settings_map,
         )
@@ -390,6 +397,7 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
             tech_vary_axes=vary_axes,
             tech_configs_by_id=tech_configs_by_id,
             versions_by_app=versions_map,
+            scenes_by_app=scenes_map,
             setting_sweeps=ordered_setting_sweeps or None,
             preset_settings_by_id=preset_settings_map,
         )
@@ -462,7 +470,7 @@ def render_matrix_planner_workspace(
         m_state["modes"][k] = new_mode
         if new_mode == "var" and not m_state["var_vals"][k]:
             cv = m_state["const_vals"].get(k)
-            if cv is not None or k in ("application_version_id", "application_preset_id", "framerate_cap_pair", "tested_v_sync_provider"):
+            if cv is not None or k in ("application_version_id", "application_preset_id", "scene_id", "framerate_cap_pair", "tested_v_sync_provider"):
                 m_state["var_vals"][k] = [cv]
         elif new_mode == "const" and m_state["var_vals"][k]:
             m_state["const_vals"][k] = m_state["var_vals"][k][0]
@@ -476,14 +484,17 @@ def render_matrix_planner_workspace(
         if val in lst:
             lst.remove(val)
             if k == "application_id":
-                # Prune orphaned versions & settings presets belonging to the removed application
+                # Prune orphaned versions, settings presets, & scenes belonging to the removed application
                 valid_vids: set[int] = set()
                 v_map = _versions_by_app_map(m_state["ref_data"])
                 valid_pids: set[int] = set()
                 p_map = _presets_by_app_map(m_state["ref_data"])
+                valid_sids: set[int] = set()
+                s_map = _scenes_by_app_map(m_state["ref_data"])
                 for aid in lst:
                     valid_vids.update(v_map.get(int(aid), []))
                     valid_pids.update(p_map.get(int(aid), []))
+                    valid_sids.update(s_map.get(int(aid), []))
                 m_state["var_vals"]["application_version_id"] = [
                     v for v in m_state["var_vals"].get("application_version_id", [])
                     if v is None or int(v) in valid_vids
@@ -498,6 +509,13 @@ def render_matrix_planner_workspace(
                 cur_p = m_state["const_vals"].get("application_preset_id")
                 if cur_p is not None and int(cur_p) not in valid_pids:
                     m_state["const_vals"]["application_preset_id"] = None
+                m_state["var_vals"]["scene_id"] = [
+                    s for s in m_state["var_vals"].get("scene_id", [])
+                    if s is None or int(s) in valid_sids
+                ]
+                cur_s = m_state["const_vals"].get("scene_id")
+                if cur_s is not None and int(cur_s) not in valid_sids:
+                    m_state["const_vals"]["scene_id"] = None
         else:
             lst.append(val)
         left_pane.refresh()
@@ -1029,6 +1047,32 @@ def render_matrix_planner_workspace(
                                 on_created=_on_new_preset,
                             ),
                         ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
+                    elif k == "scene_id":
+                        def _on_new_scene(new_sid: int, aid: int) -> None:
+                            m_state["ref_data"] = services.get_reference_data()
+                            if m_state["modes"]["application_id"] == "const":
+                                m_state["const_vals"]["application_id"] = aid
+                            elif aid not in m_state["var_vals"]["application_id"]:
+                                m_state["var_vals"]["application_id"].append(aid)
+                            if m_state["modes"]["scene_id"] == "var":
+                                if m_state["var_vals"]["scene_id"] == [None]:
+                                    m_state["var_vals"]["scene_id"] = [new_sid]
+                                elif new_sid not in m_state["var_vals"]["scene_id"]:
+                                    m_state["var_vals"]["scene_id"].append(new_sid)
+                            else:
+                                m_state["const_vals"]["scene_id"] = new_sid
+                            left_pane.refresh()
+                            right_pane.refresh()
+
+                        extra_fn = lambda: ui.button(
+                            "+ New",
+                            color=None,
+                            on_click=lambda: open_inline_new_scene_dialog(
+                                m_state["ref_data"],
+                                default_app_id=app_ids_active[0] if app_ids_active else None,
+                                on_created=_on_new_scene,
+                            ),
+                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
 
                     with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
                         _dim_header(k, extra_btn=extra_fn)
@@ -1265,7 +1309,7 @@ def render_matrix_planner_workspace(
                                     ui.button("+ Add", color=None, on_click=_add_act).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0")
                             return
 
-                        parent_arg = app_ids_active if k in ("application_version_id", "application_preset_id") else None
+                        parent_arg = app_ids_active if k in ("application_version_id", "application_preset_id", "scene_id") else None
                         raw_opts = spec.options_loader(rd, parent_arg) if spec.options_loader else []
                         if not is_var:
                             opt_dict = {v: lbl for v, lbl in raw_opts}
@@ -1290,6 +1334,13 @@ def render_matrix_planner_workspace(
                                     m_state["var_vals"]["application_preset_id"] = [
                                         p for p in m_state["var_vals"]["application_preset_id"]
                                         if p is None or int(p) in valid_p
+                                    ] or [None]
+                                    valid_s = set(_scenes_by_app_map(m_state["ref_data"]).get(int(e.value), ()))
+                                    if m_state["const_vals"].get("scene_id") not in valid_s:
+                                        m_state["const_vals"]["scene_id"] = None
+                                    m_state["var_vals"]["scene_id"] = [
+                                        s for s in m_state["var_vals"]["scene_id"]
+                                        if s is None or int(s) in valid_s
                                     ] or [None]
                                     m_state["show_unsupported_techs"] = False
                                     _refresh_tree()
@@ -1317,6 +1368,7 @@ def render_matrix_planner_workspace(
                     "application_id",
                     "application_version_id",
                     "application_preset_id",
+                    "scene_id",
                 )
                 eff_dom = normalize_project_domain(m_state.get("primary_domain"))
                 is_lat_dom = bool(project_domain_meta(eff_dom)["requires_latency_inputs"])
@@ -1328,6 +1380,8 @@ def render_matrix_planner_workspace(
                     if k not in _WORKLOAD_DIMS and (show_lat or k not in _LATENCY_INPUT_DIMS)
                 ]
                 var_keys = [k for k in non_workload_dims if m_state["modes"][k] == "var"]
+                if scoped_workload and m_state["modes"].get("scene_id") == "var":
+                    var_keys = ["scene_id", *var_keys]
                 const_keys = [k for k in non_workload_dims if m_state["modes"][k] == "const"]
                 if is_lat_dom:
                     primary_const_keys = list(const_keys)
@@ -1586,6 +1640,7 @@ def render_matrix_planner_workspace(
                                 "input_action",
                                 "application_version_id",
                                 "application_preset_id",
+                                "scene_id",
                             ):
                                 continue
                             spec = CASE_FIELD_BY_KEY[ck]

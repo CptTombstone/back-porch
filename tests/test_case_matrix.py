@@ -1241,5 +1241,114 @@ class TestCaseMatrixEngine(unittest.TestCase):
                 self.assertTrue(all(r["selected"] for r in new_flagged))
 
 
+class TestBulkEditSelectOptions(unittest.TestCase):
+    def _sample_ref_data(self) -> dict[str, list[dict[str, object]]]:
+        return {
+            "applications": [{"id": 1, "title": "Star Citizen", "executable_name": "StarCitizen.exe"}],
+            "application_presets": [{"id": 10, "application_id": 1, "name": "Ultra"}],
+            "application_scenes": [
+                {"id": 101, "application_id": 1, "name": "Lorville Run", "load_profile": "CPU-Heavy"},
+                {"id": 102, "application_id": 1, "name": "Orison Rooftop", "load_profile": "GPU-Heavy"},
+            ],
+            "displays": [
+                {
+                    "id": 20,
+                    "model": "LG 27GX790B",
+                    "display_panel_type": "OLED",
+                    "max_refresh_rate": 720.0,
+                }
+            ],
+            "system_profiles": [{"id": 30, "cpu": "9800X3D", "gpu": "RTX 5090"}],
+            "operating_systems": [{"id": 40, "type": "Windows", "distro": "11", "version": "24H2"}],
+            "peripherals": [{"id": 50, "model": "Viper V3 Pro", "type": "MOUSE"}],
+        }
+
+    def test_bulk_edit_selects_accept_nullable_input_stimulus_and_mixed_scenes(self) -> None:
+        """Regression test for ValueError: Invalid value: __LL_NONE__ when input_stimulus is None."""
+        from ui.case_matrix_dialogs import _KEEP_TOKEN, _NONE_TOKEN, build_bulk_edit_select_options
+
+        ref_data = self._sample_ref_data()
+        cases = [
+            {
+                "id": 137,
+                "application_id": 1,
+                "application_preset_id": 10,
+                "scene_id": 101,
+                "display_id": 20,
+                "tested_refresh_rate_hz": 720.0,
+                "tested_resolution_w": 2560,
+                "tested_resolution_h": 1440,
+                "tested_v_sync_condition": "OFF",
+                "tested_v_sync_provider": None,
+                "tested_vrr_condition": 1,
+                "tested_framerate_cap": None,
+                "tested_framerate_cap_provider": None,
+                "input_stimulus": None,
+                "input_action": None,
+                "system_profile_id": None,
+                "operating_system_id": None,
+                "peripheral_id": None,
+                "tech_config_ids": [],
+                "status": "PLANNED",
+            },
+            {
+                "id": 139,
+                "application_id": 1,
+                "application_preset_id": 10,
+                "scene_id": 102,
+                "display_id": 20,
+                "tested_refresh_rate_hz": 720.0,
+                "tested_resolution_w": 2560,
+                "tested_resolution_h": 1440,
+                "tested_v_sync_condition": "OFF",
+                "tested_v_sync_provider": None,
+                "tested_vrr_condition": 1,
+                "tested_framerate_cap": None,
+                "tested_framerate_cap_provider": None,
+                "input_stimulus": None,
+                "input_action": None,
+                "system_profile_id": None,
+                "operating_system_id": None,
+                "peripheral_id": None,
+                "tech_config_ids": [],
+                "status": "PLANNED",
+            },
+        ]
+
+        summary = summarize_group_fields(cases)
+        self.assertIsNone(summary["input_stimulus"])
+        self.assertIs(summary["scene_id"], MIXED_SENTINEL)
+
+        specs = build_bulk_edit_select_options(summary, dict(summary), ref_data)
+        for field_key, (opts, val) in specs.items():
+            self.assertIn(val, opts, f"{field_key}: resolved value {val!r} missing from options {list(opts)}")
+
+        stim_opts, stim_val = specs["input_stimulus"]
+        self.assertEqual(stim_val, _NONE_TOKEN)
+        self.assertIn(_NONE_TOKEN, stim_opts)
+
+        sc_opts, sc_val = specs["scene_id"]
+        self.assertEqual(sc_val, _KEEP_TOKEN)
+        self.assertIn(_KEEP_TOKEN, sc_opts)
+        self.assertIn(_NONE_TOKEN, sc_opts)
+
+        # Mixed input_stimulus (None vs CLICK) also resolves cleanly to _KEEP_TOKEN
+        mixed_cases = [cases[0], {**cases[1], "input_stimulus": "CLICK"}]
+        mixed_summary = summarize_group_fields(mixed_cases)
+        mixed_specs = build_bulk_edit_select_options(mixed_summary, dict(mixed_summary), ref_data)
+        for field_key, (opts, val) in mixed_specs.items():
+            self.assertIn(val, opts, f"mixed {field_key}: {val!r} missing from options {list(opts)}")
+        self.assertEqual(mixed_specs["input_stimulus"][1], _KEEP_TOKEN)
+
+        # Patching input_stimulus None -> CLICK and CLICK -> None works cleanly
+        p_set = build_bulk_patch(summary, {**summary, "input_stimulus": "CLICK"}, ref_data=ref_data)
+        self.assertEqual(p_set["fields"]["input_stimulus"], "CLICK")
+
+        click_summary = {**summary, "input_stimulus": "CLICK"}
+        p_clear = build_bulk_patch(click_summary, {**click_summary, "input_stimulus": None}, ref_data=ref_data)
+        self.assertIn("input_stimulus", p_clear["fields"])
+        self.assertIsNone(p_clear["fields"]["input_stimulus"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,7 @@ from analysis.settings import (
     parse_json_dict,
 )
 import services
+from ui.case_matrix_dialogs import open_inline_new_scene_dialog
 from ui.helpers import app_option, layer_rank, parse_extra, tech_config_option
 
 
@@ -118,6 +119,23 @@ def open_case_dialog(
             for pr in presets_by_app.get(int(app_id), []):
                 opts[int(pr["id"])] = str(pr["name"])
         return opts
+
+    scenes_by_app: dict[int, list[dict[str, Any]]] = {}
+
+    def _rebuild_scenes_index(rd_src: dict[str, list[dict[str, Any]]]) -> None:
+        scenes_by_app.clear()
+        for sc in rd_src.get("application_scenes") or []:
+            scenes_by_app.setdefault(int(sc["application_id"]), []).append(sc)
+
+    _rebuild_scenes_index(ref_data)
+
+    def _scene_opts_for(app_id: Any) -> dict[Any, str]:
+        opts: dict[Any, str] = {None: "None (No Scene)"}
+        if app_id is not None:
+            for sc in scenes_by_app.get(int(app_id), []):
+                lp = str(sc.get("load_profile") or "").strip()
+                opts[int(sc["id"])] = f"{sc['name']} ({lp})" if lp else str(sc["name"])
+        return opts
     disp_opts = _opt_map(
         ref_data["displays"],
         lambda d: f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
@@ -193,9 +211,11 @@ def open_case_dialog(
         init_ver_id = _selected("application_version_id", init_ver_opts, None)
         init_preset_opts = _preset_opts_for(init_app_id)
         init_preset_id = _selected("application_preset_id", init_preset_opts, None)
+        init_scene_opts = _scene_opts_for(init_app_id)
+        init_scene_id = _selected("scene_id", init_scene_opts, None)
 
         with ui.column().classes("w-full overflow-y-auto max-h-[74vh] pr-2 gap-3"):
-            with ui.grid(columns=3).classes("w-full gap-3"):
+            with ui.grid(columns=2).classes("w-full gap-3"):
                 app_sel = ui.select(
                     app_opts,
                     value=init_app_id,
@@ -211,6 +231,35 @@ def open_case_dialog(
                     value=init_preset_id,
                     label="Settings Preset (optional)",
                 ).props("dense outlined")
+                with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
+                    scene_sel = ui.select(
+                        init_scene_opts,
+                        value=init_scene_id,
+                        label="Benchmark Scene (optional)",
+                    ).props("dense outlined").classes("flex-1 min-w-0")
+
+                    def _on_new_scene_in_case(new_sid: int, aid: int) -> None:
+                        fresh_rd = services.get_reference_data()
+                        ref_data["application_scenes"] = fresh_rd.get("application_scenes") or []
+                        _rebuild_scenes_index(ref_data)
+                        if app_sel.value != aid:
+                            app_sel.value = aid
+                            app_sel.update()
+                        scene_sel.options = _scene_opts_for(aid)
+                        scene_sel.value = int(new_sid)
+                        scene_sel.update()
+
+                    ui.button(
+                        "+ New",
+                        color=None,
+                        on_click=lambda: open_inline_new_scene_dialog(
+                            ref_data,
+                            default_app_id=int(app_sel.value) if app_sel.value is not None else None,
+                            on_created=_on_new_scene_in_case,
+                        ),
+                    ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0").tooltip(
+                        "Create a new Benchmark Scene for this Application"
+                    )
 
             @ui.refreshable
             def preset_and_overrides_section() -> None:
@@ -377,6 +426,12 @@ def open_case_dialog(
                 if preset_sel.value not in new_opts:
                     preset_sel.value = None
                 preset_sel.update()
+
+                new_sc_opts = _scene_opts_for(e.value)
+                scene_sel.options = new_sc_opts
+                if scene_sel.value not in new_sc_opts:
+                    scene_sel.value = None
+                scene_sel.update()
                 active_overrides.clear()
                 override_ui_state["adding"] = False
                 override_ui_state["picked_key"] = None
@@ -594,6 +649,7 @@ def open_case_dialog(
                 "application_id": int(app_sel.value),
                 "application_version_id": int(ver_sel.value) if ver_sel.value is not None else None,
                 "application_preset_id": sel_pid,
+                "scene_id": int(scene_sel.value) if scene_sel.value is not None else None,
                 "setting_overrides_json": sparse_ov,
                 "display_id": int(disp_sel.value),
                 "operating_system_id": os_sel.value,

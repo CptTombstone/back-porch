@@ -107,6 +107,7 @@ from stats import (
 _REF_TABLES = {
     "application",
     "application_version",
+    "application_scene",
     "application_setting_def",
     "application_presets",
     "operating_system",
@@ -372,6 +373,7 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         f"{p}application_id = ?",
         f"{p}application_version_id IS ?",
         f"{p}application_preset_id IS ?",
+        f"{p}scene_id IS ?",
         f"{p}setting_overrides_json = ?",
         f"{p}operating_system_id IS ?",
         f"{p}system_profile_id IS ?",
@@ -398,6 +400,8 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
     version_id = int(raw_version_id) if raw_version_id not in (None, "") else None
     raw_preset_id = data.get("application_preset_id")
     preset_id = int(raw_preset_id) if raw_preset_id not in (None, "") else None
+    raw_scene_id = data.get("scene_id")
+    scene_id = int(raw_scene_id) if raw_scene_id not in (None, "") else None
     overrides_str = canonical_overrides_json(data.get("setting_overrides_json"))
     vsync_cond = data["tested_v_sync_condition"]
     vsync_prov = None if str(vsync_cond or "OFF") == "OFF" else (data.get("tested_v_sync_provider") or None)
@@ -413,6 +417,7 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         int(data["application_id"]),
         version_id,
         preset_id,
+        scene_id,
         overrides_str,
         data.get("operating_system_id"),
         data.get("system_profile_id"),
@@ -1670,6 +1675,19 @@ def get_reference_data() -> dict[str, list[dict[str, Any]]]:
             JOIN application a ON a.id = ap.application_id
             ORDER BY LOWER(a.title) ASC, LOWER(ap.name) ASC, ap.id ASC;
         """,
+        "application_scenes": """
+            SELECT sc.id,
+                   sc.application_id,
+                   sc.name,
+                   sc.load_profile,
+                   sc.route_notes,
+                   sc.created_at,
+                   a.title AS app_title,
+                   (SELECT COUNT(*) FROM test_case tc WHERE tc.scene_id = sc.id) AS case_count
+            FROM application_scene sc
+            JOIN application a ON a.id = sc.application_id
+            ORDER BY sc.application_id ASC, LOWER(sc.name) ASC, sc.id ASC;
+        """,
         "operating_systems": "SELECT * FROM operating_system ORDER BY id DESC;",
         "system_profiles": "SELECT * FROM system_profile ORDER BY id DESC;",
         "displays": "SELECT * FROM display ORDER BY id DESC;",
@@ -1788,6 +1806,134 @@ def delete_application_version(version_id: int, *, force_detach: bool = False) -
         touched_pids = {int(r["project_id"]) for r in ref_rows}
         conn.execute("DELETE FROM application_version WHERE id = ?;", (vid,))
     _mark_services_mutation(ref_data_changed=True, affected_project_ids=touched_pids or None)
+
+
+def list_application_scenes(application_id: int | None = None) -> list[dict[str, Any]]:
+    """List reusable benchmark scenes for an application (or all applications when None)."""
+    with get_connection() as conn:
+        if application_id is not None:
+            rows = conn.execute(
+                """
+                SELECT sc.id,
+                       sc.application_id,
+                       sc.name,
+                       sc.load_profile,
+                       sc.route_notes,
+                       sc.created_at,
+                       a.title AS app_title,
+                       (SELECT COUNT(*) FROM test_case tc WHERE tc.scene_id = sc.id) AS case_count
+                FROM application_scene sc
+                JOIN application a ON a.id = sc.application_id
+                WHERE sc.application_id = ?
+                ORDER BY LOWER(sc.name) ASC, sc.id ASC;
+                """,
+                (int(application_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT sc.id,
+                       sc.application_id,
+                       sc.name,
+                       sc.load_profile,
+                       sc.route_notes,
+                       sc.created_at,
+                       a.title AS app_title,
+                       (SELECT COUNT(*) FROM test_case tc WHERE tc.scene_id = sc.id) AS case_count
+                FROM application_scene sc
+                JOIN application a ON a.id = sc.application_id
+                ORDER BY sc.application_id ASC, LOWER(sc.name) ASC, sc.id ASC;
+                """
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def create_application_scene(
+    application_id: int,
+    name: str,
+    load_profile: str | None = None,
+    route_notes: str | None = None,
+) -> int:
+    """Create a reusable benchmark scene belonging to `application_id`."""
+    if application_id in (None, ""):
+        raise ValueError("Application is required for a benchmark scene.")
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        raise ValueError("Scene name is required.")
+    clean_profile = str(load_profile or "").strip() or None
+    clean_notes = str(route_notes or "").strip() or None
+    fields = {
+        "application_id": int(application_id),
+        "name": clean_name,
+        "load_profile": clean_profile,
+        "route_notes": clean_notes,
+    }
+    with get_connection() as conn:
+        saved_id = _upsert_row(conn, "application_scene", fields, None)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
+
+
+def update_application_scene(
+    scene_id: int,
+    name: str,
+    load_profile: str | None = None,
+    route_notes: str | None = None,
+) -> int:
+    """Update an existing benchmark scene's name, load profile, and route notes."""
+    sid = int(scene_id)
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        raise ValueError("Scene name is required.")
+    clean_profile = str(load_profile or "").strip() or None
+    clean_notes = str(route_notes or "").strip() or None
+    touched_pids: set[int] = set()
+    with get_connection() as conn:
+        ex = conn.execute("SELECT id FROM application_scene WHERE id = ?;", (sid,)).fetchone()
+        if not ex:
+            raise ValueError(f"Benchmark scene #{sid} not found.")
+        touched_pids = {
+            int(r["project_id"])
+            for r in conn.execute("SELECT DISTINCT project_id FROM test_case WHERE scene_id = ?;", (sid,)).fetchall()
+        }
+        conn.execute(
+            """
+            UPDATE application_scene
+            SET name = ?, load_profile = ?, route_notes = ?
+            WHERE id = ?;
+            """,
+            (clean_name, clean_profile, clean_notes, sid),
+        )
+    _mark_services_mutation(ref_data_changed=True, affected_project_ids=touched_pids or None)
+    return sid
+
+
+def delete_application_scene(scene_id: int, *, force_detach: bool = True) -> dict[str, Any]:
+    """Delete a benchmark scene, detaching referencing test_case.scene_id via ON DELETE SET NULL.
+
+    Reports `detached_case_count`. If `force_detach=False` and cases reference this scene, raises ValueError.
+    """
+    sid = int(scene_id)
+    touched_pids: set[int] = set()
+    with get_connection() as conn:
+        ref_rows = conn.execute(
+            "SELECT DISTINCT project_id FROM test_case WHERE scene_id = ?;",
+            (sid,),
+        ).fetchall()
+        cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM test_case WHERE scene_id = ?;",
+                (sid,),
+            ).fetchone()[0]
+        )
+        if cnt > 0 and not force_detach:
+            raise ValueError(
+                f"Scene is referenced by {cnt} test case(s). Confirm detach before deleting."
+            )
+        touched_pids = {int(r["project_id"]) for r in ref_rows}
+        conn.execute("DELETE FROM application_scene WHERE id = ?;", (sid,))
+    _mark_services_mutation(ref_data_changed=True, affected_project_ids=touched_pids or None)
+    return {"deleted_id": sid, "detached_case_count": cnt}
 
 
 def save_application_setting_def(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -2621,6 +2767,7 @@ def update_project_protocol_settings(
     project_id: int,
     *,
     require_restart_between_cases: bool | None = None,
+    block_queue_by_scene: bool | None = None,
     target_game_exe: Any = _UNSET,
 ) -> dict[str, Any]:
     """Update project-level run protocol / restart-guard settings and return the updated values."""
@@ -2628,6 +2775,8 @@ def update_project_protocol_settings(
     updates: dict[str, Any] = {}
     if require_restart_between_cases is not None:
         updates["require_restart_between_cases"] = 1 if bool(require_restart_between_cases) else 0
+    if block_queue_by_scene is not None:
+        updates["block_queue_by_scene"] = 1 if bool(block_queue_by_scene) else 0
     if target_game_exe is not _UNSET:
         clean_exe = str(target_game_exe or "").strip() or None
         updates["target_game_exe"] = clean_exe
@@ -2637,7 +2786,7 @@ def update_project_protocol_settings(
             set_sql = ", ".join(f"{k} = ?" for k in updates)
             conn.execute(f"UPDATE project SET {set_sql} WHERE id = ?;", (*updates.values(), pid))
         row = conn.execute(
-            "SELECT id, require_restart_between_cases, target_game_exe FROM project WHERE id = ?;",
+            "SELECT id, require_restart_between_cases, block_queue_by_scene, target_game_exe FROM project WHERE id = ?;",
             (pid,),
         ).fetchone()
     if updates:
@@ -2647,25 +2796,40 @@ def update_project_protocol_settings(
     return {
         "project_id": pid,
         "require_restart_between_cases": bool(int(row["require_restart_between_cases"])),
+        "block_queue_by_scene": bool(int(row["block_queue_by_scene"])),
         "target_game_exe": str(row["target_game_exe"] or "").strip() or None,
     }
 
 
-def get_or_init_project_queue(project_id: int, *, rng: Any = None) -> dict[str, Any]:
+def get_or_init_project_queue(
+    project_id: int,
+    *,
+    block_by_scene: bool | None = None,
+    rng: Any = None,
+) -> dict[str, Any]:
     """Return the active RCBD block queue for `project_id`, initializing or rolling over blocks as needed."""
     pid = int(project_id)
     with get_connection() as conn:
-        queue_dict, mutated = _get_or_init_project_queue_conn(conn, pid, rng=rng)
+        queue_dict, mutated = _get_or_init_project_queue_conn(
+            conn, pid, block_by_scene=block_by_scene, rng=rng
+        )
     if mutated:
         _mark_services_mutation(affected_project_ids=[pid])
     return queue_dict
 
 
-def sync_queue_with_project_cases(project_id: int, *, rng: Any = None) -> bool:
+def sync_queue_with_project_cases(
+    project_id: int,
+    *,
+    block_by_scene: bool | None = None,
+    rng: Any = None,
+) -> bool:
     """Sync the active RCBD block with current active test cases without disturbing completed/skipped slots."""
     pid = int(project_id)
     with get_connection() as conn:
-        mutated = _sync_queue_with_project_cases_conn(conn, pid, rng=rng)
+        mutated = _sync_queue_with_project_cases_conn(
+            conn, pid, block_by_scene=block_by_scene, rng=rng
+        )
     if mutated:
         _mark_services_mutation(affected_project_ids=[pid])
     return mutated
@@ -2676,30 +2840,47 @@ def complete_queue_step_for_run(
     test_case_id: int,
     run_id: int,
     *,
+    block_by_scene: bool | None = None,
     rng: Any = None,
 ) -> bool:
     """Mark the earliest pending queue slot for `test_case_id` as completed and roll over to Block N+1 if done."""
     pid = int(project_id)
     with get_connection() as conn:
-        completed = _complete_queue_step_for_run_conn(conn, pid, int(test_case_id), int(run_id), rng=rng)
+        completed = _complete_queue_step_for_run_conn(
+            conn, pid, int(test_case_id), int(run_id), block_by_scene=block_by_scene, rng=rng
+        )
     if completed:
         _mark_services_mutation(affected_project_ids=[pid])
     return completed
 
 
-def skip_queue_step(queue_item_id: int, *, rng: Any = None) -> dict[str, Any]:
+def skip_queue_step(
+    queue_item_id: int,
+    *,
+    block_by_scene: bool | None = None,
+    rng: Any = None,
+) -> dict[str, Any]:
     """Mark a pending RCBD queue item as skipped and return the updated project queue."""
     with get_connection() as conn:
-        pid, queue_dict = _skip_queue_step_conn(conn, int(queue_item_id), rng=rng)
+        pid, queue_dict = _skip_queue_step_conn(
+            conn, int(queue_item_id), block_by_scene=block_by_scene, rng=rng
+        )
     _mark_services_mutation(affected_project_ids=[pid])
     return queue_dict
 
 
-def reshuffle_pending_block(project_id: int, *, rng: Any = None) -> dict[str, Any]:
+def reshuffle_pending_block(
+    project_id: int,
+    *,
+    block_by_scene: bool | None = None,
+    rng: Any = None,
+) -> dict[str, Any]:
     """Reshuffle only pending items in the active block, preserving completed and skipped history."""
     pid = int(project_id)
     with get_connection() as conn:
-        queue_dict, mutated = _reshuffle_pending_block_conn(conn, pid, rng=rng)
+        queue_dict, mutated = _reshuffle_pending_block_conn(
+            conn, pid, block_by_scene=block_by_scene, rng=rng
+        )
     if mutated:
         _mark_services_mutation(affected_project_ids=[pid])
     return queue_dict
@@ -2957,6 +3138,9 @@ def list_test_cases_with_stats(
                    av.version_label AS app_version_label,
                    ap.name AS app_preset_name,
                    ap.settings_json AS app_settings_json,
+                   sc.name AS scene_name,
+                   sc.load_profile AS scene_load_profile,
+                   sc.route_notes AS scene_route_notes,
                    d.model AS display_model,
                    sp.gpu_ref_clock_mhz,
                    sp.gpu_idle_power_w,
@@ -2965,6 +3149,7 @@ def list_test_cases_with_stats(
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_version av ON av.id = tc.application_version_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
+            LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             JOIN display d ON d.id = tc.display_id
             WHERE tc.project_id = ?
@@ -3438,6 +3623,8 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
     version_id = int(raw_version_id) if raw_version_id not in (None, "") else None
     raw_preset_id = data.get("application_preset_id")
     preset_id = int(raw_preset_id) if raw_preset_id not in (None, "") else None
+    raw_scene_id = data.get("scene_id")
+    scene_id = int(raw_scene_id) if raw_scene_id not in (None, "") else None
     overrides_str = canonical_overrides_json(data.get("setting_overrides_json"))
     app_id = int(data["application_id"])
     vsync_cond = str(data["tested_v_sync_condition"])
@@ -3456,6 +3643,7 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         "application_id": app_id,
         "application_version_id": version_id,
         "application_preset_id": preset_id,
+        "scene_id": scene_id,
         "setting_overrides_json": overrides_str,
         "gpu_driver_version": drv_norm,
         "tested_v_sync_condition": vsync_cond,
@@ -3471,6 +3659,7 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         "application_id": app_id,
         "application_version_id": version_id,
         "application_preset_id": preset_id,
+        "scene_id": scene_id,
         "setting_overrides_json": overrides_str,
         "operating_system_id": data.get("operating_system_id"),
         "system_profile_id": data.get("system_profile_id"),
@@ -3508,6 +3697,14 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
                 raise ValueError(f"Settings preset #{preset_id} does not exist.")
             if int(p_row["application_id"]) != app_id:
                 raise ValueError("Selected Settings Preset belongs to a different Application.")
+        if scene_id is not None:
+            sc_row = conn.execute(
+                "SELECT application_id FROM application_scene WHERE id = ?;", (scene_id,)
+            ).fetchone()
+            if not sc_row:
+                raise ValueError(f"Benchmark scene #{scene_id} does not exist.")
+            if int(sc_row["application_id"]) != app_id:
+                raise ValueError("Selected Benchmark Scene belongs to a different Application.")
         if tech_ids:
             ph = ", ".join("?" for _ in tech_ids)
             rec_rows = conn.execute(
@@ -6163,6 +6360,9 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
                    av.version_label AS app_version_label,
                    ap.name AS app_preset_name,
                    ap.settings_json AS app_settings_json,
+                   sc.name AS scene_name,
+                   sc.load_profile AS scene_load_profile,
+                   sc.route_notes AS scene_route_notes,
                    d.model AS display_model,
                    p.name AS project_name,
                    p.target_runs_per_case,
@@ -6171,11 +6371,13 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
                    p.ci_target_mode AS project_ci_target_mode,
                    p.ci_target_pct AS project_ci_target_pct,
                    p.require_restart_between_cases,
+                   p.block_queue_by_scene,
                    p.target_game_exe
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_version av ON av.id = tc.application_version_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
+            LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             JOIN display d ON d.id = tc.display_id
             JOIN project p ON p.id = tc.project_id
             WHERE tc.id = ?;

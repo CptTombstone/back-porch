@@ -284,12 +284,16 @@ def list_compare_candidates(
                        av.version_label AS app_version_label,
                        ap.name AS app_preset_name,
                        ap.settings_json AS app_settings_json,
+                       sc.name AS scene_name,
+                       sc.load_profile AS scene_load_profile,
+                       sc.route_notes AS scene_route_notes,
                        d.model AS display_model
                 FROM test_case tc
                 JOIN project p ON p.id = tc.project_id
                 JOIN application a ON a.id = tc.application_id
                 LEFT JOIN application_version av ON av.id = tc.application_version_id
                 LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
+                LEFT JOIN application_scene sc ON sc.id = tc.scene_id
                 JOIN display d ON d.id = tc.display_id
                 {where_sql}
                 ORDER BY p.ts_last_modified DESC, p.id DESC, tc.id ASC;
@@ -518,6 +522,7 @@ def list_compare_candidates(
                 str(tc.get("fg_technology") or "baseline"),
                 " ".join(tech_names),
                 str(tc.get("tested_latency_reduction_tech") or ""),
+                str(tc.get("scene_name") or ""),
                 str(tc.get("display_model") or ""),
                 " ".join(r["title"] for r in (tc.get("runs") or [])),
             ]
@@ -536,11 +541,13 @@ def _resolve_item_runs(conn: sqlite3.Connection, item: CompareItem) -> tuple[dic
         tc = conn.execute(
             """
             SELECT tc.id, tc.project_id, p.name AS project_name,
-                   a.title AS app_title, ap.name AS app_preset_name
+                   a.title AS app_title, ap.name AS app_preset_name,
+                   sc.name AS scene_name
             FROM test_case tc
             JOIN project p ON p.id = tc.project_id
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
+            LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             WHERE tc.id = ?;
             """,
             (int(item.id),),
@@ -555,13 +562,15 @@ def _resolve_item_runs(conn: sqlite3.Connection, item: CompareItem) -> tuple[dic
             ).fetchall()
         ]
         app_lbl = f"{tc['app_title']} ({tc['app_preset_name']})" if tc["app_preset_name"] else str(tc["app_title"])
+        sc_name = str(tc["scene_name"] or "").strip()
+        sc_bit = f" · {sc_name}" if sc_name else ""
         return (
             {
                 "exists": True,
                 "case_id": int(tc["id"]),
                 "project_id": int(tc["project_id"]),
                 "project_name": str(tc["project_name"]),
-                "default_label": item.label or f"Case #{tc['id']} · {app_lbl}",
+                "default_label": item.label or f"Case #{tc['id']} · {app_lbl}{sc_bit}",
             },
             runs,
         )

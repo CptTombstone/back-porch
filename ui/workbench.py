@@ -225,6 +225,7 @@ def _case_facet_values(
     techs: set[str] = set()
     upscaling: set[str] = set()
     app_versions: set[str] = set()
+    scenes: set[str] = set()
     settings: set[str] = set()
     versions: set[str] = set()
     modes: set[str] = set()
@@ -235,6 +236,10 @@ def _case_facet_values(
     app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
     if app_ver:
         app_versions.add(f"v{app_ver}")
+
+    scene_name = str(tc.get("scene_name") or "").strip()
+    if scene_name:
+        scenes.add(scene_name)
 
     ups_stages = upscaling_stages_for_case(tc)
     for st in ups_stages:
@@ -308,6 +313,7 @@ def _case_facet_values(
 
     return {
         "app_version": app_versions,
+        "scene": scenes,
         "upscaling": upscaling,
         "tech": techs,
         "settings": settings,
@@ -336,6 +342,7 @@ def _build_facet_catalog(
     sd_map = _index_setting_def_map(ref_data)
     buckets: dict[str, set[str]] = {
         "app_version": set(),
+        "scene": set(),
         "upscaling": set(),
         "tech": set(),
         "settings": set(),
@@ -368,6 +375,7 @@ def _build_facet_catalog(
 
     specs = [
         ("app_version", "App Version"),
+        ("scene", "Scene"),
         ("upscaling", "Reconstruction"),
         ("tech", "Technology / Feature"),
         ("settings", "Setting Overrides"),
@@ -406,6 +414,8 @@ def _case_matches_filters(
         f"#{tc['id']}",
         str(tc.get("tested_app") or ""),
         str(tc.get("app_version_label") or tc.get("app_version") or ""),
+        str(tc.get("scene_name") or ""),
+        str(tc.get("scene_load_profile") or ""),
         fg_title(tc),
         str(tc.get("tested_latency_reduction_tech") or ""),
         format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider")),
@@ -424,7 +434,13 @@ def _group_cases(
 ) -> list[dict[str, Any]]:
     groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
     for tc in cases:
-        if group_by == "tech-version":
+        if group_by == "app-scene-tech":
+            sc_name = str(tc.get("scene_name") or "").strip()
+            cap_str = format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+            hz = f"{tc['tested_refresh_rate_hz']:g}Hz"
+            key = f"app-scene:{tc['tested_app']}|{sc_name}|{cap_str}|{hz}"
+            label = f"{tc['tested_app']} · {sc_name}" if sc_name else f"{tc['tested_app']}"
+        elif group_by == "tech-version":
             key = f"tech:{fg_title(tc)}"
             label = fg_title(tc)
         elif group_by == "status":
@@ -453,6 +469,21 @@ def _group_cases(
 def _fps_for_case(tc: dict[str, Any]) -> int | None:
     fps = extract_effective_fps(tc)
     return int(round(fps)) if fps is not None else None
+
+
+def _compare_case_label(tc: dict[str, Any]) -> str:
+    cid = int(tc["id"])
+    app_short = str(tc.get("tested_app") or "").split("(")[0].strip()
+    sc_name = str(tc.get("scene_name") or "").strip()
+    bits = [p for p in (app_short, sc_name, fg_title(tc)) if p]
+    return f"#{cid} {' · '.join(bits)}" if bits else f"#{cid}"
+
+
+def _compare_run_label(tc: dict[str, Any], run_tag: str) -> str:
+    cid = int(tc["id"])
+    sc_name = str(tc.get("scene_name") or "").strip()
+    bits = [p for p in (sc_name, fg_title(tc)) if p]
+    return f"#{cid} {run_tag} · {' · '.join(bits)}" if bits else f"#{cid} {run_tag}"
 
 
 def _render_telemetry_cells(
@@ -977,9 +1008,9 @@ def render_workbench(
     # =========================================================================
     with ui.element("div").classes("ll-wb-split"):
         # ---------------------------------------------------------------------
-        # LEFT PANE: HIERARCHICAL OUTLINER (~355px)
+        # LEFT PANE: HIERARCHICAL OUTLINER (resizable, default ~360px)
         # ---------------------------------------------------------------------
-        with ui.element("aside").classes("ll-ol-pane"):
+        with ui.element("aside").classes("ll-ol-pane ll-ol-pane--resizable").props('id="ll-wb-outliner"'):
             # Outliner Controls
             with ui.element("div").classes("ll-ol-controls"):
                 with ui.row().classes("w-full items-center gap-1.5 flex-nowrap"):
@@ -998,6 +1029,7 @@ def render_workbench(
                     ui.select(
                         {
                             "app-cap-tech": "App · Cap · Tech",
+                            "app-scene-tech": "App · Scene · Tech",
                             "tech-version": "Tech · Version",
                             "status": "Status",
                         },
@@ -1142,38 +1174,6 @@ def render_workbench(
 
             # Recessed Outliner Tree Well (persistent scroll container outside @ui.refreshable)
             with ui.element("div").classes("ll-ol-tree").props('id="ll-ol-tree-scroll"'):
-                # Bind passive scroll tracking ONCE on mount (never re-injected per case/tree refresh)
-                ui.run_javascript(
-                    f"""
-                    (() => {{
-                        const pid = {pid_int};
-                        window.__llOlScrollByProj = window.__llOlScrollByProj || {{}};
-                        window.__llRestoreOlScroll = (targetPid) => {{
-                            const saved = window.__llOlScrollByProj[targetPid];
-                            if (typeof saved !== 'number' || saved <= 0) return;
-                            const apply = () => {{
-                                const cur = document.getElementById('ll-ol-tree-scroll');
-                                if (cur && cur.scrollHeight > cur.clientHeight) cur.scrollTop = saved;
-                            }};
-                            requestAnimationFrame(() => {{ apply(); requestAnimationFrame(apply); }});
-                        }};
-                        const el = document.getElementById('ll-ol-tree-scroll');
-                        if (!el) return;
-                        el.dataset.llScrollPid = String(pid);
-                        if (!el.dataset.llScrollBound) {{
-                            el.dataset.llScrollBound = '1';
-                            el.addEventListener('scroll', () => {{
-                                const curPid = Number(el.dataset.llScrollPid);
-                                if (!Number.isNaN(curPid) && el.scrollHeight > el.clientHeight + 2) {{
-                                    window.__llOlScrollByProj[curPid] = el.scrollTop;
-                                }}
-                            }}, {{ passive: true }});
-                        }}
-                        window.__llRestoreOlScroll(pid);
-                    }})();
-                    """
-                )
-
                 @ui.refreshable
                 def outliner_tree() -> None:
                     group_header_refreshers.clear()
@@ -1196,7 +1196,9 @@ def render_workbench(
                             g_label = grp["label"]
                             g_cases_count = len(grp["cases"])
                             g_collapsed = g_key in wb["collapsed_groups"]
-                            grp_inv = analyze_case_invariants(grp["cases"], wb_data["ref_data"])
+                            grp_inv = analyze_case_invariants(
+                                grp["cases"], wb_data["ref_data"], group_by=wb["group_by"]
+                            )
                             wb_data["group_invariants"][g_key] = grp_inv
                             grp_tip_parts = [g_label]
                             if grp_inv["summary_items"]:
@@ -1318,7 +1320,7 @@ def render_workbench(
                                                                         ui.icon("fiber_manual_record", size="6px").classes("opacity-40")
 
                                                                 ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
-                                                                with ui.element("div").classes("flex-1 min-w-0"):
+                                                                with ui.element("div").classes("flex-1 min-w-0 overflow-hidden"):
                                                                     render_pipeline_tech_tags(
                                                                         tc,
                                                                         invariants=cur_inv,
@@ -1406,7 +1408,7 @@ def render_workbench(
                                                                                     on_click=lambda cur=tc, xid=cid: on_add_to_compare(
                                                                                         kind="case",
                                                                                         item_id=xid,
-                                                                                        label=f"#{xid} {str(cur.get('tested_app') or '').split('(')[0].strip()} · {fg_title(cur)}",
+                                                                                        label=_compare_case_label(cur),
                                                                                         case_meta=cur,
                                                                                         sublabel=f"{int(cur.get('run_count') or 0)} runs",
                                                                                         project_name=str(cur_proj.get("name") or ""),
@@ -1495,6 +1497,121 @@ def render_workbench(
 
                 outliner_tree()
                 safe_tree_ref["fn"] = guard_refreshable(outliner_tree, on_complete=_restore_tree_scroll)
+
+        # DRAGGABLE VERTICAL SPLIT RESIZER (persisted in localStorage, double-click resets)
+        ui.element("div").classes("ll-split-resizer").props(
+            'id="ll-wb-resizer" title="Drag to resize outliner · Double-click to reset"'
+        )
+        # Single mount-time JS binding for Outliner scroll persistence + split resizer (zero per-refresh JS)
+        ui.run_javascript(
+            f"""
+            (() => {{
+                const pid = {pid_int};
+                window.__llOlScrollByProj = window.__llOlScrollByProj || {{}};
+                window.__llRestoreOlScroll = (targetPid) => {{
+                    const saved = window.__llOlScrollByProj[targetPid];
+                    if (typeof saved !== 'number' || saved <= 0) return;
+                    const apply = () => {{
+                        const cur = document.getElementById('ll-ol-tree-scroll');
+                        if (cur && cur.scrollHeight > cur.clientHeight) cur.scrollTop = saved;
+                    }};
+                    requestAnimationFrame(() => {{ apply(); requestAnimationFrame(apply); }});
+                }};
+                const el = document.getElementById('ll-ol-tree-scroll');
+                if (el) {{
+                    el.dataset.llScrollPid = String(pid);
+                    if (!el.dataset.llScrollBound) {{
+                        el.dataset.llScrollBound = '1';
+                        el.addEventListener('scroll', () => {{
+                            const curPid = Number(el.dataset.llScrollPid);
+                            if (!Number.isNaN(curPid) && el.scrollHeight > el.clientHeight + 2) {{
+                                window.__llOlScrollByProj[curPid] = el.scrollTop;
+                            }}
+                        }}, {{ passive: true }});
+                    }}
+                    window.__llRestoreOlScroll(pid);
+                }}
+
+                const STORAGE_KEY = 'll.wb.outlinerWidthPx';
+                const MIN_W = 280;
+                const MIN_DETAIL = 360;
+                const pane = document.getElementById('ll-wb-outliner');
+                const handle = document.getElementById('ll-wb-resizer');
+                if (!pane || !handle) return;
+
+                const clamp = (w) => {{
+                    const split = pane.parentElement;
+                    const total = split ? split.getBoundingClientRect().width : window.innerWidth;
+                    const maxW = Math.max(MIN_W, Math.min(Math.floor(total * 0.55), Math.floor(total - MIN_DETAIL)));
+                    return Math.round(Math.max(MIN_W, Math.min(maxW, w)));
+                }};
+
+                try {{
+                    const saved = Number(localStorage.getItem(STORAGE_KEY));
+                    if (Number.isFinite(saved) && saved >= MIN_W) {{
+                        pane.style.width = clamp(saved) + 'px';
+                    }}
+                }} catch (_) {{}}
+
+                if (handle.dataset.llResizeBound) return;
+                handle.dataset.llResizeBound = '1';
+
+                let dragging = false;
+                let startX = 0;
+                let startW = 0;
+                let pendingW = null;
+                let rafId = 0;
+
+                const applyWidth = () => {{
+                    rafId = 0;
+                    if (pendingW !== null) {{
+                        pane.style.width = pendingW + 'px';
+                    }}
+                }};
+
+                handle.addEventListener('pointerdown', (e) => {{
+                    if (e.button !== 0) return;
+                    dragging = true;
+                    startX = e.clientX;
+                    startW = pane.getBoundingClientRect().width;
+                    pendingW = Math.round(startW);
+                    handle.classList.add('ll-split-resizer--dragging');
+                    document.body.classList.add('ll-resizing-col');
+                    try {{ handle.setPointerCapture(e.pointerId); }} catch (_) {{}}
+                    e.preventDefault();
+                }});
+
+                handle.addEventListener('pointermove', (e) => {{
+                    if (!dragging) return;
+                    pendingW = clamp(startW + (e.clientX - startX));
+                    if (!rafId) rafId = requestAnimationFrame(applyWidth);
+                }});
+
+                const finish = (e) => {{
+                    if (!dragging) return;
+                    dragging = false;
+                    if (rafId) {{ cancelAnimationFrame(rafId); rafId = 0; }}
+                    if (pendingW !== null) {{
+                        pane.style.width = pendingW + 'px';
+                        try {{ localStorage.setItem(STORAGE_KEY, String(pendingW)); }} catch (_) {{}}
+                    }}
+                    handle.classList.remove('ll-split-resizer--dragging');
+                    document.body.classList.remove('ll-resizing-col');
+                    try {{ handle.releasePointerCapture(e.pointerId); }} catch (_) {{}}
+                    window.dispatchEvent(new Event('resize'));
+                }};
+
+                handle.addEventListener('pointerup', finish);
+                handle.addEventListener('pointercancel', finish);
+
+                handle.addEventListener('dblclick', () => {{
+                    pane.style.width = '';
+                    try {{ localStorage.removeItem(STORAGE_KEY); }} catch (_) {{}}
+                    window.dispatchEvent(new Event('resize'));
+                }});
+            }})();
+            """
+        )
 
         # ---------------------------------------------------------------------
         # RIGHT PANE: RUN PROTOCOL BAR + CONTEXT-SENSITIVE ANALYTICS DETAIL
@@ -1590,12 +1707,20 @@ def render_workbench(
                             ).props("dense no-caps").classes("ll-btn-secondary text-[0.72rem] px-2")
 
                 if drawer_open:
+                    has_multi_scenes = bool(q.get("has_multiple_scenes"))
+                    block_by_scene_on = bool(q.get("block_queue_by_scene", True))
+                    distinct_sc_cnt = int(q.get("distinct_scene_count") or 0)
                     with ui.element("div").classes("ll-protocol-drawer"):
                         with ui.column().classes("w-full gap-2.5"):
                             with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                                ui.label(f"Block {block_idx} Randomized Order ({done_n}/{total_n} done)").classes(
-                                    "ll-section-label"
+                                sc_mode_tag = (
+                                    f" · Scene-blocked ({distinct_sc_cnt} scenes)"
+                                    if (has_multi_scenes and block_by_scene_on)
+                                    else ""
                                 )
+                                ui.label(
+                                    f"Block {block_idx} Randomized Order ({done_n}/{total_n} done){sc_mode_tag}"
+                                ).classes("ll-section-label")
                                 if not is_level1 and next_it:
                                     with ui.row().classes("items-center gap-1"):
                                         ui.button("Skip Next", icon="skip_next", color=None, on_click=_do_skip).props(
@@ -1657,6 +1782,44 @@ def render_workbench(
                                     value=bool(q.get("require_restart_between_cases", True)),
                                     on_change=_on_req_restart_change,
                                 ).props("dense").classes("text-xs ll-text")
+
+                                async def _on_block_scene_change(e: Any) -> None:
+                                    client = current_client()
+                                    val = bool(e.value)
+                                    try:
+                                        await run.io_bound(
+                                            services.update_project_protocol_settings,
+                                            pid_int,
+                                            block_queue_by_scene=val,
+                                        )
+                                        wb_data["queue"] = await run.io_bound(
+                                            services.reshuffle_pending_block,
+                                            pid_int,
+                                            block_by_scene=val,
+                                        )
+                                        safe_notify(
+                                            "Queue blocked by scene (pending steps regrouped)"
+                                            if val
+                                            else "Scene blocking disabled (pending steps reshuffled)",
+                                            client=client,
+                                            type="info",
+                                        )
+                                        _refresh_protocol_safe()
+                                    except Exception as exc:
+                                        safe_notify(f"Failed updating scene blocking: {exc}", client=client, type="negative")
+
+                                sc_chk_lbl = (
+                                    f"Block by Scene ({distinct_sc_cnt} scenes)"
+                                    if distinct_sc_cnt >= 2
+                                    else "Block by Scene"
+                                )
+                                ui.checkbox(
+                                    sc_chk_lbl,
+                                    value=block_by_scene_on,
+                                    on_change=_on_block_scene_change,
+                                ).props("dense").classes("text-xs ll-text").tooltip(
+                                    "Group randomized execution by scene within each block so all cases in one scene finish before switching scenes"
+                                )
 
                                 with ui.row().classes("items-center gap-1.5 flex-nowrap"):
                                     exe_in = ui.input(
@@ -2324,7 +2487,24 @@ def render_workbench(
                         with ui.row().classes("items-center gap-2 flex-wrap"):
                             ui.label(f"#{cid}").classes("ll-num text-xs ll-text-muted")
                             ui.label(f"{tc['tested_app']} — {fg_title(tc)}").classes("text-[0.845rem] font-semibold ll-text")
-                            render_pipeline_tech_tags(tc, dark_mode=dark_mode)
+                            sc_name_l2 = str(tc.get("scene_name") or "").strip()
+                            if sc_name_l2:
+                                sc_lp_l2 = str(tc.get("scene_load_profile") or "").strip()
+                                sc_notes_l2 = str(tc.get("scene_route_notes") or "").strip()
+                                sc_badge_txt = f"{sc_name_l2} ({sc_lp_l2})" if sc_lp_l2 else sc_name_l2
+                                sc_tip_l2 = (
+                                    f"Scene: {sc_badge_txt}\nRoute / Save Notes:\n{sc_notes_l2}"
+                                    if sc_notes_l2
+                                    else f"Benchmark Scene: {sc_badge_txt}"
+                                )
+                                with ui.row().classes(
+                                    "ll-badge ll-badge-info items-center gap-1 shrink-0"
+                                ).tooltip(sc_tip_l2):
+                                    ui.icon("place", size="12px")
+                                    ui.label(sc_badge_txt).classes("text-[0.72rem] font-medium")
+                                    if sc_notes_l2:
+                                        ui.icon("info_outline", size="12px").classes("opacity-80")
+                            render_pipeline_tech_tags(tc, dark_mode=dark_mode, show_scene_tag=False)
 
                             @ui.refreshable
                             def l2_header_pattern() -> None:
@@ -2475,7 +2655,7 @@ def render_workbench(
                                 on_click=lambda: on_add_to_compare(
                                     kind="case",
                                     item_id=cid,
-                                    label=f"#{cid} {str(l2_ctx['tc'].get('tested_app') or '').split('(')[0].strip()} · {fg_title(l2_ctx['tc'])}",
+                                    label=_compare_case_label(l2_ctx["tc"]),
                                     case_meta=l2_ctx["tc"],
                                     sublabel=f"{len(l2_ctx['data']['runs'])} runs",
                                     project_name=str(wb_data["proj"].get("name") or ""),
@@ -3156,7 +3336,7 @@ def render_workbench(
                                                     on_click=lambda _e, xrid=rid, ridx=idx + 1, rcur=r: on_add_to_compare(
                                                         kind="run",
                                                         item_id=xrid,
-                                                        label=f"#{cid} R{ridx} · {fg_title(cur_tc)}",
+                                                        label=_compare_run_label(cur_tc, f"R{ridx}"),
                                                         case_meta=cur_tc,
                                                         sublabel=f"{rcur['stats']['count']} valid" + (" · WF" if rcur.get("has_waveforms") else ""),
                                                         project_name=str(wb_data["proj"].get("name") or ""),
@@ -3665,7 +3845,7 @@ def render_workbench(
                                 on_click=lambda xrid=run_id: on_add_to_compare(
                                     kind="run",
                                     item_id=xrid,
-                                    label=f"#{cid} {r['title'] or f'Run #{xrid}'} · {fg_title(tc)}",
+                                    label=_compare_run_label(tc, str(r["title"] or f"Run #{xrid}")),
                                     case_meta=tc,
                                     sublabel=f"{r['stats']['count']} valid" + (" · WF" if r.get("has_waveforms") else ""),
                                     project_name=str(wb_data["proj"].get("name") or ""),

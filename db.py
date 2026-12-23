@@ -506,7 +506,9 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_scene ON test_case(scene_id);",
         "CREATE INDEX IF NOT EXISTS idx_application_version_app ON application_version(application_id);",
+        "CREATE INDEX IF NOT EXISTS idx_application_scene_app ON application_scene(application_id);",
         "CREATE INDEX IF NOT EXISTS idx_application_setting_def_app ON application_setting_def(application_id, sort_order);",
         "CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_app ON lnk_app_supported_tech(application_id);",
         "CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_tech ON lnk_app_supported_tech(technology_id);",
@@ -537,6 +539,7 @@ CREATE TABLE test_case__new (
     application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
     application_version_id        INTEGER REFERENCES application_version(id) ON DELETE SET NULL,
     application_preset_id         INTEGER REFERENCES application_presets(id) ON DELETE SET NULL,
+    scene_id                      INTEGER REFERENCES application_scene(id) ON DELETE SET NULL,
     setting_overrides_json        TEXT NOT NULL DEFAULT '{}',
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
@@ -668,6 +671,7 @@ def ensure_osltt_waveform_schema(conn: sqlite3.Connection) -> bool:
 
 _PROJECT_PROTOCOL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("require_restart_between_cases", "INTEGER NOT NULL DEFAULT 1"),
+    ("block_queue_by_scene", "INTEGER NOT NULL DEFAULT 1"),
     ("target_game_exe", "TEXT"),
 )
 
@@ -1284,6 +1288,32 @@ def ensure_app_settings_model_schema(db_path: Path = DB_PATH) -> dict[str, int]:
                         (canon_id, new_name, dp_id),
                     )
 
+                # Repoint / merge application_scene rows if any exist on dup app
+                if "application_scene" in tables:
+                    dup_scenes = conn.execute(
+                        "SELECT id, name, load_profile, route_notes FROM application_scene WHERE application_id = ? ORDER BY id ASC;",
+                        (rid,),
+                    ).fetchall()
+                    for dsc in dup_scenes:
+                        dsc_id = int(dsc["id"])
+                        dsc_name = str(dsc["name"] or "").strip()
+                        ex_sc = conn.execute(
+                            "SELECT id FROM application_scene WHERE application_id = ? AND name = ?;",
+                            (canon_id, dsc_name),
+                        ).fetchone()
+                        if ex_sc:
+                            if "scene_id" in tc_cols:
+                                conn.execute(
+                                    "UPDATE test_case SET scene_id = ? WHERE scene_id = ?;",
+                                    (int(ex_sc["id"]), dsc_id),
+                                )
+                            conn.execute("DELETE FROM application_scene WHERE id = ?;", (dsc_id,))
+                        else:
+                            conn.execute(
+                                "UPDATE application_scene SET application_id = ? WHERE id = ?;",
+                                (canon_id, dsc_id),
+                            )
+
                 # Repoint / merge application_setting_def rows if any exist on dup app
                 dup_defs = conn.execute(
                     "SELECT * FROM application_setting_def WHERE application_id = ? ORDER BY sort_order ASC, id ASC;",
@@ -1660,6 +1690,51 @@ def ensure_system_profile_and_case_env_schema(db_path: Path = DB_PATH) -> dict[s
     return summary
 
 
+def ensure_application_scene_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently create `application_scene`, add nullable `test_case.scene_id`, and `project.block_queue_by_scene`."""
+    changed = False
+    tables = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        )
+    }
+    if "application" not in tables or "test_case" not in tables:
+        return False
+
+    if "application_scene" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS application_scene (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+                name           TEXT NOT NULL,
+                load_profile   TEXT,
+                route_notes    TEXT,
+                created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(application_id, name)
+            );
+            """
+        )
+        changed = True
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_application_scene_app ON application_scene(application_id);")
+
+    tc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(test_case);")}
+    if "scene_id" not in tc_cols:
+        conn.execute(
+            "ALTER TABLE test_case ADD COLUMN scene_id INTEGER REFERENCES application_scene(id) ON DELETE SET NULL;"
+        )
+        changed = True
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_scene ON test_case(scene_id);")
+
+    proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
+    if proj_cols and "block_queue_by_scene" not in proj_cols:
+        conn.execute("ALTER TABLE project ADD COLUMN block_queue_by_scene INTEGER NOT NULL DEFAULT 1;")
+        changed = True
+
+    return changed
+
+
 def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing v2 SQLite database."""
     with get_connection(db_path) as conn:
@@ -1675,12 +1750,14 @@ def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         ensure_frametime_series_schema(conn)
         ensure_run_environment_schema(conn)
         ensure_pipeline_upscaling_schema(conn)
+        ensure_application_scene_schema(conn)
     ensure_pipeline_tech_config_mode_schema(db_path)
     res = migrate_application_presets(db_path)
     ensure_test_case_status_schema(db_path)
     ensure_app_settings_model_schema(db_path)
     ensure_system_profile_and_case_env_schema(db_path)
     with get_connection(db_path) as conn:
+        ensure_application_scene_schema(conn)
         ensure_performance_indexes(conn)
     return res
 

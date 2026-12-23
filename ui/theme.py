@@ -768,6 +768,9 @@ body {
     line-height: 1.35;
     border: 1px solid transparent;
     white-space: nowrap;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
 }
 .ll-tag-mono {
     font-family: var(--ll-font-mono);
@@ -888,6 +891,41 @@ body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-c
     overflow: hidden;
     flex-shrink: 0;
 }
+.ll-ol-pane--resizable {
+    width: var(--ll-ol-width, 22.5rem);
+    min-width: 17.5rem;
+    max-width: 55vw;
+}
+.ll-split-resizer {
+    position: relative;
+    width: 6px;
+    margin-left: -3px;
+    margin-right: -3px;
+    flex-shrink: 0;
+    cursor: col-resize;
+    z-index: 20;
+    background: transparent;
+    touch-action: none;
+}
+.ll-split-resizer::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 2px;
+    width: 2px;
+    background-color: transparent;
+    transition: background-color 0.12s ease;
+}
+.ll-split-resizer:hover::after,
+.ll-split-resizer--dragging::after {
+    background-color: var(--ll-accent);
+}
+body.ll-resizing-col,
+body.ll-resizing-col * {
+    cursor: col-resize !important;
+    user-select: none !important;
+}
 .ll-ol-controls {
     padding: 0.5rem 0.625rem;
     border-bottom: 1px solid var(--ll-border);
@@ -986,12 +1024,16 @@ body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-c
     display: flex;
     flex-direction: column;
     gap: 4px;
+    min-width: 0;
+    box-sizing: border-box;
 }
 .ll-ol-case-block {
     display: flex;
     flex-direction: column;
     gap: 3px;
     width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
 }
 .ll-ol-case {
     position: relative;
@@ -1005,6 +1047,15 @@ body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-c
     flex-direction: column;
     gap: 4px;
     width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+}
+.ll-ol-case .ll-tag {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: middle;
 }
 .ll-ol-case::before {
     content: '';
