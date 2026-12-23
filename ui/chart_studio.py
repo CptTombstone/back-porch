@@ -13,6 +13,7 @@ from matplotlib.figure import Figure
 from nicegui import background_tasks, run, ui
 
 from analysis.pareto import PARETO_AXIS_METRICS
+from analysis.settings import sort_cases_by_setting_order
 import services
 from ui.chart_renderers import (
     ChartConfig,
@@ -471,6 +472,8 @@ def render_chart_studio_workspace(
     def sort_cases(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if state["sort_order"] == "id":
             return sorted(items, key=lambda c: c["id"])
+        if state["sort_order"] == "setting_order":
+            return sort_cases_by_setting_order(items, ref_data.get("application_setting_defs"))
         reverse = state["sort_order"] == "desc"
         with_val = [(c, extract_metric(c, cfg.metric, cfg.latency_stage)) for c in items]
         valid = sorted([(c, v) for c, v in with_val if v is not None], key=lambda pair: pair[1], reverse=reverse)
@@ -648,7 +651,12 @@ def render_chart_studio_workspace(
                     ).props("dense outlined").classes("col-span-2")
 
                     sort_sel = ui.select(
-                        {"asc": "Lowest First", "desc": "Highest First", "id": "Test Case ID"},
+                        {
+                            "asc": "Lowest First",
+                            "desc": "Highest First",
+                            "setting_order": "Setting Order (Defined)",
+                            "id": "Test Case ID",
+                        },
                         value=state["sort_order"],
                         label="Sort Order",
                         on_change=lambda e: _update("sort_order", e.value),

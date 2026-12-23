@@ -57,6 +57,21 @@ from analysis.sc_telemetry import (
     decode_sc_series,
     encode_sc_series,
 )
+from analysis.settings import (
+    COMMON_SETTING_TEMPLATES,
+    PIPELINE_STAGE_CATEGORIES,
+    SETTING_VALUE_TYPES,
+    canonical_overrides_json,
+    default_render_scale_for_mode,
+    format_model_preset,
+    format_setting_label,
+    is_reconstruction_tech,
+    normalize_legacy_model_variant,
+    normalize_setting_key,
+    parse_allowed_values,
+    parse_json_dict,
+    resolve_effective_settings,
+)
 from analysis.waveform import (
     WAVEFORM_ENCODING,
     analyze_waveform,
@@ -88,6 +103,8 @@ from stats import (
 
 _REF_TABLES = {
     "application",
+    "application_version",
+    "application_setting_def",
     "application_presets",
     "operating_system",
     "system_profile",
@@ -350,7 +367,9 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
     p = f"{alias}." if alias else ""
     clauses = [
         f"{p}application_id = ?",
+        f"{p}application_version_id IS ?",
         f"{p}application_preset_id IS ?",
+        f"{p}setting_overrides_json = ?",
         f"{p}operating_system_id IS ?",
         f"{p}system_profile_id IS ?",
         f"{p}display_id = ?",
@@ -371,15 +390,20 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
     if stack_key is None:
         stack_key = _tech_stack_key(_normalize_tech_ids(data.get("tech_config_ids")))
 
+    raw_version_id = data.get("application_version_id")
+    version_id = int(raw_version_id) if raw_version_id not in (None, "") else None
     raw_preset_id = data.get("application_preset_id")
     preset_id = int(raw_preset_id) if raw_preset_id not in (None, "") else None
+    overrides_str = canonical_overrides_json(data.get("setting_overrides_json"))
     vsync_cond = data["tested_v_sync_condition"]
     vsync_prov = None if str(vsync_cond or "OFF") == "OFF" else (data.get("tested_v_sync_provider") or None)
     cap_val, cap_prov = normalize_cap_pair(data.get("tested_framerate_cap"), data.get("tested_framerate_cap_provider"))
     action_norm = (str(data.get("input_action") or "").strip() or None)
     params: list[Any] = [
         int(data["application_id"]),
+        version_id,
         preset_id,
+        overrides_str,
         data.get("operating_system_id"),
         data.get("system_profile_id"),
         int(data["display_id"]),
@@ -491,6 +515,11 @@ def _load_tech_stacks_for_cases(
                    cfg.app_version,
                    cfg.model_version,
                    cfg.quality_preset,
+                   cfg.scaling_mode,
+                   cfg.render_scale_pct,
+                   cfg.model_preset,
+                   cfg.model_variant,
+                   cfg.instruction,
                    cfg.mode,
                    cfg.multiplier,
                    cfg.target_fps,
@@ -499,8 +528,11 @@ def _load_tech_stacks_for_cases(
                    t.vendor,
                    t.integration_layer,
                    t.mechanism,
+                   t.stage_category,
                    t.reduces_latency,
-                   t.generates_frames
+                   t.generates_frames,
+                   t.upscales_frames,
+                   t.denoises_frames
             FROM lnk_case_tech_config l
             JOIN pipeline_tech_config cfg ON cfg.id = l.tech_config_id
             JOIN pipeline_technology t ON t.id = cfg.technology_id
@@ -538,9 +570,40 @@ def _attach_stack_summary(tc: dict[str, Any], stack: list[dict[str, Any]]) -> No
     tc["fg_quality_preset"] = primary_fg["quality_preset"] if primary_fg else None
     tc["fg_extra_params"] = primary_fg["extra_params"] if primary_fg else None
 
-    lat_items = [s for s in stack if s.get("reduces_latency") and not s.get("generates_frames")]
+    lat_items = [
+        s
+        for s in stack
+        if s.get("reduces_latency")
+        and not s.get("generates_frames")
+        and not is_reconstruction_tech(s)
+    ]
     tc["tested_latency_reduction_tech"] = (
         " + ".join(s["technology_name"] for s in lat_items) if lat_items else None
+    )
+
+    recon_items = [s for s in stack if is_reconstruction_tech(s)]
+    den_items = [s for s in stack if s.get("denoises_frames")]
+    tc["reconstruction_stages"] = recon_items
+    tc["upscaling_stages"] = recon_items
+    tc["denoiser_stages"] = den_items
+    primary_rec = recon_items[-1] if recon_items else None
+    tc["reconstruction_technology"] = primary_rec["technology_name"] if primary_rec else None
+    tc["reconstruction_scaling_mode"] = primary_rec.get("scaling_mode") if primary_rec else None
+    tc["reconstruction_render_scale_pct"] = primary_rec.get("render_scale_pct") if primary_rec else None
+    tc["reconstruction_model_preset"] = primary_rec.get("model_preset") if primary_rec else None
+    tc["reconstruction_model_variant"] = primary_rec.get("model_variant") if primary_rec else None
+    tc["reconstruction_instruction"] = primary_rec.get("instruction") if primary_rec else None
+    tc["upscaling_technology"] = tc["reconstruction_technology"]
+    tc["upscaling_quality_preset"] = (
+        (primary_rec.get("scaling_mode") or primary_rec.get("quality_preset")) if primary_rec else None
+    )
+    tc["denoiser_technology"] = den_items[-1]["technology_name"] if den_items else None
+
+    # Effective settings & sparse overrides
+    tc["setting_overrides"] = parse_json_dict(tc.get("setting_overrides_json"))
+    tc["effective_settings"] = resolve_effective_settings(
+        tc.get("app_settings_json"),
+        tc.get("setting_overrides_json"),
     )
 
     # Display app string
@@ -1444,6 +1507,31 @@ def _load_project_latency_samples_fast(
 def get_reference_data() -> dict[str, list[dict[str, Any]]]:
     queries = {
         "applications": "SELECT id, title, executable_name, version FROM application ORDER BY LOWER(title) ASC, id ASC;",
+        "application_versions": """
+            SELECT av.id,
+                   av.application_id,
+                   av.version_label,
+                   av.release_notes,
+                   av.created_at,
+                   a.title AS app_title,
+                   (SELECT COUNT(*) FROM test_case tc WHERE tc.application_version_id = av.id) AS case_count
+            FROM application_version av
+            JOIN application a ON a.id = av.application_id
+            ORDER BY av.application_id ASC, av.id ASC;
+        """,
+        "application_setting_defs": """
+            SELECT sd.id,
+                   sd.application_id,
+                   sd.setting_key,
+                   sd.display_label,
+                   sd.value_type,
+                   sd.allowed_values_json,
+                   sd.sort_order,
+                   a.title AS app_title
+            FROM application_setting_def sd
+            JOIN application a ON a.id = sd.application_id
+            ORDER BY sd.application_id ASC, sd.sort_order ASC, sd.id ASC;
+        """,
         "application_presets": """
             SELECT ap.id,
                    ap.application_id,
@@ -1462,7 +1550,7 @@ def get_reference_data() -> dict[str, list[dict[str, Any]]]:
             SELECT t.*,
                    (SELECT COUNT(*) FROM pipeline_tech_config cfg WHERE cfg.technology_id = t.id) AS config_count
             FROM pipeline_technology t
-            ORDER BY t.generates_frames ASC, t.reduces_latency DESC, t.name ASC;
+            ORDER BY t.upscales_frames DESC, t.denoises_frames DESC, t.generates_frames ASC, t.reduces_latency DESC, t.name ASC;
         """,
         "pipeline_tech_configs": """
             SELECT cfg.*,
@@ -1470,8 +1558,11 @@ def get_reference_data() -> dict[str, list[dict[str, Any]]]:
                    t.vendor,
                    t.integration_layer,
                    t.mechanism,
+                   t.stage_category,
                    t.reduces_latency,
-                   t.generates_frames
+                   t.generates_frames,
+                   t.upscales_frames,
+                   t.denoises_frames
             FROM pipeline_tech_config cfg
             JOIN pipeline_technology t ON t.id = cfg.technology_id
             ORDER BY cfg.id DESC;
@@ -1499,15 +1590,218 @@ def save_application(data: dict[str, Any], item_id: int | None = None) -> int:
     title = str(data.get("title") or "").strip()
     if not title:
         raise ValueError("Application title is required.")
+    legacy_ver = (data.get("version") or "").strip() or None
     fields = {
         "title": title,
         "executable_name": (data.get("executable_name") or "").strip() or None,
-        "version": (data.get("version") or "").strip() or None,
+        "version": None,
     }
     with get_connection() as conn:
         saved_id = _upsert_row(conn, "application", fields, item_id)
+        if legacy_ver:
+            conn.execute(
+                "INSERT OR IGNORE INTO application_version (application_id, version_label) VALUES (?, ?);",
+                (saved_id, legacy_ver),
+            )
     _mark_services_mutation(ref_data_changed=True)
     return saved_id
+
+
+def save_application_version(data: dict[str, Any], item_id: int | None = None) -> int:
+    if data.get("application_id") in (None, ""):
+        raise ValueError("Application is required for a version.")
+    v_label = str(data.get("version_label") or "").strip()
+    if not v_label:
+        raise ValueError("Version label is required.")
+    fields = {
+        "application_id": int(data["application_id"]),
+        "version_label": v_label,
+        "release_notes": (data.get("release_notes") or "").strip() or None,
+    }
+    with get_connection() as conn:
+        saved_id = _upsert_row(conn, "application_version", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
+
+
+def delete_application_version(version_id: int, *, force_detach: bool = False) -> None:
+    vid = int(version_id)
+    touched_pids: set[int] = set()
+    with get_connection() as conn:
+        ref_rows = conn.execute(
+            "SELECT DISTINCT project_id FROM test_case WHERE application_version_id = ?;",
+            (vid,),
+        ).fetchall()
+        if ref_rows and not force_detach:
+            cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM test_case WHERE application_version_id = ?;",
+                    (vid,),
+                ).fetchone()[0]
+            )
+            raise ValueError(
+                f"Version is referenced by {cnt} test case(s). Confirm detach before deleting."
+            )
+        touched_pids = {int(r["project_id"]) for r in ref_rows}
+        conn.execute("DELETE FROM application_version WHERE id = ?;", (vid,))
+    _mark_services_mutation(ref_data_changed=True, affected_project_ids=touched_pids or None)
+
+
+def save_application_setting_def(data: dict[str, Any], item_id: int | None = None) -> int:
+    if data.get("application_id") in (None, ""):
+        raise ValueError("Application is required for a tracked setting.")
+    app_id = int(data["application_id"])
+    display_label = str(data.get("display_label") or "").strip()
+    raw_key = str(data.get("setting_key") or "").strip()
+    setting_key = raw_key if raw_key else normalize_setting_key(display_label)
+    if not setting_key:
+        raise ValueError("Setting label / key is required.")
+    if not display_label:
+        display_label = format_setting_label(setting_key) or setting_key
+    value_type = str(data.get("value_type") or "choice").strip().lower()
+    if value_type not in SETTING_VALUE_TYPES:
+        raise ValueError(f"Unsupported setting value_type: {value_type}")
+    allowed = (
+        parse_allowed_values(
+            data.get("allowed_values") if "allowed_values" in data else data.get("allowed_values_json")
+        )
+        if value_type == "choice"
+        else []
+    )
+    with get_connection() as conn:
+        if data.get("sort_order") is not None:
+            sort_order = int(data["sort_order"])
+        elif item_id is not None:
+            ex = conn.execute("SELECT sort_order FROM application_setting_def WHERE id = ?;", (int(item_id),)).fetchone()
+            sort_order = int(ex["sort_order"]) if ex else 0
+        else:
+            mx = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) AS m FROM application_setting_def WHERE application_id = ?;",
+                (app_id,),
+            ).fetchone()
+            sort_order = int(mx["m"]) + 1 if mx else 0
+
+        fields = {
+            "application_id": app_id,
+            "setting_key": setting_key,
+            "display_label": display_label,
+            "value_type": value_type,
+            "allowed_values_json": json.dumps(allowed),
+            "sort_order": sort_order,
+        }
+        saved_id = _upsert_row(conn, "application_setting_def", fields, item_id)
+    _mark_services_mutation(ref_data_changed=True)
+    return saved_id
+
+
+def reorder_application_setting_def(setting_def_id: int, direction: int) -> bool:
+    """Move an application_setting_def up (direction < 0) or down (direction > 0) within its application."""
+    sd_id = int(setting_def_id)
+    step = -1 if int(direction) < 0 else 1
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, application_id FROM application_setting_def WHERE id = ?;", (sd_id,)
+        ).fetchone()
+        if not row:
+            return False
+        app_id = int(row["application_id"])
+        siblings = [
+            int(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM application_setting_def WHERE application_id = ? ORDER BY sort_order ASC, id ASC;",
+                (app_id,),
+            ).fetchall()
+        ]
+        if sd_id not in siblings:
+            return False
+        idx = siblings.index(sd_id)
+        target = idx + step
+        if target < 0 or target >= len(siblings):
+            return False
+        siblings[idx], siblings[target] = siblings[target], siblings[idx]
+        for new_order, sid in enumerate(siblings):
+            conn.execute(
+                "UPDATE application_setting_def SET sort_order = ? WHERE id = ?;",
+                (new_order, sid),
+            )
+    _mark_services_mutation(ref_data_changed=True)
+    return True
+
+
+def bulk_add_common_setting_defs(application_id: int, setting_keys: Sequence[str]) -> int:
+    """Idempotently add selected COMMON_SETTING_TEMPLATES to an application."""
+    app_id = int(application_id)
+    wanted = {str(k).strip().lower() for k in setting_keys if str(k).strip()}
+    if not wanted:
+        return 0
+    tmpl_by_key = {str(t["setting_key"]).lower(): t for t in COMMON_SETTING_TEMPLATES}
+    added = 0
+    with get_connection() as conn:
+        existing = {
+            str(r["setting_key"]).lower()
+            for r in conn.execute(
+                "SELECT setting_key FROM application_setting_def WHERE application_id = ?;",
+                (app_id,),
+            ).fetchall()
+        }
+        mx = conn.execute(
+            "SELECT COALESCE(MAX(sort_order), -1) AS m FROM application_setting_def WHERE application_id = ?;",
+            (app_id,),
+        ).fetchone()
+        next_order = int(mx["m"]) + 1 if mx else 0
+        for t in COMMON_SETTING_TEMPLATES:
+            tk = str(t["setting_key"]).lower()
+            if tk not in wanted or tk in existing:
+                continue
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO application_setting_def (
+                    application_id, setting_key, display_label, value_type, allowed_values_json, sort_order
+                ) VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    app_id,
+                    t["setting_key"],
+                    t["display_label"],
+                    t["value_type"],
+                    json.dumps(t["allowed_values"]),
+                    next_order,
+                ),
+            )
+            existing.add(tk)
+            next_order += 1
+            added += 1
+    if added > 0:
+        _mark_services_mutation(ref_data_changed=True)
+    return added
+
+
+def append_allowed_value_to_setting_def(setting_def_id: int, new_value: str) -> list[str]:
+    """Append a new choice value onto an existing choice application_setting_def (preserving order)."""
+    val = str(new_value or "").strip()
+    if not val:
+        raise ValueError("Choice value cannot be empty.")
+    sd_id = int(setting_def_id)
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, value_type, allowed_values_json FROM application_setting_def WHERE id = ?;",
+            (sd_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"Setting definition #{sd_id} not found.")
+        allowed = parse_allowed_values(row["allowed_values_json"])
+        if val not in allowed:
+            allowed.append(val)
+            conn.execute(
+                "UPDATE application_setting_def SET allowed_values_json = ? WHERE id = ?;",
+                (json.dumps(allowed), sd_id),
+            )
+            _mark_services_mutation(ref_data_changed=True)
+        return allowed
+
+
+def delete_application_setting_def(setting_def_id: int) -> None:
+    delete_reference_item("application_setting_def", int(setting_def_id))
 
 
 def save_application_preset(data: dict[str, Any], item_id: int | None = None) -> int:
@@ -1607,13 +1901,35 @@ def save_pipeline_technology(data: dict[str, Any], item_id: int | None = None) -
     mechanism = str(data.get("mechanism") or "OTHER").strip().upper()
     if mechanism not in ("CPU_GPU_SYNC", "QUEUE_LIMIT", "AI_INTERP", "OPTICAL_FLOW", "REPROJECTION_WARP", "OTHER"):
         raise ValueError(f"Unsupported mechanism: {mechanism}")
+    raw_cat = str(data.get("stage_category") or "").strip().lower()
+    if raw_cat in ("upscaling", "denoiser"):
+        raw_cat = "reconstruction"
+    is_lat = bool(data.get("reduces_latency", False))
+    is_fg = bool(data.get("generates_frames", False))
+    is_ups = bool(data.get("upscales_frames", False))
+    is_den = bool(data.get("denoises_frames", False))
+    if raw_cat in PIPELINE_STAGE_CATEGORIES:
+        stage_cat = raw_cat
+    elif is_ups or is_den:
+        stage_cat = "reconstruction"
+    elif is_lat:
+        stage_cat = "latency"
+    elif is_fg:
+        stage_cat = "frame_gen"
+    else:
+        stage_cat = "other"
+    if stage_cat == "reconstruction":
+        is_ups = True
     fields = {
         "name": name,
         "vendor": vendor,
         "integration_layer": layer,
         "mechanism": mechanism,
-        "reduces_latency": 1 if bool(data.get("reduces_latency", False)) else 0,
-        "generates_frames": 1 if bool(data.get("generates_frames", False)) else 0,
+        "stage_category": stage_cat,
+        "reduces_latency": 1 if is_lat else 0,
+        "generates_frames": 1 if is_fg else 0,
+        "upscales_frames": 1 if is_ups else 0,
+        "denoises_frames": 1 if is_den else 0,
     }
     with get_connection() as conn:
         saved_id = _upsert_row(conn, "pipeline_technology", fields, item_id)
@@ -1641,17 +1957,72 @@ def merge_technology_vendor(source_vendor: str, target_vendor: str) -> int:
 
 
 def save_tech_config(data: dict[str, Any], item_id: int | None = None) -> int:
+    scaling_mode = (str(data.get("scaling_mode") or "").strip() or None)
+    render_scale = _opt_num(data.get("render_scale_pct"), float)
+    if render_scale is not None and (render_scale <= 0 or render_scale > 200):
+        raise ValueError("Render Scale (%) must be between 0 and 200.")
+    if render_scale is None and scaling_mode:
+        render_scale = default_render_scale_for_mode(scaling_mode)
+    model_preset = format_model_preset(data.get("model_preset"))
+    model_variant = normalize_legacy_model_variant(data.get("model_variant"))
+    instruction = (str(data.get("instruction") or "").strip() or None)
+
     fields = {
         "technology_id": int(data["technology_id"]),
         "app_version": (data.get("app_version") or "").strip() or None,
         "model_version": (data.get("model_version") or "").strip() or None,
         "quality_preset": (data.get("quality_preset") or "").strip() or None,
+        "scaling_mode": scaling_mode,
+        "render_scale_pct": render_scale,
+        "model_preset": model_preset,
+        "model_variant": model_variant,
+        "instruction": instruction,
         "mode": str(data.get("mode") or "ON").strip().upper(),
         "multiplier": _opt_num(data.get("multiplier"), float),
         "target_fps": _opt_num(data.get("target_fps"), int),
         "extra_params": _canonical_json(data.get("extra_params")),
     }
     with get_connection() as conn:
+        # Guard against exact duplicate pipeline_tech_config records while keeping distinct presets/variants/instructions/scales separate
+        dup_sql = """
+            SELECT id FROM pipeline_tech_config
+            WHERE technology_id = ?
+              AND app_version IS ?
+              AND model_version IS ?
+              AND quality_preset IS ?
+              AND scaling_mode IS ?
+              AND render_scale_pct IS ?
+              AND model_preset IS ?
+              AND model_variant IS ?
+              AND instruction IS ?
+              AND mode = ?
+              AND multiplier IS ?
+              AND target_fps IS ?
+              AND extra_params IS ?
+        """
+        dup_params: list[Any] = [
+            fields["technology_id"],
+            fields["app_version"],
+            fields["model_version"],
+            fields["quality_preset"],
+            fields["scaling_mode"],
+            fields["render_scale_pct"],
+            fields["model_preset"],
+            fields["model_variant"],
+            fields["instruction"],
+            fields["mode"],
+            fields["multiplier"],
+            fields["target_fps"],
+            fields["extra_params"],
+        ]
+        if item_id is not None:
+            dup_sql += " AND id != ?"
+            dup_params.append(int(item_id))
+        dup_row = conn.execute(dup_sql + " LIMIT 1;", dup_params).fetchone()
+        if dup_row:
+            raise ValueError(
+                f"An identical pipeline tech config already exists (#{dup_row['id']})."
+            )
         saved_id = _upsert_row(conn, "pipeline_tech_config", fields, item_id)
     _mark_services_mutation(ref_data_changed=True)
     return saved_id
@@ -2331,7 +2702,8 @@ def list_test_cases_with_stats(
             SELECT tc.*,
                    a.title AS app_title,
                    a.executable_name AS app_executable,
-                   a.version AS app_version,
+                   COALESCE(av.version_label, a.version) AS app_version,
+                   av.version_label AS app_version_label,
                    ap.name AS app_preset_name,
                    ap.settings_json AS app_settings_json,
                    d.model AS display_model,
@@ -2340,6 +2712,7 @@ def list_test_cases_with_stats(
                    sp.gpu_tdp_w
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
+            LEFT JOIN application_version av ON av.id = tc.application_version_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             JOIN display d ON d.id = tc.display_id
@@ -2810,8 +3183,11 @@ def _assert_not_duplicate_test_case(
 def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int:
     tech_ids = _normalize_tech_ids(data.get("tech_config_ids"))
     stack_key = _tech_stack_key(tech_ids)
+    raw_version_id = data.get("application_version_id")
+    version_id = int(raw_version_id) if raw_version_id not in (None, "") else None
     raw_preset_id = data.get("application_preset_id")
     preset_id = int(raw_preset_id) if raw_preset_id not in (None, "") else None
+    overrides_str = canonical_overrides_json(data.get("setting_overrides_json"))
     app_id = int(data["application_id"])
     vsync_cond = str(data["tested_v_sync_condition"])
     vsync_prov = None if vsync_cond == "OFF" else (data.get("tested_v_sync_provider") or None)
@@ -2821,7 +3197,9 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
     payload_for_check = {
         **data,
         "application_id": app_id,
+        "application_version_id": version_id,
         "application_preset_id": preset_id,
+        "setting_overrides_json": overrides_str,
         "tested_v_sync_condition": vsync_cond,
         "tested_v_sync_provider": vsync_prov,
         "tested_framerate_cap": cap_val,
@@ -2832,7 +3210,9 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
     fields = {
         "project_id": int(data["project_id"]),
         "application_id": app_id,
+        "application_version_id": version_id,
         "application_preset_id": preset_id,
+        "setting_overrides_json": overrides_str,
         "operating_system_id": data.get("operating_system_id"),
         "system_profile_id": data.get("system_profile_id"),
         "display_id": int(data["display_id"]),
@@ -2852,6 +3232,14 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
     }
 
     with get_connection() as conn:
+        if version_id is not None:
+            v_row = conn.execute(
+                "SELECT application_id FROM application_version WHERE id = ?;", (version_id,)
+            ).fetchone()
+            if not v_row:
+                raise ValueError(f"Application version #{version_id} does not exist.")
+            if int(v_row["application_id"]) != app_id:
+                raise ValueError("Selected Application Version belongs to a different Application.")
         if preset_id is not None:
             p_row = conn.execute(
                 "SELECT application_id FROM application_presets WHERE id = ?;", (preset_id,)
@@ -2860,6 +3248,23 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
                 raise ValueError(f"Settings preset #{preset_id} does not exist.")
             if int(p_row["application_id"]) != app_id:
                 raise ValueError("Selected Settings Preset belongs to a different Application.")
+        if tech_ids:
+            ph = ", ".join("?" for _ in tech_ids)
+            rec_rows = conn.execute(
+                f"""
+                SELECT cfg.id, t.name, t.stage_category, t.upscales_frames, t.denoises_frames
+                FROM pipeline_tech_config cfg
+                JOIN pipeline_technology t ON t.id = cfg.technology_id
+                WHERE cfg.id IN ({ph});
+                """,
+                tech_ids,
+            ).fetchall()
+            recon_hits = [dict(r) for r in rec_rows if is_reconstruction_tech(dict(r))]
+            if len(recon_hits) > 1:
+                names = ", ".join(str(r["name"]) for r in recon_hits)
+                raise ValueError(
+                    f"A test case can have at most one Reconstruction stage (attempted to combine: {names})."
+                )
         _assert_not_duplicate_test_case(conn, payload_for_check, exclude_id=test_case_id)
         saved_id = _upsert_row(conn, "test_case", fields, test_case_id)
 
@@ -5483,6 +5888,8 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
             SELECT tc.*,
                    a.title AS app_title,
                    a.executable_name AS app_executable,
+                   COALESCE(av.version_label, a.version) AS app_version,
+                   av.version_label AS app_version_label,
                    ap.name AS app_preset_name,
                    ap.settings_json AS app_settings_json,
                    d.model AS display_model,
@@ -5496,6 +5903,7 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
                    p.target_game_exe
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
+            LEFT JOIN application_version av ON av.id = tc.application_version_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             JOIN display d ON d.id = tc.display_id
             JOIN project p ON p.id = tc.project_id

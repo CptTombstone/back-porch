@@ -18,7 +18,9 @@ from analysis.compare import (
     compute_compare_waveforms,
     list_compare_candidates,
 )
+from analysis.invariants import format_upscaling_stage_label, upscaling_stages_for_case
 from analysis.sc_telemetry import leaf_location, short_shard_id
+from analysis.settings import format_setting_token, parse_json_dict
 import services
 from ui.colors import (
     VENDOR_COLORS,
@@ -109,11 +111,30 @@ def _format_count_short(n: int) -> str:
 
 
 def _build_case_label(tc: dict[str, Any], *, include_project: bool = False) -> str:
-    base = f"#{tc['id']} {fg_title(tc)}"
     app = str(tc.get("tested_app") or "").strip()
-    if app:
-        short_app = app.split("(")[0].strip()
-        base = f"#{tc['id']} {short_app} · {fg_title(tc)}"
+    short_app = app.split("(")[0].strip() if app else ""
+    app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
+    ups_stages = upscaling_stages_for_case(tc)
+    ups_txt = " + ".join(format_upscaling_stage_label(s) for s in ups_stages) if ups_stages else ""
+    fg_txt = fg_title(tc)
+
+    ov = parse_json_dict(tc.get("setting_overrides_json"))
+    ov_tokens = [format_setting_token(k, v) for k, v in sorted(ov.items())]
+
+    parts: list[str] = [f"#{tc['id']}"]
+    if short_app:
+        parts.append(f"{short_app} v{app_ver}" if app_ver else short_app)
+    elif app_ver:
+        parts.append(f"v{app_ver}")
+
+    if ups_txt:
+        parts.append(ups_txt)
+    if fg_txt != "Baseline" or (not ups_txt and not ov_tokens):
+        parts.append(fg_txt)
+    if ov_tokens:
+        parts.append(" · ".join(ov_tokens[:3]))
+
+    base = f"{parts[0]} {' · '.join(parts[1:])}" if len(parts) > 1 else parts[0]
     if include_project and tc.get("project_name"):
         base += f" [{tc['project_name']}]"
     return base
@@ -678,7 +699,22 @@ def render_compare_tab(
                                         for r in runs_list:
                                             rid = int(r["id"])
                                             run_in_tray = ("run", rid) in tray_keys
-                                            run_lbl = f"#{cid} R{r['index']} · {fg_title(tc)}"
+                                            ups_stages = upscaling_stages_for_case(tc)
+                                            ups_txt = " + ".join(format_upscaling_stage_label(s) for s in ups_stages) if ups_stages else ""
+                                            ov = parse_json_dict(tc.get("setting_overrides_json"))
+                                            ov_txt = " · ".join(format_setting_token(k, v) for k, v in sorted(ov.items())[:2])
+                                            run_bits = [f"#{cid} R{r['index']}"]
+                                            app_ver_r = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
+                                            if app_ver_r:
+                                                run_bits.append(f"v{app_ver_r}")
+                                            if ups_txt:
+                                                run_bits.append(ups_txt)
+                                            fg_r = fg_title(tc)
+                                            if fg_r != "Baseline" or (not ups_txt and not ov_txt):
+                                                run_bits.append(fg_r)
+                                            if ov_txt:
+                                                run_bits.append(ov_txt)
+                                            run_lbl = " · ".join(run_bits)
                                             if multi_proj:
                                                 run_lbl += f" [{tc['project_name']}]"
                                             run_sub = _build_tray_sublabel(

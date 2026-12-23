@@ -12,6 +12,16 @@ from analysis.case_matrix import (
     VSYNC_PROVIDERS,
 )
 from analysis.invariants import format_app_setting_entry
+from analysis.settings import (
+    coerce_setting_value,
+    compute_sparse_overrides,
+    format_setting_label,
+    format_setting_token,
+    format_setting_value,
+    is_reconstruction_tech,
+    parse_allowed_values,
+    parse_json_dict,
+)
 import services
 from ui.helpers import app_option, layer_rank, parse_extra, tech_config_option
 
@@ -70,6 +80,23 @@ def open_case_dialog(
     is_edit = editing_case is not None
 
     app_opts = _opt_map(ref_data["applications"], app_option, none_label=None)
+    all_versions = ref_data.get("application_versions") or []
+    versions_by_app: dict[int, list[dict[str, Any]]] = {}
+    for av in all_versions:
+        versions_by_app.setdefault(int(av["application_id"]), []).append(av)
+
+    def _version_opts_for(app_id: Any) -> dict[Any, str]:
+        opts: dict[Any, str] = {None: "None (Unspecified)"}
+        if app_id is not None:
+            for av in versions_by_app.get(int(app_id), []):
+                opts[int(av["id"])] = f"v{av['version_label']}"
+        return opts
+
+    all_defs = ref_data.get("application_setting_defs") or []
+    defs_by_app: dict[int, list[dict[str, Any]]] = {}
+    for sd in all_defs:
+        defs_by_app.setdefault(int(sd["application_id"]), []).append(sd)
+
     all_presets = ref_data.get("application_presets") or []
     presets_by_app: dict[int, list[dict[str, Any]]] = {}
     preset_by_id: dict[int, dict[str, Any]] = {}
@@ -120,6 +147,8 @@ def open_case_dialog(
     active_stack_ids: list[int] = [
         int(cid) for cid in (src.get("tech_config_ids") or []) if int(cid) in tech_by_id
     ]
+    active_overrides: dict[str, Any] = parse_json_dict(src.get("setting_overrides_json"))
+    override_ui_state: dict[str, Any] = {"adding": False, "picked_key": None}
 
     with ui.dialog() as dialog, ui.card().classes(
         "ll-dialog p-5 gap-4"
@@ -139,15 +168,22 @@ def open_case_dialog(
                 ui.button(icon="close", on_click=dialog.close).props("flat round dense size=sm").classes("ll-btn-ghost")
 
         init_app_id = _selected("application_id", app_opts, next(iter(app_opts)))
+        init_ver_opts = _version_opts_for(init_app_id)
+        init_ver_id = _selected("application_version_id", init_ver_opts, None)
         init_preset_opts = _preset_opts_for(init_app_id)
         init_preset_id = _selected("application_preset_id", init_preset_opts, None)
 
         with ui.column().classes("w-full overflow-y-auto max-h-[74vh] pr-2 gap-3"):
-            with ui.grid(columns=2).classes("w-full gap-3"):
+            with ui.grid(columns=3).classes("w-full gap-3"):
                 app_sel = ui.select(
                     app_opts,
                     value=init_app_id,
                     label="Application *",
+                ).props("dense outlined")
+                ver_sel = ui.select(
+                    init_ver_opts,
+                    value=init_ver_id,
+                    label="Version (optional)",
                 ).props("dense outlined")
                 preset_sel = ui.select(
                     init_preset_opts,
@@ -155,42 +191,180 @@ def open_case_dialog(
                     label="Settings Preset (optional)",
                 ).props("dense outlined")
 
-                @ui.refreshable
-                def preset_preview() -> None:
-                    cur_pid = preset_sel.value
-                    pr_obj = preset_by_id.get(int(cur_pid)) if cur_pid is not None else None
-                    if not pr_obj:
-                        return
-                    parsed_settings = parse_extra(pr_obj.get("settings_json"))
+            @ui.refreshable
+            def preset_and_overrides_section() -> None:
+                cur_aid = int(app_sel.value) if app_sel.value is not None else None
+                cur_pid = preset_sel.value
+                pr_obj = preset_by_id.get(int(cur_pid)) if cur_pid is not None else None
+                base_settings = parse_json_dict(pr_obj.get("settings_json")) if pr_obj else {}
+                app_defs = defs_by_app.get(cur_aid, []) if cur_aid is not None else []
+                defs_by_key = {str(d["setting_key"]): d for d in app_defs}
+
+                if pr_obj:
                     with ui.column().classes(
-                        "col-span-2 w-full ll-surface-inset ll-border px-2.5 py-1.5 gap-1"
+                        "w-full ll-surface-inset ll-border px-2.5 py-1.5 gap-1"
                     ).style("border-radius: 2px;"):
-                        ui.label(f"Preset Settings Preview — {pr_obj['name']}").classes(
-                            "ll-facet-label"
-                        )
-                        if parsed_settings:
+                        ui.label(f"Preset Baseline — {pr_obj['name']}").classes("ll-facet-label")
+                        if base_settings:
                             with ui.row().classes("w-full gap-1 flex-wrap"):
-                                for k, v in sorted(parsed_settings.items()):
-                                    tok = format_app_setting_entry(str(k), v)
+                                ordered_keys = [
+                                    str(d["setting_key"]) for d in app_defs if str(d["setting_key"]) in base_settings
+                                ] + sorted(k for k in base_settings if k not in defs_by_key)
+                                for k in ordered_keys:
+                                    tok = format_setting_token(k, base_settings[k], setting_def=defs_by_key.get(k))
                                     if tok:
                                         ui.label(tok).classes("ll-tag ll-tag-neutral")
                         else:
-                            ui.label("No settings_json keys defined for this preset.").classes(
+                            ui.label("No baseline settings defined for this preset.").classes(
                                 "text-[0.6875rem] ll-text-subtle"
                             )
 
-                preset_preview()
+                # Setting Overrides (Delta vs. Preset)
+                with ui.column().classes("w-full ll-panel p-2.5 gap-2"):
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        ui.label(f"Setting Overrides (Delta vs. Preset) · {len(active_overrides)}").classes("ll-section-label")
+                        if app_defs:
+                            ui.button(
+                                "+ Override Setting",
+                                icon="tune",
+                                color=None,
+                                on_click=lambda: (
+                                    override_ui_state.__setitem__("adding", not override_ui_state["adding"]),
+                                    preset_and_overrides_section.refresh(),
+                                ),
+                            ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2")
 
-                def on_app_change(e: Any) -> None:
-                    new_opts = _preset_opts_for(e.value)
-                    preset_sel.options = new_opts
-                    if preset_sel.value not in new_opts:
-                        preset_sel.value = None
-                    preset_sel.update()
-                    preset_preview.refresh()
+                    if active_overrides:
+                        with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
+                            ordered_ov = [
+                                str(d["setting_key"]) for d in app_defs if str(d["setting_key"]) in active_overrides
+                            ] + sorted(k for k in active_overrides if k not in defs_by_key)
+                            for ok in ordered_ov:
+                                sd = defs_by_key.get(ok)
+                                lbl = (str(sd["display_label"]) if sd else format_setting_label(ok))
+                                new_v_str = format_setting_value(active_overrides[ok])
+                                if ok in base_settings:
+                                    old_v_str = format_setting_value(base_settings[ok])
+                                    chip_txt = f"{lbl}: {new_v_str} (was {old_v_str})"
+                                else:
+                                    chip_txt = f"{lbl}: {new_v_str}"
+                                with ui.row().classes("items-center gap-1 ll-tag ll-badge-warn pr-1"):
+                                    ui.label(chip_txt).classes("text-xs font-medium")
+                                    ui.button(
+                                        icon="close",
+                                        color=None,
+                                        on_click=lambda k=ok: (
+                                            active_overrides.pop(k, None),
+                                            preset_and_overrides_section.refresh(),
+                                        ),
+                                    ).props("flat round dense size=xs").classes("ll-btn-ghost")
+                    elif not override_ui_state["adding"]:
+                        hint_txt = (
+                            "No overrides — inherits preset baseline verbatim."
+                            if pr_obj
+                            else ("Click '+ Override Setting' to specify per-case tracked settings." if app_defs else "Define tracked settings on this Application in '4. Library & DB' to add typed overrides.")
+                        )
+                        ui.label(hint_txt).classes("text-[0.6875rem] ll-text-subtle")
 
-                app_sel.on_value_change(on_app_change)
-                preset_sel.on_value_change(lambda _e: preset_preview.refresh())
+                    if override_ui_state["adding"] and app_defs:
+                        pick_opts = {str(d["setting_key"]): str(d["display_label"]) for d in app_defs}
+                        cur_pick = override_ui_state.get("picked_key")
+                        if cur_pick not in pick_opts:
+                            cur_pick = next(iter(pick_opts))
+                            override_ui_state["picked_key"] = cur_pick
+                        picked_def = defs_by_key[cur_pick]
+                        ptype = str(picked_def.get("value_type") or "choice")
+                        allowed = parse_allowed_values(picked_def.get("allowed_values_json"))
+                        cur_eff_val = active_overrides.get(cur_pick, base_settings.get(cur_pick))
+
+                        with ui.row().classes("w-full items-center gap-2 ll-surface-inset ll-border p-2 flex-nowrap").style(
+                            "border-radius: 2px;"
+                        ):
+                            ui.select(
+                                pick_opts,
+                                value=cur_pick,
+                                label="Tracked Setting",
+                                on_change=lambda e: (
+                                    override_ui_state.__setitem__("picked_key", str(e.value)),
+                                    preset_and_overrides_section.refresh(),
+                                ),
+                            ).props("dense outlined").classes("w-48 shrink-0")
+
+                            val_holder: dict[str, Any] = {"val": cur_eff_val}
+                            if ptype == "choice":
+                                opts_c = list(allowed)
+                                cur_s = str(cur_eff_val).strip() if cur_eff_val not in (None, "") else ""
+                                if cur_s and cur_s not in opts_c:
+                                    opts_c.append(cur_s)
+                                init_c = cur_s if cur_s in opts_c else (opts_c[0] if opts_c else "")
+                                val_holder["val"] = init_c
+                                ui.select(
+                                    opts_c,
+                                    value=init_c,
+                                    label="Override Value",
+                                    on_change=lambda e: val_holder.__setitem__("val", e.value),
+                                ).props("dense outlined").classes("flex-1")
+                            elif ptype == "boolean":
+                                init_b = bool(cur_eff_val) if cur_eff_val is not None else True
+                                val_holder["val"] = init_b
+                                ui.switch(
+                                    "On" if init_b else "Off",
+                                    value=init_b,
+                                    on_change=lambda e: val_holder.__setitem__("val", bool(e.value)),
+                                ).props("dense").classes("flex-1 text-xs")
+                            elif ptype == "number":
+                                init_n = coerce_setting_value(cur_eff_val, "number") if cur_eff_val not in (None, "") else None
+                                val_holder["val"] = init_n
+                                ui.number(
+                                    "Override Value",
+                                    value=init_n if isinstance(init_n, (int, float)) else None,
+                                    on_change=lambda e: val_holder.__setitem__("val", coerce_setting_value(e.value, "number")),
+                                ).props("dense outlined").classes("flex-1 ll-num")
+                            else:
+                                init_t = str(cur_eff_val) if cur_eff_val not in (None, "") else ""
+                                val_holder["val"] = init_t
+                                ui.input(
+                                    "Override Value",
+                                    value=init_t,
+                                    on_change=lambda e: val_holder.__setitem__("val", (e.value or "").strip()),
+                                ).props("dense outlined").classes("flex-1")
+
+                            def _apply_override(k: str = cur_pick, vt: str = ptype) -> None:
+                                coerced = coerce_setting_value(val_holder["val"], vt)
+                                if coerced is None:
+                                    ui.notify("Select or enter a value.", type="warning")
+                                    return
+                                active_overrides[k] = coerced
+                                override_ui_state["adding"] = False
+                                preset_and_overrides_section.refresh()
+
+                            ui.button("Apply", color=None, on_click=_apply_override).props("dense no-caps").classes(
+                                "ll-btn-primary text-xs px-2.5 shrink-0"
+                            )
+
+            preset_and_overrides_section()
+
+            def on_app_change(e: Any) -> None:
+                new_v_opts = _version_opts_for(e.value)
+                ver_sel.options = new_v_opts
+                if ver_sel.value not in new_v_opts:
+                    ver_sel.value = None
+                ver_sel.update()
+
+                new_opts = _preset_opts_for(e.value)
+                preset_sel.options = new_opts
+                if preset_sel.value not in new_opts:
+                    preset_sel.value = None
+                preset_sel.update()
+                active_overrides.clear()
+                override_ui_state["adding"] = False
+                override_ui_state["picked_key"] = None
+                preset_and_overrides_section.refresh()
+
+            app_sel.on_value_change(on_app_change)
+            preset_sel.on_value_change(lambda _e: preset_and_overrides_section.refresh())
+
+            with ui.grid(columns=2).classes("w-full gap-3"):
 
                 disp_sel = ui.select(
                     disp_opts,
@@ -222,7 +396,7 @@ def open_case_dialog(
             # Composable Pipeline Tech Stack Builder
             with ui.column().classes("w-full pt-3 ll-divider-t gap-2.5"):
                 with ui.row().classes("w-full items-center justify-between"):
-                    ui.label("Pipeline Tech Stack (Latency Tech · Frame Gen · Frame Warp)").classes(
+                    ui.label("Pipeline Tech Stack (Reconstruction · Frame Gen · Frame Warp · Latency)").classes(
                         "ll-section-label"
                     )
                     ui.label("Empty = Pure Baseline").classes("text-[0.6875rem] ll-text-subtle")
@@ -244,10 +418,28 @@ def open_case_dialog(
                             if cid_int in active_stack_ids:
                                 ui.notify("That config is already in the pipeline stack.", type="warning")
                                 return
+                            new_cfg = tech_by_id.get(cid_int) or {}
+                            if is_reconstruction_tech(new_cfg):
+                                existing_recon = [
+                                    x for x in active_stack_ids if is_reconstruction_tech(tech_by_id.get(x))
+                                ]
+                                if existing_recon:
+                                    old_names = ", ".join(
+                                        str((tech_by_id.get(x) or {}).get("technology_name") or f"#{x}")
+                                        for x in existing_recon
+                                    )
+                                    active_stack_ids[:] = [x for x in active_stack_ids if x not in existing_recon]
+                                    ui.notify(
+                                        f"Replaced {old_names} with {new_cfg.get('technology_name')} (at most one Reconstruction stage per case).",
+                                        type="info",
+                                    )
                             active_stack_ids.append(cid_int)
-                            # Auto-order by integration layer (IN_GAME -> INJECTOR_MOD -> DRIVER -> EXTERNAL_APP)
+                            # Auto-order by stage + integration layer
                             active_stack_ids.sort(
-                                key=lambda x: layer_rank((tech_by_id.get(x) or {}).get("integration_layer"))
+                                key=lambda x: (
+                                    0 if is_reconstruction_tech(tech_by_id.get(x)) else 1,
+                                    layer_rank((tech_by_id.get(x) or {}).get("integration_layer")),
+                                )
                             )
                             stack_list.refresh()
 
@@ -336,10 +528,17 @@ def open_case_dialog(
             cap_num = _parse_num(cap_in.value)
             cap_val = int(cap_num) if cap_num is not None and cap_num > 0 else None
 
+            sel_pid = int(preset_sel.value) if preset_sel.value is not None else None
+            pr_obj = preset_by_id.get(sel_pid) if sel_pid is not None else None
+            base_settings = parse_json_dict(pr_obj.get("settings_json")) if pr_obj else {}
+            sparse_ov = compute_sparse_overrides(base_settings, active_overrides) if pr_obj else dict(active_overrides)
+
             payload = {
                 "project_id": project_id,
                 "application_id": int(app_sel.value),
-                "application_preset_id": int(preset_sel.value) if preset_sel.value is not None else None,
+                "application_version_id": int(ver_sel.value) if ver_sel.value is not None else None,
+                "application_preset_id": sel_pid,
+                "setting_overrides_json": sparse_ov,
                 "display_id": int(disp_sel.value),
                 "operating_system_id": os_sel.value,
                 "system_profile_id": sys_sel.value,

@@ -2,11 +2,23 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import closing, contextmanager
+import json
 import os
 from pathlib import Path
 import sqlite3
 import threading
 from typing import Any, Iterator
+
+from analysis.settings import (
+    default_render_scale_for_mode,
+    format_model_preset,
+    infer_setting_def_from_values,
+    is_instruction_token,
+    is_scaling_mode_token,
+    normalize_legacy_model_variant,
+    parse_allowed_values,
+    parse_json_dict,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "latency_lab.db"
@@ -440,7 +452,10 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
     index_stmts = (
         "CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
+        "CREATE INDEX IF NOT EXISTS idx_application_version_app ON application_version(application_id);",
+        "CREATE INDEX IF NOT EXISTS idx_application_setting_def_app ON application_setting_def(application_id, sort_order);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);",
@@ -466,7 +481,9 @@ CREATE TABLE test_case__new (
     id                            INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id                    INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
     application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
+    application_version_id        INTEGER REFERENCES application_version(id) ON DELETE SET NULL,
     application_preset_id         INTEGER REFERENCES application_presets(id) ON DELETE SET NULL,
+    setting_overrides_json        TEXT NOT NULL DEFAULT '{}',
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
     display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
@@ -757,6 +774,590 @@ def ensure_frametime_series_schema(conn: sqlite3.Connection) -> bool:
     return True
 
 
+_UPSCALING_SEED_ROWS: tuple[tuple[Any, ...], ...] = (
+    ("DLSS-SR",    "NVIDIA",     "IN_GAME", "AI_INTERP", "reconstruction", 0, 0, 1, 0),
+    ("DLSS-RR",    "NVIDIA",     "IN_GAME", "AI_INTERP", "reconstruction", 0, 0, 1, 1),
+    ("AMD FSR",    "AMD",        "IN_GAME", "AI_INTERP", "reconstruction", 0, 0, 1, 0),
+    ("Intel XeSS", "Intel",      "IN_GAME", "AI_INTERP", "reconstruction", 0, 0, 1, 0),
+    ("Unreal TSR", "Epic Games", "IN_GAME", "OTHER",     "reconstruction", 0, 0, 1, 0),
+    ("Native",     "Generic",    "IN_GAME", "OTHER",     "reconstruction", 0, 0, 1, 0),
+)
+
+_TECH_NAME_CONSOLIDATIONS: tuple[tuple[str, str], ...] = (
+    ("DLSS Super Resolution", "DLSS-SR"),
+    ("DLSS Ray Reconstruction", "DLSS-RR"),
+)
+
+_RECON_CONFIG_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("scaling_mode", "TEXT"),
+    ("render_scale_pct", "REAL"),
+    ("model_preset", "TEXT"),
+    ("model_variant", "TEXT"),
+    ("instruction", "TEXT"),
+)
+
+_ARCH_TOKENS_LOWER: frozenset[str] = frozenset({"transformer", "cnn", "trn", "trnv2", "trn v2", "transformer v2"})
+
+
+def ensure_pipeline_upscaling_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently normalize pipeline_technology `stage_category` and decoupled `pipeline_tech_config` columns + backfill."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(pipeline_technology);")}
+    if not cols:
+        return False
+    changed = False
+    if "upscales_frames" not in cols:
+        conn.execute("ALTER TABLE pipeline_technology ADD COLUMN upscales_frames INTEGER NOT NULL DEFAULT 0;")
+        changed = True
+    if "denoises_frames" not in cols:
+        conn.execute("ALTER TABLE pipeline_technology ADD COLUMN denoises_frames INTEGER NOT NULL DEFAULT 0;")
+        changed = True
+    if "stage_category" not in cols:
+        conn.execute("ALTER TABLE pipeline_technology ADD COLUMN stage_category TEXT NOT NULL DEFAULT 'other';")
+        changed = True
+
+    # Consolidate legacy verbose DLSS reconstruction names into DLSS-SR / DLSS-RR without losing configs
+    for old_name, new_name in _TECH_NAME_CONSOLIDATIONS:
+        old_row = conn.execute(
+            "SELECT id FROM pipeline_technology WHERE name = ?;", (old_name,)
+        ).fetchone()
+        if not old_row:
+            continue
+        old_id = int(old_row["id"])
+        new_row = conn.execute(
+            "SELECT id FROM pipeline_technology WHERE name = ?;", (new_name,)
+        ).fetchone()
+        if new_row:
+            new_id = int(new_row["id"])
+            conn.execute(
+                "UPDATE pipeline_tech_config SET technology_id = ? WHERE technology_id = ?;",
+                (new_id, old_id),
+            )
+            conn.execute("DELETE FROM pipeline_technology WHERE id = ?;", (old_id,))
+        else:
+            conn.execute(
+                "UPDATE pipeline_technology SET name = ? WHERE id = ?;",
+                (new_name, old_id),
+            )
+        changed = True
+
+    for row in _UPSCALING_SEED_ROWS:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO pipeline_technology (
+                name, vendor, integration_layer, mechanism, stage_category,
+                reduces_latency, generates_frames, upscales_frames, denoises_frames
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            row,
+        )
+        if cur.rowcount and cur.rowcount > 0:
+            changed = True
+
+    # Idempotently migrate any legacy upscaling/denoiser/other stage_category values cleanly
+    cur_r = conn.execute(
+        """
+        UPDATE pipeline_technology
+        SET stage_category = 'reconstruction', upscales_frames = 1
+        WHERE (upscales_frames = 1 OR denoises_frames = 1 OR LOWER(stage_category) IN ('upscaling', 'denoiser'))
+          AND (stage_category != 'reconstruction' OR upscales_frames != 1);
+        """
+    )
+    if cur_r.rowcount and cur_r.rowcount > 0:
+        changed = True
+    cur_l = conn.execute(
+        """
+        UPDATE pipeline_technology
+        SET stage_category = 'latency'
+        WHERE reduces_latency = 1 AND stage_category = 'other';
+        """
+    )
+    if cur_l.rowcount and cur_l.rowcount > 0:
+        changed = True
+    cur_f = conn.execute(
+        """
+        UPDATE pipeline_technology
+        SET stage_category = 'frame_gen'
+        WHERE generates_frames = 1 AND reduces_latency = 0 AND stage_category = 'other';
+        """
+    )
+    if cur_f.rowcount and cur_f.rowcount > 0:
+        changed = True
+
+    # Ensure decoupled columns on pipeline_tech_config
+    cfg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(pipeline_tech_config);")}
+    if cfg_cols:
+        for col_name, col_type in _RECON_CONFIG_COLUMNS:
+            if col_name not in cfg_cols:
+                conn.execute(f"ALTER TABLE pipeline_tech_config ADD COLUMN {col_name} {col_type};")
+                cfg_cols.add(col_name)
+                changed = True
+
+        # Non-destructive backfill of legacy reconstruction and frame_gen configs
+        rows = conn.execute(
+            """
+            SELECT cfg.id, cfg.quality_preset, cfg.scaling_mode, cfg.render_scale_pct,
+                   cfg.model_preset, cfg.model_variant, cfg.instruction, cfg.extra_params,
+                   t.name AS tech_name, t.stage_category, t.upscales_frames, t.denoises_frames, t.generates_frames
+            FROM pipeline_tech_config cfg
+            JOIN pipeline_technology t ON t.id = cfg.technology_id;
+            """
+        ).fetchall()
+
+        for r in rows:
+            cid = int(r["id"])
+            is_recon = (
+                str(r["stage_category"] or "").lower() == "reconstruction"
+                or bool(r["upscales_frames"])
+                or bool(r["denoises_frames"])
+            )
+            qp = str(r["quality_preset"] or "").strip() or None
+            sm = str(r["scaling_mode"] or "").strip() or None
+            rs = r["render_scale_pct"]
+            mp = str(r["model_preset"] or "").strip() or None
+            mv = str(r["model_variant"] or "").strip() or None
+            instr = str(r["instruction"] or "").strip() or None
+            extra = parse_json_dict(r["extra_params"])
+            extra_dirty = False
+
+            new_qp, new_sm, new_rs, new_mp, new_mv, new_instr = qp, sm, rs, mp, mv, instr
+
+            if is_recon:
+                # 1. Legacy quality_preset holding a scaling tier -> scaling_mode + default render_scale_pct
+                if not new_sm and qp and is_scaling_mode_token(qp):
+                    new_sm = qp
+                    new_qp = None
+                # 2. Migrate any prior INT8/FP8 stored in model_variant -> instruction, and TRN/TRNv2 -> Transformer
+                if new_mv:
+                    if is_instruction_token(new_mv):
+                        if not new_instr:
+                            new_instr = new_mv.upper()
+                        new_mv = None
+                    else:
+                        new_mv = normalize_legacy_model_variant(new_mv)
+                # 3. Extract duplicated extra_params keys into first-class columns
+                if "scaling_mode" in extra:
+                    if not new_sm and str(extra["scaling_mode"] or "").strip():
+                        new_sm = str(extra["scaling_mode"]).strip()
+                    extra.pop("scaling_mode", None)
+                    extra_dirty = True
+                if "render_scale_pct" in extra:
+                    if new_rs is None and extra["render_scale_pct"] not in (None, ""):
+                        try:
+                            new_rs = float(extra["render_scale_pct"])
+                        except (TypeError, ValueError):
+                            pass
+                    extra.pop("render_scale_pct", None)
+                    extra_dirty = True
+                if "instruction" in extra:
+                    raw_ins = str(extra["instruction"] or "").strip()
+                    if raw_ins and not new_instr:
+                        new_instr = raw_ins
+                    extra.pop("instruction", None)
+                    extra_dirty = True
+                for arch_key in ("model_architecture", "model_variant"):
+                    if arch_key in extra:
+                        raw_arch = str(extra[arch_key] or "").strip()
+                        if raw_arch:
+                            if is_instruction_token(raw_arch):
+                                if not new_instr:
+                                    new_instr = raw_arch.upper()
+                            elif not new_mv:
+                                new_mv = normalize_legacy_model_variant(raw_arch)
+                        extra.pop(arch_key, None)
+                        extra_dirty = True
+                if "model_preset" in extra:
+                    raw_ep_mp = str(extra["model_preset"] or "").strip()
+                    if raw_ep_mp:
+                        if is_instruction_token(raw_ep_mp):
+                            if not new_instr:
+                                new_instr = raw_ep_mp.upper()
+                        elif raw_ep_mp.lower() in _ARCH_TOKENS_LOWER:
+                            if not new_mv:
+                                new_mv = normalize_legacy_model_variant(raw_ep_mp)
+                        elif not new_mp:
+                            new_mp = format_model_preset(raw_ep_mp)
+                    extra.pop("model_preset", None)
+                    extra_dirty = True
+
+                # Populate default render_scale_pct if scaling_mode is known and render_scale_pct is blank
+                if new_sm and new_rs is None:
+                    def_pct = default_render_scale_for_mode(new_sm)
+                    if def_pct is not None:
+                        new_rs = def_pct
+            elif bool(r["generates_frames"]):
+                # Frame Gen backfill: DLSS-FG / DLSS-MFG preset letter/label -> model_preset (keep LSFG Performance intact)
+                t_up = str(r["tech_name"] or "").upper()
+                if not new_mp and qp:
+                    is_letter_preset = (
+                        (len(qp) == 1 and qp.isalpha())
+                        or qp.lower().startswith("preset ")
+                        or "DLSS" in t_up
+                    )
+                    if is_letter_preset and qp.lower() != "performance":
+                        new_mp = format_model_preset(qp)
+
+            new_extra_json = (
+                json.dumps(extra, sort_keys=True, separators=(",", ":")) if extra else None
+            )
+            if (
+                new_qp != qp
+                or new_sm != sm
+                or new_rs != rs
+                or new_mp != mp
+                or new_mv != mv
+                or new_instr != instr
+                or extra_dirty
+            ):
+                conn.execute(
+                    """
+                    UPDATE pipeline_tech_config
+                    SET quality_preset = ?,
+                        scaling_mode = ?,
+                        render_scale_pct = ?,
+                        model_preset = ?,
+                        model_variant = ?,
+                        instruction = ?,
+                        extra_params = ?
+                    WHERE id = ?;
+                    """,
+                    (new_qp, new_sm, new_rs, new_mp, new_mv, new_instr, new_extra_json, cid),
+                )
+                changed = True
+
+    return changed
+
+
+def ensure_app_settings_model_schema(db_path: Path = DB_PATH) -> dict[str, int]:
+    """Idempotently normalize application_version, application_setting_def, and test_case overrides.
+
+    - Creates `application_version` and `application_setting_def` tables.
+    - Adds `application_version_id` and `setting_overrides_json` to `test_case`.
+    - Deduplicates `application` rows sharing `(lower(trim(title)), lower(trim(executable_name)))`
+      into one `application` row + distinct `application_version` rows, repointing presets,
+      setting defs, and test cases inside a single transaction without deleting any user presets.
+    - Auto-harvests existing `application_presets.settings_json` keys into `application_setting_def`.
+    """
+    summary = {
+        "versions_created": 0,
+        "apps_deduplicated": 0,
+        "cases_version_linked": 0,
+        "setting_defs_harvested": 0,
+    }
+    mutated = False
+    with get_connection(db_path) as conn:
+        tables = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            )
+        }
+        if "application" not in tables or "test_case" not in tables:
+            return summary
+
+        if "application_version" not in tables:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS application_version (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    application_id  INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+                    version_label   TEXT NOT NULL,
+                    release_notes   TEXT,
+                    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                    UNIQUE(application_id, version_label)
+                );
+                """
+            )
+            mutated = True
+
+        if "application_setting_def" not in tables:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS application_setting_def (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    application_id      INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+                    setting_key         TEXT NOT NULL,
+                    display_label       TEXT NOT NULL,
+                    value_type          TEXT NOT NULL DEFAULT 'choice' CHECK (value_type IN ('choice', 'boolean', 'number', 'text')),
+                    allowed_values_json TEXT NOT NULL DEFAULT '[]',
+                    sort_order          INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(application_id, setting_key)
+                );
+                """
+            )
+            mutated = True
+
+        tc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(test_case);")}
+        if "application_version_id" not in tc_cols:
+            conn.execute(
+                "ALTER TABLE test_case ADD COLUMN application_version_id INTEGER REFERENCES application_version(id) ON DELETE SET NULL;"
+            )
+            mutated = True
+        if "setting_overrides_json" not in tc_cols:
+            conn.execute("ALTER TABLE test_case ADD COLUMN setting_overrides_json TEXT NOT NULL DEFAULT '{}';")
+            mutated = True
+
+        # --- Step 1: Extract application.version -> application_version & deduplicate applications ---
+        app_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, title, executable_name, version FROM application ORDER BY id ASC;"
+            ).fetchall()
+        ]
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for row in app_rows:
+            g_key = (
+                str(row.get("title") or "").strip().lower(),
+                str(row.get("executable_name") or "").strip().lower(),
+            )
+            groups[g_key].append(row)
+
+        def _get_or_create_version(app_id: int, v_label: str) -> int:
+            nonlocal mutated
+            existing = conn.execute(
+                "SELECT id FROM application_version WHERE application_id = ? AND version_label = ?;",
+                (app_id, v_label),
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
+            cur = conn.execute(
+                "INSERT INTO application_version (application_id, version_label) VALUES (?, ?);",
+                (app_id, v_label),
+            )
+            summary["versions_created"] += 1
+            mutated = True
+            return int(cur.lastrowid)
+
+        for grp in groups.values():
+            canon_id = int(grp[0]["id"])
+            # Track existing preset names on canon_id (case-insensitive) to avoid collisions without deleting presets
+            existing_preset_names = {
+                str(r["name"] or "").strip().lower()
+                for r in conn.execute(
+                    "SELECT name FROM application_presets WHERE application_id = ?;",
+                    (canon_id,),
+                ).fetchall()
+            }
+
+            for row in grp:
+                rid = int(row["id"])
+                v_label = str(row.get("version") or "").strip()
+
+                if v_label:
+                    ver_id = _get_or_create_version(canon_id, v_label)
+                    cur_tc = conn.execute(
+                        """
+                        UPDATE test_case
+                        SET application_version_id = ?
+                        WHERE application_id = ? AND application_version_id IS NULL;
+                        """,
+                        (ver_id, rid),
+                    )
+                    if cur_tc.rowcount and cur_tc.rowcount > 0:
+                        summary["cases_version_linked"] += int(cur_tc.rowcount)
+                        mutated = True
+                    # Clear legacy application.version on canonical row so subsequent migrations stay strictly no-op
+                    if rid == canon_id:
+                        conn.execute("UPDATE application SET version = NULL WHERE id = ?;", (canon_id,))
+                        mutated = True
+
+                if rid == canon_id:
+                    continue
+
+                # Repoint any existing application_version rows on dup app -> canon_id
+                dup_vers = conn.execute(
+                    "SELECT id, version_label, release_notes FROM application_version WHERE application_id = ? ORDER BY id ASC;",
+                    (rid,),
+                ).fetchall()
+                for dv in dup_vers:
+                    dv_id = int(dv["id"])
+                    dv_lbl = str(dv["version_label"]).strip()
+                    target_vid = _get_or_create_version(canon_id, dv_lbl)
+                    conn.execute(
+                        "UPDATE test_case SET application_version_id = ? WHERE application_version_id = ?;",
+                        (target_vid, dv_id),
+                    )
+                    conn.execute("DELETE FROM application_version WHERE id = ?;", (dv_id,))
+
+                # Repoint application_presets without deleting any user presets
+                dup_presets = conn.execute(
+                    "SELECT id, name FROM application_presets WHERE application_id = ? ORDER BY id ASC;",
+                    (rid,),
+                ).fetchall()
+                for dp in dup_presets:
+                    dp_id = int(dp["id"])
+                    dp_name = str(dp["name"] or "").strip()
+                    new_name = dp_name
+                    if new_name.lower() in existing_preset_names:
+                        suffix = f" ({v_label})" if v_label else f" (#{dp_id})"
+                        candidate = f"{dp_name}{suffix}"
+                        if candidate.lower() in existing_preset_names:
+                            candidate = f"{dp_name} (#{dp_id})"
+                        new_name = candidate
+                    existing_preset_names.add(new_name.lower())
+                    conn.execute(
+                        "UPDATE application_presets SET application_id = ?, name = ? WHERE id = ?;",
+                        (canon_id, new_name, dp_id),
+                    )
+
+                # Repoint / merge application_setting_def rows if any exist on dup app
+                dup_defs = conn.execute(
+                    "SELECT * FROM application_setting_def WHERE application_id = ? ORDER BY sort_order ASC, id ASC;",
+                    (rid,),
+                ).fetchall()
+                for dd in dup_defs:
+                    ex_def = conn.execute(
+                        "SELECT id, allowed_values_json FROM application_setting_def WHERE application_id = ? AND setting_key = ?;",
+                        (canon_id, dd["setting_key"]),
+                    ).fetchone()
+                    if ex_def:
+                        merged_vals = parse_allowed_values(ex_def["allowed_values_json"])
+                        for v in parse_allowed_values(dd["allowed_values_json"]):
+                            if v not in merged_vals:
+                                merged_vals.append(v)
+                        conn.execute(
+                            "UPDATE application_setting_def SET allowed_values_json = ? WHERE id = ?;",
+                            (json.dumps(merged_vals), int(ex_def["id"])),
+                        )
+                        conn.execute("DELETE FROM application_setting_def WHERE id = ?;", (int(dd["id"]),))
+                    else:
+                        conn.execute(
+                            "UPDATE application_setting_def SET application_id = ? WHERE id = ?;",
+                            (canon_id, int(dd["id"])),
+                        )
+
+                # Repoint all test cases to canonical application_id
+                conn.execute(
+                    "UPDATE test_case SET application_id = ? WHERE application_id = ?;",
+                    (canon_id, rid),
+                )
+                conn.execute("DELETE FROM application WHERE id = ?;", (rid,))
+                summary["apps_deduplicated"] += 1
+                mutated = True
+
+        # --- Step 2: Auto-harvest existing application_presets.settings_json -> application_setting_def ---
+        if "application_presets" in tables:
+            preset_rows = conn.execute(
+                "SELECT application_id, settings_json FROM application_presets WHERE settings_json IS NOT NULL ORDER BY application_id ASC, id ASC;"
+            ).fetchall()
+            vals_by_app_key: dict[int, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+            for pr in preset_rows:
+                parsed = parse_json_dict(pr["settings_json"])
+                if not parsed:
+                    continue
+                aid = int(pr["application_id"])
+                for raw_k, raw_v in parsed.items():
+                    k_clean = str(raw_k).strip()
+                    if not k_clean:
+                        continue
+                    vals_by_app_key[aid][k_clean].append(raw_v)
+
+            for aid, key_map in vals_by_app_key.items():
+                existing_keys = {
+                    str(r["setting_key"])
+                    for r in conn.execute(
+                        "SELECT setting_key FROM application_setting_def WHERE application_id = ?;",
+                        (aid,),
+                    ).fetchall()
+                }
+                max_order_row = conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), -1) AS m FROM application_setting_def WHERE application_id = ?;",
+                    (aid,),
+                ).fetchone()
+                next_order = int(max_order_row["m"]) + 1 if max_order_row else 0
+
+                for skey, observed_vals in key_map.items():
+                    if skey in existing_keys:
+                        continue
+                    inferred = infer_setting_def_from_values(skey, observed_vals)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO application_setting_def (
+                            application_id, setting_key, display_label, value_type, allowed_values_json, sort_order
+                        ) VALUES (?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            aid,
+                            inferred["setting_key"],
+                            inferred["display_label"],
+                            inferred["value_type"],
+                            json.dumps(inferred["allowed_values"]),
+                            next_order,
+                        ),
+                    )
+                    existing_keys.add(skey)
+                    next_order += 1
+                    summary["setting_defs_harvested"] += 1
+                    mutated = True
+
+        fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_issues:
+            raise RuntimeError(f"Foreign key check failed during app settings model migration: {fk_issues[:3]}")
+
+    if mutated:
+        bump_db_mutation_version(db_path)
+    return summary
+
+
+_PIPELINE_TECH_CONFIG_NEW_DDL = """
+CREATE TABLE pipeline_tech_config__new (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    technology_id    INTEGER NOT NULL REFERENCES pipeline_technology(id) ON DELETE RESTRICT,
+    app_version      TEXT,
+    model_version    TEXT,
+    quality_preset   TEXT,
+    scaling_mode     TEXT,
+    render_scale_pct REAL CHECK (render_scale_pct IS NULL OR (render_scale_pct > 0 AND render_scale_pct <= 200)),
+    model_preset     TEXT,
+    model_variant    TEXT,
+    instruction      TEXT,
+    mode             TEXT NOT NULL DEFAULT 'ON' CHECK (
+        mode IN ('ON', 'OFF', 'BOOST', 'FIXED', 'ADAPTIVE', 'DYNAMIC', 'WARP_ONLY', 'WARP_EXTRA_FRAMES', 'CUSTOM')
+    ),
+    multiplier       REAL CHECK (multiplier IS NULL OR multiplier > 0),
+    target_fps       INTEGER CHECK (target_fps IS NULL OR target_fps > 0),
+    extra_params     TEXT
+);
+"""
+
+
+def ensure_pipeline_tech_config_mode_schema(db_path: Path = DB_PATH) -> bool:
+    """Idempotently widen pipeline_tech_config.mode CHECK constraint to allow 'OFF' on legacy DBs."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='pipeline_tech_config';"
+        ).fetchone()
+        if not row or not row["sql"]:
+            return False
+        if "'OFF'" in str(row["sql"]):
+            return False
+
+        existing_cols = [str(r["name"]) for r in conn.execute("PRAGMA table_info(pipeline_tech_config);")]
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("DROP TABLE IF EXISTS pipeline_tech_config__new;")
+            conn.execute(_PIPELINE_TECH_CONFIG_NEW_DDL)
+            target_cols = [str(r["name"]) for r in conn.execute("PRAGMA table_info(pipeline_tech_config__new);")]
+            copy_cols = [c for c in target_cols if c in existing_cols]
+            col_list = ", ".join(copy_cols)
+            conn.execute(f"INSERT INTO pipeline_tech_config__new ({col_list}) SELECT {col_list} FROM pipeline_tech_config;")
+            conn.execute("DROP TABLE pipeline_tech_config;")
+            conn.execute("ALTER TABLE pipeline_tech_config__new RENAME TO pipeline_tech_config;")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pipeline_tech_config_tech ON pipeline_tech_config(technology_id);")
+            fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
+            if fk_issues:
+                raise RuntimeError(f"Foreign key check failed during pipeline_tech_config migration: {fk_issues[:3]}")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+    bump_db_mutation_version(db_path)
+    return True
+
+
 def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing v2 SQLite database."""
     with get_connection(db_path) as conn:
@@ -769,8 +1370,11 @@ def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         ensure_protocol_and_session_schema(conn)
         ensure_sc_telemetry_schema(conn)
         ensure_frametime_series_schema(conn)
+        ensure_pipeline_upscaling_schema(conn)
+    ensure_pipeline_tech_config_mode_schema(db_path)
     res = migrate_application_presets(db_path)
     ensure_test_case_status_schema(db_path)
+    ensure_app_settings_model_schema(db_path)
     with get_connection(db_path) as conn:
         ensure_performance_indexes(conn)
     return res

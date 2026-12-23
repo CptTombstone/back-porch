@@ -10,6 +10,7 @@ from analysis.invariants import (
     all_stages_for_case,
     analyze_case_invariants,
     collect_common_props,
+    denoiser_stages_for_case,
     fg_factor_label,
     fg_stages_for_case,
     fg_stages_or_fallback,
@@ -18,6 +19,7 @@ from analysis.invariants import (
     format_cap,
     format_quality_preset,
     format_setting_key,
+    format_upscaling_stage_label,
     is_warp_tech,
     lat_stages_for_case,
     parse_extra,
@@ -25,6 +27,15 @@ from analysis.invariants import (
     stage_version_key,
     stimulus_label,
     tech_role_for_stage,
+    upscaling_stages_for_case,
+)
+from analysis.settings import (
+    format_model_preset,
+    format_preset_variant_clause,
+    format_scaling_clause,
+    format_setting_token,
+    is_reconstruction_tech,
+    parse_json_dict,
 )
 import services
 from ui.colors import (
@@ -163,24 +174,46 @@ def fg_title(tc: dict[str, Any]) -> str:
 
 
 def tech_config_option(cfg: dict[str, Any]) -> str:
+    extra = parse_extra(cfg.get("extra_params"))
+    extra_str = ", ".join(f"{k}={v}" for k, v in extra.items()) if extra else None
+    if is_reconstruction_tech(cfg):
+        sc = format_scaling_clause(cfg.get("scaling_mode"), cfg.get("render_scale_pct"))
+        pv = format_preset_variant_clause(
+            cfg.get("model_preset"), cfg.get("model_variant"), cfg.get("instruction")
+        )
+        ver = format_fg_version_tag(
+            cfg.get("technology_name"), cfg.get("app_version"), cfg.get("model_version")
+        )
+        parts = [
+            f"#{cfg['id']}",
+            "[Recon]",
+            cfg.get("technology_name"),
+            ver,
+            sc,
+            pv,
+            cfg.get("mode") if cfg.get("mode") == "OFF" else None,
+            f"({extra_str})" if extra_str else None,
+        ]
+        return " · ".join(p for p in parts if p)
+
     factor = fg_factor_label(cfg.get("mode"), cfg.get("multiplier"), cfg.get("target_fps"))
     ver = format_fg_version_tag(
         cfg.get("technology_name"), cfg.get("app_version"), cfg.get("model_version")
     )
-    extra = parse_extra(cfg.get("extra_params"))
-    extra_str = ", ".join(f"{k}={v}" for k, v in extra.items()) if extra else None
-    role = (
-        "Warp/FG" if (cfg.get("reduces_latency") and cfg.get("generates_frames"))
-        else "FG" if cfg.get("generates_frames")
-        else "Lat"
-    )
+    if cfg.get("reduces_latency") and cfg.get("generates_frames"):
+        role = "Warp/FG"
+    elif cfg.get("generates_frames"):
+        role = "FG"
+    else:
+        role = "Lat"
+    preset_txt = format_model_preset(cfg.get("model_preset")) or cfg.get("quality_preset")
     parts = [
         f"#{cfg['id']}",
         f"[{role}]",
         cfg.get("technology_name"),
         factor or (cfg.get("mode") if cfg.get("mode") not in ("ON", None) else None),
         ver,
-        cfg.get("quality_preset"),
+        preset_txt,
         f"({extra_str})" if extra_str else None,
     ]
     return " · ".join(p for p in parts if p)
@@ -465,6 +498,8 @@ def render_pipeline_tech_tags(
     dark_mode: bool = True,
 ) -> None:
     """Render compact, flat vendor-colored tags with group invariant collapsing and version shading."""
+    ups_stages = upscaling_stages_for_case(tc)
+    den_stages = denoiser_stages_for_case(tc)
     fg_stages = fg_stages_or_fallback(tc)
     lat_stages = lat_stages_for_case(tc)
     stim = str(tc.get("input_stimulus") or "CLICK").upper()
@@ -472,8 +507,58 @@ def render_pipeline_tech_tags(
     common_stim = (invariants or {}).get("common_stimulus")
     show_stim = (stim != "CLICK") and (common_stim is None or common_stim != stim_lbl)
 
+    # Determine whether app_version, upscaling, denoiser, and setting overrides should show on this case
+    app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
+    show_app_ver = bool(app_ver) and (
+        invariants is None or bool(invariants.get("app_version_varies"))
+    )
+
+    show_ups = bool(ups_stages) and (
+        invariants is None or bool(invariants.get("upscaling_varies"))
+    )
+    show_den = bool(den_stages) and (
+        invariants is None or bool(invariants.get("denoiser_varies"))
+    )
+
+    # Varying tracked setting diffs (collapsed invariant keys omitted)
+    setting_diff_tokens: list[str] = []
+    if invariants is not None:
+        cid = int(tc["id"]) if tc.get("id") not in (None, "") else -1
+        for entry in (invariants.get("case_setting_diffs") or {}).get(cid) or []:
+            tok = str(entry.get("token") or "").strip()
+            if tok:
+                setting_diff_tokens.append(tok)
+    else:
+        ov_dict = parse_json_dict(tc.get("setting_overrides_json"))
+        for k, v in sorted(ov_dict.items()):
+            tok = format_setting_token(k, v)
+            if tok:
+                setting_diff_tokens.append(tok)
+
     with ui.row().classes("gap-1 flex-wrap items-center"):
-        if not fg_stages:
+        if show_app_ver:
+            ui.label(f"v{app_ver}").classes("ll-tag ll-tag-neutral ll-num")
+
+        if show_ups:
+            for st in ups_stages:
+                role = tech_role_for_stage(st)
+                clrs = _stage_pill_colors_for_group(st, role, invariants, dark_mode=dark_mode)
+                pill_txt = format_upscaling_stage_label(st, invariants=invariants)
+                full_tip = format_upscaling_stage_label(st, invariants=None)
+                lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
+                if full_tip and full_tip != pill_txt:
+                    lbl.tooltip(full_tip)
+
+        if show_den:
+            for st in den_stages:
+                clrs = _stage_pill_colors_for_group(st, "denoiser", invariants, dark_mode=dark_mode)
+                pill_txt = format_upscaling_stage_label(st, invariants=invariants)
+                full_tip = format_upscaling_stage_label(st, invariants=None)
+                lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
+                if full_tip and full_tip != pill_txt:
+                    lbl.tooltip(full_tip)
+
+        if not fg_stages and not show_ups and not setting_diff_tokens:
             b_clrs = resolve_tech_pill_colors(None, "baseline", dark_mode=dark_mode)
             ui.label("Baseline").classes("ll-tag").style(pill_style_css(b_clrs))
 
@@ -502,6 +587,9 @@ def render_pipeline_tech_tags(
                 if tok:
                     clrs = resolve_tech_pill_colors(tok, "latency", dark_mode=dark_mode)
                     ui.label(tok).classes("ll-tag").style(pill_style_css(clrs))
+
+        for s_tok in setting_diff_tokens:
+            ui.label(s_tok).classes("ll-tag ll-tag-stim")
 
         if show_stim:
             ui.label(stim_lbl).classes("ll-tag ll-tag-stim")

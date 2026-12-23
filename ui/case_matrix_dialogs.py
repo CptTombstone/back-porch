@@ -29,9 +29,20 @@ from analysis.case_matrix import (
     summarize_group_fields,
 )
 from analysis.invariants import format_app_setting_entry
+from analysis.settings import (
+    INSTRUCTION_SUGGESTIONS,
+    MODEL_VARIANT_SUGGESTIONS,
+    SCALING_MODE_OPTIONS,
+    default_render_scale_for_mode,
+    format_model_preset,
+    is_reconstruction_tech,
+    model_preset_suggestions_for_tech,
+    suggest_model_variant_for_preset,
+)
 import services
 from ui.colors import VENDOR_COLORS, vendor_family_for_tech
 from ui.helpers import app_option, is_warp_tech, layer_rank, parse_extra, segmented_toggle
+from ui.refs_dialog import open_preset_editor_dialog
 
 
 _TECH_MODES: list[str] = list(TECH_MODES)
@@ -58,6 +69,13 @@ def _presets_by_app_map(ref_data: dict[str, Any]) -> dict[int, list[int]]:
     out: dict[int, list[int]] = {}
     for p in ref_data.get("application_presets") or []:
         out.setdefault(int(p["application_id"]), []).append(int(p["id"]))
+    return out
+
+
+def _versions_by_app_map(ref_data: dict[str, Any]) -> dict[int, list[int]]:
+    out: dict[int, list[int]] = {}
+    for v in ref_data.get("application_versions") or []:
+        out.setdefault(int(v["application_id"]), []).append(int(v["id"]))
     return out
 
 
@@ -475,7 +493,23 @@ def open_inline_new_preset_dialog(
     default_app_id: int | None = None,
     on_created: Callable[[int, int], None],
 ) -> None:
-    """Compact inline modal to create an application_presets row directly from Bulk Edit or Matrix Planner."""
+    """Open the zero-JSON form-driven preset editor inline from Bulk Edit or Matrix Planner."""
+    apps = ref_data.get("applications") or []
+    if not apps:
+        ui.notify("Create at least one Application in '4. Library & DB' first.", type="warning")
+        return
+    valid_ids = {int(a["id"]) for a in apps}
+    init_app = int(default_app_id) if (default_app_id is not None and int(default_app_id) in valid_ids) else int(apps[0]["id"])
+    open_preset_editor_dialog(init_app, allow_app_switch=True, on_saved=on_created)
+
+
+def open_inline_new_version_dialog(
+    ref_data: dict[str, list[dict[str, Any]]],
+    *,
+    default_app_id: int | None = None,
+    on_created: Callable[[int, int], None],
+) -> None:
+    """Compact inline modal to create an application_version row directly from Matrix Planner."""
     apps = ref_data.get("applications") or []
     if not apps:
         ui.notify("Create at least one Application in '4. Library & DB' first.", type="warning")
@@ -483,40 +517,38 @@ def open_inline_new_preset_dialog(
     app_opts = {int(a["id"]): app_option(a) for a in apps}
     init_app = default_app_id if default_app_id in app_opts else next(iter(app_opts))
 
-    with ui.dialog() as dlg, ui.card().classes("ll-dialog p-4 gap-3").style("width: 34rem; max-width: 92vw;"):
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog p-4 gap-3").style("width: 30rem; max-width: 92vw;"):
         with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
-            ui.label("New Settings Preset").classes("text-sm font-semibold ll-text")
+            ui.label("New Application Version").classes("text-sm font-semibold ll-text")
             ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
 
         app_sel = ui.select(app_opts, value=init_app, label="Application *").props("dense outlined").classes("w-full")
-        name_in = ui.input("Preset Name *", placeholder="e.g. RT Overdrive").props("dense outlined").classes("w-full")
-        json_in = ui.input(
-            "Settings JSON (optional)",
-            placeholder='e.g. {"path_tracing": true, "upscaler": "DLSS Performance"}',
-        ).props("dense outlined").classes("w-full font-mono")
+        ver_in = ui.input("Version Label *", placeholder="e.g. 2.5.1").props("dense outlined").classes("w-full")
+        notes_in = ui.input("Release Notes (optional)").props("dense outlined").classes("w-full")
 
         def save() -> None:
-            p_name = (name_in.value or "").strip()
-            if not p_name or not app_sel.value:
-                ui.notify("Application and Preset Name are required.", type="warning")
-                return
-            ok, parsed = _parse_json_obj(json_in.value or "", "Settings JSON")
-            if not ok:
+            v_lbl = (ver_in.value or "").strip()
+            if not v_lbl or not app_sel.value:
+                ui.notify("Application and Version Label are required.", type="warning")
                 return
             try:
-                app_id_int = int(app_sel.value)
-                new_id = services.save_application_preset(
-                    {"application_id": app_id_int, "name": p_name, "settings_json": parsed}
+                aid = int(app_sel.value)
+                new_id = services.save_application_version(
+                    {
+                        "application_id": aid,
+                        "version_label": v_lbl,
+                        "release_notes": (notes_in.value or "").strip() or None,
+                    }
                 )
-                ui.notify(f"Created Settings Preset '{p_name}'", type="positive")
+                ui.notify(f"Created Version v{v_lbl}", type="positive")
                 dlg.close()
-                on_created(int(new_id), app_id_int)
+                on_created(int(new_id), aid)
             except Exception as exc:
-                ui.notify(f"Failed creating preset: {exc}", type="negative")
+                ui.notify(f"Failed creating version: {exc}", type="negative")
 
         with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
             ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
-            ui.button("Create Preset", on_click=save).props("dense no-caps").classes("ll-btn-primary px-3.5")
+            ui.button("Create Version", on_click=save).props("dense no-caps").classes("ll-btn-primary px-3.5")
 
     dlg.open()
 
@@ -534,21 +566,62 @@ def open_inline_new_tech_config_dialog(
     tech_by_id = {int(t["id"]): t for t in techs}
     tech_opts = {int(t["id"]): f"{t['name']} ({t['vendor']} · {t['integration_layer']})" for t in techs}
     default_tech = int(techs[0]["id"])
+    init_tech = tech_by_id[default_tech]
+    init_is_recon = is_reconstruction_tech(init_tech)
+    recon_modes = ["ON", "OFF"]
 
-    with ui.dialog() as dlg, ui.card().classes("ll-dialog p-4 gap-3").style("width: 44rem; max-width: 94vw;"):
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog p-4 gap-3").style("width: 48rem; max-width: 94vw;"):
         with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
             ui.label("New Pipeline Tech Config").classes("text-sm font-semibold ll-text")
             ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
 
         with ui.grid(columns=4).classes("w-full gap-2.5"):
             tech_sel = ui.select(tech_opts, value=default_tech, label="Technology *").props("dense outlined").classes("col-span-2")
-            mode_sel = ui.select(_TECH_MODES, value="FIXED", label="Mode").props("dense outlined")
-            preset_in = ui.input("Quality Preset", placeholder="e.g. Performance / C").props("dense outlined")
+            mode_sel = ui.select(recon_modes if init_is_recon else _TECH_MODES, value="ON" if init_is_recon else "FIXED", label="Mode").props("dense outlined")
+            model_ver = ui.input("Model Version", placeholder="e.g. 310.9.16.0 / 4.0.2").props("dense outlined")
 
-            app_ver = ui.input("App / Mod Version", placeholder="e.g. 3.3.0").props("dense outlined")
-            model_ver = ui.input("Model Version", placeholder="e.g. 4.0").props("dense outlined")
+            app_ver = ui.input("App / Mod Version (optional)", placeholder="e.g. OptiScaler / 3.3.0").props("dense outlined")
+            preset_in = ui.input("Quality Preset", placeholder="e.g. Performance").props("dense outlined")
+            fg_preset_sel = ui.select(
+                list(model_preset_suggestions_for_tech(init_tech.get("name"))),
+                value=None,
+                label="Model Preset",
+                with_input=True,
+                new_value_mode="add-unique",
+            ).props("dense outlined clearable")
             mult_in = ui.number("Multiplier", min=0.5, step=0.5, placeholder="e.g. 2 or 4").props("dense outlined")
             target_in = ui.number("Target FPS", min=1, placeholder="e.g. 144").props("dense outlined")
+
+        with ui.grid(columns=5).classes("w-full gap-2.5 ll-callout ll-callout-ok p-2.5") as recon_box:
+            recon_scaling_sel = ui.select(
+                list(SCALING_MODE_OPTIONS),
+                value="Quality",
+                label="Scaling Mode",
+                with_input=True,
+                new_value_mode="add-unique",
+            ).props("dense outlined clearable")
+            recon_scale_in = ui.number("Render Scale (%)", value=67, min=10, max=200, step=1, placeholder="e.g. 67").props("dense outlined").classes("ll-num")
+            recon_preset_sel = ui.select(
+                list(model_preset_suggestions_for_tech(init_tech.get("name"))),
+                value=None,
+                label="Model Preset",
+                with_input=True,
+                new_value_mode="add-unique",
+            ).props("dense outlined clearable")
+            recon_variant_sel = ui.select(
+                list(MODEL_VARIANT_SUGGESTIONS),
+                value=None,
+                label="Model Arch",
+                with_input=True,
+                new_value_mode="add-unique",
+            ).props("dense outlined clearable")
+            recon_instr_sel = ui.select(
+                list(INSTRUCTION_SUGGESTIONS),
+                value=None,
+                label="Instruction (optional)",
+                with_input=True,
+                new_value_mode="add-unique",
+            ).props("dense outlined clearable")
 
         with ui.grid(columns=3).classes("w-full gap-2.5 ll-callout p-2.5") as lsfg_box:
             api_sel = ui.select({"": "None", "DXGI": "DXGI", "WGC": "WGC"}, value="", label="Capture API").props("dense outlined")
@@ -565,33 +638,78 @@ def open_inline_new_tech_config_dialog(
             placeholder='e.g. {"inpainting": "fast"}',
         ).props("dense outlined").classes("w-full ll-num")
 
-        def sync_vis() -> None:
+        def _on_sm_chg(e: Any) -> None:
+            sm_v = str(e.value or "").strip()
+            if sm_v and sm_v.lower() != "custom":
+                pct = default_render_scale_for_mode(sm_v)
+                if pct is not None:
+                    recon_scale_in.set_value(int(pct) if pct.is_integer() else pct)
+
+        def _on_rp_chg(e: Any) -> None:
             t = tech_by_id.get(int(tech_sel.value)) if tech_sel.value else {}
-            mult_in.set_visibility(mode_sel.value in ("FIXED", "WARP_EXTRA_FRAMES"))
-            target_in.set_visibility(mode_sel.value == "ADAPTIVE")
-            lsfg_box.set_visibility(str((t or {}).get("name") or "").upper() == "LSFG")
+            sug = suggest_model_variant_for_preset((t or {}).get("name"), e.value)
+            if sug:
+                opts = list(recon_variant_sel.options or [])
+                if sug not in opts:
+                    opts.append(sug)
+                    recon_variant_sel.options = opts
+                    recon_variant_sel.update()
+                recon_variant_sel.set_value(sug)
+
+        recon_scaling_sel.on_value_change(_on_sm_chg)
+        recon_preset_sel.on_value_change(_on_rp_chg)
+
+        def sync_vis(*, tech_changed: bool = False) -> None:
+            t = tech_by_id.get(int(tech_sel.value)) if tech_sel.value else {}
+            is_recon = is_reconstruction_tech(t)
+            t_up = str((t or {}).get("name") or "").upper()
+            is_dlss_fg = bool((t or {}).get("generates_frames")) and "DLSS" in t_up
+
+            if tech_changed:
+                mode_sel.options = recon_modes if is_recon else _TECH_MODES
+                if is_recon and mode_sel.value not in recon_modes:
+                    mode_sel.value = "ON"
+                elif not is_recon and mode_sel.value == "OFF":
+                    mode_sel.value = "FIXED" if (t or {}).get("generates_frames") else "ON"
+                mode_sel.update()
+                sugg_p = list(model_preset_suggestions_for_tech((t or {}).get("name")))
+                recon_preset_sel.options = sugg_p
+                recon_preset_sel.update()
+                fg_preset_sel.options = sugg_p
+                fg_preset_sel.update()
+
+            recon_box.set_visibility(is_recon)
+            preset_in.set_visibility((not is_recon) and (not is_dlss_fg))
+            fg_preset_sel.set_visibility(is_dlss_fg)
+            mult_in.set_visibility((not is_recon) and mode_sel.value in ("FIXED", "WARP_EXTRA_FRAMES"))
+            target_in.set_visibility((not is_recon) and mode_sel.value == "ADAPTIVE")
+            lsfg_box.set_visibility(t_up == "LSFG")
             r2_box.set_visibility(is_warp_tech(t))
 
-        tech_sel.on_value_change(lambda _: sync_vis())
-        mode_sel.on_value_change(lambda _: sync_vis())
-        sync_vis()
+        tech_sel.on_value_change(lambda _: sync_vis(tech_changed=True))
+        mode_sel.on_value_change(lambda _: sync_vis(tech_changed=False))
+        sync_vis(tech_changed=False)
 
         def save() -> None:
             if not tech_sel.value:
                 ui.notify("Select a technology.", type="warning")
                 return
-            if mode_sel.value in ("FIXED", "WARP_EXTRA_FRAMES") and mult_in.value is not None and float(mult_in.value) <= 0:
+            t = tech_by_id.get(int(tech_sel.value)) or {}
+            is_recon = is_reconstruction_tech(t)
+            t_up = str(t.get("name") or "").upper()
+            is_dlss_fg = bool(t.get("generates_frames")) and "DLSS" in t_up
+
+            if not is_recon and mode_sel.value in ("FIXED", "WARP_EXTRA_FRAMES") and mult_in.value is not None and float(mult_in.value) <= 0:
                 ui.notify("Multiplier must be positive.", type="warning")
                 return
-            if mode_sel.value == "ADAPTIVE" and target_in.value is not None and float(target_in.value) <= 0:
+            if not is_recon and mode_sel.value == "ADAPTIVE" and target_in.value is not None and float(target_in.value) <= 0:
                 ui.notify("Target FPS must be positive.", type="warning")
                 return
             ok, parsed_c = _parse_json_obj(custom_extra_in.value or "", "Additional Extra Params")
             if not ok:
                 return
             ep: dict[str, Any] = dict(parsed_c or {})
-            t = tech_by_id.get(int(tech_sel.value)) or {}
-            if str(t.get("name") or "").upper() == "LSFG":
+            if t_up == "LSFG":
                 if api_sel.value:
                     ep["capture_api"] = api_sel.value
                 if qt_sel.value not in ("", None):
@@ -606,14 +724,34 @@ def open_inline_new_tech_config_dialog(
                 if wgf_sel.value in ("true", "false"):
                     ep["warp_generated_frames"] = wgf_sel.value == "true"
 
+            if is_recon:
+                sm_val = (str(recon_scaling_sel.value or "").strip() or None)
+                rs_val = float(recon_scale_in.value) if recon_scale_in.value not in (None, "") else None
+                mp_val = format_model_preset(recon_preset_sel.value)
+                mv_val = (str(recon_variant_sel.value or "").strip() or None)
+                ins_val = (str(recon_instr_sel.value or "").strip() or None)
+                qp_val = None
+            elif is_dlss_fg:
+                sm_val, rs_val, mv_val, ins_val = None, None, None, None
+                mp_val = format_model_preset(fg_preset_sel.value)
+                qp_val = mp_val
+            else:
+                sm_val, rs_val, mp_val, mv_val, ins_val = None, None, None, None, None
+                qp_val = (preset_in.value or "").strip() or None
+
             payload = {
                 "technology_id": int(tech_sel.value),
                 "app_version": (app_ver.value or "").strip() or None,
                 "model_version": (model_ver.value or "").strip() or None,
-                "quality_preset": (preset_in.value or "").strip() or None,
+                "quality_preset": qp_val,
+                "scaling_mode": sm_val,
+                "render_scale_pct": rs_val,
+                "model_preset": mp_val,
+                "model_variant": mv_val,
+                "instruction": ins_val,
                 "mode": mode_sel.value,
-                "multiplier": float(mult_in.value) if (mode_sel.value in ("FIXED", "WARP_EXTRA_FRAMES") and mult_in.value is not None) else None,
-                "target_fps": int(target_in.value) if (mode_sel.value == "ADAPTIVE" and target_in.value is not None) else None,
+                "multiplier": float(mult_in.value) if ((not is_recon) and mode_sel.value in ("FIXED", "WARP_EXTRA_FRAMES") and mult_in.value is not None) else None,
+                "target_fps": int(target_in.value) if ((not is_recon) and mode_sel.value == "ADAPTIVE" and target_in.value is not None) else None,
                 "extra_params": ep or None,
             }
             try:

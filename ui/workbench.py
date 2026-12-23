@@ -8,7 +8,19 @@ from typing import Any, Callable
 from nicegui import run, ui
 
 from analysis.case_matrix import CASE_STATUS_LABELS, COMPLETED_STATUSES
-from analysis.invariants import analyze_case_invariants
+from analysis.invariants import (
+    analyze_case_invariants,
+    denoiser_stages_for_case,
+    format_upscaling_stage_label,
+    upscaling_stages_for_case,
+)
+from analysis.settings import (
+    diff_case_settings,
+    format_setting_token,
+    parse_json_dict,
+    setting_value_sort_key,
+    sort_cases_by_setting_order,
+)
 from analysis.metrics import (
     DEFAULT_CI_TARGET_MODE,
     DEFAULT_CI_TARGET_PCT,
@@ -173,18 +185,55 @@ def _render_pattern_badge(pat: dict[str, Any] | None) -> None:
         ui.label(text)
 
 
-def _case_facet_values(tc: dict[str, Any]) -> dict[str, set[str]]:
+def _case_facet_values(
+    tc: dict[str, Any],
+    setting_defs_by_app: dict[int, dict[str, dict[str, Any]]] | None = None,
+) -> dict[str, set[str]]:
     """Extract atomic facet tokens for a test case (OR within group, AND across groups)."""
     techs: set[str] = set()
+    upscaling: set[str] = set()
+    app_versions: set[str] = set()
+    settings: set[str] = set()
     versions: set[str] = set()
     modes: set[str] = set()
     qts: set[str] = set()
     patterns: set[str] = set()
     statuses: set[str] = {str(tc.get("status") or "PLANNED")}
 
+    app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
+    if app_ver:
+        app_versions.add(f"v{app_ver}")
+
+    ups_stages = upscaling_stages_for_case(tc)
+    for st in ups_stages:
+        u_lbl = format_upscaling_stage_label(st)
+        upscaling.add(u_lbl)
+        techs.add(u_lbl)
+        sm_v = str(st.get("scaling_mode") or "").strip()
+        mv_v = str(st.get("model_variant") or "").strip()
+        ins_v = str(st.get("instruction") or "").strip()
+        if sm_v:
+            modes.add(sm_v)
+        if mv_v:
+            modes.add(mv_v)
+        if ins_v:
+            modes.add(ins_v)
+        toks = extract_stage_facet_tokens(st)
+        if "app_version" in toks:
+            versions.add(toks["app_version"])
+        if "model_version" in toks:
+            versions.add(toks["model_version"])
+        if "quality_preset" in toks:
+            modes.add(toks["quality_preset"])
+
+    for st in denoiser_stages_for_case(tc):
+        d_lbl = format_upscaling_stage_label(st)
+        techs.add(d_lbl)
+
     fg_stages = fg_stages_for_case(tc)
     if not fg_stages:
-        techs.add("Baseline")
+        if not ups_stages:
+            techs.add("Baseline")
     else:
         techs.add(fg_title(tc))
         for st in fg_stages:
@@ -205,8 +254,16 @@ def _case_facet_values(tc: dict[str, Any]) -> dict[str, set[str]]:
         for part in str(lat_tech).split(" + "):
             if part.strip():
                 techs.add(part.strip())
-    elif not fg_stages:
+    elif not fg_stages and not ups_stages:
         techs.add("No Lat-Tech")
+
+    ov = parse_json_dict(tc.get("setting_overrides_json"))
+    aid = tc.get("application_id")
+    app_def_map = (setting_defs_by_app or {}).get(int(aid), {}) if aid not in (None, "") else {}
+    for sk, sv in ov.items():
+        tok = format_setting_token(sk, sv, setting_def=app_def_map.get(sk))
+        if tok:
+            settings.add(tok)
 
     if int(tc.get("total_outliers") or 0) > 0:
         statuses.add("Has Outliers")
@@ -218,7 +275,10 @@ def _case_facet_values(tc: dict[str, Any]) -> dict[str, set[str]]:
             patterns.add(p_lbl)
 
     return {
+        "app_version": app_versions,
+        "upscaling": upscaling,
         "tech": techs,
+        "settings": settings,
         "version": versions,
         "mode": modes,
         "qt": qts,
@@ -227,9 +287,26 @@ def _case_facet_values(tc: dict[str, Any]) -> dict[str, set[str]]:
     }
 
 
-def _build_facet_catalog(cases: list[dict[str, Any]]) -> list[tuple[str, str, list[str]]]:
+def _index_setting_def_map(ref_data: dict[str, Any] | None) -> dict[int, dict[str, dict[str, Any]]]:
+    out: dict[int, dict[str, dict[str, Any]]] = {}
+    for sd in ((ref_data or {}).get("application_setting_defs") or []):
+        aid = sd.get("application_id")
+        sk = str(sd.get("setting_key") or "").strip()
+        if aid not in (None, "") and sk:
+            out.setdefault(int(aid), {})[sk] = sd
+    return out
+
+
+def _build_facet_catalog(
+    cases: list[dict[str, Any]],
+    ref_data: dict[str, Any] | None = None,
+) -> list[tuple[str, str, list[str]]]:
+    sd_map = _index_setting_def_map(ref_data)
     buckets: dict[str, set[str]] = {
+        "app_version": set(),
+        "upscaling": set(),
         "tech": set(),
+        "settings": set(),
         "version": set(),
         "mode": set(),
         "qt": set(),
@@ -237,21 +314,43 @@ def _build_facet_catalog(cases: list[dict[str, Any]]) -> list[tuple[str, str, li
         "status": set(),
     }
     for tc in cases:
-        fv = _case_facet_values(tc)
+        fv = _case_facet_values(tc, sd_map)
         for k, vals in fv.items():
             buckets[k].update(vals)
 
+    # Order tracked setting override facet tokens by application_setting_def sort_order + allowed_values_json
+    ordered_setting_tokens: list[str] = []
+    if buckets["settings"]:
+        sdiff = diff_case_settings(cases, (ref_data or {}).get("application_setting_defs"))
+        seen_st: set[str] = set()
+        for sk in sdiff["varying_keys"]:
+            sd = sdiff["defs_by_key"].get(sk)
+            for v in sdiff["ordered_values_by_key"].get(sk, []):
+                tok = format_setting_token(sk, v, setting_def=sd)
+                if tok in buckets["settings"] and tok not in seen_st:
+                    seen_st.add(tok)
+                    ordered_setting_tokens.append(tok)
+        for tok in sorted(buckets["settings"]):
+            if tok not in seen_st:
+                ordered_setting_tokens.append(tok)
+
     specs = [
+        ("app_version", "App Version"),
+        ("upscaling", "Reconstruction"),
         ("tech", "Technology / Feature"),
-        ("version", "Version"),
-        ("mode", "Capture / Mode"),
+        ("settings", "Setting Overrides"),
+        ("version", "Tech Version"),
+        ("mode", "Scaling / Variant / Mode"),
         ("qt", "Queue Target"),
         ("pattern", "Pattern"),
         ("status", "Status"),
     ]
     out: list[tuple[str, str, list[str]]] = []
     for fid, label in specs:
-        vals = sorted(buckets[fid])
+        if fid == "settings":
+            vals = ordered_setting_tokens
+        else:
+            vals = sorted(buckets[fid])
         if vals:
             out.append((fid, label, vals))
     return out
@@ -261,8 +360,9 @@ def _case_matches_filters(
     tc: dict[str, Any],
     active_facets: dict[str, set[str]],
     search_q: str,
+    setting_defs_by_app: dict[int, dict[str, dict[str, Any]]] | None = None,
 ) -> bool:
-    fv = _case_facet_values(tc)
+    fv = _case_facet_values(tc, setting_defs_by_app)
     for fid, sel_set in active_facets.items():
         if sel_set and not (fv.get(fid, set()) & sel_set):
             return False
@@ -273,18 +373,23 @@ def _case_matches_filters(
     parts = [
         f"#{tc['id']}",
         str(tc.get("tested_app") or ""),
+        str(tc.get("app_version_label") or tc.get("app_version") or ""),
         fg_title(tc),
         str(tc.get("tested_latency_reduction_tech") or ""),
         format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider")),
         str(tc.get("display_model") or ""),
         str(tc.get("status") or ""),
-        " ".join(sorted(fv["version"] | fv["mode"] | fv["qt"])),
+        " ".join(sorted(fv["app_version"] | fv["upscaling"] | fv["settings"] | fv["version"] | fv["mode"] | fv["qt"])),
         " ".join(rs.get("title", "") for rs in (tc.get("run_summaries") or [])),
     ]
     return q in " ".join(parts).lower()
 
 
-def _group_cases(cases: list[dict[str, Any]], group_by: str) -> list[dict[str, Any]]:
+def _group_cases(
+    cases: list[dict[str, Any]],
+    group_by: str,
+    setting_defs: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
     for tc in cases:
         if group_by == "tech-version":
@@ -304,6 +409,12 @@ def _group_cases(cases: list[dict[str, Any]], group_by: str) -> list[dict[str, A
         if key not in groups:
             groups[key] = {"key": key, "label": label, "cases": []}
         groups[key]["cases"].append(tc)
+
+    # Sort cases within groups swept along ordered tracked settings in defined allowed_values order
+    if setting_defs:
+        for grp in groups.values():
+            if len(grp["cases"]) > 1:
+                grp["cases"] = sort_cases_by_setting_order(grp["cases"], setting_defs)
     return list(groups.values())
 
 
@@ -575,7 +686,7 @@ def render_workbench(
         "omnibus": init_omnibus,
         "queue": init_queue,
         "cases_by_id": {int(c["id"]): c for c in init_cases},
-        "facet_catalog": _build_facet_catalog(init_cases),
+        "facet_catalog": _build_facet_catalog(init_cases, init_ref_data),
         "group_invariants": {},
         "tree_layout_sig": None,
     }
@@ -603,13 +714,14 @@ def render_workbench(
         wb_data["omnibus"] = fresh_omnibus
         wb_data["queue"] = services.get_or_init_project_queue(pid_int)
         wb_data["cases_by_id"] = {int(c["id"]): c for c in fresh_cases}
-        wb_data["facet_catalog"] = _build_facet_catalog(fresh_cases)
+        wb_data["facet_catalog"] = _build_facet_catalog(fresh_cases, wb_data["ref_data"])
         if not ui_state.get("last_template") and fresh_cases:
             ui_state["last_template"] = dict(fresh_cases[-1])
 
     def get_visible_groups() -> list[dict[str, Any]]:
-        filtered = [c for c in wb_data["cases"] if _case_matches_filters(c, wb["active_facets"], wb["search"])]
-        return _group_cases(filtered, wb["group_by"])
+        sd_map = _index_setting_def_map(wb_data["ref_data"])
+        filtered = [c for c in wb_data["cases"] if _case_matches_filters(c, wb["active_facets"], wb["search"], sd_map)]
+        return _group_cases(filtered, wb["group_by"], wb_data["ref_data"].get("application_setting_defs"))
 
     def _layout_sig(groups: list[dict[str, Any]]) -> tuple[tuple[str, tuple[int, ...], bool], ...]:
         return tuple(
@@ -1044,7 +1156,7 @@ def render_workbench(
                             g_label = grp["label"]
                             g_cases_count = len(grp["cases"])
                             g_collapsed = g_key in wb["collapsed_groups"]
-                            grp_inv = analyze_case_invariants(grp["cases"])
+                            grp_inv = analyze_case_invariants(grp["cases"], wb_data["ref_data"])
                             wb_data["group_invariants"][g_key] = grp_inv
                             grp_tip_parts = [g_label]
                             if grp_inv["summary_items"]:

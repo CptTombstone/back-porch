@@ -22,9 +22,13 @@ from scipy.interpolate import PchipInterpolator
 
 from analysis.invariants import (
     analyze_case_invariants,
+    denoiser_stages_for_case,
     fg_stages_or_fallback,
+    format_upscaling_stage_label,
     short_tech_pill_name,
+    upscaling_stages_for_case,
 )
+from analysis.settings import format_setting_token, parse_json_dict
 from analysis.metrics import get_metric_spec
 from analysis.pareto import (
     PARETO_AXIS_METRICS,
@@ -596,9 +600,52 @@ def get_combined_common_props(
     return inv["common_set"], [*inv["project_labels"], *inv["fg_pills"]]
 
 
-def case_label_lines(tc: dict[str, Any], common_set: set[str]) -> list[str]:
+def case_label_lines(
+    tc: dict[str, Any],
+    common_set: set[str],
+    *,
+    invariants: dict[str, Any] | None = None,
+) -> list[str]:
     """Build concise multi-line label for a test case using only varying properties."""
-    lines = [fg_title(tc)]
+    ups_stages = upscaling_stages_for_case(tc)
+    den_stages = denoiser_stages_for_case(tc)
+    ups_txt = (
+        " + ".join(format_upscaling_stage_label(s, invariants=invariants, common_set=common_set) for s in ups_stages)
+        if ups_stages and "upscaling" not in common_set
+        else ""
+    )
+    den_txt = (
+        " + ".join(format_upscaling_stage_label(s, invariants=invariants, common_set=common_set) for s in den_stages)
+        if den_stages and "denoiser" not in common_set
+        else ""
+    )
+
+    setting_tokens: list[str] = []
+    if invariants is not None:
+        cid = int(tc["id"]) if tc.get("id") not in (None, "") else -1
+        for entry in (invariants.get("case_setting_diffs") or {}).get(cid) or []:
+            tok = str(entry.get("token") or "").strip()
+            if tok:
+                setting_tokens.append(tok)
+    else:
+        for sk, sv in sorted(parse_json_dict(tc.get("setting_overrides_json")).items()):
+            if f"app_setting:{sk}" not in common_set:
+                setting_tokens.append(format_setting_token(sk, sv))
+
+    base_fg = fg_title(tc)
+    lines: list[str] = []
+    if base_fg != "Baseline" or (not ups_txt and not setting_tokens):
+        lines.append(base_fg)
+    if ups_txt:
+        lines.append(ups_txt)
+    if den_txt:
+        lines.append(den_txt)
+    if setting_tokens:
+        lines.append(" · ".join(setting_tokens))
+
+    app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
+    if app_ver and "app_version" not in common_set:
+        lines.append(f"v{app_ver}")
 
     stages = _case_fg_stages_or_fallback(tc)
     multi_stage = len(stages) > 1
@@ -703,11 +750,16 @@ def build_grouped_subtitle_pills(
     os_by_id = {o["id"]: o for o in ref_data.get("operating_systems", [])}
     pills: list[PillItem] = []
 
-    # 1. workload: App title + preset + Input stimulus
+    # 1. workload: App title + version + preset + Input stimulus
     if "workload" in enabled:
         parts: list[str] = []
         if "tested_app" in proj_set and first.get("tested_app"):
-            parts.append(f"App: {first['tested_app']}")
+            app_part = f"App: {first['tested_app']}"
+            if "app_version" in proj_set and inv.get("common_app_version"):
+                app_part += f" (v{inv['common_app_version']})"
+            parts.append(app_part)
+        elif "app_version" in proj_set and inv.get("common_app_version"):
+            parts.append(f"Version: v{inv['common_app_version']}")
         if "input_stimulus" in proj_set:
             parts.append(f"Input: {stimulus_label(first.get('input_stimulus'), first.get('input_action'))}")
         if parts:
@@ -782,6 +834,34 @@ def build_grouped_subtitle_pills(
         )
 
         ordered_tokens: list[tuple[str, str]] = []
+        rec_inv = inv.get("reconstruction_invariants") or {}
+        if "upscaling" in proj_set and inv.get("common_upscaling"):
+            u_str = str(inv["common_upscaling"])
+            u_stages = upscaling_stages_for_case(first)
+            u_fam = (
+                vendor_family_for_tech(u_stages[0].get("technology_name"), u_stages[0].get("vendor"))
+                if u_stages
+                else vendor_family_for_tech(u_str)
+            )
+            ordered_tokens.append((u_fam, u_str))
+        elif rec_inv.get("header_summary"):
+            u_str = str(rec_inv["header_summary"])
+            u_stages = upscaling_stages_for_case(first)
+            u_fam = (
+                vendor_family_for_tech(u_stages[0].get("technology_name"), u_stages[0].get("vendor"))
+                if (rec_inv.get("const_tech") and u_stages)
+                else "OTHER"
+            )
+            ordered_tokens.append((u_fam, u_str))
+        if "denoiser" in proj_set and inv.get("common_denoiser"):
+            d_str = str(inv["common_denoiser"])
+            d_stages = denoiser_stages_for_case(first)
+            d_fam = (
+                vendor_family_for_tech(d_stages[0].get("technology_name"), d_stages[0].get("vendor"))
+                if d_stages
+                else vendor_family_for_tech(d_str)
+            )
+            ordered_tokens.append((d_fam, d_str))
         if "lat_tech" in proj_set and first.get("tested_latency_reduction_tech"):
             lt = str(first["tested_latency_reduction_tech"])
             ordered_tokens.append((vendor_family_for_tech(lt), lt))

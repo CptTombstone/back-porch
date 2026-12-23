@@ -13,6 +13,16 @@ from analysis.invariants import (
     format_extra_param_token,
     format_quality_preset,
     scalar_extra_params,
+    short_tech_pill_name,
+)
+from analysis.settings import (
+    canonical_overrides_json,
+    compute_sparse_overrides,
+    format_model_preset,
+    format_preset_variant_clause,
+    format_scaling_clause,
+    is_reconstruction_tech,
+    parse_json_dict,
 )
 
 
@@ -74,6 +84,7 @@ QUICK_RESOLUTIONS: tuple[tuple[int, int], ...] = (
 
 TECH_MODES: tuple[str, ...] = (
     "ON",
+    "OFF",
     "BOOST",
     "FIXED",
     "ADAPTIVE",
@@ -198,6 +209,9 @@ def _config_extra_facet_map(cfg: dict[str, Any]) -> dict[str, str]:
 FACET_NONE_TOKEN = "__NONE__"
 
 _SCOPED_FACET_KEY_ORDER: tuple[str, ...] = (
+    "scaling_mode",
+    "model_variant",
+    "instruction",
     "multiplier",
     "quality_preset",
     "target_fps",
@@ -211,6 +225,9 @@ _SCOPED_FACET_KEY_ORDER: tuple[str, ...] = (
 )
 
 FACET_GROUP_LABELS: dict[str, str] = {
+    "scaling_mode": "Scaling",
+    "model_variant": "Arch",
+    "instruction": "Instruction",
     "multiplier": "Multiplier",
     "quality_preset": "Preset",
     "target_fps": "Target",
@@ -264,7 +281,7 @@ def format_extra_facet_chip_label(key: str, value: str) -> str:
     """Format a single attribute/extra_params (key, value) pair as a compact filter chip label."""
     if value == FACET_NONE_TOKEN:
         return "None"
-    if key in ("multiplier", "quality_preset", "target_fps", "mode"):
+    if key in ("scaling_mode", "model_variant", "instruction", "multiplier", "quality_preset", "target_fps", "mode"):
         return str(value)
     return format_extra_param_token(key, value, max_len=20) or f"{key}={value}"
 
@@ -333,20 +350,34 @@ def _enrich_attrs_with_tech_nulls(
 def extract_config_attributes(config: dict[str, Any]) -> dict[str, str]:
     """
     Procedurally extract all non-empty leaf attributes from a pipeline_tech_configs row:
+      - scaling_mode (e.g. 'DLAA / Native', 'Quality', 'Balanced', 'Performance')
+      - model_variant (e.g. 'CNN', 'TRN', 'TRNv2', 'INT8', 'FP8')
       - multiplier (e.g. 'X2', 'X3', 'X4', 'X6', 'X8')
-      - quality_preset (e.g. 'Preset B', 'Preset C', 'Performance')
+      - quality_preset (unified preset facet: `model_preset` if present, else `quality_preset`)
       - target_fps (e.g. '144 FPS')
-      - mode (e.g. 'FIXED', 'ADAPTIVE', 'ON')
+      - mode (e.g. 'FIXED', 'ADAPTIVE', 'ON', 'OFF')
       - every scalar (key, value) inside extra_params / extra_params_json
     """
     attrs: dict[str, str] = {}
+    sm = str(config.get("scaling_mode") or "").strip()
+    if sm:
+        attrs["scaling_mode"] = sm
+
+    mv = str(config.get("model_variant") or "").strip()
+    if mv:
+        attrs["model_variant"] = mv
+
+    instr = str(config.get("instruction") or "").strip()
+    if instr:
+        attrs["instruction"] = instr
+
     mult = config.get("multiplier")
     if mult not in (None, ""):
         norm_m = _normalize_facet_value("multiplier", mult)
         if norm_m:
             attrs["multiplier"] = norm_m
 
-    preset = format_quality_preset(config.get("quality_preset"))
+    preset = format_model_preset(config.get("model_preset")) or format_quality_preset(config.get("quality_preset"))
     if preset:
         attrs["quality_preset"] = preset
 
@@ -586,18 +617,32 @@ def detect_vendor_casing_duplicates(
 
 
 def format_tech_config_extra_summary(cfg: dict[str, Any]) -> str:
-    """Build a compact 'WGC · QT=0 · FS=100%' summary of quality_preset + extra_params."""
+    """Build a compact summary of preset/variant + extra_params for a pipeline_tech_config."""
     parts: list[str] = []
-    preset = format_quality_preset(cfg.get("quality_preset"))
-    if preset:
-        parts.append(preset)
+    if is_reconstruction_tech(cfg):
+        pv = format_preset_variant_clause(
+            cfg.get("model_preset"), cfg.get("model_variant"), cfg.get("instruction")
+        )
+        if pv:
+            parts.append(pv)
+    else:
+        preset = format_model_preset(cfg.get("model_preset")) or format_quality_preset(cfg.get("quality_preset"))
+        if preset:
+            parts.append(preset)
 
     raw_extra = cfg.get("extra_params")
     if raw_extra is None:
         raw_extra = cfg.get("extra_params_json")
     ex = scalar_extra_params(raw_extra)
 
-    ordered_keys = ("capture_api", "queue_target", "flow_scale", "draw_ahead", "input_delay", "warp_generated_frames")
+    ordered_keys = (
+        "capture_api",
+        "queue_target",
+        "flow_scale",
+        "draw_ahead",
+        "input_delay",
+        "warp_generated_frames",
+    )
     for k in ordered_keys:
         tok = format_extra_param_token(k, ex.get(k), max_len=24)
         if tok:
@@ -616,6 +661,16 @@ def format_tech_config_extra_summary(cfg: dict[str, Any]) -> str:
 
 def format_tech_config_leaf_label(cfg: dict[str, Any]) -> tuple[str, str]:
     """Return (short_label, extra_summary) for a pipeline_tech_config leaf node."""
+    if is_reconstruction_tech(cfg):
+        mode = str(cfg.get("mode") or "ON").strip().upper()
+        sc = format_scaling_clause(cfg.get("scaling_mode"), cfg.get("render_scale_pct"))
+        if mode == "OFF":
+            short = f"OFF · {sc}" if sc else "OFF"
+        else:
+            short = sc or mode or "ON"
+        extra = format_tech_config_extra_summary(cfg)
+        return short, extra
+
     factor = fg_factor_label(cfg.get("mode"), cfg.get("multiplier"), cfg.get("target_fps"))
     if factor:
         short = factor
@@ -628,15 +683,32 @@ def format_tech_config_leaf_label(cfg: dict[str, Any]) -> tuple[str, str]:
 
 def format_tech_config_chip_label(cfg: dict[str, Any]) -> str:
     """Compact human-readable label for a single pipeline_tech_config record."""
-    name = str(cfg.get("technology_name") or cfg.get("name") or f"#{cfg.get('id')}")
+    raw_name = str(cfg.get("technology_name") or cfg.get("name") or f"#{cfg.get('id')}")
+    if is_reconstruction_tech(cfg):
+        short_name = short_tech_pill_name(raw_name)
+        mv = str(cfg.get("model_version") or "").strip()
+        head = f"{short_name} {mv}".strip() if mv else short_name
+        sc = format_scaling_clause(cfg.get("scaling_mode"), cfg.get("render_scale_pct"))
+        pv = format_preset_variant_clause(
+            cfg.get("model_preset"), cfg.get("model_variant"), cfg.get("instruction")
+        )
+        bits = [head]
+        if str(cfg.get("mode") or "ON").strip().upper() == "OFF":
+            bits.append("OFF")
+        if sc:
+            bits.append(sc)
+        if pv:
+            bits.append(pv)
+        return " · ".join(bits)
+
     factor = fg_factor_label(cfg.get("mode"), cfg.get("multiplier"), cfg.get("target_fps"))
     mode = str(cfg.get("mode") or "ON").strip().upper()
     if factor:
-        bit = f"{name} {factor}"
+        bit = f"{raw_name} {factor}"
     elif mode not in ("ON", "WARP_ONLY", ""):
-        bit = f"{name} {mode}"
+        bit = f"{raw_name} {mode}"
     else:
-        bit = name
+        bit = raw_name
 
     detail_bits: list[str] = []
     ver_bits = [str(v).strip() for v in (cfg.get("app_version"), cfg.get("model_version")) if str(v or "").strip()]
@@ -815,27 +887,44 @@ def build_tech_config_tree(tech_configs: Sequence[dict[str, Any]]) -> list[dict[
     return tree
 
 
+def _recon_ids_in(ids: Sequence[int], configs_by_id: dict[int, dict[str, Any]] | None) -> list[int]:
+    if not configs_by_id:
+        return []
+    return [int(cid) for cid in ids if is_reconstruction_tech(configs_by_id.get(int(cid)))]
+
+
 def compose_tech_stacks(
     pinned_tech_ids: Sequence[int] | None,
     varied_tech_stacks: Sequence[Sequence[int]] | None,
+    *,
+    configs_by_id: dict[int, dict[str, Any]] | None = None,
 ) -> list[tuple[int, ...]]:
     """
     Combine constant pinned tech IDs with variable tech stack layers.
 
-    - Each permutation's stack is ``tuple(sorted(set(pinned) | set(var_stack)))``.
-    - ``[]`` in ``varied_tech_stacks`` represents Baseline / Pinned-Only.
-    - If ``varied_tech_stacks`` is empty and ``pinned_tech_ids`` is non-empty,
-      returns a single constant stack equal to ``sorted(set(pinned_tech_ids))``.
+    Enforces mutual exclusivity for the `reconstruction` stage when `configs_by_id` is supplied:
+    a varied reconstruction config replaces any pinned reconstruction config, and invalid stacks
+    containing 2+ reconstruction configs are never emitted.
     """
     pinned = set(normalize_tech_stack(pinned_tech_ids))
+    pinned_recon = set(_recon_ids_in(sorted(pinned), configs_by_id))
     var_list = list(varied_tech_stacks) if varied_tech_stacks is not None else []
     if not var_list:
+        if configs_by_id and len(pinned_recon) > 1:
+            return []
         return [tuple(sorted(pinned))] if pinned else []
 
     out: list[tuple[int, ...]] = []
     seen: set[tuple[int, ...]] = set()
     for vs in var_list:
-        combined = tuple(sorted(pinned | set(normalize_tech_stack(vs))))
+        var_ids = set(normalize_tech_stack(vs))
+        var_recon = _recon_ids_in(sorted(var_ids), configs_by_id)
+        if configs_by_id and len(var_recon) > 1:
+            continue
+        base_pinned = (pinned - pinned_recon) if var_recon else pinned
+        if configs_by_id and len(_recon_ids_in(sorted(base_pinned | var_ids), configs_by_id)) > 1:
+            continue
+        combined = tuple(sorted(base_pinned | var_ids))
         if combined not in seen:
             seen.add(combined)
             out.append(combined)
@@ -880,30 +969,38 @@ def axis_option_lists_from_vary_axes(
 def compose_tech_stack_axes(
     pinned_tech_ids: Sequence[int] | None,
     vary_axes: Sequence[dict[str, Any]] | None,
+    *,
+    configs_by_id: dict[int, dict[str, Any]] | None = None,
 ) -> list[list[int]]:
     """
     Cross-multiply orthogonal variable tech axes and union with global ``pinned_tech_ids``.
 
-    Each entry in ``vary_axes`` is a dict with:
-      - ``config_ids: Sequence[int]`` — tech config options swept on this axis
-      - ``include_none: bool`` — whether ``[]`` (no layer from this axis) is included
-      - optional ``extra_stacks: Sequence[Sequence[int]]`` — preserved multi-layer stacks
-
-    Empty axes (no ``config_ids`` and ``include_none=False``) are skipped so an incomplete
-    newly-added axis does not collapse the rest of the matrix. Final stacks are sorted and
-    deduplicated in order-preserving fashion.
+    Enforces `reconstruction` stage mutual exclusivity when ``configs_by_id`` is provided:
+    multiple reconstruction configs never stack together in the same permutation (e.g. never
+    emitting `DLSS-SR + DLSS-RR` or `DLSS-SR + FSR`), while crossing cleanly with `frame_gen`
+    and `latency` stages.
     """
     pinned = set(normalize_tech_stack(pinned_tech_ids))
+    pinned_recon = set(_recon_ids_in(sorted(pinned), configs_by_id))
     axis_option_lists = axis_option_lists_from_vary_axes(vary_axes)
     if not axis_option_lists:
+        if configs_by_id and len(pinned_recon) > 1:
+            return []
         return [sorted(pinned)] if pinned else []
 
     out: list[list[int]] = []
     seen: set[tuple[int, ...]] = set()
     for combo in product(*axis_option_lists):
-        union_ids = set(pinned)
+        varied_ids: set[int] = set()
         for layer in combo:
-            union_ids.update(layer)
+            varied_ids.update(layer)
+        var_recon = _recon_ids_in(sorted(varied_ids), configs_by_id)
+        if configs_by_id and len(var_recon) > 1:
+            continue
+        base_pinned = (pinned - pinned_recon) if var_recon else pinned
+        union_ids = base_pinned | varied_ids
+        if configs_by_id and len(_recon_ids_in(sorted(union_ids), configs_by_id)) > 1:
+            continue
         stack = sorted(union_ids)
         key = tuple(stack)
         if key not in seen:
@@ -942,11 +1039,19 @@ def format_tech_stack_label(stack_ids: Sequence[int] | None, ref_data: dict[str,
     if not ids:
         return "Baseline"
     cfgs = {int(c["id"]): c for c in ((ref_data or {}).get("pipeline_tech_configs") or [])}
-    # Display Frame-Gen / Warp stages before latency-only stages (e.g. "LSFG X2 + Reflex")
+
+    def _stage_rank(cid: int) -> int:
+        c = cfgs.get(cid) or {}
+        if is_reconstruction_tech(c):
+            return 0
+        if c.get("generates_frames"):
+            return 1
+        return 2
+
     ordered_ids = sorted(
         ids,
         key=lambda cid: (
-            0 if (cfgs.get(cid) or {}).get("generates_frames") else 1,
+            _stage_rank(cid),
             str((cfgs.get(cid) or {}).get("technology_name") or "").lower(),
             int(cid),
         ),
@@ -982,6 +1087,23 @@ def _load_apps(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any,
         if a.get("version"):
             bits.append(f"v{a['version']}")
         out.append((int(a["id"]), " · ".join(bits)))
+    return out
+
+
+def _load_versions(ref_data: dict[str, Any], parent_app_ids: Any = None) -> list[tuple[Any, str]]:
+    out: list[tuple[Any, str]] = [(None, "None (Unspecified)")]
+    allowed: set[int] | None = None
+    if isinstance(parent_app_ids, (list, tuple, set)):
+        allowed = {int(x) for x in parent_app_ids if x is not None}
+    elif parent_app_ids is not None:
+        allowed = {int(parent_app_ids)}
+    multi_app = allowed is None or len(allowed) > 1
+    for v in ref_data.get("application_versions") or []:
+        aid = int(v["application_id"])
+        if allowed is not None and aid not in allowed:
+            continue
+        lbl = f"{v.get('app_title', f'App #{aid}')}: v{v['version_label']}" if multi_app else f"v{v['version_label']}"
+        out.append((int(v["id"]), lbl))
     return out
 
 
@@ -1046,6 +1168,18 @@ CASE_FIELD_REGISTRY: tuple[CaseFieldSpec, ...] = (
         default_mode="const",
         options_loader=_load_apps,
         formatter=lambda v, rd: _format_entity(v, (rd or {}).get("applications") or [], lambda a: str(a["title"])),
+    ),
+    CaseFieldSpec(
+        key="application_version_id",
+        label="App Version",
+        kind="coupled_entity",
+        default_mode="const",
+        parent_key="application_id",
+        nullable=True,
+        options_loader=_load_versions,
+        formatter=lambda v, rd: _format_entity(
+            v, (rd or {}).get("application_versions") or [], lambda av: f"v{av['version_label']}", none_txt="None"
+        ),
     ),
     CaseFieldSpec(
         key="application_preset_id",
@@ -1214,7 +1348,15 @@ def _extract_case_field_value(tc: dict[str, Any], key: str) -> Any:
         v = tc.get("input_action")
         s = str(v).strip() if v is not None else ""
         return s or None
-    if key in ("application_id", "application_preset_id", "display_id", "system_profile_id", "operating_system_id", "peripheral_id"):
+    if key in (
+        "application_id",
+        "application_version_id",
+        "application_preset_id",
+        "display_id",
+        "system_profile_id",
+        "operating_system_id",
+        "peripheral_id",
+    ):
         v = tc.get(key)
         return int(v) if v not in (None, "") else None
     return tc.get(key)
@@ -1226,8 +1368,11 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
     vsync_prov = str(row.get("tested_v_sync_provider")) if (vsync != "OFF" and row.get("tested_v_sync_provider")) else None
     cap, cap_prov = normalize_cap_pair(row.get("tested_framerate_cap"), row.get("tested_framerate_cap_provider"))
     res_w, res_h = normalize_resolution(row.get("tested_resolution_w"), row.get("tested_resolution_h"))
+    ver_raw = row.get("application_version_id")
+    ver_id = int(ver_raw) if ver_raw not in (None, "") else None
     preset_raw = row.get("application_preset_id")
     preset_id = int(preset_raw) if preset_raw not in (None, "") else None
+    overrides_str = canonical_overrides_json(row.get("setting_overrides_json"))
     os_raw = row.get("operating_system_id")
     os_id = int(os_raw) if os_raw not in (None, "") else None
     sys_raw = row.get("system_profile_id")
@@ -1240,7 +1385,9 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
 
     return (
         int(row["application_id"]),
+        ver_id,
         preset_id,
+        overrides_str,
         os_id,
         sys_id,
         int(row["display_id"]),
@@ -1347,7 +1494,15 @@ def build_bulk_patch(
         elif k == "input_action":
             s = str(new_val).strip() if new_val is not None else ""
             new_val = s or None
-        elif k in ("application_id", "application_preset_id", "display_id", "system_profile_id", "operating_system_id", "peripheral_id"):
+        elif k in (
+            "application_id",
+            "application_version_id",
+            "application_preset_id",
+            "display_id",
+            "system_profile_id",
+            "operating_system_id",
+            "peripheral_id",
+        ):
             new_val = int(new_val) if new_val not in (None, "") else None
 
         init_val = initial_summary.get(k, MIXED_SENTINEL)
@@ -1433,6 +1588,10 @@ def generate_matrix_permutations(
     pinned_tech_ids: Sequence[int] | None = None,
     varied_tech_stacks: Sequence[Sequence[int]] | None = None,
     tech_vary_axes: Sequence[dict[str, Any]] | None = None,
+    tech_configs_by_id: dict[int, dict[str, Any]] | None = None,
+    versions_by_app: dict[int, Sequence[int]] | None = None,
+    setting_sweeps: dict[str, Sequence[Any]] | None = None,
+    preset_settings_by_id: dict[int, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Generate relationally valid test-case permutations from Constants and Variation Axes.
@@ -1444,19 +1603,27 @@ def generate_matrix_permutations(
     stack is sorted and deduplicated in order-preserving fashion.
 
     Enforces relational coupling:
-      - `application_preset_id` is paired ONLY with its owning `application_id` (falling back
-        to `None` when an app has no selected/available preset).
+      - `application_version_id` and `application_preset_id` are paired ONLY with their owning
+        `application_id` (falling back to `None` when an app has no selected/available item).
+      - `setting_sweeps` sweeps tracked application settings in their explicit provided order,
+        computing sparse `setting_overrides_json` against `preset_settings_by_id` when supplied.
       - `tested_v_sync_condition == 'OFF'` forces `tested_v_sync_provider = None`.
       - `framerate_cap_pair` unpacks `(cap, provider)` with `Uncapped -> (None, None)`.
     Tags each emitted row with `exists: bool` against `existing_signatures`.
     """
     existing = existing_signatures or set()
 
-    # 1. Build valid (application_id, application_preset_id) pairs
+    # 1. Build valid (application_id, application_version_id, application_preset_id) tuples
     raw_apps = list(variables["application_id"]) if "application_id" in variables else [constants.get("application_id")]
     app_ids = [int(a) for a in raw_apps if a not in (None, "")]
     if not app_ids:
         return []
+
+    if "application_version_id" in variables:
+        raw_versions = list(variables["application_version_id"])
+    else:
+        raw_versions = [constants.get("application_version_id")]
+    selected_versions = [int(v) if v not in (None, "") else None for v in raw_versions]
 
     if "application_preset_id" in variables:
         raw_presets = list(variables["application_preset_id"])
@@ -1464,20 +1631,30 @@ def generate_matrix_permutations(
         raw_presets = [constants.get("application_preset_id")]
     selected_presets = [int(p) if p not in (None, "") else None for p in raw_presets]
 
-    app_preset_pairs: list[tuple[int, int | None]] = []
-    seen_ap: set[tuple[int, int | None]] = set()
+    app_ver_preset_tuples: list[tuple[int, int | None, int | None]] = []
+    seen_avp: set[tuple[int, int | None, int | None]] = set()
     for aid in app_ids:
-        valid_for_app = {int(pid) for pid in (presets_by_app.get(aid) or ())}
-        matching = [pid for pid in selected_presets if pid is None or pid in valid_for_app]
-        if not matching:
-            matching = [None]
-        for pid in matching:
-            pair = (aid, pid)
-            if pair not in seen_ap:
-                seen_ap.add(pair)
-                app_preset_pairs.append(pair)
+        if versions_by_app is not None:
+            valid_vers = {int(vid) for vid in (versions_by_app.get(aid) or ())}
+            matching_vers = [vid for vid in selected_versions if vid is None or vid in valid_vers]
+        else:
+            matching_vers = list(selected_versions)
+        if not matching_vers:
+            matching_vers = [None]
 
-    # 2. Collect all other axes (excluding coupled app/preset keys)
+        valid_for_app = {int(pid) for pid in (presets_by_app.get(aid) or ())}
+        matching_presets = [pid for pid in selected_presets if pid is None or pid in valid_for_app]
+        if not matching_presets:
+            matching_presets = [None]
+
+        for vid in matching_vers:
+            for pid in matching_presets:
+                tup = (aid, vid, pid)
+                if tup not in seen_avp:
+                    seen_avp.add(tup)
+                    app_ver_preset_tuples.append(tup)
+
+    # 2. Collect all other axes (excluding coupled app/version/preset keys)
     use_composable_tech = (
         pinned_tech_ids is not None
         or varied_tech_stacks is not None
@@ -1486,7 +1663,7 @@ def generate_matrix_permutations(
     other_keys = [
         spec.key
         for spec in CASE_FIELD_REGISTRY
-        if spec.key not in ("application_id", "application_preset_id")
+        if spec.key not in ("application_id", "application_version_id", "application_preset_id")
     ]
     axis_keys: list[str] = []
     axis_values: list[list[Any]] = []
@@ -1495,9 +1672,16 @@ def generate_matrix_permutations(
     for k in other_keys:
         if k == "tech_config_ids" and use_composable_tech:
             if tech_vary_axes is not None:
-                composed_stacks = [tuple(s) for s in compose_tech_stack_axes(pinned_tech_ids, tech_vary_axes)]
+                composed_stacks = [
+                    tuple(s)
+                    for s in compose_tech_stack_axes(
+                        pinned_tech_ids, tech_vary_axes, configs_by_id=tech_configs_by_id
+                    )
+                ]
             else:
-                composed_stacks = compose_tech_stacks(pinned_tech_ids, varied_tech_stacks)
+                composed_stacks = compose_tech_stacks(
+                    pinned_tech_ids, varied_tech_stacks, configs_by_id=tech_configs_by_id
+                )
             if not composed_stacks:
                 return []
             if len(composed_stacks) == 1:
@@ -1516,16 +1700,45 @@ def generate_matrix_permutations(
         else:
             fixed_other[k] = constants.get(k)
 
-    # 3. Expand Cartesian product over (app_preset_pairs x other variable axes)
+    # 2B. Optional tracked setting sweep axes (order-preserving)
+    sweep_keys: list[str] = []
+    sweep_value_lists: list[list[Any]] = []
+    for skey, svals in (setting_sweeps or {}).items():
+        clean_skey = str(skey or "").strip()
+        vals_list = list(svals or ())
+        if not clean_skey or not vals_list:
+            continue
+        sweep_keys.append(clean_skey)
+        sweep_value_lists.append(vals_list)
+
+    base_overrides = parse_json_dict(constants.get("setting_overrides_json"))
+
+    # 3. Expand Cartesian product over (app_ver_preset_tuples x other variable axes x setting_sweeps)
     results: list[dict[str, Any]] = []
     seen_sigs: set[tuple[Any, ...]] = set()
 
-    combos = product(app_preset_pairs, *axis_values) if axis_values else ((ap,) for ap in app_preset_pairs)
-    for combo in combos:
-        aid, pid = combo[0]
+    all_product_axes = [app_ver_preset_tuples, *axis_values, *sweep_value_lists]
+    n_field_axes = len(axis_keys)
+
+    for combo in product(*all_product_axes):
+        aid, vid, pid = combo[0]
         merged: dict[str, Any] = dict(fixed_other)
         for idx, k in enumerate(axis_keys):
             merged[k] = combo[idx + 1]
+
+        # Build sparse setting_overrides_json for this permutation
+        desired_ov = dict(base_overrides)
+        sweep_map: dict[str, Any] = {}
+        for s_idx, skey in enumerate(sweep_keys):
+            sval = combo[1 + n_field_axes + s_idx]
+            desired_ov[skey] = sval
+            sweep_map[skey] = sval
+
+        if preset_settings_by_id is not None and pid is not None and pid in preset_settings_by_id:
+            sparse_ov = compute_sparse_overrides(preset_settings_by_id[pid], desired_ov)
+        else:
+            sparse_ov = desired_ov
+        overrides_json = canonical_overrides_json(sparse_ov)
 
         vsync = str(merged.get("tested_v_sync_condition") or "OFF")
         vsync_prov = None if vsync == "OFF" else (merged.get("tested_v_sync_provider") or None)
@@ -1561,7 +1774,10 @@ def generate_matrix_permutations(
 
         row: dict[str, Any] = {
             "application_id": int(aid),
+            "application_version_id": vid,
             "application_preset_id": pid,
+            "setting_overrides_json": overrides_json,
+            "setting_sweep_values": sweep_map,
             "display_id": int(disp_raw),
             "operating_system_id": int(merged["operating_system_id"]) if merged.get("operating_system_id") not in (None, "") else None,
             "system_profile_id": int(merged["system_profile_id"]) if merged.get("system_profile_id") not in (None, "") else None,
@@ -1647,6 +1863,25 @@ def apply_bulk_patch(
         return 0
 
     # Coupled relational safety check at the SQL boundary
+    if "application_version_id" in fields and fields["application_version_id"] is not None:
+        vid = int(fields["application_version_id"])
+        v_row = conn.execute(
+            "SELECT application_id FROM application_version WHERE id = ?;",
+            (vid,),
+        ).fetchone()
+        if not v_row:
+            raise ValueError(f"Application version #{vid} does not exist.")
+        ver_app_id = int(v_row["application_id"])
+        target_app_override = int(fields["application_id"]) if "application_id" in fields else None
+        for r in rows:
+            eff_app = target_app_override if target_app_override is not None else int(r["application_id"])
+            if eff_app != ver_app_id:
+                raise ValueError(
+                    f"Cannot assign Application Version #{vid} to Case #{r['id']} (different Application)."
+                )
+    elif "application_id" in fields and "application_version_id" not in fields:
+        fields["application_version_id"] = None
+
     if "application_preset_id" in fields and fields["application_preset_id"] is not None:
         pid = int(fields["application_preset_id"])
         p_row = conn.execute(
@@ -1725,9 +1960,21 @@ def create_planned_cases(
             skipped_existing += 1
             continue
 
+        ver_raw = row.get("application_version_id")
+        ver_id = int(ver_raw) if ver_raw not in (None, "") else None
         preset_raw = row.get("application_preset_id")
         preset_id = int(preset_raw) if preset_raw not in (None, "") else None
+        overrides_str = canonical_overrides_json(row.get("setting_overrides_json"))
         app_id = int(row["application_id"])
+        if ver_id is not None:
+            v_row = conn.execute(
+                "SELECT application_id FROM application_version WHERE id = ?;",
+                (ver_id,),
+            ).fetchone()
+            if not v_row or int(v_row["application_id"]) != app_id:
+                raise ValueError(
+                    f"Invalid permutation: version #{ver_id} does not belong to application #{app_id}."
+                )
         if preset_id is not None:
             p_row = conn.execute(
                 "SELECT application_id FROM application_presets WHERE id = ?;",
@@ -1739,6 +1986,23 @@ def create_planned_cases(
                 )
 
         tech_ids = list(normalize_tech_stack(row.get("tech_config_ids")))
+        if tech_ids:
+            ph_t = ", ".join("?" for _ in tech_ids)
+            rec_rows = conn.execute(
+                f"""
+                SELECT cfg.id, t.name, t.stage_category, t.upscales_frames, t.denoises_frames
+                FROM pipeline_tech_config cfg
+                JOIN pipeline_technology t ON t.id = cfg.technology_id
+                WHERE cfg.id IN ({ph_t});
+                """,
+                tech_ids,
+            ).fetchall()
+            recon_hits = [dict(r) for r in rec_rows if is_reconstruction_tech(dict(r))]
+            if len(recon_hits) > 1:
+                names = ", ".join(str(r["name"]) for r in recon_hits)
+                raise ValueError(
+                    f"Invalid permutation: cannot combine multiple Reconstruction stages ({names})."
+                )
         stack_key = tech_stack_key(tech_ids)
         vsync = str(row.get("tested_v_sync_condition") or "OFF")
         vsync_prov = None if vsync == "OFF" else (row.get("tested_v_sync_provider") or None)
@@ -1748,18 +2012,21 @@ def create_planned_cases(
         cur = conn.execute(
             """
             INSERT INTO test_case (
-                project_id, application_id, application_preset_id,
+                project_id, application_id, application_version_id, application_preset_id,
+                setting_overrides_json,
                 operating_system_id, system_profile_id, display_id, peripheral_id,
                 tested_resolution_w, tested_resolution_h, tested_refresh_rate_hz,
                 tested_v_sync_condition, tested_v_sync_provider, tested_vrr_condition,
                 tested_framerate_cap, tested_framerate_cap_provider,
                 input_stimulus, input_action, tech_stack_key, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 pid_int,
                 app_id,
+                ver_id,
                 preset_id,
+                overrides_str,
                 row.get("operating_system_id"),
                 row.get("system_profile_id"),
                 int(row["display_id"]),

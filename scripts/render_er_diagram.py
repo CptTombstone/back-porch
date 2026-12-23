@@ -45,8 +45,15 @@ class RelSpec:
 
 
 # ---------------------------------------------------------------------------
-# Authoritative Latency Lab v2 Schema Specification (all 27 tables)
+# Authoritative Latency Lab v2 Schema Specification (all 29 tables)
 # ---------------------------------------------------------------------------
+
+BANNER_TITLE = "Latency Lab v2 — Database Entity-Relationship Diagram"
+BANNER_SUBTITLE = (
+    "Data Vault Architecture · 29 Tables "
+    "(11 Reference Dimensions · 4 Design/Execution · 2 Capture Hub · 12 Grain-Adjusted Satellites) "
+    "· 4 Curated Views"
+)
 
 TABLES: dict[str, TableSpec] = {
     # Band 1: Reference Dimensions
@@ -57,7 +64,7 @@ TABLES: dict[str, TableSpec] = {
             ColSpec("name", "TEXT"),
             ColSpec("target_runs_per_case", "INTEGER"),
             ColSpec("min_valid_shots_per_run", "INTEGER"),
-            ColSpec("target_ci_moe_ms", "REAL"),
+            ColSpec("target_ci_moe / mode / pct", "REAL"),
             ColSpec("is_published", "INTEGER"),
             ColSpec("require_restart_between_cases", "INTEGER"),
             ColSpec("target_game_exe", "TEXT"),
@@ -70,6 +77,27 @@ TABLES: dict[str, TableSpec] = {
             ColSpec("title", "TEXT"),
             ColSpec("executable_name", "TEXT"),
             ColSpec("version", "TEXT"),
+        ),
+    ),
+    "application_version": TableSpec(
+        "application_version", "ref", "#1D4ED8",
+        (
+            ColSpec("id", "INTEGER", "PK"),
+            ColSpec("application_id", "INTEGER", "FK"),
+            ColSpec("version_label", "TEXT", "UK"),
+            ColSpec("release_notes", "TEXT"),
+            ColSpec("created_at", "TEXT"),
+        ),
+    ),
+    "application_setting_def": TableSpec(
+        "application_setting_def", "ref", "#1D4ED8",
+        (
+            ColSpec("id", "INTEGER", "PK"),
+            ColSpec("application_id", "INTEGER", "FK"),
+            ColSpec("setting_key", "TEXT", "UK"),
+            ColSpec("display_label", "TEXT"),
+            ColSpec("value_type / sort_order", "TEXT"),
+            ColSpec("allowed_values_json", "TEXT"),
         ),
     ),
     "application_presets": TableSpec(
@@ -98,8 +126,7 @@ TABLES: dict[str, TableSpec] = {
             ColSpec("gpu", "TEXT"),
             ColSpec("gpu_driver", "TEXT"),
             ColSpec("gpu_ref_clock_mhz", "REAL"),
-            ColSpec("gpu_idle_power_w", "REAL"),
-            ColSpec("gpu_tdp_w", "REAL"),
+            ColSpec("gpu_idle_power_w / tdp_w", "REAL"),
         ),
     ),
     "display": TableSpec(
@@ -131,8 +158,8 @@ TABLES: dict[str, TableSpec] = {
             ColSpec("vendor", "TEXT"),
             ColSpec("integration_layer", "TEXT"),
             ColSpec("mechanism", "TEXT"),
-            ColSpec("reduces_latency", "INTEGER"),
-            ColSpec("generates_frames", "INTEGER"),
+            ColSpec("reduces_lat / gen_frames", "INTEGER"),
+            ColSpec("upscales / denoises_frames", "INTEGER"),
         ),
     ),
     "pipeline_tech_config": TableSpec(
@@ -156,16 +183,18 @@ TABLES: dict[str, TableSpec] = {
             ColSpec("id", "INTEGER", "PK"),
             ColSpec("project_id", "INTEGER", "FK"),
             ColSpec("application_id", "INTEGER", "FK"),
+            ColSpec("application_version_id", "INTEGER", "FK"),
             ColSpec("application_preset_id", "INTEGER", "FK"),
+            ColSpec("setting_overrides_json", "TEXT"),
             ColSpec("operating_system_id", "INTEGER", "FK"),
             ColSpec("system_profile_id", "INTEGER", "FK"),
             ColSpec("display_id", "INTEGER", "FK"),
             ColSpec("peripheral_id", "INTEGER", "FK"),
             ColSpec("tested_resolution_w / h", "INTEGER"),
             ColSpec("tested_refresh_rate_hz", "REAL"),
-            ColSpec("tested_v_sync_condition", "TEXT"),
+            ColSpec("tested_v_sync_cond / provider", "TEXT"),
             ColSpec("tested_vrr_condition", "INTEGER"),
-            ColSpec("tested_framerate_cap", "INTEGER"),
+            ColSpec("tested_fps_cap / provider", "INTEGER"),
             ColSpec("input_stimulus / action", "TEXT"),
             ColSpec("tech_stack_key", "TEXT"),
             ColSpec("status", "TEXT"),
@@ -390,15 +419,23 @@ TABLES: dict[str, TableSpec] = {
     ),
 }
 
+BAND1_X, BAND1_W = 64, 342
+BAND2_X, BAND2_W = 524, 344
+BAND3_X, BAND3_W = 964, 310
+BAND4A_X, BAND4A_W = 1384, 360
+BAND4B_X, BAND4B_W = 1848, 374
+
 COLUMNS_LAYOUT: list[tuple[str, int, int, list[str]]] = [
     # (section_title, x, width, table_names)
     (
         "1. REFERENCE DIMENSIONS",
-        36,
-        332,
+        BAND1_X,
+        BAND1_W,
         [
             "project",
             "application",
+            "application_version",
+            "application_setting_def",
             "application_presets",
             "operating_system",
             "system_profile",
@@ -410,8 +447,8 @@ COLUMNS_LAYOUT: list[tuple[str, int, int, list[str]]] = [
     ),
     (
         "2. EXPERIMENTAL DESIGN & EXECUTION",
-        460,
-        340,
+        BAND2_X,
+        BAND2_W,
         [
             "test_case",
             "lnk_case_tech_config",
@@ -421,8 +458,8 @@ COLUMNS_LAYOUT: list[tuple[str, int, int, list[str]]] = [
     ),
     (
         "3. RAW CAPTURE HUB",
-        896,
-        310,
+        BAND3_X,
+        BAND3_W,
         [
             "lnk_run_capture",
             "hub_capture",
@@ -430,8 +467,8 @@ COLUMNS_LAYOUT: list[tuple[str, int, int, list[str]]] = [
     ),
     (
         "4A. OSLTT & PRESENTMON SATELLITES",
-        1310,
-        360,
+        BAND4A_X,
+        BAND4A_W,
         [
             "sat_osltt_meta",
             "sat_osltt_latency",
@@ -443,8 +480,8 @@ COLUMNS_LAYOUT: list[tuple[str, int, int, list[str]]] = [
     ),
     (
         "4B. CAPFRAMEX, PER-FRAME & STAR CITIZEN",
-        1774,
-        374,
+        BAND4B_X,
+        BAND4B_W,
         [
             "sat_cfx_hw_telemetry",
             "sat_cfx_frametime",
@@ -458,18 +495,21 @@ COLUMNS_LAYOUT: list[tuple[str, int, int, list[str]]] = [
 
 RELATIONSHIPS: list[RelSpec] = [
     # Col 1 -> Col 1 (intra-dimension)
+    RelSpec("application", "application_version", "1", "0N", "", "#3B82F6"),
+    RelSpec("application", "application_setting_def", "1", "0N", "", "#3B82F6"),
     RelSpec("application", "application_presets", "1", "0N", "", "#3B82F6"),
     RelSpec("pipeline_technology", "pipeline_tech_config", "1", "0N", "", "#3B82F6"),
-    # Col 1 -> Col 2
+    # Col 1 -> Col 2 (ordered top-to-bottom for zero-crossing waterfall into test_case & link)
     RelSpec("project", "test_case", "1", "0N", "", "#60A5FA"),
-    RelSpec("project", "project_run_queue", "1", "0N", "", "#60A5FA"),
     RelSpec("application", "test_case", "1", "0N", "", "#60A5FA"),
+    RelSpec("application_version", "test_case", "01", "0N", "", "#60A5FA"),
     RelSpec("application_presets", "test_case", "01", "0N", "", "#60A5FA"),
     RelSpec("operating_system", "test_case", "01", "0N", "", "#60A5FA"),
     RelSpec("system_profile", "test_case", "01", "0N", "", "#60A5FA"),
     RelSpec("display", "test_case", "1", "0N", "", "#60A5FA"),
     RelSpec("peripheral", "test_case", "01", "0N", "", "#60A5FA"),
     RelSpec("pipeline_tech_config", "lnk_case_tech_config", "1", "0N", "", "#60A5FA"),
+    RelSpec("project", "project_run_queue", "1", "0N", "", "#60A5FA"),
     # Col 2 internal
     RelSpec("test_case", "lnk_case_tech_config", "1", "0N", "", "#818CF8"),
     RelSpec("test_case", "project_run_queue", "1", "0N", "", "#818CF8"),
@@ -498,7 +538,7 @@ RELATIONSHIPS: list[RelSpec] = [
 HEADER_H = 26
 ROW_H = 18
 CARD_PAD_B = 6
-CARD_GAP = 14
+CARD_GAP = 12
 TOP_BANNER_H = 74
 SECTION_Y = 92
 CARDS_START_Y = 138
@@ -521,7 +561,7 @@ def compute_layout() -> tuple[int, int, dict[str, tuple[int, int, int, int]]]:
         y = CARDS_START_Y
         if col_idx == 1:
             # Spread Band 2 cleanly across vertical height so connectors breathe
-            gaps = [28, 36, 48]
+            gaps = [36, 44, 52]
             for i, name in enumerate(tnames):
                 spec = TABLES[name]
                 h = HEADER_H + len(spec.cols) * ROW_H + CARD_PAD_B
@@ -529,22 +569,24 @@ def compute_layout() -> tuple[int, int, dict[str, tuple[int, int, int, int]]]:
                 y += h + (gaps[i] if i < len(gaps) else CARD_GAP)
         elif col_idx == 2:
             # Position lnk_run_capture & hub_capture vertically near the center-upper region
-            y = 430
+            y = 480
             for name in tnames:
                 spec = TABLES[name]
                 h = HEADER_H + len(spec.cols) * ROW_H + CARD_PAD_B
                 boxes[name] = (x, y, w, h)
-                y += h + 38
+                y += h + 42
         else:
             for name in tnames:
                 spec = TABLES[name]
                 h = HEADER_H + len(spec.cols) * ROW_H + CARD_PAD_B
                 boxes[name] = (x, y, w, h)
-                y += h + CARD_GAP
+                # Leave breathing room for vertical 1:0..N crow's-foot notation between parent & child
+                gap = 34 if name in ("application", "pipeline_technology") else CARD_GAP
+                y += h + gap
         max_y = max(max_y, y)
 
-    canvas_w = 2190
-    canvas_h = max(max_y + 40, 1480)
+    canvas_w = BAND4B_X + BAND4B_W + 36
+    canvas_h = max(max_y + 40, 1520)
     return canvas_w, canvas_h, boxes
 
 
@@ -568,11 +610,19 @@ def route_relationships(
         scx, scy = sx + sw / 2.0, sy + sh / 2.0
         dcx, dcy = dx + dw / 2.0, dy + dh / 2.0
 
-        # Case 1: Same column adjacent / vertical link
+        # Case 1: Same column adjacent / vertical / left-gutter link
         if abs(sx - dx) < 20:
             if rel.src == "hub_capture" and rel.dst == "lnk_run_capture":
                 pts = [(scx, sy), (dcx, dy + dh)]
                 routed.append((rel, pts, "T", "B"))
+            elif rel.src == "application" and rel.dst == "application_setting_def":
+                gx = BAND1_X - 28  # inner left gutter channel (x=36)
+                pts = [(sx, sy + sh - 18), (gx, sy + sh - 18), (gx, dy + HEADER_H + 10), (dx, dy + HEADER_H + 10)]
+                routed.append((rel, pts, "L", "L"))
+            elif rel.src == "application" and rel.dst == "application_presets":
+                gx = BAND1_X - 40  # outer left gutter channel (x=24)
+                pts = [(sx, sy + sh - 34), (gx, sy + sh - 34), (gx, dy + HEADER_H + 10), (dx, dy + HEADER_H + 10)]
+                routed.append((rel, pts, "L", "L"))
             elif rel.src == "test_case" and rel.dst == "lnk_case_tech_config":
                 pts = [(sx + sw * 0.35, sy + sh), (dx + dw * 0.35, dy)]
                 routed.append((rel, pts, "B", "T"))
@@ -588,28 +638,29 @@ def route_relationships(
                 pts = [(sx + sw * 0.35, sy), (dx + dw * 0.35, dy + dh)]
                 routed.append((rel, pts, "T", "B"))
             else:
-                # Application -> presets, pipeline_technology -> config
+                # application -> application_version, pipeline_technology -> pipeline_tech_config
                 pts = [(scx, sy + sh), (dcx, dy)]
                 routed.append((rel, pts, "B", "T"))
             continue
 
         # Case 2: Col 1 -> Col 2
-        if sx < 400 and dx < 850:
-            gx = 382 + (c1_to_c2_idx * 7.5)
+        if sx < BAND2_X and dx < BAND3_X:
+            gx = (BAND1_X + BAND1_W) + 20 + (c1_to_c2_idx * 8.0)
             c1_to_c2_idx += 1
             src_y = sy + HEADER_H + 14 if rel.src == "project" and rel.dst == "test_case" else (
                 sy + sh - 16 if rel.src == "project" else scy
             )
             if rel.dst == "test_case":
-                # Spread entry ports cleanly along left side of test_case
+                # Align entry ports directly to exact FK rows on test_case
                 port_map = {
                     "project": 1,
                     "application": 2,
-                    "application_presets": 3,
-                    "operating_system": 4,
-                    "system_profile": 5,
-                    "display": 6,
-                    "peripheral": 7,
+                    "application_version": 3,
+                    "application_presets": 4,
+                    "operating_system": 6,
+                    "system_profile": 7,
+                    "display": 8,
+                    "peripheral": 9,
                 }
                 row_i = port_map.get(rel.src, 1)
                 dst_y = dy + HEADER_H + row_i * ROW_H + ROW_H * 0.5
@@ -620,15 +671,15 @@ def route_relationships(
             continue
 
         # Case 3: Col 2 -> Col 3 (test_run -> lnk_run_capture)
-        if sx < 850 and dx >= 850:
-            gx = 856
+        if sx < BAND3_X and dx >= BAND3_X:
+            gx = BAND2_X + BAND2_W + 58
             pts = [(sx + sw, scy), (gx, scy), (gx, dcy), (dx, dcy)]
             routed.append((rel, pts, "R", "L"))
             continue
 
         # Case 4: Hub (Col 3) -> Col 4A satellites
-        if rel.src == "hub_capture" and dx < 1700:
-            bus_x = 1230 + c3_to_c4a_idx * 7.5
+        if rel.src == "hub_capture" and dx < BAND4B_X:
+            bus_x = (BAND3_X + BAND3_W) + 20 + c3_to_c4a_idx * 7.5
             # Evenly space 6 exit ports across the middle-upper right edge of hub_capture
             src_y = sy + HEADER_H + 8 + c3_to_c4a_idx * 10
             c3_to_c4a_idx += 1
@@ -638,12 +689,12 @@ def route_relationships(
             continue
 
         # Case 5: Hub (Col 3) -> Col 4B satellites (route cleanly via top/bottom bridges into Col 4A/4B gutter)
-        if rel.src == "hub_capture" and dx >= 1700:
-            gutter_x = 1696 + c3_to_c4b_idx * 8.5
+        if rel.src == "hub_capture" and dx >= BAND4B_X:
+            gutter_x = (BAND4A_X + BAND4A_W) + 24 + c3_to_c4b_idx * 8.5
             if c3_to_c4b_idx < 3:
                 # Top bridge cleanly BELOW the section heading (y=92) and ABOVE sat_osltt_meta (y=138)
                 bridge_y = 112 + c3_to_c4b_idx * 7
-                hub_bus_x = 1278 + c3_to_c4b_idx * 7
+                hub_bus_x = (BAND3_X + BAND3_W) + 68 + c3_to_c4b_idx * 7
                 exit_y = sy + 6 + c3_to_c4b_idx * 6
                 dst_y = dy + HEADER_H + 10
                 pts = [
@@ -658,7 +709,7 @@ def route_relationships(
                 # Bottom bridge below Col 4A
                 pm_lat = boxes["sat_pm_latency"]
                 bridge_y = pm_lat[1] + pm_lat[3] + 18 + (c3_to_c4b_idx - 3) * 7
-                hub_bus_x = 1264 + (c3_to_c4b_idx - 3) * 7
+                hub_bus_x = (BAND3_X + BAND3_W) + 54 + (c3_to_c4b_idx - 3) * 7
                 exit_y = sy + sh - 24 + (c3_to_c4b_idx - 3) * 8
                 dst_y = dy + HEADER_H + 10
                 pts = [
@@ -731,8 +782,8 @@ def write_pure_svg(
         # Top title banner
         f'  <rect x="0" y="0" width="{canvas_w}" height="{TOP_BANNER_H}" fill="#111A2E"/>',
         f'  <line x1="0" y1="{TOP_BANNER_H}" x2="{canvas_w}" y2="{TOP_BANNER_H}" stroke="#1E293B" stroke-width="1.5"/>',
-        '  <text x="36" y="34" fill="#F8FAFC" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="bold">Latency Lab v2 — Database Entity-Relationship Diagram</text>',
-        '  <text x="36" y="56" fill="#94A3B8" font-family="Segoe UI, Arial, sans-serif" font-size="13">Data Vault Architecture · 27 Tables (9 Reference Dimensions · 4 Design/Execution · 2 Capture Hub · 12 Grain-Adjusted Satellites) · 4 Curated Views</text>',
+        f'  <text x="{BAND1_X}" y="34" fill="#F8FAFC" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="bold">{escape(BANNER_TITLE)}</text>',
+        f'  <text x="{BAND1_X}" y="56" fill="#94A3B8" font-family="Segoe UI, Arial, sans-serif" font-size="13">{escape(BANNER_SUBTITLE)}</text>',
     ]
 
     # Column section headings
@@ -822,8 +873,8 @@ def write_pure_svg(
             )
     lines.append("  </g>")
 
-    # Curated Views & Legend panel under Band 3 (x=896)
-    vx, vy, vw, vh = 896, 860, 310, 150
+    # Curated Views & Legend panel under Band 3
+    vx, vy, vw, vh = BAND3_X, 900, BAND3_W, 150
     lines.extend(
         [
             f'  <rect x="{vx}" y="{vy}" width="{vw}" height="{vh}" rx="4" ry="4" fill="#111A2E" stroke="#334155" stroke-width="1.2" stroke-dasharray="5,3"/>',
@@ -836,7 +887,7 @@ def write_pure_svg(
         ]
     )
 
-    lx, ly, lw, lh = 896, 1034, 310, 184
+    lx, ly, lw, lh = BAND3_X, 1074, BAND3_W, 184
     lines.extend(
         [
             f'  <rect x="{lx}" y="{ly}" width="{lw}" height="{lh}" rx="4" ry="4" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>',
@@ -911,10 +962,10 @@ def write_high_dpi_png(
     # Top banner
     draw.rectangle([0, 0, canvas_w * S, TOP_BANNER_H * S], fill="#111A2E")
     draw.line([0, TOP_BANNER_H * S, canvas_w * S, TOP_BANNER_H * S], fill="#1E293B", width=2 * S)
-    draw.text((36 * S, 14 * S), "Latency Lab v2 — Database Entity-Relationship Diagram", fill="#F8FAFC", font=f_title)
+    draw.text((BAND1_X * S, 14 * S), BANNER_TITLE, fill="#F8FAFC", font=f_title)
     draw.text(
-        (36 * S, 44 * S),
-        "Data Vault Architecture · 27 Tables (9 Reference Dimensions · 4 Design/Execution · 2 Capture Hub · 12 Grain-Adjusted Satellites) · 4 Curated Views",
+        (BAND1_X * S, 44 * S),
+        BANNER_SUBTITLE,
         fill="#94A3B8",
         font=f_sub,
     )
@@ -986,7 +1037,7 @@ def write_high_dpi_png(
             draw.text(((x + w - 9) * S - tw_px, (ry + 4) * S), col.dtype, fill=TEXT_TYPE, font=f_mono)
 
     # Views panel
-    vx, vy, vw, vh = 896, 860, 310, 150
+    vx, vy, vw, vh = BAND3_X, 900, BAND3_W, 150
     draw.rounded_rectangle([vx * S, vy * S, (vx + vw) * S, (vy + vh) * S], radius=4 * S, fill="#111A2E", outline="#334155", width=2)
     draw.text(((vx + 12) * S, (vy + 10) * S), "CURATED ANALYTICAL VIEWS (4)", fill="#E2E8F0", font=f_hdr)
     for i, vname in enumerate(("vw_run_hw_telemetry", "vw_run_hw_telemetry_coalesced", "vw_run_frame_time", "vw_run_latency_samples")):
@@ -994,7 +1045,7 @@ def write_high_dpi_png(
     draw.text(((vx + 12) * S, (vy + 126) * S), "Cold BLOBs excluded from all hot views", fill="#64748B", font=f_col)
 
     # Legend panel
-    lx, ly, lw, lh = 896, 1034, 310, 184
+    lx, ly, lw, lh = BAND3_X, 1074, BAND3_W, 184
     draw.rounded_rectangle([lx * S, ly * S, (lx + lw) * S, (ly + lh) * S], radius=4 * S, fill="#111A2E", outline="#334155", width=2)
     draw.text(((lx + 12) * S, (ly + 10) * S), "NOTATION & LEGEND", fill="#E2E8F0", font=f_hdr)
     for i, (tag, clr, desc) in enumerate((("PK", "#F59E0B", "Primary Key"), ("FK", "#38BDF8", "Foreign Key"), ("UK", "#A78BFA", "Unique Constraint"))):
