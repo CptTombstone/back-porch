@@ -30,6 +30,8 @@ from drivers.osltt_serial import (
     infer_mouse_action_from_case,
     list_serial_ports,
 )
+from drivers.sc_telemetry import DEFAULT_SC_ENDPOINT
+from analysis.sc_telemetry import leaf_location, short_shard_id
 import services
 from stats import compute_latency_stats
 from ui.colors import HEADER_STATUS_DOT_COLORS
@@ -60,12 +62,15 @@ def resolve_capture_header_status(
     watching: bool = False,
     bridge_snap: Any = None,
     ac_snap: Any = None,
+    standalone_snap: Any = None,
 ) -> tuple[str, str]:
     """Resolve (dot_color, label_text) for the global Live Capture header button."""
     fallback = HEADER_STATUS_DOT_COLORS.get("idle", "rgba(255,255,255,0.45)")
     state = getattr(snap, "state", None)
     b_state = getattr(bridge_snap, "state", None) if bridge_snap is not None else None
     ac_running = bool(getattr(ac_snap, "running", False)) if ac_snap is not None else False
+    st_active = bool(getattr(standalone_snap, "active", False)) if standalone_snap is not None else False
+    st_phase = str(getattr(standalone_snap, "phase", "") or "") if standalone_snap is not None else ""
     if state == "RUNNING":
         shots = getattr(snap, "shots", ()) or ()
         target = getattr(snap, "target_shots", 0)
@@ -78,7 +83,14 @@ def resolve_capture_header_status(
         return dot, f"Auto {min(ac_runs + 1, ac_max)}/{ac_max}"
     if getattr(snap, "last_error", None) or b_state == "ERROR":
         return HEADER_STATUS_DOT_COLORS.get("error", fallback), "Capture Error"
+    if st_active and st_phase == "COUNTDOWN":
+        rem = float(getattr(standalone_snap, "countdown_remaining_s", 0.0) or 0.0)
+        return HEADER_STATUS_DOT_COLORS.get("armed", fallback), f"Bridge {rem:.1f}s…"
     if b_state == "RECORDING":
+        if st_active and float(getattr(standalone_snap, "duration_s", 0.0) or 0.0) > 0.0:
+            el = float(getattr(standalone_snap, "elapsed_s", 0.0) or 0.0)
+            dur = float(getattr(standalone_snap, "duration_s", 0.0) or 0.0)
+            return HEADER_STATUS_DOT_COLORS.get("ok", fallback), f"Bridge {el:.0f}/{dur:.0f}s"
         b_frames = int(getattr(bridge_snap, "frames", 0) or 0)
         return HEADER_STATUS_DOT_COLORS.get("ok", fallback), f"Bridge {b_frames}f"
     if b_state == "LOCKED":
@@ -153,10 +165,20 @@ def open_watcher_settings_dialog(
                 ).props("dense").classes("text-xs ll-text")
 
             with ui.column().classes("w-full pt-3 ll-divider-t gap-2.5"):
-                ui.label("Companion Capture Hotkey (PresentMon 2.6 / CapFrameX)").classes("ll-section-label")
-                hk_enabled_chk = ui.checkbox(
-                    "Send global hotkey automatically when OSLTT burst starts (Shot #1)", value=s.hotkey_enabled
-                ).props("dense").classes("text-xs ll-text")
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    ui.label("Capture Hotkey (Bridge Listener & Companion Sender)").classes("ll-section-label")
+                    eff_combo_now = s.effective_bridge_hotkey_combo()
+                    if s.capture_source == "PRESENTMON_BRIDGE":
+                        role_txt = (
+                            f"Active Mode: Listening globally for {eff_combo_now} to trigger PresentMon Bridge"
+                            if s.bridge_hotkey_enabled
+                            else "Active Mode: PresentMon Bridge (Global Hotkey Listener OFF)"
+                        )
+                        role_cls = "ll-badge-ok" if s.bridge_hotkey_enabled else "ll-badge-neutral"
+                    else:
+                        role_txt = f"Active Mode: Sending {s.hotkey_combo or 'Shift+PageDown'} on OSLTT burst (Watch Folders)"
+                        role_cls = "ll-badge-info"
+                    ui.label(role_txt).classes(f"ll-badge {role_cls} text-[0.66rem]")
 
                 with ui.grid(columns=2).classes("w-full gap-2.5"):
                     hk_combo_in = ui.input(
@@ -164,25 +186,32 @@ def open_watcher_settings_dialog(
                         value=s.hotkey_combo or "Shift+PageDown",
                         placeholder="e.g. Shift+PageDown",
                     ).props("dense outlined").classes("ll-num")
+                    hk_combo_in.on("focus", lambda: manager.pause_bridge_hotkey("settings_edit"))
+                    hk_combo_in.on("blur", lambda: manager.resume_bridge_hotkey("settings_edit"))
                     hk_mode_sel = ui.select(
                         HOTKEY_MODE_OPTIONS,
                         value=s.hotkey_mode if s.hotkey_mode in HOTKEY_MODE_OPTIONS else "START_ONLY",
-                        label="Trigger Mode",
+                        label="Watch Folders Trigger Mode",
                     ).props("dense outlined")
+
+                hk_enabled_chk = ui.checkbox(
+                    "Watch Folders: send hotkey automatically via SendInput when OSLTT burst starts (Shot #1)",
+                    value=s.hotkey_enabled,
+                ).props("dense").classes("text-xs ll-text")
 
                 def do_test_hotkey() -> None:
                     combo = (hk_combo_in.value or "").strip()
                     try:
                         parse_hotkey(combo)
                         manager.trigger_test_hotkey(combo, delay_s=2.0)
-                        ui.notify(f"Sending '{combo}' in 2 seconds — watch PresentMon / CapFrameX!", type="info")
+                        ui.notify(f"Sending '{combo}' in 2 seconds (Bridge listener paused automatically)!", type="info")
                     except Exception as exc:
                         ui.notify(str(exc), type="negative")
 
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     ui.label(
-                        "Uses Windows SendInput (with extended-key scan codes). "
-                        "Use 'Start Only' when PM/CFX stops on its own timer; 'Toggle' sends it again on AUTO FINISHED."
+                        "In PresentMon Bridge mode this combo listens globally (RegisterHotKey + Raw Input fallback) without calling SendInput. "
+                        "In Watch Folders mode it sends via Windows SendInput."
                     ).classes("text-[0.6875rem] ll-text-subtle flex-1")
                     ui.button("Test Hotkey (2s)", icon="keyboard", color=None, on_click=do_test_hotkey).props(
                         "dense no-caps"
@@ -233,12 +262,38 @@ def open_watcher_settings_dialog(
                     bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-warning")
 
                 with ui.grid(columns=2).classes("w-full gap-2.5"):
+                    bridge_dur_in = ui.number(
+                        "Default Bridge Capture Duration (s, 0 = Toggle)",
+                        value=int(getattr(s, "bridge_capture_duration_s", 20)),
+                        min=0,
+                        max=600,
+                        step=5,
+                    ).props("dense outlined").classes("ll-num")
+                    bridge_delay_in = ui.number(
+                        "Lead-in Delay (s, 0–5s before start)",
+                        value=int(getattr(s, "bridge_hotkey_delay_s", 0)),
+                        min=0,
+                        max=15,
+                        step=1,
+                    ).props("dense outlined").classes("ll-num")
                     bridge_poll_in = ui.number(
                         "Telemetry Poll Interval (ms)", value=s.bridge_poll_ms, min=50, max=5000, step=50
                     ).props("dense outlined")
                     bridge_idle_in = ui.number(
                         "Auto-Stop Idle Failsafe (ms, LSFG)", value=s.bridge_auto_stop_idle_ms, min=0, max=30000, step=500
                     ).props("dense outlined")
+
+                with ui.row().classes("w-full items-center gap-4 flex-wrap"):
+                    bridge_hk_en_chk = ui.checkbox(
+                        "Enable Global Hotkey Trigger when PresentMon Bridge is selected",
+                        value=bool(getattr(s, "bridge_hotkey_enabled", True)),
+                    ).props("dense").classes("text-xs ll-text")
+                    bridge_dup_blk_chk = ui.checkbox(
+                        "Block hotkey start on duplicate PID",
+                        value=bool(getattr(s, "bridge_block_duplicate_pid", False)),
+                    ).props("dense").classes("text-xs ll-text-muted").tooltip(
+                        "OFF (default): plays a warning chime and flags the run in Workbench instead of silently refusing to start in-game"
+                    )
 
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     bridge_audio_chk = ui.checkbox(
@@ -251,6 +306,86 @@ def open_watcher_settings_dialog(
                         color=None,
                         on_click=lambda: _refresh_bridge_probe(run_inspect=True),
                     ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5 shrink-0")
+
+            with ui.column().classes("w-full pt-3 ll-divider-t gap-2.5"):
+                ui.label("Star Citizen Local Telemetry (gRPC Enrichment)").classes("ll-section-label")
+                with ui.row().classes("w-full items-center gap-4 flex-wrap"):
+                    sc_enabled_chk = ui.checkbox(
+                        "Star Citizen Telemetry Enrichment",
+                        value=bool(getattr(s, "sc_telemetry_enabled", False)),
+                    ).props("dense").classes("text-xs ll-text")
+                    sc_auto_chk = ui.checkbox(
+                        "Auto-attach only when StarCitizen.exe is detected",
+                        value=bool(getattr(s, "sc_telemetry_auto_star_citizen_only", True)),
+                    ).props("dense").classes("text-xs ll-text-muted")
+
+                with ui.grid(columns=2).classes("w-full gap-2.5"):
+                    sc_ep_in = ui.input(
+                        "gRPC Endpoint",
+                        value=str(getattr(s, "sc_telemetry_endpoint", DEFAULT_SC_ENDPOINT) or DEFAULT_SC_ENDPOINT),
+                        placeholder=DEFAULT_SC_ENDPOINT,
+                    ).props("dense outlined").classes("ll-num")
+                    sc_pw_in = ui.input(
+                        "Comms Telemetry Passphrase (masked, stored locally)",
+                        value=str(getattr(s, "sc_telemetry_passphrase", "") or ""),
+                        password=True,
+                        password_toggle_button=True,
+                        placeholder="Passphrase from SC Comms settings",
+                    ).props("dense outlined").classes("ll-num")
+
+                sc_status_row = ui.row().classes("w-full items-center justify-between gap-2 flex-wrap")
+                with sc_status_row:
+                    sc_status_pill = ui.label(
+                        "Optional fail-soft plugin · never blocks or delays OSLTT / PresentMon captures."
+                    ).classes("text-[0.6875rem] ll-text-subtle flex-1 min-w-[14rem]")
+
+                    sc_test_btn = ui.button(
+                        "Test Connection",
+                        icon="wifi_tethering",
+                        color=None,
+                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5 shrink-0")
+
+                async def _do_test_sc_conn() -> None:
+                    ep = (sc_ep_in.value or "").strip() or DEFAULT_SC_ENDPOINT
+                    pw = str(sc_pw_in.value or "")
+                    sc_test_btn.props("loading")
+                    sc_test_btn.disable()
+                    try:
+                        st = await run.io_bound(manager.test_sc_telemetry_connection, ep, pw, 2.5)
+                    except Exception as exc:
+                        if not sc_status_pill.is_deleted:
+                            sc_status_pill.set_text(f"Connection test failed: {exc}")
+                            sc_status_pill.classes(replace="ll-badge ll-badge-danger text-[0.6875rem]")
+                        return
+                    finally:
+                        if not sc_test_btn.is_deleted:
+                            sc_test_btn.props(remove="loading")
+                            sc_test_btn.enable()
+                    if sc_status_pill.is_deleted:
+                        return
+                    if st.connected and st.debug_info_enabled:
+                        bits = ["Connected"]
+                        if st.shard_id or st.shard_name:
+                            bits.append(f"Shard {short_shard_id(st.shard_id, st.shard_name, max_len=14)}")
+                        if st.server_fps is not None:
+                            bits.append(f"{st.server_fps:.1f} sFPS")
+                        loc = leaf_location(st.location_hierarchy)
+                        if loc:
+                            bits.append(loc)
+                        elif st.game_mode:
+                            bits.append(st.game_mode)
+                        sc_status_pill.set_text(" · ".join(bits))
+                        sc_status_pill.classes(replace="ll-badge ll-badge-ok ll-num text-[0.6875rem]")
+                    elif st.connected:
+                        sc_status_pill.set_text(
+                            "Connected (Debug Info OFF — enable server.game.telemetry.debug.displayinfo = 1)"
+                        )
+                        sc_status_pill.classes(replace="ll-badge ll-badge-warn text-[0.6875rem]")
+                    else:
+                        sc_status_pill.set_text(st.message or f"Not connected ({st.status_code})")
+                        sc_status_pill.classes(replace="ll-badge ll-badge-danger text-[0.6875rem]")
+
+                sc_test_btn.on_click(_do_test_sc_conn)
 
             with ui.column().classes("w-full pt-3 ll-divider-t gap-2"):
                 ui.label("Sampling Sufficiency & Precision Target").classes("ll-section-label")
@@ -266,15 +401,22 @@ def open_watcher_settings_dialog(
                         "Used by Level 2 Run-to-Run Consistency to judge convergence and forecast how many independent runs are needed."
                     ).classes("text-[0.6875rem] ll-text-subtle flex-1 min-w-[12.5rem]")
 
+        def _close_dlg() -> None:
+            manager.resume_bridge_hotkey("settings_edit")
+            dlg.close()
+
+        dlg.on("hide", lambda: manager.resume_bridge_hotkey("settings_edit"))
+
         def save() -> None:
             combo = (hk_combo_in.value or "").strip() or "Shift+PageDown"
-            if hk_enabled_chk.value:
+            if hk_enabled_chk.value or bridge_hk_en_chk.value:
                 try:
                     parse_hotkey(combo)
                 except ValueError as exc:
                     ui.notify(str(exc), type="warning")
                     return
 
+            manager.resume_bridge_hotkey("settings_edit")
             manager.patch_settings(
                 osltt_dir=(osltt_in.value or "").strip(),
                 presentmon_dir=(pm_in.value or "").strip(),
@@ -289,14 +431,23 @@ def open_watcher_settings_dialog(
                 bridge_audio_cues=bool(bridge_audio_chk.value),
                 bridge_poll_ms=max(50, min(5000, int(bridge_poll_in.value or 250))),
                 bridge_auto_stop_idle_ms=max(0, int(bridge_idle_in.value or 0)),
+                bridge_hotkey_enabled=bool(bridge_hk_en_chk.value),
+                bridge_hotkey_combo="",
+                bridge_capture_duration_s=max(0, min(600, int(bridge_dur_in.value if bridge_dur_in.value not in (None, "") else 20))),
+                bridge_hotkey_delay_s=max(0, min(15, int(bridge_delay_in.value if bridge_delay_in.value not in (None, "") else 0))),
+                bridge_block_duplicate_pid=bool(bridge_dup_blk_chk.value),
                 target_precision_ms=max(0.1, min(25.0, float(target_prec_in.value or 2.0))),
+                sc_telemetry_enabled=bool(sc_enabled_chk.value),
+                sc_telemetry_auto_star_citizen_only=bool(sc_auto_chk.value),
+                sc_telemetry_endpoint=(sc_ep_in.value or "").strip() or DEFAULT_SC_ENDPOINT,
+                sc_telemetry_passphrase=str(sc_pw_in.value or ""),
             )
             ui.notify("Capture, bridge & precision settings saved", type="positive")
             dlg.close()
             on_saved()
 
         with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
-            ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+            ui.button("Cancel", on_click=_close_dlg).props("flat dense no-caps").classes("ll-btn-ghost px-3")
             ui.button("Save Settings", on_click=save).props("dense no-caps").classes("ll-btn-primary px-3.5")
 
     dlg.open()
@@ -548,9 +699,11 @@ def create_capture_drawer(
             "bridge_require_fullscreen": False,
             "bridge_inspect_text": "",
             "ac_reset_ls": False,
+            "osltt_expanded": None,  # None -> auto-collapse when disconnected + Bridge hotkey active
         },
     )
     deck_state.setdefault("ac_reset_ls", False)
+    deck_state.setdefault("osltt_expanded", None)
 
     def _sync_defaults_from_armed_case() -> dict[str, Any] | None:
         cid = manager.armed_case_id
@@ -581,6 +734,8 @@ def create_capture_drawer(
         snap = manager.osltt.snapshot()
         b_snap = manager.bridge.snapshot()
         ac_snap = manager.auto_converge.snapshot()
+        hk_st = manager.bridge_hotkey_status()
+        st_snap = manager.standalone_bridge_snapshot()
         s = manager.settings
         return (
             bool(snap.connected),
@@ -592,14 +747,23 @@ def create_capture_drawer(
             s.capture_source,
             manager.is_watching(),
             manager.bridge.is_active(),
+            bool(st_snap.active),
+            st_snap.phase,
             b_snap.stop_reason if b_snap.state == "IDLE" else None,
             bool(ac_snap.running),
             deck_state.get("bridge_process") or "",
             bool(deck_state.get("bridge_require_fullscreen")),
             deck_state.get("bridge_inspect_text") or "",
+            deck_state.get("osltt_expanded"),
             s.hotkey_enabled,
             s.hotkey_combo,
             s.hotkey_mode,
+            s.bridge_hotkey_enabled,
+            s.effective_bridge_hotkey_combo(),
+            s.bridge_capture_duration_s,
+            s.bridge_hotkey_delay_s,
+            hk_st.backend_mode,
+            hk_st.paused,
             s.pair_window_s,
             s.osltt_dir,
             s.presentmon_dir,
@@ -613,6 +777,7 @@ def create_capture_drawer(
             safe_drawer_body()
         else:
             safe_live_progress()
+            safe_bridge_action()
             safe_activity_log()
         on_status_refresh()
 
@@ -625,11 +790,25 @@ def create_capture_drawer(
         else:
             manager.arm_case(tc_id)
             snap = manager.osltt.snapshot()
-            if not snap.connected:
-                on_set_drawer(True)
-                ui.notify(f"Armed Case #{tc_id} — connect OSLTT in the Live Capture drawer", type="positive")
-            else:
+            hk_st = manager.bridge_hotkey_status()
+            bridge_ready = (
+                manager.settings.capture_source == "PRESENTMON_BRIDGE"
+                and manager.settings.bridge_hotkey_enabled
+                and hk_st.active
+            )
+            if snap.connected:
                 ui.notify(f"Armed Case #{tc_id} for Live Capture", type="positive")
+            elif bridge_ready:
+                ui.notify(
+                    f"Armed Case #{tc_id} — press {hk_st.combo} in-game to record PresentMon Bridge",
+                    type="positive",
+                )
+            else:
+                on_set_drawer(True)
+                ui.notify(
+                    f"Armed Case #{tc_id} — configure PresentMon Bridge or connect OSLTT in Live Capture",
+                    type="positive",
+                )
         _refresh_all_capture(force_body=True)
         if on_arm_changed is not None:
             on_arm_changed(prev_armed, manager.armed_case_id)
@@ -642,11 +821,17 @@ def create_capture_drawer(
         snap = manager.osltt.snapshot()
         b_snap = manager.bridge.snapshot()
         ac_snap = manager.auto_converge.snapshot()
+        st_snap = manager.standalone_bridge_snapshot()
         watching = manager.is_watching()
         drawer_open = bool(ui_state.get("capture_drawer_open", False))
 
         dot_color, label_txt = resolve_capture_header_status(
-            snap, armed_tc=armed_tc, watching=watching, bridge_snap=b_snap, ac_snap=ac_snap
+            snap,
+            armed_tc=armed_tc,
+            watching=watching,
+            bridge_snap=b_snap,
+            ac_snap=ac_snap,
+            standalone_snap=st_snap,
         )
 
         btn_cls = "ll-btn-header-active" if drawer_open else "ll-btn-header"
@@ -740,8 +925,17 @@ def create_capture_drawer(
                     ui.icon("error_outline", size="15px").classes("ll-text-danger shrink-0 mt-0.5")
                     ui.label(f"OSLTT Error: {snap.last_error}").classes("ll-text-danger break-words")
 
-        # Live PresentMon Bridge status strip (updates on 1s recording heartbeats)
-        if b_snap.state != "IDLE":
+        # Live PresentMon Bridge status strip (updates on 1s recording heartbeats + standalone timer ticks)
+        st_snap = manager.standalone_bridge_snapshot()
+        if st_snap.active and st_snap.phase == "COUNTDOWN":
+            with ui.column().classes("w-full ll-callout ll-callout-warn gap-1"):
+                ui.label(f"BRIDGE COUNTDOWN · {st_snap.countdown_remaining_s:.1f}s").classes(
+                    "font-semibold ll-num text-xs ll-text-warning"
+                )
+                ui.label("Press hotkey or Cancel to abort before recording begins.").classes(
+                    "text-[0.6875rem] ll-text-muted"
+                )
+        elif b_snap.state != "IDLE":
             if b_snap.state == "ERROR":
                 with ui.row().classes("w-full items-start gap-2 ll-callout ll-callout-err text-xs"):
                     ui.icon("error_outline", size="15px").classes("ll-text-danger shrink-0 mt-0.5")
@@ -749,12 +943,18 @@ def create_capture_drawer(
             else:
                 is_ready_or_rec = b_snap.state in ("LOCKED", "RECORDING")
                 callout_cls = "ll-callout-ok" if is_ready_or_rec else "ll-callout-warn"
+                timer_suffix = ""
+                if b_snap.state == "RECORDING" and st_snap.active and st_snap.phase == "RECORDING":
+                    if st_snap.duration_s > 0.0:
+                        timer_suffix = f" ({st_snap.elapsed_s:.1f}s / {st_snap.duration_s:g}s)"
+                    else:
+                        timer_suffix = f" ({st_snap.elapsed_s:.1f}s)"
                 state_lbl = {
                     "STARTING": "BRIDGE STARTING",
                     "WAITING_PROCESS": f"WAITING PROCESS ({b_snap.process_name})",
                     "WAITING_FRAMES": f"WAITING FRAMES (PID {b_snap.pid or '?'})",
                     "LOCKED": "LOCKED · Ready for OSLTT button",
-                    "RECORDING": f"RECORDING · {b_snap.frames:,} frames",
+                    "RECORDING": f"RECORDING · {b_snap.frames:,} frames{timer_suffix}",
                     "STOPPING": "FLUSHING & STOPPING",
                 }.get(b_snap.state, b_snap.state)
                 with ui.column().classes(f"w-full ll-callout {callout_cls} gap-1"):
@@ -784,6 +984,82 @@ def create_capture_drawer(
                         tele_bits.append(f"{b_snap.vram_used_mb / 1024.0:.1f} GB")
                     if tele_bits:
                         ui.label(" · ".join(tele_bits)).classes("ll-num text-[0.6875rem] ll-text")
+
+    @ui.refreshable
+    def bridge_action_bar() -> None:
+        b_avail_now = manager.bridge_availability()
+        b_active_now = manager.bridge.is_active()
+        b_snap_now = manager.bridge.snapshot()
+        st_now = manager.standalone_bridge_snapshot()
+
+        if st_now.active and st_now.phase == "COUNTDOWN":
+            def _cancel_cd() -> None:
+                manager._cancel_standalone_timer_and_reset()
+                _refresh_all_capture(force_body=True)
+
+            ui.button(
+                f"■ Cancel Countdown ({st_now.countdown_remaining_s:.1f}s)",
+                color=None,
+                on_click=_cancel_cd,
+            ).props("dense no-caps").classes("ll-btn-warn ll-num text-xs w-full")
+        elif not b_active_now:
+            async def _do_start_bridge() -> None:
+                proc_name = (deck_state.get("bridge_process") or "").strip()
+                if not proc_name:
+                    ui.notify("Enter or pick a target process (.exe) first.", type="warning")
+                    return
+                if manager.armed_case_id is None:
+                    ui.notify("Arm a Test Case in Workbench first.", type="warning")
+                    return
+                client = current_client()
+                try:
+                    await run.io_bound(
+                        lambda: manager.start_standalone_bridge(
+                            manager.armed_case_id,
+                            process_name=proc_name,
+                            require_fullscreen=bool(deck_state.get("bridge_require_fullscreen")),
+                            triggered_by="button",
+                        )
+                    )
+                    safe_notify(f"PresentMon Bridge started for {proc_name}", client=client, type="positive")
+                except Exception as exc:
+                    safe_notify(f"Failed starting PresentMon Bridge: {exc}", client=client, type="negative")
+                _refresh_all_capture(force_body=True)
+
+            start_b_btn = ui.button(
+                "Start Bridge Capture",
+                icon="play_circle",
+                color=None,
+                on_click=_do_start_bridge,
+            ).props("dense no-caps").classes("ll-btn-secondary text-xs w-full")
+            if not b_avail_now["available"] or manager.armed_case_id is None:
+                start_b_btn.disable()
+        else:
+            async def _do_stop_bridge(ingest: bool) -> None:
+                await run.io_bound(lambda: manager.stop_bridge(ingest=ingest))
+                _refresh_all_capture(force_body=True)
+
+            if st_now.active and st_now.phase == "RECORDING":
+                if st_now.duration_s > 0.0:
+                    stop_lbl = f"■ Stop Bridge Capture ({st_now.elapsed_s:.1f}s / {st_now.duration_s:g}s)"
+                else:
+                    stop_lbl = f"■ Stop Bridge Capture ({st_now.elapsed_s:.1f}s)"
+            elif b_snap_now.state == "RECORDING":
+                stop_lbl = f"■ Stop Bridge Capture ({b_snap_now.frames:,}f)"
+            else:
+                stop_lbl = "■ Stop & Ingest"
+
+            with ui.row().classes("w-full gap-1.5 flex-nowrap"):
+                ui.button(
+                    stop_lbl,
+                    color=None,
+                    on_click=lambda: _do_stop_bridge(True),
+                ).props("dense no-caps").classes("ll-btn-danger ll-num text-xs flex-1")
+                ui.button(
+                    "Abort",
+                    icon="close",
+                    on_click=lambda: _do_stop_bridge(False),
+                ).props("flat dense no-caps").classes("ll-btn-danger-ghost text-xs px-2.5 shrink-0")
 
     @ui.refreshable
     def activity_log_section() -> None:
@@ -855,25 +1131,49 @@ def create_capture_drawer(
             # 2. Live Progress Strip
             live_progress_strip()
 
-            # 3. OSLTT 2.0 Serial Controller
+            # 3. OSLTT 2.0 Serial Controller (collapsible; auto-collapsed when disconnected & Bridge hotkey active)
+            cur_source = s.capture_source if s.capture_source in CAPTURE_SOURCE_OPTIONS else "WATCH_FOLDERS"
+            default_osltt_open = snap.connected or not (
+                cur_source == "PRESENTMON_BRIDGE" and bool(s.bridge_hotkey_enabled)
+            )
+            osltt_open = (
+                default_osltt_open
+                if deck_state.get("osltt_expanded") is None
+                else bool(deck_state["osltt_expanded"])
+            )
+
+            def _toggle_osltt_section() -> None:
+                deck_state["osltt_expanded"] = not osltt_open
+                _refresh_all_capture(force_body=True)
+
             with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
-                ui.label("OSLTT 2.0 Hardware Serial").classes("ll-section-label")
-                if not HAS_PYSERIAL:
-                    with ui.row().classes("w-full items-start gap-2 ll-callout ll-callout-warn text-xs"):
-                        ui.icon("warning_amber", size="15px").classes("ll-text-warning shrink-0 mt-0.5")
-                        ui.label(
-                            "pyserial is not installed. Run `pip install pyserial` and restart Latency Lab."
-                        ).classes("ll-text")
-                else:
-                    _render_hw_connection_section(manager, deck_state, snap, _refresh_all_capture)
-                    _render_hw_controls_section(
-                        manager, deck_state, snap, armed_tc, _refresh_all_capture
-                    )
+                with ui.row().classes(
+                    "w-full items-center justify-between gap-1 cursor-pointer select-none"
+                ).on("click", _toggle_osltt_section):
+                    with ui.row().classes("items-center gap-1"):
+                        ui.icon("expand_more" if osltt_open else "chevron_right", size="16px").classes("ll-text-muted")
+                        ui.label("OSLTT 2.0 Hardware Serial").classes("ll-section-label")
+                    if snap.connected:
+                        ui.label(snap.port or "CONNECTED").classes("ll-badge ll-badge-ok ll-num text-[0.625rem]")
+                    else:
+                        ui.label("OFFLINE · Optional").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+
+                if osltt_open:
+                    if not HAS_PYSERIAL:
+                        with ui.row().classes("w-full items-start gap-2 ll-callout ll-callout-warn text-xs"):
+                            ui.icon("warning_amber", size="15px").classes("ll-text-warning shrink-0 mt-0.5")
+                            ui.label(
+                                "pyserial is not installed. Run `pip install pyserial` and restart Latency Lab."
+                            ).classes("ll-text")
+                    else:
+                        _render_hw_connection_section(manager, deck_state, snap, _refresh_all_capture)
+                        _render_hw_controls_section(
+                            manager, deck_state, snap, armed_tc, _refresh_all_capture
+                        )
 
             # 4. Telemetry Capture Source (PresentMon Bridge vs Watch Folders)
             b_snap = manager.bridge.snapshot()
             b_avail = manager.bridge_availability()
-            cur_source = s.capture_source if s.capture_source in CAPTURE_SOURCE_OPTIONS else "WATCH_FOLDERS"
 
             def _set_capture_source(new_src: str) -> None:
                 if manager.settings.capture_source == new_src:
@@ -1024,54 +1324,68 @@ def create_capture_drawer(
                             value=bool(s.bridge_audio_cues),
                             on_change=_toggle_audio,
                         ).props("dense").classes("text-xs ll-text").tooltip(
-                            "Mid chime on lock-on ready; high chime on OSLTT trigger; low chime on end (or warning tone on error/unscale)"
+                            "Mid chime on lock-on ready; high chime on trigger; low chime on end (or warning tone on error/unscale)"
                         )
 
-                    if not b_active:
-                        def _do_start_bridge() -> None:
-                            proc_name = (deck_state.get("bridge_process") or "").strip()
-                            if not proc_name:
-                                ui.notify("Enter or pick a target process (.exe) first.", type="warning")
-                                return
-                            if manager.armed_case_id is None:
-                                ui.notify("Arm a Test Case in Workbench first.", type="warning")
-                                return
+                        def _on_dur_change(e: Any) -> None:
                             try:
-                                manager.start_bridge(
-                                    manager.armed_case_id,
-                                    proc_name,
-                                    require_fullscreen=bool(deck_state.get("bridge_require_fullscreen")),
-                                )
-                                ui.notify(f"PresentMon Bridge armed for {proc_name}", type="positive")
-                            except Exception as exc:
-                                ui.notify(f"Failed starting PresentMon Bridge: {exc}", type="negative")
-                            _refresh_all_capture()
+                                val = max(0, min(600, int(e.value if e.value not in (None, "") else 0)))
+                            except (TypeError, ValueError):
+                                return
+                            if val != int(manager.settings.bridge_capture_duration_s):
+                                manager.patch_settings(bridge_capture_duration_s=val)
 
-                        start_b_btn = ui.button(
-                            "Start Bridge Capture",
-                            icon="play_circle",
-                            color=None,
-                            on_click=_do_start_bridge,
-                        ).props("dense no-caps").classes("ll-btn-secondary text-xs w-full")
-                        if not b_avail["available"] or manager.armed_case_id is None:
-                            start_b_btn.disable()
-                    else:
-                        async def _do_stop_bridge(ingest: bool) -> None:
-                            await run.io_bound(lambda: manager.stop_bridge(ingest=ingest))
-                            _refresh_all_capture(force_body=True)
+                        dur_in = ui.number(
+                            "Duration (s)",
+                            value=int(s.bridge_capture_duration_s),
+                            min=0,
+                            max=600,
+                            step=5,
+                            on_change=_on_dur_change,
+                        ).props("dense outlined").classes("w-24 ll-num").tooltip(
+                            "Auto-stop duration in seconds (0 = Manual Toggle — press hotkey again to stop)"
+                        )
+                        if b_active:
+                            dur_in.disable()
 
-                        with ui.row().classes("w-full gap-1.5 flex-nowrap"):
-                            ui.button(
-                                "Stop & Ingest",
-                                icon="stop",
-                                color=None,
-                                on_click=lambda: _do_stop_bridge(True),
-                            ).props("dense no-caps").classes("ll-btn-primary text-xs flex-1")
-                            ui.button(
-                                "Abort",
-                                icon="close",
-                                on_click=lambda: _do_stop_bridge(False),
-                            ).props("flat dense no-caps").classes("ll-btn-danger-ghost text-xs px-2.5")
+                    # Hotkey Trigger Status Row (Global Listener for Standalone PresentMon Bridge)
+                    hk_st = manager.bridge_hotkey_status()
+                    eff_combo = s.effective_bridge_hotkey_combo()
+
+                    def _toggle_bridge_hk(e: Any) -> None:
+                        manager.patch_settings(bridge_hotkey_enabled=bool(e.value))
+                        _refresh_all_capture(force_body=True)
+
+                    with ui.row().classes("w-full items-center justify-between gap-1.5 flex-wrap"):
+                        ui.checkbox(
+                            f"Hotkey Trigger ({eff_combo})",
+                            value=bool(s.bridge_hotkey_enabled),
+                            on_change=_toggle_bridge_hk,
+                        ).props("dense").classes("text-xs ll-text ll-num").tooltip(
+                            "Press this global hotkey in-game to start/stop a standalone PresentMon Bridge capture (no OSLTT needed)"
+                        )
+                        if not s.bridge_hotkey_enabled:
+                            ui.label("Off").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+                        elif hk_st.paused:
+                            ui.label("Paused").classes("ll-badge ll-badge-neutral text-[0.625rem]").tooltip(
+                                hk_st.status_detail
+                            )
+                        elif hk_st.backend_mode == "register_hotkey":
+                            ui.label("● Listening").classes("ll-badge ll-badge-ok text-[0.625rem]").tooltip(
+                                hk_st.status_detail
+                            )
+                        elif hk_st.backend_mode == "raw_input_fallback":
+                            ui.label("● Listening (Raw Input)").classes("ll-badge ll-badge-info text-[0.625rem]").tooltip(
+                                hk_st.status_detail
+                            )
+                        elif hk_st.backend_mode == "error":
+                            ui.label("Hotkey Error").classes("ll-badge ll-badge-danger text-[0.625rem]").tooltip(
+                                hk_st.status_detail
+                            )
+                        else:
+                            ui.label("Inactive").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+
+                    bridge_action_bar()
 
                     if b_snap.stop_reason and b_snap.state == "IDLE":
                         ui.label(f"Last stop: {b_snap.stop_reason} ({b_snap.frames:,} frames)").classes(
@@ -1238,12 +1552,14 @@ def create_capture_drawer(
 
     safe_header_button = guard_refreshable(header_button)
     safe_live_progress = guard_refreshable(live_progress_strip)
+    safe_bridge_action = guard_refreshable(bridge_action_bar)
     safe_activity_log = guard_refreshable(activity_log_section)
     safe_drawer_body = guard_refreshable(drawer_body)
 
     def refresh_progress() -> None:
         safe_header_button()
         safe_live_progress()
+        safe_bridge_action()
         on_status_refresh()
 
     return CaptureDrawerHandles(

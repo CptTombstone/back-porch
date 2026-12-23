@@ -18,6 +18,7 @@ from analysis.compare import (
     compute_compare_waveforms,
     list_compare_candidates,
 )
+from analysis.sc_telemetry import leaf_location, short_shard_id
 import services
 from ui.colors import (
     VENDOR_COLORS,
@@ -35,6 +36,7 @@ from ui.echart_helpers import (
 )
 from ui.helpers import current_client, fg_title, fmt, render_pipeline_tech_tags, safe_notify, segmented_toggle
 from ui.refresh_coalescer import guard_refreshable
+from ui.sc_telemetry_views import format_sc_meta_tooltip, open_sc_series_dialog
 
 
 _MAX_TRAY_ITEMS = 10
@@ -194,6 +196,8 @@ def render_compare_tab(
         "chart_payload": None,
         "chart_seq": 0,
         "primary_chart_id": None,
+        "sc_meta_by_key": {},
+        "sc_meta_seq": 0,
     }
     safe_refs: dict[str, Any] = {}
 
@@ -340,8 +344,25 @@ def render_compare_tab(
         view_state["chart_payload"] = payload
         _refresh_stage()
 
+    async def _load_tray_sc_meta() -> None:
+        view_state["sc_meta_seq"] += 1
+        my_seq = view_state["sc_meta_seq"]
+        keys = [(str(it["kind"]).lower(), int(it["id"])) for it in cs["tray"]]
+        if not keys:
+            view_state["sc_meta_by_key"] = {}
+            return
+        try:
+            loaded = await run.io_bound(services.get_items_sc_telemetry_meta, keys)
+        except Exception:
+            return
+        if my_seq != view_state["sc_meta_seq"]:
+            return
+        view_state["sc_meta_by_key"] = loaded
+        _refresh_tray()
+
     def _trigger_chart_reload() -> None:
         background_tasks.create(_load_active_chart())
+        background_tasks.create(_load_tray_sc_meta())
 
     def _trigger_picker_reload() -> None:
         background_tasks.create(_load_candidates())
@@ -1139,6 +1160,63 @@ def render_compare_tab(
                                         ui.label(str(item["sublabel"])).classes(
                                             "text-[0.66rem] ll-num ll-text-subtle pl-5 truncate"
                                         )
+
+                                    sc_entry = view_state["sc_meta_by_key"].get((str(item["kind"]).lower(), int(item["id"])))
+                                    if isinstance(sc_entry, dict):
+                                        if sc_entry.get("kind") == "run" and isinstance(sc_entry.get("meta"), dict):
+                                            sc_m = sc_entry["meta"]
+                                            sc_bits: list[str] = []
+                                            loc_s = leaf_location(sc_m.get("location_hierarchy"))
+                                            if loc_s:
+                                                sc_bits.append(loc_s)
+                                            if sc_m.get("server_fps_avg") is not None:
+                                                sc_bits.append(f"{float(sc_m['server_fps_avg']):.1f} sFPS")
+                                            if sc_m.get("ping_ms_avg") is not None:
+                                                sc_bits.append(f"{float(sc_m['ping_ms_avg']):.0f}ms")
+                                            if not sc_bits and sc_m.get("shard_id"):
+                                                sc_bits.append(short_shard_id(sc_m.get("shard_id"), sc_m.get("shard_name"), max_len=12))
+                                            with ui.row().classes(
+                                                "w-full items-center justify-between gap-1 pl-5 pt-0.5 flex-nowrap"
+                                            ):
+                                                ui.label("SC: " + (" · ".join(sc_bits) if sc_bits else "Telemetry")).classes(
+                                                    "text-[0.64rem] ll-num ll-text-accent truncate min-w-0"
+                                                ).tooltip(format_sc_meta_tooltip(sc_m))
+                                                ui.button(
+                                                    icon="timeline",
+                                                    color=None,
+                                                    on_click=lambda _e, xrid=int(item["id"]), xlbl=str(item["label"]): open_sc_series_dialog(
+                                                        xrid,
+                                                        title=f"SC 1 Hz Timeline · {xlbl}",
+                                                        dark_mode=dark_mode,
+                                                        ui_density=ui_density,
+                                                    ),
+                                                ).props("flat round dense size=xs").classes("ll-btn-ghost shrink-0").tooltip(
+                                                    "Inspect 1 Hz Star Citizen telemetry timeline"
+                                                )
+                                        elif sc_entry.get("kind") == "case" and isinstance(sc_entry.get("summary"), dict):
+                                            sc_s = sc_entry["summary"]
+                                            sc_bits = []
+                                            loc_s = leaf_location(sc_s.get("dominant_location"))
+                                            if loc_s:
+                                                sc_bits.append(loc_s)
+                                            if sc_s.get("server_fps_mean_avg") is not None:
+                                                sc_bits.append(f"{float(sc_s['server_fps_mean_avg']):.1f} sFPS")
+                                            if sc_s.get("ping_ms_mean_avg") is not None:
+                                                sc_bits.append(f"{float(sc_s['ping_ms_mean_avg']):.0f}ms")
+                                            if sc_s.get("warnings"):
+                                                sc_bits.append(f"⚠ {len(sc_s['warnings'])}")
+                                            sc_tip = "\n".join(
+                                                [
+                                                    f"Star Citizen ({sc_s.get('run_count', 0)} run(s))",
+                                                    f"Location: {sc_s.get('dominant_location') or '—'}",
+                                                    f"Shard: {sc_s.get('dominant_shard_id') or '—'}",
+                                                    *[str(w.get("detail") or "") for w in (sc_s.get("warnings") or ())],
+                                                ]
+                                            )
+                                            ui.label("SC: " + (" · ".join(sc_bits) if sc_bits else "Telemetry")).classes(
+                                                "text-[0.64rem] ll-num pl-5 pt-0.5 truncate "
+                                                + ("ll-text-warning" if sc_s.get("warnings") else "ll-text-accent")
+                                            ).tooltip(sc_tip)
 
                 with ui.row().classes(
                     "w-full items-center justify-between px-3 py-2 ll-surface-alt ll-border-t shrink-0"

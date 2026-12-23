@@ -383,6 +383,63 @@ CREATE TABLE IF NOT EXISTS sat_cfx_latency (
 
 CREATE INDEX IF NOT EXISTS idx_sat_cfx_lat_cap ON sat_cfx_latency(capture_id, is_excluded);
 
+-- Compressed per-frame PresentMon / CapFrameX frametime & display-time traces (isolated from hot paths)
+CREATE TABLE IF NOT EXISTS sat_frametime_series (
+    capture_id    INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    frame_count   INTEGER NOT NULL,
+    encoding      TEXT NOT NULL DEFAULT 'f32_zlib_v1',
+    presents_blob BLOB,
+    display_blob  BLOB
+);
+
+-- 4D. Star Citizen Local Telemetry Satellites (Optional Fail-Soft Enrichment)
+-- Hot-path summary satellite (1 row per capture_id)
+CREATE TABLE IF NOT EXISTS sat_sc_telemetry_meta (
+    capture_id               INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    sdk_version              TEXT NOT NULL DEFAULT 'sc-5.0.4',
+    debug_info_enabled       INTEGER NOT NULL DEFAULT 0 CHECK (debug_info_enabled IN (0, 1)),
+    sample_count             INTEGER NOT NULL DEFAULT 0,
+    shard_id                 TEXT,
+    shard_name               TEXT,
+    game_mode                TEXT,
+    location_hierarchy       TEXT,
+    jurisdiction             TEXT,
+    armistice_zone           INTEGER,
+    locomotion_state         TEXT,
+    vehicle_name             TEXT,
+    vehicle_class            TEXT,
+    master_mode              TEXT,
+    menu_open_pct            REAL,
+    server_fps_avg           REAL,
+    server_fps_min           REAL,
+    server_fps_p05           REAL,
+    server_min_frame_ms_avg  REAL,
+    server_max_frame_ms_max  REAL,
+    server_hitch_count_total INTEGER,
+    ping_ms_avg              REAL,
+    ping_ms_max              REAL,
+    packet_loss_pct_avg      REAL,
+    packet_loss_pct_max      REAL,
+    bps_in_avg               REAL,
+    bps_out_avg              REAL,
+    sc_client_fps_avg        REAL,
+    sc_frame_time_ms_avg     REAL,
+    sc_main_thread_ms_avg    REAL,
+    sc_render_thread_ms_avg  REAL,
+    sc_gpu_ms_avg            REAL,
+    vram_used_mb_avg         REAL,
+    vram_budget_mb           REAL,
+    raw_extra_json           TEXT
+);
+
+-- Compressed 1 Hz timeline satellite (strictly isolated from hot read paths; decode on demand)
+CREATE TABLE IF NOT EXISTS sat_sc_telemetry_series (
+    capture_id  INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    encoding    TEXT NOT NULL DEFAULT 'json_zlib',
+    tick_count  INTEGER NOT NULL,
+    series_blob BLOB NOT NULL
+);
+
 
 -- ============================================================================
 -- 5. CURATED CONCEPT VIEWS (Exposure / Analytical Layer)

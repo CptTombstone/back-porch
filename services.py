@@ -24,6 +24,12 @@ from analysis.case_matrix import (
     tech_stack_key,
     utc_now_iso,
 )
+from analysis.frametime_series import (
+    FRAMETIME_SERIES_ENCODING,
+    build_per_frame_fps_samples,
+    decode_float32_series,
+    encode_float32_series,
+)
 from analysis.pareto import extract_effective_fps
 from analysis.patterns import PatternResult, aggregate_case_patterns, classify_run_pattern
 from analysis.protocol import (
@@ -35,6 +41,13 @@ from analysis.protocol import (
     reshuffle_pending_block_conn as _reshuffle_pending_block_conn,
     skip_queue_step_conn as _skip_queue_step_conn,
     sync_queue_with_project_cases_conn as _sync_queue_with_project_cases_conn,
+)
+from analysis.sc_telemetry import (
+    SC_SDK_VERSION,
+    SC_SERIES_ENCODING,
+    compute_sc_case_confounds,
+    decode_sc_series,
+    encode_sc_series,
 )
 from analysis.waveform import (
     WAVEFORM_ENCODING,
@@ -1119,6 +1132,231 @@ def _load_hw_and_ft_for_runs(
     return hw_by_run, hw_source_by_run, ft_by_run, pm_ft_by_run
 
 
+_SC_META_COLUMNS: tuple[str, ...] = (
+    "sdk_version",
+    "debug_info_enabled",
+    "sample_count",
+    "shard_id",
+    "shard_name",
+    "game_mode",
+    "location_hierarchy",
+    "jurisdiction",
+    "armistice_zone",
+    "locomotion_state",
+    "vehicle_name",
+    "vehicle_class",
+    "master_mode",
+    "menu_open_pct",
+    "server_fps_avg",
+    "server_fps_min",
+    "server_fps_p05",
+    "server_min_frame_ms_avg",
+    "server_max_frame_ms_max",
+    "server_hitch_count_total",
+    "ping_ms_avg",
+    "ping_ms_max",
+    "packet_loss_pct_avg",
+    "packet_loss_pct_max",
+    "bps_in_avg",
+    "bps_out_avg",
+    "sc_client_fps_avg",
+    "sc_frame_time_ms_avg",
+    "sc_main_thread_ms_avg",
+    "sc_render_thread_ms_avg",
+    "sc_gpu_ms_avg",
+    "vram_used_mb_avg",
+    "vram_budget_mb",
+    "raw_extra_json",
+)
+
+
+def _load_sc_meta_for_runs(
+    conn: sqlite3.Connection,
+    run_ids: Sequence[int],
+) -> dict[int, dict[str, Any]]:
+    """Direct indexed fetch of hot-path ``sat_sc_telemetry_meta`` rows for ``run_ids``.
+
+    Never joins or touches ``sat_sc_telemetry_series``.
+    """
+    uniq_runs = sorted({int(r) for r in run_ids if r is not None})
+    if not uniq_runs:
+        return {}
+
+    out: dict[int, dict[str, Any]] = {}
+    for i in range(0, len(uniq_runs), 500):
+        chunk = uniq_runs[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"""
+            SELECT lrc.test_run_id, m.*
+            FROM lnk_run_capture lrc
+            JOIN sat_sc_telemetry_meta m ON m.capture_id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph})
+            ORDER BY m.debug_info_enabled DESC, m.sample_count DESC, m.capture_id DESC;
+            """,
+            chunk,
+        ):
+            rid = int(row["test_run_id"])
+            if rid not in out:
+                d = dict(row)
+                d.pop("test_run_id", None)
+                out[rid] = d
+    return out
+
+
+def _persist_sc_telemetry_conn(
+    conn: sqlite3.Connection,
+    capture_id: int,
+    sc_telemetry: Any,
+) -> bool:
+    """Fail-soft, savepoint-isolated insert into ``sat_sc_telemetry_meta`` and ``sat_sc_telemetry_series``."""
+    if sc_telemetry is None:
+        return False
+    try:
+        if isinstance(sc_telemetry, dict):
+            meta = sc_telemetry.get("meta")
+            series_blob = sc_telemetry.get("series_blob")
+            series_ticks = sc_telemetry.get("series_ticks")
+            encoding = str(sc_telemetry.get("encoding") or SC_SERIES_ENCODING)
+            tick_count = int(
+                sc_telemetry.get("tick_count") or (len(series_ticks) if isinstance(series_ticks, list) else 0)
+            )
+        else:
+            meta = getattr(sc_telemetry, "meta", None)
+            series_blob = getattr(sc_telemetry, "series_blob", None)
+            series_ticks = getattr(sc_telemetry, "series_ticks", None)
+            encoding = str(getattr(sc_telemetry, "encoding", SC_SERIES_ENCODING) or SC_SERIES_ENCODING)
+            tick_count = int(
+                getattr(sc_telemetry, "tick_count", 0) or (len(series_ticks) if isinstance(series_ticks, list) else 0)
+            )
+
+        if not isinstance(meta, dict):
+            return False
+
+        row_meta: dict[str, Any] = {"capture_id": int(capture_id)}
+        for col in _SC_META_COLUMNS:
+            if col in meta:
+                row_meta[col] = meta[col]
+        row_meta.setdefault("sdk_version", SC_SDK_VERSION)
+        row_meta["debug_info_enabled"] = 1 if int(row_meta.get("debug_info_enabled") or 0) else 0
+        row_meta["sample_count"] = max(0, int(row_meta.get("sample_count") or tick_count or 0))
+
+        if series_blob is None and isinstance(series_ticks, list) and series_ticks:
+            series_blob = encode_sc_series(series_ticks)
+            tick_count = len(series_ticks)
+            encoding = SC_SERIES_ENCODING
+
+        conn.execute("SAVEPOINT sc_telem_sp;")
+        try:
+            cols = list(row_meta.keys())
+            ph = ", ".join("?" for _ in cols)
+            conn.execute(
+                f"INSERT OR REPLACE INTO sat_sc_telemetry_meta ({', '.join(cols)}) VALUES ({ph});",
+                [row_meta[c] for c in cols],
+            )
+            if series_blob is not None and tick_count > 0:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO sat_sc_telemetry_series (
+                        capture_id, encoding, tick_count, series_blob
+                    ) VALUES (?, ?, ?, ?);
+                    """,
+                    (int(capture_id), encoding, int(tick_count), sqlite3.Binary(bytes(series_blob))),
+                )
+            conn.execute("RELEASE SAVEPOINT sc_telem_sp;")
+            return True
+        except Exception as exc:
+            conn.execute("ROLLBACK TO SAVEPOINT sc_telem_sp;")
+            conn.execute("RELEASE SAVEPOINT sc_telem_sp;")
+            logging.getLogger(__name__).warning(
+                "Failed persisting Star Citizen telemetry for capture #%s (ignored): %s",
+                capture_id,
+                exc,
+            )
+            return False
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Invalid Star Citizen telemetry payload for capture #%s (ignored): %s",
+            capture_id,
+            exc,
+        )
+        return False
+
+
+def get_run_sc_telemetry_series(test_run_id: int) -> dict[str, Any] | None:
+    """On-demand loader for one run's Star Citizen telemetry meta + decoded 1 Hz timeline.
+
+    Strictly isolated from hot read paths — call only in Run Inspector / Compare when inspecting SC telemetry.
+    """
+    with get_connection() as conn:
+        meta_map = _load_sc_meta_for_runs(conn, [int(test_run_id)])
+        meta = meta_map.get(int(test_run_id))
+        if meta is None:
+            return None
+        cap_id = int(meta["capture_id"])
+        s_row = conn.execute(
+            """
+            SELECT encoding, tick_count, series_blob
+            FROM sat_sc_telemetry_series
+            WHERE capture_id = ?;
+            """,
+            (cap_id,),
+        ).fetchone()
+        ticks: list[dict[str, Any]] = []
+        encoding = SC_SERIES_ENCODING
+        if s_row is not None and s_row["series_blob"] is not None:
+            encoding = str(s_row["encoding"] or SC_SERIES_ENCODING)
+            ticks = decode_sc_series(s_row["series_blob"], encoding)
+        return {
+            "run_id": int(test_run_id),
+            "capture_id": cap_id,
+            "meta": meta,
+            "encoding": encoding,
+            "tick_count": len(ticks),
+            "ticks": ticks,
+        }
+
+
+def get_items_sc_telemetry_meta(
+    items: Sequence[tuple[str, int]],
+) -> dict[tuple[str, int], dict[str, Any]]:
+    """Lightweight hot-path loader of Star Citizen telemetry summaries for Compare tray items (cases & runs).
+
+    Reads only ``sat_sc_telemetry_meta`` — never touches ``sat_sc_telemetry_series``.
+    """
+    case_ids = sorted({int(item_id) for kind, item_id in items if str(kind).lower() == "case"})
+    run_ids = sorted({int(item_id) for kind, item_id in items if str(kind).lower() == "run"})
+    if not case_ids and not run_ids:
+        return {}
+
+    result: dict[tuple[str, int], dict[str, Any]] = {}
+    with get_connection() as conn:
+        case_run_map: dict[int, list[int]] = defaultdict(list)
+        all_rids: set[int] = set(run_ids)
+        if case_ids:
+            for i in range(0, len(case_ids), 500):
+                chunk = case_ids[i : i + 500]
+                ph = ", ".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT id, test_case_id FROM test_run WHERE test_case_id IN ({ph}) ORDER BY id ASC;",
+                    chunk,
+                ):
+                    rid = int(r["id"])
+                    case_run_map[int(r["test_case_id"])].append(rid)
+                    all_rids.add(rid)
+
+        meta_by_run = _load_sc_meta_for_runs(conn, sorted(all_rids))
+        for rid in run_ids:
+            if rid in meta_by_run:
+                result[("run", rid)] = {"kind": "run", "meta": meta_by_run[rid]}
+        for cid in case_ids:
+            metas = [meta_by_run[rid] for rid in case_run_map.get(cid, []) if rid in meta_by_run]
+            summary = compute_sc_case_confounds(metas)
+            if summary is not None:
+                result[("case", cid)] = {"kind": "case", "summary": summary}
+    return result
+
+
 def is_project_summary_cached(project_id: int) -> bool:
     """Return True if ``list_test_cases_with_stats(project_id)`` is currently hot in memory."""
     pid = int(project_id)
@@ -2065,6 +2303,7 @@ def list_test_cases_with_stats(
 
         session_warnings = _get_project_session_warnings_conn(conn, pid)
         hw_by_run, hw_src_by_run, ft_by_run, _pm_ft_by_run = _load_hw_and_ft_for_runs(conn, all_run_ids)
+        sc_meta_by_run = _load_sc_meta_for_runs(conn, all_run_ids)
 
         run_telemetry_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
         case_hw_ft_agg: dict[int, dict[str, float | None]] = {}
@@ -2229,9 +2468,13 @@ def list_test_cases_with_stats(
                     "pattern": pat.to_dict(),
                     "game_pid": rm.get("game_pid"),
                     "session_warning": session_warnings["by_run"].get(rid),
+                    "sc_telemetry": sc_meta_by_run.get(rid),
                 }
             )
         tc["run_summaries"] = run_summaries
+        tc["sc_telemetry_summary"] = compute_sc_case_confounds(
+            [sc_meta_by_run[int(rm["id"])] for rm in runs_meta_by_case.get(cid, []) if int(rm["id"]) in sc_meta_by_run]
+        )
         tc["session_warning"] = session_warnings["by_case"].get(cid)
         tc["total_hard_outliers"] = sum(rs["hard_outlier_count"] for rs in run_summaries)
         tc["total_soft_tails"] = sum(rs["soft_tail_count"] for rs in run_summaries)
@@ -2971,6 +3214,7 @@ def _load_sw_measurements_for_runs(
             ):
                 out[int(r["test_run_id"])].append(
                     {
+                        "id": int(r["sample_row_id"]),
                         "test_run_id": int(r["test_run_id"]),
                         "capture_id": int(r["capture_id"]),
                         "sample_row_id": int(r["sample_row_id"]),
@@ -2988,7 +3232,225 @@ def _load_sw_measurements_for_runs(
     return out
 
 
-def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> dict[str, Any]:
+def _compute_fps_stats(fps_vals: Sequence[float], *, summary_avg_fps: float | None = None) -> dict[str, Any]:
+    arr = np.asarray([float(v) for v in fps_vals if v is not None and np.isfinite(float(v)) and float(v) > 0.0], dtype=float)
+    if arr.size == 0:
+        return {
+            "count": 0,
+            "avg_fps": round(float(summary_avg_fps), 2) if (summary_avg_fps and summary_avg_fps > 0.0) else None,
+            "mean": None,
+            "median": None,
+            "stddev": None,
+            "min": None,
+            "p05": None,
+            "p95": None,
+            "max": None,
+        }
+    mean_v = float(np.mean(arr))
+    avg_fps = float(summary_avg_fps) if (summary_avg_fps is not None and summary_avg_fps > 0.0) else mean_v
+    return {
+        "count": int(arr.size),
+        "avg_fps": round(avg_fps, 2),
+        "mean": round(mean_v, 2),
+        "median": round(float(np.median(arr)), 2),
+        "stddev": round(float(np.std(arr, ddof=1)), 2) if arr.size >= 2 else 0.0,
+        "min": round(float(np.min(arr)), 2),
+        "p05": round(float(np.percentile(arr, 5)), 2),
+        "p95": round(float(np.percentile(arr, 95)), 2),
+        "max": round(float(np.max(arr)), 2),
+    }
+
+
+def _persist_frametime_series_conn(
+    conn: sqlite3.Connection,
+    capture_id: int,
+    ft_series: dict[str, Any] | None,
+) -> bool:
+    """Persist compressed per-frame MsBetweenPresents / MsBetweenDisplayChange BLOBs into sat_frametime_series."""
+    if not isinstance(ft_series, dict):
+        return False
+    pres_blob = encode_float32_series(ft_series.get("presents_ms"))
+    disp_blob = encode_float32_series(ft_series.get("display_ms"))
+    if pres_blob is None and disp_blob is None:
+        return False
+    frame_count = int(
+        ft_series.get("frame_count")
+        or max(
+            len(ft_series.get("presents_ms") or ()),
+            len(ft_series.get("display_ms") or ()),
+        )
+    )
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO sat_frametime_series (
+            capture_id, frame_count, encoding, presents_blob, display_blob
+        ) VALUES (?, ?, ?, ?, ?);
+        """,
+        (
+            int(capture_id),
+            max(0, frame_count),
+            FRAMETIME_SERIES_ENCODING,
+            sqlite3.Binary(pres_blob) if pres_blob is not None else None,
+            sqlite3.Binary(disp_blob) if disp_blob is not None else None,
+        ),
+    )
+    return True
+
+
+def _load_framerate_series_for_runs(
+    conn: sqlite3.Connection,
+    run_ids: Sequence[int],
+    ft_by_run: dict[int, dict[str, Any]],
+    *,
+    framerate_source: str = "display",
+    min_window_s: float = 0.05,
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, dict[str, Any]], set[str]]:
+    """Load true per-frame FPS series from ``sat_frametime_series`` (preferred) or fall back to
+    50 ms anti-aliased ``Δframe_idx / Δtime_in_seconds`` from ``sat_pm_latency`` for legacy captures.
+
+    ``framerate_source`` selects ``'display'`` (MsBetweenDisplayChange) or ``'present'`` (MsBetweenPresents).
+    """
+    src_mode = "present" if str(framerate_source or "").strip().lower() == "present" else "display"
+    uniq_runs = sorted({int(r) for r in run_ids if r is not None})
+    if not uniq_runs:
+        return {}, {}, set()
+
+    # 1. Preferred path: full per-frame compressed BLOBs from sat_frametime_series (PM > CFX priority)
+    series_by_run: dict[int, dict[str, Any]] = {}
+    avail_sources: set[str] = set()
+    for i in range(0, len(uniq_runs), 500):
+        chunk = uniq_runs[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"""
+            SELECT lrc.test_run_id, hc.source_system, s.frame_count, s.encoding, s.presents_blob, s.display_blob
+            FROM lnk_run_capture lrc
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            JOIN sat_frametime_series s ON s.capture_id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph})
+            ORDER BY CASE WHEN hc.source_system = 'PRESENTMON' THEN 0 ELSE 1 END ASC, s.capture_id DESC;
+            """,
+            chunk,
+        ):
+            rid = int(row["test_run_id"])
+            if rid not in series_by_run:
+                d_row = dict(row)
+                series_by_run[rid] = d_row
+                if d_row.get("display_blob"):
+                    avail_sources.add("display")
+                if d_row.get("presents_blob"):
+                    avail_sources.add("present")
+
+    # 2. Legacy fallback: query sat_pm_latency ONLY for runs lacking sat_frametime_series
+    fallback_rids = [rid for rid in uniq_runs if rid not in series_by_run]
+    rows_by_run: dict[int, list[tuple[int, float]]] = defaultdict(list)
+    if fallback_rids:
+        cur = conn.cursor()
+        cur.row_factory = None
+        for i in range(0, len(fallback_rids), 500):
+            chunk = fallback_rids[i : i + 500]
+            ph = ", ".join("?" for _ in chunk)
+            for rid, fidx, ts in cur.execute(
+                f"""
+                SELECT lrc.test_run_id, s.frame_idx, s.time_in_seconds
+                FROM lnk_run_capture lrc
+                JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
+                WHERE lrc.test_run_id IN ({ph})
+                  AND s.is_excluded = 0
+                  AND s.time_in_seconds IS NOT NULL
+                ORDER BY lrc.test_run_id ASC, s.frame_idx ASC;
+                """,
+                chunk,
+            ):
+                rows_by_run[int(rid)].append((int(fidx), float(ts)))
+
+    samples_by_run: dict[int, list[dict[str, Any]]] = {}
+    stats_by_run: dict[int, dict[str, Any]] = {}
+    for rid in uniq_runs:
+        ft = ft_by_run.get(rid)
+        ms_ref = None
+        if ft:
+            if ft.get("avg_ms_between_display_change"):
+                avail_sources.add("display")
+            if ft.get("avg_ms_between_presents"):
+                avail_sources.add("present")
+            if src_mode == "present":
+                ms_ref = ft.get("avg_ms_between_presents") or ft.get("avg_ms_between_display_change")
+            else:
+                ms_ref = ft.get("avg_ms_between_display_change") or ft.get("avg_ms_between_presents")
+        summary_avg_fps = (1000.0 / float(ms_ref)) if (ms_ref is not None and float(ms_ref) > 0.0) else None
+
+        s_rec = series_by_run.get(rid)
+        if s_rec is not None:
+            enc = str(s_rec.get("encoding") or FRAMETIME_SERIES_ENCODING)
+            disp_arr = decode_float32_series(s_rec.get("display_blob"), enc)
+            pres_arr = decode_float32_series(s_rec.get("presents_blob"), enc)
+            if src_mode == "present":
+                chosen_ms = pres_arr if pres_arr.size > 0 else disp_arr
+                used_src = "present" if pres_arr.size > 0 else "display"
+            else:
+                chosen_ms = disp_arr if disp_arr.size > 0 else pres_arr
+                used_src = "display" if disp_arr.size > 0 else "present"
+            if chosen_ms.size > 0:
+                valid_ms = chosen_ms[np.isfinite(chosen_ms) & (chosen_ms > 0.0) & (chosen_ms < 10_000.0)]
+                all_fps = np.clip(1000.0 / valid_ms, 0.1, 2000.0) if valid_ms.size > 0 else np.empty(0, dtype=np.float64)
+                exact_avg_fps = (1000.0 / float(np.mean(valid_ms))) if valid_ms.size > 0 else summary_avg_fps
+                samples_by_run[rid] = build_per_frame_fps_samples(valid_ms, max_points=2000)
+                st = _compute_fps_stats(all_fps.tolist(), summary_avg_fps=summary_avg_fps or exact_avg_fps)
+                st["is_full_frame"] = True
+                st["source"] = used_src
+                stats_by_run[rid] = st
+                continue
+
+        pts = rows_by_run.get(rid, [])
+        derived: list[dict[str, Any]] = []
+        if len(pts) >= 2:
+            t_start = pts[0][1]
+            idx = 0
+            n_pts = len(pts)
+            while idx < n_pts - 1:
+                f0, t0 = pts[idx]
+                j = idx + 1
+                while j < n_pts - 1 and (pts[j][1] - t0) < min_window_s:
+                    j += 1
+                f1, t1 = pts[j]
+                df = f1 - f0
+                dt = t1 - t0
+                if df > 0 and 0.005 <= dt <= 5.0:
+                    fps_v = float(df) / float(dt)
+                    if 1.0 <= fps_v <= 2000.0:
+                        derived.append(
+                            {
+                                "sample_index": int(f1),
+                                "timestamp_s": round(max(0.0, t1 - t_start), 3),
+                                "fps": round(fps_v, 2),
+                                "frametime_ms": round(1000.0 / fps_v, 3),
+                            }
+                        )
+                idx = j
+        samples_by_run[rid] = derived
+        if derived or summary_avg_fps is not None:
+            st = _compute_fps_stats(
+                [p["fps"] for p in derived],
+                summary_avg_fps=summary_avg_fps,
+            )
+            st["is_full_frame"] = False
+            st["source"] = src_mode
+            stats_by_run[rid] = st
+        else:
+            st = _compute_fps_stats([])
+            st["is_full_frame"] = False
+            st["source"] = src_mode
+            stats_by_run[rid] = st
+    return samples_by_run, stats_by_run, avail_sources
+
+
+def list_test_runs(
+    test_case_id: int,
+    *,
+    target_moe_ms: float | None = None,
+    framerate_source: str = "display",
+) -> dict[str, Any]:
     t_start = time.perf_counter()
     with get_connection() as conn:
         tc_row = conn.execute(
@@ -3172,6 +3634,10 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
 
         # Direct indexed HW telemetry & Frame Time fetch (no vw_run_hw_telemetry_coalesced / vw_run_frame_time scan)
         hw_by_run, _hw_src_by_run, ft_by_run, pm_ft_by_run = _load_hw_and_ft_for_runs(conn, run_ids)
+        fps_samples_by_run, fps_stats_by_run, fps_sources_avail = _load_framerate_series_for_runs(
+            conn, run_ids, ft_by_run, framerate_source=framerate_source
+        )
+        sc_meta_by_run = _load_sc_meta_for_runs(conn, run_ids)
         session_warnings = (
             _get_project_session_warnings_conn(conn, int(tc_dict["project_id"]))
             if tc_dict
@@ -3311,6 +3777,9 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         run["gpu_clock_mhz"] = float(raw_clk) if (raw_clk is not None and float(raw_clk) > 0.0) else None
         run["frame_time"] = ft_by_run.get(rid)
         run["pm_frametime"] = pm_ft_by_run.get(rid)
+        run["framerate_samples"] = fps_samples_by_run.get(rid, [])
+        run["framerate_stats"] = fps_stats_by_run.get(rid, _compute_fps_stats([]))
+        run["sc_telemetry"] = sc_meta_by_run.get(rid)
         run["_is_hw_primary"] = is_hw
         run["is_anomaly"] = False
         runs.append(run)
@@ -3415,6 +3884,26 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
     pooled_gpu_work = _work_for(pooled_hw_telemetry, pooled_frame_time)
 
     agg_stats = compute_latency_stats(all_valid_totals)
+    fps_source_runs = agg_runs or runs
+    all_fps_vals = [
+        float(p["fps"])
+        for r in fps_source_runs
+        for p in (r.get("framerate_samples") or ())
+        if p.get("fps") is not None
+    ]
+    run_avg_fps_vals = [
+        float(r["framerate_stats"]["avg_fps"])
+        for r in fps_source_runs
+        if (r.get("framerate_stats") or {}).get("avg_fps") is not None
+    ]
+    pooled_avg_fps = (sum(run_avg_fps_vals) / len(run_avg_fps_vals)) if run_avg_fps_vals else None
+    agg_fps_stats = _compute_fps_stats(all_fps_vals, summary_avg_fps=pooled_avg_fps)
+    any_full_frame = any(bool((r.get("framerate_stats") or {}).get("is_full_frame")) for r in fps_source_runs)
+    if any_full_frame:
+        agg_fps_stats["count"] = sum(int((r.get("framerate_stats") or {}).get("count") or 0) for r in fps_source_runs)
+    agg_fps_stats["is_full_frame"] = any_full_frame
+    agg_fps_stats["source"] = "present" if str(framerate_source or "").strip().lower() == "present" else "display"
+    has_framerate_data = bool(all_fps_vals or run_avg_fps_vals)
     pooled_pipeline_decomposition: dict[str, Any] | None = None
     if case_is_hw and agg_stats.get("median") is not None:
         pc_meds = [
@@ -3446,6 +3935,10 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         "case_primary_metric": case_primary_metric,
         "excluded_sw_run_count": excluded_sw_runs,
         "aggregate_stats": agg_stats,
+        "aggregate_framerate_stats": agg_fps_stats,
+        "has_framerate_data": has_framerate_data,
+        "framerate_source": agg_fps_stats["source"],
+        "framerate_sources_available": sorted(fps_sources_avail),
         "pooled_fences": pooled_fences_summary,
         "pooled_hw_telemetry": pooled_hw_telemetry,
         "pooled_frame_time": pooled_frame_time,
@@ -3459,6 +3952,7 @@ def list_test_runs(test_case_id: int, *, target_moe_ms: float | None = None) -> 
         "case_pattern": case_pattern_dict,
         "matching_sources": matching_sources,
         "session_warnings": session_warnings,
+        "sc_confounds": compute_sc_case_confounds(agg_runs or runs),
     }
 
 
@@ -3631,6 +4125,7 @@ def _persist_osltt_capture(
     note: str = "",
     run_id: int | None = None,
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
+    sc_telemetry: Any = None,
 ) -> int:
     if not measurements:
         raise ValueError("Cannot save OSLTT capture with 0 valid shots.")
@@ -3765,6 +4260,9 @@ def _persist_osltt_capture(
                     waveform_rows_to_insert,
                 )
 
+        if sc_telemetry is not None:
+            _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
+
         saved_run_id, deleted_caps = _finalize_run_capture(
             conn,
             test_case_id,
@@ -3791,6 +4289,7 @@ def import_osltt_bytes(
     ingest_method: str = "FILE_IMPORT",
     raw_waveform_bytes: bytes | None = None,
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
+    sc_telemetry: Any = None,
 ) -> int:
     parsed = parse_osltt_csv(raw_bytes, filename=filename)
     file_hash = parsed.get("file_hash") or hashlib.sha256(raw_bytes).hexdigest()
@@ -3817,6 +4316,7 @@ def import_osltt_bytes(
         note=note,
         run_id=run_id,
         process_snapshot=process_snapshot,
+        sc_telemetry=sc_telemetry,
     )
 
 
@@ -3837,6 +4337,7 @@ def import_osltt_direct(
     board_name: str | None = None,
     run_id: int | None = None,
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
+    sc_telemetry: Any = None,
 ) -> int:
     """Persist a Tier 2 direct-serial OSLTT capture into hub_capture, sat_osltt_*, and test_run."""
     return _persist_osltt_capture(
@@ -3858,6 +4359,7 @@ def import_osltt_direct(
         note=note,
         run_id=run_id,
         process_snapshot=process_snapshot,
+        sc_telemetry=sc_telemetry,
     )
 
 
@@ -4486,6 +4988,7 @@ def import_presentmon_bytes(
     run_id: int | None = None,
     ingest_method: str = "FILE_IMPORT",
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
+    sc_telemetry: Any = None,
 ) -> int:
     parsed = parse_presentmon_csv(raw_bytes, filename=filename)
     file_hash = parsed["file_hash"]
@@ -4496,6 +4999,7 @@ def import_presentmon_bytes(
         if created:
             _upsert_row(conn, "sat_pm_hw_telemetry", {"capture_id": capture_id, **parsed["hw_telemetry"]})
             _upsert_row(conn, "sat_pm_frametime", {"capture_id": capture_id, **parsed["frametime"]})
+            _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
             if parsed["latency_samples"]:
                 conn.executemany(
                     """
@@ -4522,6 +5026,9 @@ def import_presentmon_bytes(
                         for s in parsed["latency_samples"]
                     ],
                 )
+
+        if sc_telemetry is not None:
+            _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
 
         saved_run_id, deleted_caps = _finalize_run_capture(
             conn,
@@ -4560,6 +5067,7 @@ def import_capframex_bytes(
             hw_row = {k: v for k, v in parsed["hw_telemetry"].items() if k != "avg_vram_used_gb"}
             _upsert_row(conn, "sat_cfx_hw_telemetry", {"capture_id": capture_id, **hw_row})
             _upsert_row(conn, "sat_cfx_frametime", {"capture_id": capture_id, **parsed["frametime"]})
+            _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
             lat_rows = parsed.get("latency_samples")
             if lat_rows:
                 conn.executemany(

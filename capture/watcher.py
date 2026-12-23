@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from capture.auto_converge import AutoConvergeConfig, AutoConvergeController, AutoConvergeSnapshot
 from capture.hotkey import HotkeySender, parse_hotkey, send_hotkey
+from capture.hotkey_listener import GlobalHotkeyListener, HotkeyListenerStatus, parse_hotkey_spec
 from capture.presentmon_bridge import (
     BridgeSnapshot,
     PresentMonBridgeController,
@@ -22,6 +23,7 @@ from capture.presentmon_bridge import (
     default_bridge_exe_path,
     infer_target_process_from_case,
     is_lossless_scaling_process,
+    play_audio_cue,
 )
 from capture.process_identity import (
     CaptureProcessSnapshot,
@@ -30,6 +32,13 @@ from capture.process_identity import (
 )
 from db import BASE_DIR
 from drivers.osltt_serial import OslttController
+from drivers.sc_telemetry import (
+    DEFAULT_SC_ENDPOINT,
+    SCConnectionStatus,
+    SCTelemetryCaptureResult,
+    StarCitizenTelemetryCollector,
+    is_star_citizen_target,
+)
 import services
 
 try:
@@ -98,11 +107,20 @@ class CaptureSettings:
     bridge_audio_cues: bool = True
     bridge_poll_ms: int = 250
     bridge_auto_stop_idle_ms: int = 2000
+    bridge_hotkey_enabled: bool = True
+    bridge_hotkey_combo: str = ""  # blank -> sync/reuse hotkey_combo (e.g. Shift+PageDown)
+    bridge_capture_duration_s: int = 20  # 0 = Manual Toggle
+    bridge_hotkey_delay_s: int = 0  # 0-5s optional lead-in countdown
+    bridge_block_duplicate_pid: bool = False
     target_precision_ms: float = 2.0
     ui_density: str = "comfortable"  # 'comfortable' | 'compact'
     auto_converge_max_runs: int = 10
     auto_converge_ls_hotkey: str = "Ctrl+Alt+S"
     auto_converge_cooldown_s: float = 2.0
+    sc_telemetry_enabled: bool = False
+    sc_telemetry_auto_star_citizen_only: bool = True
+    sc_telemetry_endpoint: str = DEFAULT_SC_ENDPOINT
+    sc_telemetry_passphrase: str = ""
 
     def __post_init__(self) -> None:
         raw_density = str(self.ui_density or "").strip().lower()
@@ -117,6 +135,26 @@ class CaptureSettings:
             self.auto_converge_cooldown_s = max(0.0, min(30.0, float(self.auto_converge_cooldown_s)))
         except (TypeError, ValueError):
             self.auto_converge_cooldown_s = 2.0
+        self.bridge_hotkey_enabled = bool(self.bridge_hotkey_enabled)
+        self.bridge_hotkey_combo = str(self.bridge_hotkey_combo or "").strip()
+        try:
+            self.bridge_capture_duration_s = max(0, min(600, int(self.bridge_capture_duration_s)))
+        except (TypeError, ValueError):
+            self.bridge_capture_duration_s = 20
+        try:
+            self.bridge_hotkey_delay_s = max(0, min(15, int(self.bridge_hotkey_delay_s)))
+        except (TypeError, ValueError):
+            self.bridge_hotkey_delay_s = 0
+        self.bridge_block_duplicate_pid = bool(self.bridge_block_duplicate_pid)
+        self.sc_telemetry_enabled = bool(self.sc_telemetry_enabled)
+        self.sc_telemetry_auto_star_citizen_only = bool(self.sc_telemetry_auto_star_citizen_only)
+        ep = str(self.sc_telemetry_endpoint or "").strip()
+        self.sc_telemetry_endpoint = ep or DEFAULT_SC_ENDPOINT
+        self.sc_telemetry_passphrase = str(self.sc_telemetry_passphrase or "")
+
+    def effective_bridge_hotkey_combo(self) -> str:
+        """Return active Bridge listener hotkey combo (falls back to shared Capture Hotkey)."""
+        return (self.bridge_hotkey_combo or self.hotkey_combo or "Shift+PageDown").strip()
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> CaptureSettings:
@@ -245,23 +283,42 @@ class _WatchdogBridge(FileSystemEventHandler):  # type: ignore[misc]
             self._callback(Path(event.dest_path), self._source)
 
 
+@dataclass(frozen=True)
+class StandaloneBridgeSnapshot:
+    active: bool = False
+    phase: str = "IDLE"  # "IDLE" | "COUNTDOWN" | "WAITING" | "RECORDING"
+    case_id: int | None = None
+    triggered_by: str = ""  # "hotkey" | "button" | ""
+    duration_s: float = 0.0  # 0 = Manual Toggle
+    delay_s: float = 0.0
+    countdown_remaining_s: float = 0.0
+    elapsed_s: float = 0.0
+    remaining_s: float | None = None
+
+
 class CaptureManager:
-    """Coordinates Tier 1 (Folder Watcher + Pairing) and Tier 2 (Direct OSLTT Serial + Companion Hotkey)."""
+    """Coordinates Tier 1 (Folder Watcher + Pairing) and Tier 2 (Direct OSLTT Serial + Companion/Bridge Hotkey)."""
 
     def __init__(
         self,
         settings_path: Path = SETTINGS_PATH,
         serial_factory: Callable[..., Any] | None = None,
         hotkey_sender: HotkeySender | None = None,
+        sc_collector: StarCitizenTelemetryCollector | None = None,
+        hotkey_listener: GlobalHotkeyListener | None = None,
+        bridge_controller: PresentMonBridgeController | None = None,
+        beep_fn: Callable[[int, int], Any] | None = None,
     ) -> None:
         self._settings_path = settings_path
         self.settings = CaptureSettings.load(settings_path)
         self.events = EventBus()
         self._hotkey_sender: HotkeySender = hotkey_sender or send_hotkey
+        self._beep_fn = beep_fn
 
         self._lock = threading.Lock()
         self._watch_lock = threading.Lock()
         self._ingest_lock = threading.Lock()
+        self._standalone_lock = threading.Lock()
         self._armed_case_id: int | None = None
         self._watching = False
         self._backend_name = "watchdog" if HAS_WATCHDOG else "polling"
@@ -277,6 +334,18 @@ class CaptureManager:
         self._bridge_target_process: str = ""
         self._bridge_require_fullscreen: bool | None = None
 
+        # Standalone PresentMon Bridge (hotkey or manual button) timer & countdown state
+        self._standalone_session_seq: int = 0
+        self._standalone_phase: str = "IDLE"
+        self._standalone_case_id: int | None = None
+        self._standalone_triggered_by: str = ""
+        self._standalone_duration_s: float = 0.0
+        self._standalone_delay_s: float = 0.0
+        self._standalone_countdown_end: float = 0.0
+        self._standalone_rec_started: float | None = None
+        self._standalone_cancel_ev = threading.Event()
+        self._standalone_timer: threading.Timer | None = None
+
         self.osltt = OslttController(
             event_queue=self.events,
             on_run_complete=self._handle_osltt_direct_run,
@@ -284,10 +353,20 @@ class CaptureManager:
             on_run_finished=self._handle_osltt_burst_finished,
             serial_factory=serial_factory,
         )
-        self.bridge = PresentMonBridgeController(
+        self.bridge = bridge_controller or PresentMonBridgeController(
             event_bus=self.events,
             on_session_complete=self._handle_bridge_session_complete,
+            on_recording_started=self._handle_bridge_recording_started,
+            beep_fn=beep_fn,
         )
+        if bridge_controller is not None:
+            # Wire callbacks if caller provided a custom PresentMonBridgeController without them
+            if getattr(self.bridge, "_on_session_complete", None) is None:
+                self.bridge._on_session_complete = self._handle_bridge_session_complete
+            if getattr(self.bridge, "_on_recording_started", None) is None:
+                self.bridge._on_recording_started = self._handle_bridge_recording_started
+        self.sc_telemetry = sc_collector or StarCitizenTelemetryCollector()
+        self.hotkey_listener = hotkey_listener or GlobalHotkeyListener(self.handle_bridge_hotkey_press)
         self.auto_converge = AutoConvergeController(
             evaluate_precision=self._evaluate_case_precision,
             arm_osltt=self.osltt.arm_run,
@@ -301,6 +380,7 @@ class CaptureManager:
             event_bus=self.events,
             on_log=self._log,
         )
+        self._sync_bridge_hotkey_listener()
         atexit.register(self.shutdown)
 
     def _evaluate_case_precision(self, case_id: int, target_moe_ms: float) -> dict[str, Any]:
@@ -412,7 +492,19 @@ class CaptureManager:
         except Exception:
             pass
         try:
+            self._cancel_standalone_timer_and_reset()
+        except Exception:
+            pass
+        try:
+            self.hotkey_listener.stop()
+        except Exception:
+            pass
+        try:
             self.bridge.shutdown()
+        except Exception:
+            pass
+        try:
+            self.sc_telemetry.stop(timeout_s=1.0, discard=True)
         except Exception:
             pass
 
@@ -437,6 +529,7 @@ class CaptureManager:
         self.settings.save(self._settings_path)
         if was_watching and dirs_changed and self.has_watch_folders():
             self.start_watching()
+        self._sync_bridge_hotkey_listener()
 
     def patch_settings(self, **changes: Any) -> CaptureSettings:
         """Atomically patch selected fields on current settings and persist."""
@@ -541,14 +634,417 @@ class CaptureManager:
             {"source": "WATCHER", "kind": kind, "message": message, "refresh": refresh, "level": level, **extra}
         )
 
+    # --- Star Citizen Local Telemetry (Fail-Soft Optional Enrichment) ---
+
+    def test_sc_telemetry_connection(
+        self,
+        endpoint: str | None = None,
+        passphrase: str | None = None,
+        timeout_s: float = 2.5,
+    ) -> SCConnectionStatus:
+        ep = (endpoint if endpoint is not None else self.settings.sc_telemetry_endpoint).strip() or DEFAULT_SC_ENDPOINT
+        pw = passphrase if passphrase is not None else self.settings.sc_telemetry_passphrase
+        return self.sc_telemetry.test_connection(endpoint=ep, passphrase=pw, timeout_s=timeout_s)
+
+    def _should_record_sc_telemetry(
+        self,
+        case_id: int | None,
+        *,
+        process_name: str | None = None,
+    ) -> bool:
+        if not self.settings.sc_telemetry_enabled:
+            return False
+        if not self.settings.sc_telemetry_auto_star_citizen_only:
+            return True
+        target_exe: str | None = None
+        app_title: str | None = None
+        cached_exe: str | None = None
+        if case_id is not None:
+            try:
+                brief = services.get_test_case_brief(int(case_id))
+                if brief:
+                    target_exe = str(brief.get("target_game_exe") or brief.get("app_executable") or "").strip() or None
+                    app_title = str(brief.get("app_title") or "").strip() or None
+            except Exception:
+                pass
+            with self._lock:
+                snap = self._case_process_snapshots.get(int(case_id))
+                if snap is not None and snap.game is not None and snap.game.exe:
+                    cached_exe = str(snap.game.exe)
+        return is_star_citizen_target(
+            target_exe=target_exe,
+            app_title=app_title,
+            running_exe=process_name or cached_exe,
+        )
+
+    def _start_sc_telemetry_if_applicable(
+        self,
+        case_id: int | None,
+        *,
+        process_name: str | None = None,
+    ) -> None:
+        try:
+            if self.sc_telemetry.is_recording():
+                return
+            if not self._should_record_sc_telemetry(case_id, process_name=process_name):
+                return
+            self.sc_telemetry.start(
+                endpoint=self.settings.sc_telemetry_endpoint,
+                passphrase=self.settings.sc_telemetry_passphrase,
+                on_status=self._log,
+            )
+        except Exception as exc:
+            self._log("WARNING", f"Star Citizen telemetry start skipped: {exc}")
+
+    def _stop_sc_telemetry_safe(self, *, discard: bool = False) -> SCTelemetryCaptureResult | None:
+        try:
+            if not self.sc_telemetry.is_recording():
+                return None
+            return self.sc_telemetry.stop(timeout_s=1.5, discard=discard)
+        except Exception as exc:
+            self._log("WARNING", f"Star Citizen telemetry stop warning (capture unaffected): {exc}")
+            return None
+
+    # --- Global Hotkey Listener & Standalone PresentMon Bridge Controller ---
+
+    def _play_cue_safe(self, kind: str) -> None:
+        if not self.settings.bridge_audio_cues:
+            return
+        play_audio_cue(kind, beep_fn=self._beep_fn, async_play=self._beep_fn is None)
+
+    def bridge_hotkey_status(self) -> HotkeyListenerStatus:
+        return self.hotkey_listener.status()
+
+    def pause_bridge_hotkey(self, reason: str = "ui_edit") -> None:
+        self.hotkey_listener.pause(reason)
+
+    def resume_bridge_hotkey(self, reason: str = "ui_edit") -> None:
+        self.hotkey_listener.resume(reason)
+
+    def _sync_bridge_hotkey_listener(self) -> HotkeyListenerStatus:
+        """Keep global hotkey listener active ONLY when PresentMon Bridge + bridge_hotkey_enabled."""
+        should_listen = (
+            self.settings.capture_source == "PRESENTMON_BRIDGE"
+            and bool(self.settings.bridge_hotkey_enabled)
+        )
+        if not should_listen:
+            return self.hotkey_listener.stop()
+
+        combo = self.settings.effective_bridge_hotkey_combo()
+        try:
+            parse_hotkey_spec(combo)
+        except ValueError as exc:
+            self._log("WARNING", f"Bridge hotkey '{combo}' invalid: {exc}")
+            return self.hotkey_listener.stop()
+
+        cur = self.hotkey_listener.status()
+        if cur.active and cur.combo == combo:
+            return cur
+        try:
+            st = self.hotkey_listener.rebind(combo)
+            if st.backend_mode == "raw_input_fallback":
+                self._log("INFO", f"Bridge hotkey '{combo}' listening via Raw Input fallback (combo claimed by another app)")
+            elif st.backend_mode == "error":
+                self._log("WARNING", f"Bridge hotkey '{combo}' could not bind: {st.last_error}")
+            return st
+        except Exception as exc:
+            self._log("WARNING", f"Bridge hotkey listener start failed: {exc}")
+            return self.hotkey_listener.status()
+
+    def standalone_bridge_snapshot(self) -> StandaloneBridgeSnapshot:
+        now = time.monotonic()
+        with self._standalone_lock:
+            phase = self._standalone_phase
+            if phase == "IDLE":
+                return StandaloneBridgeSnapshot()
+            dur = float(self._standalone_duration_s)
+            cd_rem = max(0.0, self._standalone_countdown_end - now) if phase == "COUNTDOWN" else 0.0
+            elapsed = (
+                max(0.0, now - self._standalone_rec_started)
+                if (phase == "RECORDING" and self._standalone_rec_started is not None)
+                else 0.0
+            )
+            rem = max(0.0, dur - elapsed) if (phase == "RECORDING" and dur > 0.0) else None
+            return StandaloneBridgeSnapshot(
+                active=True,
+                phase=phase,
+                case_id=self._standalone_case_id,
+                triggered_by=self._standalone_triggered_by,
+                duration_s=dur,
+                delay_s=float(self._standalone_delay_s),
+                countdown_remaining_s=cd_rem,
+                elapsed_s=elapsed,
+                remaining_s=rem,
+            )
+
+    def _cancel_standalone_timer_and_reset(self) -> None:
+        with self._standalone_lock:
+            self._standalone_cancel_ev.set()
+            tmr = self._standalone_timer
+            self._standalone_timer = None
+            self._standalone_phase = "IDLE"
+            self._standalone_case_id = None
+            self._standalone_triggered_by = ""
+            self._standalone_rec_started = None
+            self._standalone_countdown_end = 0.0
+            self._standalone_session_seq += 1
+        if tmr is not None:
+            try:
+                tmr.cancel()
+            except Exception:
+                pass
+
+    def _arm_standalone_auto_stop_locked(self, session_seq: int, duration_s: float) -> None:
+        if duration_s <= 0.0:
+            return
+        old_tmr = self._standalone_timer
+        if old_tmr is not None:
+            try:
+                old_tmr.cancel()
+            except Exception:
+                pass
+        tmr = threading.Timer(
+            duration_s,
+            self._on_standalone_auto_stop_fired,
+            args=(session_seq,),
+        )
+        tmr.daemon = True
+        tmr.name = f"pm-bridge-autostop-{session_seq}"
+        self._standalone_timer = tmr
+        tmr.start()
+
+    def _on_standalone_auto_stop_fired(self, session_seq: int) -> None:
+        with self._standalone_lock:
+            if session_seq != self._standalone_session_seq or self._standalone_phase == "IDLE":
+                return
+            self._standalone_timer = None
+            dur = self._standalone_duration_s
+            cid = self._standalone_case_id
+        self._log("INFO", f"Bridge auto-stop timer ({dur:g}s) elapsed for Case #{cid} — flushing & ingesting...")
+        try:
+            self.stop_bridge(ingest=True)
+        except Exception as exc:
+            self._emit_ui("error", f"Bridge auto-stop failed: {exc}", level="negative")
+
+    def _handle_bridge_recording_started(self, case_id: int) -> None:
+        """Called by PresentMonBridgeController the instant frames begin recording."""
+        with self._standalone_lock:
+            if self._standalone_phase not in ("WAITING", "RECORDING") or self._standalone_case_id != int(case_id):
+                return
+            if self._standalone_rec_started is not None:
+                return
+            self._standalone_phase = "RECORDING"
+            self._standalone_rec_started = time.monotonic()
+            dur = float(self._standalone_duration_s)
+            seq = self._standalone_session_seq
+            if dur > 0.0:
+                self._arm_standalone_auto_stop_locked(seq, dur)
+        self.events.put({"source": "PM_BRIDGE", "kind": "standalone_tick", "case_id": int(case_id)})
+
+    def start_standalone_bridge(
+        self,
+        case_id: int | None = None,
+        *,
+        process_name: str | None = None,
+        require_fullscreen: bool | None = None,
+        duration_s: float | None = None,
+        delay_s: float | None = None,
+        triggered_by: str = "button",
+    ) -> BridgeSnapshot:
+        """Start a standalone (non-OSLTT) PresentMon Bridge capture with optional lead-in delay & auto-stop timer."""
+        target_case = int(case_id) if case_id is not None else self.armed_case_id
+        if target_case is None:
+            raise ValueError("Arm a Test Case in Workbench first.")
+
+        eff_proc, eff_fs = self._resolve_bridge_target(
+            target_case,
+            bridge_process=process_name,
+            bridge_require_fullscreen=require_fullscreen,
+        )
+        if not eff_proc:
+            raise ValueError("Enter or pick a Target Process (.exe) first.")
+
+        avail = self.bridge_availability()
+        if not avail["available"]:
+            raise RuntimeError(avail["reason"])
+
+        eff_dur = (
+            max(0.0, float(self.settings.bridge_capture_duration_s))
+            if duration_s is None
+            else max(0.0, float(duration_s))
+        )
+        eff_delay = (
+            max(0.0, float(self.settings.bridge_hotkey_delay_s))
+            if delay_s is None
+            else max(0.0, float(delay_s))
+        )
+
+        # Optional lead-in countdown (cancellable by pressing hotkey again or Stop)
+        with self._standalone_lock:
+            self._standalone_session_seq += 1
+            my_seq = self._standalone_session_seq
+            self._standalone_cancel_ev = threading.Event()
+            cancel_ev = self._standalone_cancel_ev
+            self._standalone_case_id = target_case
+            self._standalone_triggered_by = triggered_by
+            self._standalone_duration_s = eff_dur
+            self._standalone_delay_s = eff_delay
+            self._standalone_rec_started = None
+            if eff_delay > 0.0:
+                self._standalone_phase = "COUNTDOWN"
+                self._standalone_countdown_end = time.monotonic() + eff_delay
+            else:
+                self._standalone_phase = "WAITING"
+                self._standalone_countdown_end = 0.0
+
+        if eff_delay > 0.0:
+            self._emit_ui(
+                "bridge_countdown",
+                f"Bridge capture starting in {eff_delay:g}s ({eff_proc}, Case #{target_case})...",
+                level="info",
+            )
+            while True:
+                if cancel_ev.is_set():
+                    with self._standalone_lock:
+                        if self._standalone_session_seq == my_seq:
+                            self._standalone_phase = "IDLE"
+                    return self.bridge.snapshot()
+                rem = self._standalone_countdown_end - time.monotonic()
+                if rem <= 0.0:
+                    break
+                cancel_ev.wait(min(0.1, rem))
+                self.events.put({"source": "PM_BRIDGE", "kind": "standalone_tick", "case_id": target_case})
+
+            with self._standalone_lock:
+                if cancel_ev.is_set() or self._standalone_session_seq != my_seq:
+                    return self.bridge.snapshot()
+                self._standalone_phase = "WAITING"
+                self._standalone_countdown_end = 0.0
+
+        # Snapshot live game/scaler processes right as capture begins
+        self._resolve_process_snapshot_for_case(target_case, presentmon_pid=None, merge_cached=False)
+
+        try:
+            snap = self.start_bridge(
+                target_case,
+                eff_proc,
+                require_fullscreen=eff_fs,
+                wait_for_start=False,
+            )
+        except Exception:
+            self._cancel_standalone_timer_and_reset()
+            raise
+
+        # If a fast/mock bridge already entered RECORDING before start_bridge returned, ensure timer is armed
+        if snap.state == "RECORDING":
+            self._handle_bridge_recording_started(target_case)
+        return snap
+
+    def handle_bridge_hotkey_press(self) -> str:
+        """Global hotkey state machine for standalone PresentMon Bridge captures.
+
+        Returns an action code for diagnostics & testing:
+        ``'ignored_osltt_active' | 'cancelled_countdown' | 'stopped_early' | 'no_armed_case' |
+          'blocked_duplicate_pid' | 'no_target_process' | 'bridge_unavailable' | 'started' | 'error'``
+        """
+        # 1. Never collide with an active OSLTT burst or Auto-Converge loop
+        o_snap = self.osltt.snapshot()
+        if o_snap.state in ("ARMED", "RUNNING") or self.auto_converge.is_running():
+            self._log("INFO", "Bridge hotkey ignored — OSLTT capture is currently active")
+            return "ignored_osltt_active"
+
+        # 2. Cancel lead-in countdown if currently counting down
+        st_snap = self.standalone_bridge_snapshot()
+        if st_snap.phase == "COUNTDOWN":
+            self._cancel_standalone_timer_and_reset()
+            self._play_cue_safe("stopped")
+            self._emit_ui("bridge_aborted", "Bridge capture countdown cancelled by hotkey", level="info")
+            return "cancelled_countdown"
+
+        # 3. If Bridge is already recording/waiting, second press stops early & ingests cleanly
+        if self.bridge.is_active():
+            self._cancel_standalone_timer_and_reset()
+            self._log("INFO", "Bridge hotkey pressed — stopping capture & ingesting...")
+            self.stop_bridge(ingest=True)
+            return "stopped_early"
+
+        # 4. Idle + No Armed Test Case -> warning chime + log + toast
+        case_id = self.armed_case_id
+        if case_id is None:
+            self._play_cue_safe("warn")
+            self._emit_ui(
+                "hotkey_no_case",
+                "Hotkey pressed — arm a Test Case in Workbench first",
+                level="warning",
+            )
+            return "no_armed_case"
+
+        # 5. Non-blocking live session conflict check (duplicate PID warning / optional block)
+        tc_brief = None
+        try:
+            tc_brief = services.get_test_case_brief(case_id)
+            if tc_brief and tc_brief.get("project_id") is not None:
+                conflict = services.check_live_session_conflict(int(tc_brief["project_id"]), case_id)
+                if conflict is not None:
+                    self._play_cue_safe("warn")
+                    proc = conflict.process
+                    if self.settings.bridge_block_duplicate_pid:
+                        self._emit_ui(
+                            "hotkey_dup_blocked",
+                            f"Hotkey capture blocked — duplicate game session ({proc.exe} PID {proc.pid}). Restart game first.",
+                            level="warning",
+                        )
+                        return "blocked_duplicate_pid"
+                    self._emit_ui(
+                        "hotkey_dup_warn",
+                        f"Duplicate game session ({proc.exe} PID {proc.pid}) — proceeding (run will be flagged)",
+                        level="warning",
+                    )
+        except Exception as exc:
+            self._log("WARNING", f"Live session check skipped: {exc}")
+
+        # 6. Resolve target process & bridge availability
+        eff_proc, eff_fs = self._resolve_bridge_target(case_id, tc_brief=tc_brief)
+        if not eff_proc:
+            self._play_cue_safe("warn")
+            self._emit_ui(
+                "hotkey_no_process",
+                f"Hotkey pressed for Case #{case_id} — set a Target Process (.exe) in Live Capture first",
+                level="warning",
+            )
+            return "no_target_process"
+
+        avail = self.bridge_availability()
+        if not avail["available"]:
+            self._play_cue_safe("warn")
+            self._emit_ui("bridge_error", f"PresentMon Bridge unavailable: {avail['reason']}", level="warning")
+            return "bridge_unavailable"
+
+        # 7. Start standalone Bridge capture (optional delay + optional duration auto-stop)
+        try:
+            self.start_standalone_bridge(
+                case_id,
+                process_name=eff_proc,
+                require_fullscreen=eff_fs,
+                triggered_by="hotkey",
+            )
+            return "started"
+        except Exception as exc:
+            self._play_cue_safe("warn")
+            self._emit_ui("bridge_error", f"Failed starting Bridge via hotkey: {exc}", level="negative")
+            return "error"
+
     # --- Companion Capture Hotkey (PresentMon 2.6 / CapFrameX) ---
 
     def _fire_hotkey(self, combo: str, context: str) -> None:
+        self.hotkey_listener.pause("send_input")
         try:
             self._hotkey_sender(combo)
             self._emit_ui("hotkey_sent", f"Sent hotkey '{combo}' ({context})", level="info")
         except Exception as exc:
             self._emit_ui("error", f"Failed sending hotkey '{combo}': {exc}", level="negative")
+        finally:
+            self.hotkey_listener.resume("send_input")
 
     def trigger_test_hotkey(self, combo: str | None = None, delay_s: float = 0.0) -> None:
         """Validate and send a test hotkey (optionally after a short delay) on a background thread."""
@@ -556,16 +1052,22 @@ class CaptureManager:
         parse_hotkey(target)
 
         def _worker() -> None:
-            if delay_s > 0:
-                time.sleep(delay_s)
-            self._fire_hotkey(target, "manual test")
+            self.hotkey_listener.pause("test_hotkey")
+            try:
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                self._fire_hotkey(target, "manual test")
+            finally:
+                self.hotkey_listener.resume("test_hotkey")
 
         threading.Thread(target=_worker, name="hotkey-test", daemon=True).start()
 
     def _handle_osltt_burst_started(self, case_id: int, trigger_reason: str) -> None:
         b_snap = self.bridge.snapshot()
         b_pid = b_snap.pid if (self.bridge.is_active() and b_snap.case_id == int(case_id)) else None
-        self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=False)
+        proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=False)
+        live_game_exe = proc_snap.game.exe if proc_snap.game is not None else None
+        self._start_sc_telemetry_if_applicable(case_id, process_name=live_game_exe)
         if self.settings.capture_source == "PRESENTMON_BRIDGE":
             if self.bridge.is_active():
                 if self.bridge.begin_recording():
@@ -594,12 +1096,14 @@ class CaptureManager:
             self._fire_hotkey(combo, f"OSLTT Case #{case_id} burst start via {trigger_reason}")
 
     def _handle_osltt_burst_finished(self, case_id: int, reason: str) -> None:
-        if reason in ("aborted", "run_empty") and self.bridge.is_active():
-            threading.Thread(
-                target=lambda: self.bridge.stop(ingest=False),
-                name="pm-bridge-abort",
-                daemon=True,
-            ).start()
+        if reason in ("aborted", "run_empty"):
+            self._stop_sc_telemetry_safe(discard=True)
+            if self.bridge.is_active():
+                threading.Thread(
+                    target=lambda: self.bridge.stop(ingest=False),
+                    name="pm-bridge-abort",
+                    daemon=True,
+                ).start()
             return
         if self.settings.capture_source == "PRESENTMON_BRIDGE":
             # Normal OSLTT completion stops & pairs the bridge deterministically in _handle_osltt_direct_run.
@@ -665,21 +1169,28 @@ class CaptureManager:
             "INFO",
             f"PresentMon Bridge armed for '{process_name}' (Case #{target_case}{flag_suffix})",
         )
+        if not wait_for_start:
+            self._start_sc_telemetry_if_applicable(target_case, process_name=process_name)
         return snap
 
     def stop_bridge(self, *, ingest: bool = True) -> BridgeSnapshot:
+        self._cancel_standalone_timer_and_reset()
         return self.bridge.stop(ingest=ingest)
 
     def _handle_bridge_session_complete(self, result: dict[str, Any]) -> None:
+        self._cancel_standalone_timer_and_reset()
         case_id = int(result["case_id"])
         proc_name = str(result.get("process_name") or "target")
         frames = int(result.get("frames") or 0)
+        dur_raw = result.get("duration_s")
+        dur_txt = f" · {float(dur_raw):.1f}s" if (dur_raw is not None and float(dur_raw) > 0.0) else ""
         stop_reason = str(result.get("stop_reason") or "stdin")
         early_stop = bool(result.get("early_stop"))
         discarded = bool(result.get("discarded"))
         had_error = bool(result.get("had_error"))
 
         if discarded:
+            self._stop_sc_telemetry_safe(discard=True)
             self._emit_ui("bridge_aborted", f"PresentMon Bridge stopped ({proc_name}, discarded)", level="info")
             return
 
@@ -706,6 +1217,7 @@ class CaptureManager:
             pm_pid_raw = result.get("pid")
             pm_pid = int(pm_pid_raw) if pm_pid_raw is not None else None
             proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=pm_pid, merge_cached=True)
+            sc_result = self._stop_sc_telemetry_safe(discard=False)
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "PRESENTMON")
                 run_id = services.import_presentmon_bytes(
@@ -715,6 +1227,7 @@ class CaptureManager:
                     run_id=pair_run_id,
                     ingest_method="FOLDER_WATCH",
                     process_snapshot=proc_snap,
+                    sc_telemetry=sc_result,
                 )
                 self._record_run_activity(case_id, run_id, "PRESENTMON")
             tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
@@ -733,7 +1246,7 @@ class CaptureManager:
             else:
                 self._emit_ui(
                     "ingested",
-                    f"PresentMon Bridge saved {frames} frames ({proc_name}) → Case #{case_id} ({tag})",
+                    f"Bridge Capture · {frames:,} frames{dur_txt} ({proc_name}) → Case #{case_id} ({tag})",
                     refresh=True,
                     level="positive",
                     case_id=case_id,
@@ -782,6 +1295,7 @@ class CaptureManager:
         b_snap_pre = self.bridge.snapshot()
         b_pid = b_snap_pre.pid if (self.bridge.is_active() and b_snap_pre.case_id == case_id) else None
         proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=True)
+        sc_result = self._stop_sc_telemetry_safe(discard=False)
         try:
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "OSLTT")
@@ -801,6 +1315,7 @@ class CaptureManager:
                     board_name=payload["board_name"],
                     run_id=pair_run_id,
                     process_snapshot=proc_snap,
+                    sc_telemetry=sc_result,
                 )
                 self._record_run_activity(case_id, run_id, "OSLTT")
             saved_ok = True
