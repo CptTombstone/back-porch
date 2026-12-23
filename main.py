@@ -516,7 +516,7 @@ def main_page() -> None:
                         f"SQLite {db_info['journal_mode']} · {db_info['sample_count']:,} samples"
                     ).classes("ll-text-muted whitespace-nowrap")
                     ui.element("span").classes("ll-status-sep")
-                    ui.label("Back Porch v3.0").classes("ll-text-subtle whitespace-nowrap")
+                    ui.label("Back Porch v3").classes("ll-text-subtle whitespace-nowrap")
 
         status_bar()
         refresh_refs["status_bar"] = guard_refreshable(status_bar)

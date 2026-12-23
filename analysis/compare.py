@@ -22,7 +22,12 @@ from analysis.metrics import (
     get_metric_spec,
 )
 from analysis.waveform import decode_waveform, downsample_trace_minmax, normalize_waveform, parse_waveform_flags
-from db import get_connection, get_db_cache_token
+from db import (
+    get_connection,
+    get_db_cache_token,
+    read_cfx_frame_series_bulk,
+    read_pm_frame_series_bulk,
+)
 import services
 from stats import compute_cluster_ci95, compute_latency_stats, compute_pooled_ci95, compute_series_ci95
 
@@ -743,55 +748,120 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
             if rid_k not in ft_series_by_run:
                 ft_series_by_run[rid_k] = dict(r)
 
-        # Fetch per-frame sat_pm_latency rows ONLY for these specific compare runs
-        pm_rows_by_run: dict[int, list[tuple[Any, ...]]] = defaultdict(list)
-        cur = conn.cursor()
-        cur.row_factory = None
-        for row in cur.execute(
+        # Fetch compressed PresentMon frame series ONLY for these specific compare runs via series_store
+        pm_run_caps: dict[int, list[int]] = defaultdict(list)
+        cfx_run_caps: dict[int, list[int]] = defaultdict(list)
+        for row in conn.execute(
             f"""
-            SELECT lrc.test_run_id,
-                   s.frame_idx,
-                   s.time_in_seconds,
-                   s.pc_latency_ms,
-                   s.until_displayed_ms,
-                   s.render_present_latency_ms,
-                   s.click_to_photon_ms,
-                   s.all_input_to_photon_ms
+            SELECT lrc.test_run_id, lrc.capture_id, hc.source_system
             FROM lnk_run_capture lrc
-            JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-            WHERE lrc.test_run_id IN ({ph}) AND s.is_excluded = 0
-            ORDER BY lrc.test_run_id ASC, s.frame_idx ASC;
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph})
+              AND hc.source_system IN ('PRESENTMON', 'CAPFRAMEX')
+            ORDER BY lrc.test_run_id ASC, lrc.capture_id ASC;
             """,
             run_ids,
         ):
-            pm_rows_by_run[int(row[0])].append(row[1:])
+            src_s = str(row["source_system"]).upper()
+            if src_s == "PRESENTMON":
+                pm_run_caps[int(row["test_run_id"])].append(int(row["capture_id"]))
+            else:
+                cfx_run_caps[int(row["test_run_id"])].append(int(row["capture_id"]))
 
-        # Fallback to sat_cfx_latency only for runs lacking sat_pm_latency
-        missing_pm_rids = [rid for rid in run_ids if not pm_rows_by_run.get(rid)]
-        cfx_rows_by_run: dict[int, list[tuple[Any, ...]]] = defaultdict(list)
-        if missing_pm_rids:
-            mph = ", ".join("?" for _ in missing_pm_rids)
-            for row in cur.execute(
-                f"""
-                SELECT lrc.test_run_id, s.frame_idx, s.pc_latency_ms, s.until_displayed_ms, s.until_render_complete_ms
-                FROM lnk_run_capture lrc
-                JOIN sat_cfx_latency s ON s.capture_id = lrc.capture_id
-                WHERE lrc.test_run_id IN ({mph}) AND s.is_excluded = 0
-                ORDER BY lrc.test_run_id ASC, s.frame_idx ASC;
-                """,
-                missing_pm_rids,
-            ):
-                cfx_rows_by_run[int(row[0])].append(row[1:])
+        all_pm_cap_ids = sorted({cid for cids in pm_run_caps.values() for cid in cids})
+        pm_series_by_cap = read_pm_frame_series_bulk(
+            conn,
+            all_pm_cap_ids,
+            columns=(
+                "frame_idx",
+                "time_in_seconds",
+                "pc_latency_ms",
+                "until_displayed_ms",
+                "render_present_latency_ms",
+                "click_to_photon_ms",
+                "all_input_to_photon_ms",
+                "is_excluded",
+            ),
+        )
+
+        # Fallback to CapFrameX frame series only for runs lacking PresentMon frame series
+        missing_pm_rids = [
+            rid
+            for rid in run_ids
+            if not any(pm_series_by_cap.get(cid) for cid in pm_run_caps.get(rid, ()))
+        ]
+        all_cfx_cap_ids = sorted(
+            {cid for rid in missing_pm_rids for cid in cfx_run_caps.get(rid, ())}
+        )
+        cfx_series_by_cap = read_cfx_frame_series_bulk(
+            conn,
+            all_cfx_cap_ids,
+            columns=("frame_idx", "pc_latency_ms", "until_displayed_ms", "until_render_complete_ms", "is_excluded"),
+        )
+
+        def _merge_run_series(
+            cap_ids: Sequence[int],
+            by_cap: dict[int, dict[str, np.ndarray]],
+            col_names: Sequence[str],
+        ) -> dict[str, np.ndarray] | None:
+            chunks: dict[str, list[np.ndarray]] = {k: [] for k in col_names}
+            has_any = False
+            for cid in cap_ids:
+                sc = by_cap.get(cid)
+                if not sc or "frame_idx" not in sc:
+                    continue
+                n_r = int(sc["frame_idx"].shape[0])
+                if n_r == 0:
+                    continue
+                ex = sc.get("is_excluded")
+                keep = (ex == 0) if ex is not None else np.ones(n_r, dtype=bool)
+                n_k = int(np.count_nonzero(keep))
+                if n_k == 0:
+                    continue
+                has_any = True
+                for k in col_names:
+                    arr = sc.get(k)
+                    if arr is not None:
+                        chunks[k].append(arr[keep])
+                    elif k == "frame_idx":
+                        chunks[k].append(np.arange(n_k, dtype=np.int64))
+                    else:
+                        chunks[k].append(np.full(n_k, np.nan, dtype=np.float64))
+            if not has_any:
+                return None
+            merged = {
+                k: (
+                    np.concatenate(chunks[k]).astype(np.int64 if k == "frame_idx" else np.float64, copy=False)
+                )
+                for k in col_names
+            }
+            order = np.argsort(merged["frame_idx"], kind="mergesort")
+            return {k: v[order] for k, v in merged.items()}
+
+        pm_cols_needed = (
+            "frame_idx",
+            "time_in_seconds",
+            "pc_latency_ms",
+            "until_displayed_ms",
+            "render_present_latency_ms",
+            "click_to_photon_ms",
+            "all_input_to_photon_ms",
+        )
+        cfx_cols_needed = ("frame_idx", "pc_latency_ms", "until_displayed_ms", "until_render_complete_ms")
 
         for r in runs:
             rid = int(r["id"])
             ft_row = ft_by_run.get(rid) or cfx_ft_by_run.get(rid)
             hw_row = hw_by_run.get(rid)
             ft_s_rec = ft_series_by_run.get(rid)
-            pm_rows = pm_rows_by_run.get(rid, [])
-            cfx_rows = cfx_rows_by_run.get(rid, [])
+            pm_data = _merge_run_series(pm_run_caps.get(rid, ()), pm_series_by_cap, pm_cols_needed)
+            cfx_data = (
+                _merge_run_series(cfx_run_caps.get(rid, ()), cfx_series_by_cap, cfx_cols_needed)
+                if pm_data is None
+                else None
+            )
 
-            if not pm_rows and not cfx_rows and not ft_row and not ft_s_rec and not hw_row:
+            if pm_data is None and cfx_data is None and not ft_row and not ft_s_rec and not hw_row:
                 continue
 
             entry: dict[str, Any] = {
@@ -817,12 +887,12 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
                     entry["series"]["display_time"] = (disp_t, disp_arr)
                     entry["duration_s"] = max(entry["duration_s"], float(disp_t[-1]))
 
-            if pm_rows:
-                fi = np.array([int(x[0]) for x in pm_rows], dtype=np.int64)
-                ts_raw = np.array([float(x[1]) if x[1] is not None else np.nan for x in pm_rows], dtype=np.float64)
+            if pm_data is not None:
+                fi = pm_data["frame_idx"]
+                ts_raw = pm_data["time_in_seconds"]
                 valid_ts_mask = np.isfinite(ts_raw)
                 t0 = float(np.nanmin(ts_raw)) if np.any(valid_ts_mask) else 0.0
-                rel_t = ts_raw - t0 if np.any(valid_ts_mask) else np.arange(len(pm_rows), dtype=np.float64) * 0.01
+                rel_t = ts_raw - t0 if np.any(valid_ts_mask) else np.arange(fi.size, dtype=np.float64) * 0.01
                 entry["duration_s"] = max(entry["duration_s"], float(np.nanmax(rel_t)) if rel_t.size else 0.0)
 
                 # Legacy fallback Frametime when sat_frametime_series is absent
@@ -841,7 +911,7 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
                             entry["series"]["frametime"] = (rel_t[1:][keep_s], norm_ms[keep_s])
 
                 # Legacy fallback Display Time when sat_frametime_series is absent (guards against sparse frame gaps!)
-                ud_raw = np.array([float(x[3]) if x[3] is not None else np.nan for x in pm_rows], dtype=np.float64)
+                ud_raw = pm_data["until_displayed_ms"]
                 if "display_time" not in entry["series"]:
                     both_valid = valid_ts_mask & np.isfinite(ud_raw)
                     if np.count_nonzero(both_valid) >= 2:
@@ -863,15 +933,11 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
                                 entry["duration_s"] = max(entry["duration_s"], float(td_rel_b[keep_d][-1]))
 
                 # PC Latency (prefer pc_latency_ms, fallback to click_to_photon / all_input)
-                pc_vals = np.array([float(x[2]) if x[2] is not None else np.nan for x in pm_rows], dtype=np.float64)
+                pc_vals = pm_data["pc_latency_ms"]
                 if not np.any(np.isfinite(pc_vals)):
-                    pc_vals = np.array(
-                        [
-                            float(x[5]) if x[5] is not None else (float(x[6]) if x[6] is not None else np.nan)
-                            for x in pm_rows
-                        ],
-                        dtype=np.float64,
-                    )
+                    ctp = pm_data["click_to_photon_ms"]
+                    aip = pm_data["all_input_to_photon_ms"]
+                    pc_vals = np.where(np.isfinite(ctp), ctp, aip)
                 pc_m = np.isfinite(pc_vals) & np.isfinite(rel_t)
                 if np.any(pc_m):
                     entry["series"]["pc_latency"] = (rel_t[pc_m], pc_vals[pc_m])
@@ -880,18 +946,20 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
                 if np.any(ud_m):
                     entry["series"]["until_displayed"] = (rel_t[ud_m], ud_raw[ud_m])
 
-                rp_raw = np.array([float(x[4]) if x[4] is not None else np.nan for x in pm_rows], dtype=np.float64)
+                rp_raw = pm_data["render_present_latency_ms"]
                 rp_m = np.isfinite(rp_raw) & np.isfinite(rel_t)
                 if np.any(rp_m):
                     entry["series"]["render_present"] = (rel_t[rp_m], rp_raw[rp_m])
-            elif cfx_rows:
+            elif cfx_data is not None:
                 avg_ft = float((ft_row or {}).get("avg_ms_between_presents") or 10.0)
-                idx_t = np.arange(len(cfx_rows), dtype=np.float64) * (avg_ft / 1000.0)
+                n_cfx = int(cfx_data["frame_idx"].size)
+                idx_t = np.arange(n_cfx, dtype=np.float64) * (avg_ft / 1000.0)
                 entry["duration_s"] = float(idx_t[-1]) if idx_t.size else 0.0
-                pc_vals = np.array([float(x[1]) for x in cfx_rows if x[1] is not None], dtype=np.float64)
-                if pc_vals.size:
-                    entry["series"]["pc_latency"] = (idx_t[: pc_vals.size], pc_vals)
-                ud_vals = np.array([float(x[2]) if x[2] is not None else np.nan for x in cfx_rows], dtype=np.float64)
+                pc_raw = cfx_data["pc_latency_ms"]
+                pc_m = np.isfinite(pc_raw)
+                if np.any(pc_m):
+                    entry["series"]["pc_latency"] = (idx_t[pc_m], pc_raw[pc_m])
+                ud_vals = cfx_data["until_displayed_ms"]
                 ud_m = np.isfinite(ud_vals)
                 if np.any(ud_m):
                     entry["series"]["until_displayed"] = (idx_t[ud_m], ud_vals[ud_m])

@@ -326,19 +326,16 @@ TABLES: dict[str, TableSpec] = {
             ColSpec("avg_abs_animation_error_ms", "REAL"),
         ),
     ),
-    "sat_pm_latency": TableSpec(
-        "sat_pm_latency", "sat_pm", "#0369A1",
+    "sat_pm_frame_series": TableSpec(
+        "sat_pm_frame_series", "sat_pm", "#0369A1",
         (
-            ColSpec("id", "INTEGER", "PK"),
-            ColSpec("capture_id", "INTEGER", "FK"),
-            ColSpec("frame_idx", "INTEGER", "UK"),
-            ColSpec("time_in_seconds", "REAL"),
-            ColSpec("pc_latency_ms", "REAL"),
-            ColSpec("click / all_input_to_photon", "REAL"),
-            ColSpec("render_present / until_disp", "REAL"),
-            ColSpec("gpu_latency_ms", "REAL"),
-            ColSpec("is_excluded", "INTEGER"),
+            ColSpec("capture_id", "INTEGER", "PK,FK"),
+            ColSpec("frame_count / valid_count", "INTEGER"),
+            ColSpec("format_version", "INTEGER"),
+            ColSpec("columns_json", "TEXT"),
+            ColSpec("payload", "BLOB"),
         ),
+        badge="COLD BLOB",
     ),
 
     # Band 4B: CapFrameX, Shared Per-Frame & Star Citizen Satellites
@@ -367,17 +364,16 @@ TABLES: dict[str, TableSpec] = {
             ColSpec("avg_pc_latency_ms", "REAL"),
         ),
     ),
-    "sat_cfx_latency": TableSpec(
-        "sat_cfx_latency", "sat_cfx", "#6D28D9",
+    "sat_cfx_frame_series": TableSpec(
+        "sat_cfx_frame_series", "sat_cfx", "#6D28D9",
         (
-            ColSpec("id", "INTEGER", "PK"),
-            ColSpec("capture_id", "INTEGER", "FK"),
-            ColSpec("frame_idx", "INTEGER", "UK"),
-            ColSpec("pc_latency_ms", "REAL"),
-            ColSpec("until_displayed_ms", "REAL"),
-            ColSpec("until_render_complete_ms", "REAL"),
-            ColSpec("is_excluded", "INTEGER"),
+            ColSpec("capture_id", "INTEGER", "PK,FK"),
+            ColSpec("frame_count / valid_count", "INTEGER"),
+            ColSpec("format_version", "INTEGER"),
+            ColSpec("columns_json", "TEXT"),
+            ColSpec("payload", "BLOB"),
         ),
+        badge="COLD BLOB",
     ),
     "sat_frametime_series": TableSpec(
         "sat_frametime_series", "sat_shared", "#0E7490",
@@ -475,7 +471,7 @@ COLUMNS_LAYOUT: list[tuple[str, int, int, list[str]]] = [
             "sat_osltt_waveform",
             "sat_pm_hw_telemetry",
             "sat_pm_frametime",
-            "sat_pm_latency",
+            "sat_pm_frame_series",
         ],
     ),
     (
@@ -485,7 +481,7 @@ COLUMNS_LAYOUT: list[tuple[str, int, int, list[str]]] = [
         [
             "sat_cfx_hw_telemetry",
             "sat_cfx_frametime",
-            "sat_cfx_latency",
+            "sat_cfx_frame_series",
             "sat_frametime_series",
             "sat_sc_telemetry_meta",
             "sat_sc_telemetry_series",
@@ -524,11 +520,11 @@ RELATIONSHIPS: list[RelSpec] = [
     RelSpec("hub_capture", "sat_osltt_waveform", "1", "0N", "", "#10B981"),
     RelSpec("hub_capture", "sat_pm_hw_telemetry", "1", "01", "", "#38BDF8"),
     RelSpec("hub_capture", "sat_pm_frametime", "1", "01", "", "#38BDF8"),
-    RelSpec("hub_capture", "sat_pm_latency", "1", "0N", "", "#38BDF8"),
+    RelSpec("hub_capture", "sat_pm_frame_series", "1", "01", "", "#38BDF8"),
     # Col 3 -> Col 4B
     RelSpec("hub_capture", "sat_cfx_hw_telemetry", "1", "01", "", "#A78BFA"),
     RelSpec("hub_capture", "sat_cfx_frametime", "1", "01", "", "#A78BFA"),
-    RelSpec("hub_capture", "sat_cfx_latency", "1", "0N", "", "#A78BFA"),
+    RelSpec("hub_capture", "sat_cfx_frame_series", "1", "01", "", "#A78BFA"),
     RelSpec("hub_capture", "sat_frametime_series", "1", "01", "", "#22D3EE"),
     RelSpec("hub_capture", "sat_sc_telemetry_meta", "1", "01", "", "#2DD4BF"),
     RelSpec("hub_capture", "sat_sc_telemetry_series", "1", "01", "", "#2DD4BF"),
@@ -707,7 +703,7 @@ def route_relationships(
                 ]
             else:
                 # Bottom bridge below Col 4A
-                pm_lat = boxes["sat_pm_latency"]
+                pm_lat = boxes["sat_pm_frame_series"]
                 bridge_y = pm_lat[1] + pm_lat[3] + 18 + (c3_to_c4b_idx - 3) * 7
                 hub_bus_x = (BAND3_X + BAND3_W) + 54 + (c3_to_c4b_idx - 3) * 7
                 exit_y = sy + sh - 24 + (c3_to_c4b_idx - 3) * 8

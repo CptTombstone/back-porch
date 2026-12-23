@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 import db
 import services
 from ui.chart_renderers import ChartConfig
@@ -221,22 +223,31 @@ class TestSummaryCacheAndFastQueries(unittest.TestCase):
                     "INSERT INTO lnk_run_capture (test_run_id, capture_id, linked_at) VALUES (?, ?, '2026-01-01T10:00:00Z');",
                     (ids["run_a"], cfx_cap),
                 )
-                conn.execute(
-                    "INSERT INTO sat_pm_latency (capture_id, frame_idx, pc_latency_ms, click_to_photon_ms, "
-                    "all_input_to_photon_ms, instrumented_latency_ms, is_excluded) VALUES (?, 1, 11.5, 12.0, NULL, 9.5, 0);",
-                    (pm_cap,),
+                db.write_pm_frame_series(
+                    conn,
+                    pm_cap,
+                    {
+                        "frame_idx": [1, 2],
+                        "pc_latency_ms": [11.5, 99.0],
+                        "click_to_photon_ms": [12.0, None],
+                        "all_input_to_photon_ms": [None, None],
+                        "instrumented_latency_ms": [9.5, None],
+                        "is_excluded": [0, 1],
+                    },
                 )
-                conn.execute(
-                    "INSERT INTO sat_pm_latency (capture_id, frame_idx, pc_latency_ms, is_excluded) VALUES (?, 2, 99.0, 1);",
-                    (pm_cap,),
-                )
-                conn.execute(
-                    "INSERT INTO sat_cfx_latency (capture_id, frame_idx, pc_latency_ms, is_excluded) VALUES (?, 1, 11.8, 0);",
-                    (cfx_cap,),
+                db.write_cfx_frame_series(
+                    conn,
+                    cfx_cap,
+                    {
+                        "frame_idx": [1],
+                        "pc_latency_ms": [11.8],
+                        "is_excluded": [0],
+                    },
                 )
 
                 fast = services._load_project_latency_samples_fast(conn, ids["proj_a"])
 
+                # Verify OSLTT relational view parity + exact compressed PM & CFX sample parity
                 view_map: dict[int, dict[str, dict[int, list[float]]]] = {}
                 for row in conn.execute(
                     """
@@ -255,11 +266,26 @@ class TestSummaryCacheAndFastQueries(unittest.TestCase):
                         str(row["source_metric"]), {}
                     ).setdefault(int(row["test_run_id"]), []).append(float(row["latency_ms"]))
 
+                # Add expected valid compressed PM & CFX samples (frame 2 excluded)
+                case_a_map = view_map.setdefault(ids["case_a"], {})
+                case_a_map["PM_PC_LATENCY"] = {ids["run_a"]: [11.5]}
+                case_a_map["PM_CLICK_TO_PHOTON"] = {ids["run_a"]: [12.0]}
+                case_a_map["PM_INSTRUMENTED"] = {ids["run_a"]: [9.5]}
+                case_a_map["CFX_PC_LATENCY"] = {ids["run_a"]: [11.8]}
+
                 fast_plain = {
                     cid: {m: dict(rmap) for m, rmap in mmap.items()}
                     for cid, mmap in fast.items()
                 }
-                self.assertEqual(fast_plain, view_map)
+                self.assertEqual(set(fast_plain.keys()), set(view_map.keys()))
+                for cid in view_map:
+                    self.assertEqual(set(fast_plain[cid].keys()), set(view_map[cid].keys()))
+                    for m_k in view_map[cid]:
+                        self.assertEqual(set(fast_plain[cid][m_k].keys()), set(view_map[cid][m_k].keys()))
+                        for rid in view_map[cid][m_k]:
+                            np.testing.assert_allclose(
+                                fast_plain[cid][m_k][rid], view_map[cid][m_k][rid], rtol=1e-5, atol=1e-5
+                            )
 
             # Verify external raw sqlite3 write also changes file/WAL stat token
             with closing(sqlite3.connect(db_path)) as ext_conn:

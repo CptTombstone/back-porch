@@ -21,6 +21,25 @@ from analysis.settings import (
     parse_allowed_values,
     parse_json_dict,
 )
+from series_store import (
+    CFX_FRAME_SERIES_DTYPE_HINTS,
+    PM_FRAME_SERIES_DTYPE_HINTS,
+    get_cfx_frame_count,
+    get_compressed_storage_summary,
+    get_pm_frame_count,
+    make_frame_sample_id,
+    read_cfx_frame_series,
+    read_cfx_frame_series_bulk,
+    read_pm_frame_series,
+    read_pm_frame_series_bulk,
+    split_frame_sample_id,
+    update_cfx_frame_exclusions,
+    update_pm_frame_exclusions,
+    write_cfx_frame_series,
+    write_cfx_latency_rows,
+    write_pm_frame_series,
+    write_pm_latency_rows,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_FILENAME = "back_porch.db"
@@ -603,8 +622,6 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_project_run_queue_completed_run ON project_run_queue(completed_run_id);",
         "CREATE INDEX IF NOT EXISTS idx_lnk_run_capture_cap ON lnk_run_capture(capture_id);",
         "CREATE INDEX IF NOT EXISTS idx_sat_osltt_lat_cap ON sat_osltt_latency(capture_id, is_excluded);",
-        "CREATE INDEX IF NOT EXISTS idx_sat_pm_lat_cap ON sat_pm_latency(capture_id, is_excluded);",
-        "CREATE INDEX IF NOT EXISTS idx_sat_cfx_lat_cap ON sat_cfx_latency(capture_id, is_excluded);",
     )
     for stmt in index_stmts:
         conn.execute(stmt)
@@ -1818,6 +1835,353 @@ def ensure_application_scene_schema(conn: sqlite3.Connection) -> bool:
     return changed
 
 
+_SAT_PM_FRAME_SERIES_DDL = """
+CREATE TABLE IF NOT EXISTS sat_pm_frame_series (
+    capture_id     INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    frame_count    INTEGER NOT NULL,
+    valid_count    INTEGER NOT NULL DEFAULT 0,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    columns_json   TEXT NOT NULL,
+    payload        BLOB NOT NULL
+);
+"""
+
+_SAT_CFX_FRAME_SERIES_DDL = """
+CREATE TABLE IF NOT EXISTS sat_cfx_frame_series (
+    capture_id     INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    frame_count    INTEGER NOT NULL,
+    valid_count    INTEGER NOT NULL DEFAULT 0,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    columns_json   TEXT NOT NULL,
+    payload        BLOB NOT NULL
+);
+"""
+
+
+def _db_disk_footprint_bytes(db_path: Path) -> tuple[int, int, int]:
+    """Return `(main_db_bytes, wal_bytes, shm_bytes)` for `db_path`."""
+    def _sz(p: Path) -> int:
+        try:
+            return int(p.stat().st_size) if p.exists() else 0
+        except OSError:
+            return 0
+
+    main_b = _sz(db_path)
+    wal_b = _sz(Path(f"{db_path}-wal"))
+    shm_b = _sz(Path(f"{db_path}-shm"))
+    return main_b, wal_b, shm_b
+
+
+def compact_database_file(db_path: Path | None = None) -> dict[str, Any]:
+    """Run `PRAGMA wal_checkpoint(TRUNCATE)` + `VACUUM` safely on a dedicated autocommit connection."""
+    resolved = _active_db_path(db_path)
+    main_before, wal_before, shm_before = _db_disk_footprint_bytes(resolved)
+    total_before = main_before + wal_before + shm_before
+
+    with closing(sqlite3.connect(resolved, timeout=30.0, isolation_level=None)) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.execute("VACUUM;")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+    bump_db_mutation_version(resolved)
+    main_after, wal_after, shm_after = _db_disk_footprint_bytes(resolved)
+    total_after = main_after + wal_after + shm_after
+    reclaimed = max(0, total_before - total_after)
+    _LOGGER.info(
+        "Compacted %s: %.2f MB -> %.2f MB (reclaimed %.2f MB).",
+        resolved.name,
+        total_before / (1024 * 1024),
+        total_after / (1024 * 1024),
+        reclaimed / (1024 * 1024),
+    )
+    return {
+        "db_path": str(resolved),
+        "db_name": resolved.name,
+        "bytes_before": total_before,
+        "bytes_after": total_after,
+        "bytes_reclaimed": reclaimed,
+    }
+
+
+def get_database_storage_stats(db_path: Path | None = None) -> dict[str, Any]:
+    """Collect active DB file size, reclaimable freelist space, and compressed series counts."""
+    resolved = _active_db_path(db_path)
+    main_b, wal_b, shm_b = _db_disk_footprint_bytes(resolved)
+    with get_connection(resolved) as conn:
+        page_size = int(conn.execute("PRAGMA page_size;").fetchone()[0] or 0)
+        page_count = int(conn.execute("PRAGMA page_count;").fetchone()[0] or 0)
+        freelist_count = int(conn.execute("PRAGMA freelist_count;").fetchone()[0] or 0)
+        journal_mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0] or "").upper()
+        series_summary = get_compressed_storage_summary(conn)
+
+    reclaimable_bytes = freelist_count * page_size
+    return {
+        "db_path": str(resolved),
+        "db_name": resolved.name,
+        "file_bytes": main_b,
+        "wal_bytes": wal_b,
+        "shm_bytes": shm_b,
+        "total_disk_bytes": main_b + wal_b + shm_b,
+        "page_size": page_size,
+        "page_count": page_count,
+        "freelist_count": freelist_count,
+        "reclaimable_bytes": reclaimable_bytes,
+        "journal_mode": journal_mode,
+        **series_summary,
+    }
+
+
+def ensure_compressed_frame_series_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently ensure `sat_pm_frame_series` and `sat_cfx_frame_series` tables exist."""
+    tables = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        ).fetchall()
+    }
+    if "hub_capture" not in tables:
+        return False
+    changed = False
+    if "sat_pm_frame_series" not in tables:
+        conn.execute(_SAT_PM_FRAME_SERIES_DDL)
+        changed = True
+    else:
+        pm_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sat_pm_frame_series);")}
+        if "valid_count" not in pm_cols:
+            conn.execute("ALTER TABLE sat_pm_frame_series ADD COLUMN valid_count INTEGER NOT NULL DEFAULT 0;")
+            conn.execute("UPDATE sat_pm_frame_series SET valid_count = frame_count WHERE valid_count = 0;")
+            changed = True
+    if "sat_cfx_frame_series" not in tables:
+        conn.execute(_SAT_CFX_FRAME_SERIES_DDL)
+        changed = True
+    else:
+        cfx_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sat_cfx_frame_series);")}
+        if "valid_count" not in cfx_cols:
+            conn.execute("ALTER TABLE sat_cfx_frame_series ADD COLUMN valid_count INTEGER NOT NULL DEFAULT 0;")
+            conn.execute("UPDATE sat_cfx_frame_series SET valid_count = frame_count WHERE valid_count = 0;")
+            changed = True
+    return changed
+
+
+def migrate_cold_series_storage(db_path: Path | None = None) -> dict[str, Any]:
+    """Stream-migrate legacy row-per-frame `sat_pm_latency` / `sat_cfx_latency` into compressed BLOB tables.
+
+    Verifies exact capture counts, total frame counts, and valid (non-excluded) counts before
+    dropping legacy tables, refreshes curated views, and runs a one-time `VACUUM` + WAL truncate
+    ONLY when at least one legacy table was migrated and dropped.
+    """
+    resolved = _active_db_path(db_path)
+    summary: dict[str, Any] = {
+        "migrated": False,
+        "pm_captures_migrated": 0,
+        "pm_frames_migrated": 0,
+        "cfx_captures_migrated": 0,
+        "cfx_frames_migrated": 0,
+        "vacuumed": False,
+        "bytes_before": 0,
+        "bytes_after": 0,
+    }
+
+    did_drop_legacy = False
+    with get_connection(resolved) as conn:
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            ).fetchall()
+        }
+        if "hub_capture" not in tables:
+            return summary
+
+        ensure_compressed_frame_series_schema(conn)
+
+        # 1. Migrate legacy sat_pm_latency -> sat_pm_frame_series (streaming capture-by-capture)
+        if "sat_pm_latency" in tables:
+            cur = conn.cursor()
+            cur.row_factory = None
+            pm_cap_ids = [
+                int(r[0])
+                for r in cur.execute(
+                    "SELECT DISTINCT capture_id FROM sat_pm_latency ORDER BY capture_id ASC;"
+                ).fetchall()
+            ]
+            expected_pm_caps = len(pm_cap_ids)
+            expected_pm_frames, expected_pm_valid = cur.execute(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_excluded = 0 THEN 1 ELSE 0 END), 0) "
+                "FROM sat_pm_latency;"
+            ).fetchone()
+            expected_pm_frames = int(expected_pm_frames or 0)
+            expected_pm_valid = int(expected_pm_valid or 0)
+
+            for cap_id in pm_cap_ids:
+                rows = cur.execute(
+                    """
+                    SELECT frame_idx, time_in_seconds, click_to_photon_ms,
+                           all_input_to_photon_ms, pc_latency_ms, instrumented_latency_ms,
+                           render_present_latency_ms, until_displayed_ms, gpu_latency_ms,
+                           is_excluded
+                    FROM sat_pm_latency
+                    WHERE capture_id = ?
+                    ORDER BY frame_idx ASC, id ASC;
+                    """,
+                    (cap_id,),
+                ).fetchall()
+                cols = {
+                    "frame_idx": [int(r[0]) for r in rows],
+                    "time_in_seconds": [r[1] for r in rows],
+                    "click_to_photon_ms": [r[2] for r in rows],
+                    "all_input_to_photon_ms": [r[3] for r in rows],
+                    "pc_latency_ms": [r[4] for r in rows],
+                    "instrumented_latency_ms": [r[5] for r in rows],
+                    "render_present_latency_ms": [r[6] for r in rows],
+                    "until_displayed_ms": [r[7] for r in rows],
+                    "gpu_latency_ms": [r[8] for r in rows],
+                    "is_excluded": [int(r[9] or 0) for r in rows],
+                }
+                write_pm_frame_series(conn, cap_id, cols)
+
+            # Parity check before dropping sat_pm_latency
+            if expected_pm_caps > 0:
+                ph_caps = 0
+                migrated_frames = 0
+                migrated_valid = 0
+                for i in range(0, len(pm_cap_ids), 500):
+                    chunk = pm_cap_ids[i : i + 500]
+                    ph = ", ".join("?" for _ in chunk)
+                    c_n, f_n, v_n = cur.execute(
+                        f"SELECT COUNT(*), COALESCE(SUM(frame_count), 0), COALESCE(SUM(valid_count), 0) "
+                        f"FROM sat_pm_frame_series WHERE capture_id IN ({ph});",
+                        chunk,
+                    ).fetchone()
+                    ph_caps += int(c_n or 0)
+                    migrated_frames += int(f_n or 0)
+                    migrated_valid += int(v_n or 0)
+            else:
+                ph_caps = 0
+                migrated_frames = 0
+                migrated_valid = 0
+
+            if (
+                ph_caps != expected_pm_caps
+                or migrated_frames != expected_pm_frames
+                or migrated_valid != expected_pm_valid
+            ):
+                raise RuntimeError(
+                    "Parity mismatch migrating sat_pm_latency -> sat_pm_frame_series: "
+                    f"expected ({expected_pm_caps} caps, {expected_pm_frames} frames, {expected_pm_valid} valid), "
+                    f"got ({ph_caps} caps, {migrated_frames} frames, {migrated_valid} valid). Aborting."
+                )
+
+            conn.execute("DROP VIEW IF EXISTS vw_run_latency_samples;")
+            conn.execute("DROP INDEX IF EXISTS idx_sat_pm_lat_cap;")
+            conn.execute("DROP TABLE sat_pm_latency;")
+            summary["pm_captures_migrated"] = expected_pm_caps
+            summary["pm_frames_migrated"] = expected_pm_frames
+            did_drop_legacy = True
+
+        # 2. Migrate legacy sat_cfx_latency -> sat_cfx_frame_series (streaming capture-by-capture)
+        if "sat_cfx_latency" in tables:
+            cur = conn.cursor()
+            cur.row_factory = None
+            cfx_cols_existing = {
+                str(r[1]) for r in cur.execute("PRAGMA table_info(sat_cfx_latency);").fetchall()
+            }
+            has_ud = "until_displayed_ms" in cfx_cols_existing
+            has_urc = "until_render_complete_ms" in cfx_cols_existing
+            ud_expr = "until_displayed_ms" if has_ud else "NULL"
+            urc_expr = "until_render_complete_ms" if has_urc else "NULL"
+
+            cfx_cap_ids = [
+                int(r[0])
+                for r in cur.execute(
+                    "SELECT DISTINCT capture_id FROM sat_cfx_latency ORDER BY capture_id ASC;"
+                ).fetchall()
+            ]
+            expected_cfx_caps = len(cfx_cap_ids)
+            expected_cfx_frames, expected_cfx_valid = cur.execute(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_excluded = 0 THEN 1 ELSE 0 END), 0) "
+                "FROM sat_cfx_latency;"
+            ).fetchone()
+            expected_cfx_frames = int(expected_cfx_frames or 0)
+            expected_cfx_valid = int(expected_cfx_valid or 0)
+
+            for cap_id in cfx_cap_ids:
+                rows = cur.execute(
+                    f"""
+                    SELECT frame_idx, pc_latency_ms, {ud_expr}, {urc_expr}, is_excluded
+                    FROM sat_cfx_latency
+                    WHERE capture_id = ?
+                    ORDER BY frame_idx ASC, id ASC;
+                    """,
+                    (cap_id,),
+                ).fetchall()
+                cols = {
+                    "frame_idx": [int(r[0]) for r in rows],
+                    "pc_latency_ms": [r[1] for r in rows],
+                    "until_displayed_ms": [r[2] for r in rows],
+                    "until_render_complete_ms": [r[3] for r in rows],
+                    "is_excluded": [int(r[4] or 0) for r in rows],
+                }
+                write_cfx_frame_series(conn, cap_id, cols)
+
+            if expected_cfx_caps > 0:
+                ph_caps = 0
+                migrated_frames = 0
+                migrated_valid = 0
+                for i in range(0, len(cfx_cap_ids), 500):
+                    chunk = cfx_cap_ids[i : i + 500]
+                    ph = ", ".join("?" for _ in chunk)
+                    c_n, f_n, v_n = cur.execute(
+                        f"SELECT COUNT(*), COALESCE(SUM(frame_count), 0), COALESCE(SUM(valid_count), 0) "
+                        f"FROM sat_cfx_frame_series WHERE capture_id IN ({ph});",
+                        chunk,
+                    ).fetchone()
+                    ph_caps += int(c_n or 0)
+                    migrated_frames += int(f_n or 0)
+                    migrated_valid += int(v_n or 0)
+            else:
+                ph_caps = 0
+                migrated_frames = 0
+                migrated_valid = 0
+
+            if (
+                ph_caps != expected_cfx_caps
+                or migrated_frames != expected_cfx_frames
+                or migrated_valid != expected_cfx_valid
+            ):
+                raise RuntimeError(
+                    "Parity mismatch migrating sat_cfx_latency -> sat_cfx_frame_series: "
+                    f"expected ({expected_cfx_caps} caps, {expected_cfx_frames} frames, {expected_cfx_valid} valid), "
+                    f"got ({ph_caps} caps, {migrated_frames} frames, {migrated_valid} valid). Aborting."
+                )
+
+            conn.execute("DROP VIEW IF EXISTS vw_run_latency_samples;")
+            conn.execute("DROP INDEX IF EXISTS idx_sat_cfx_lat_cap;")
+            conn.execute("DROP TABLE sat_cfx_latency;")
+            summary["cfx_captures_migrated"] = expected_cfx_caps
+            summary["cfx_frames_migrated"] = expected_cfx_frames
+            did_drop_legacy = True
+
+    if did_drop_legacy:
+        with get_connection(resolved) as conn:
+            _refresh_curated_views(conn)
+        compact_res = compact_database_file(resolved)
+        summary["migrated"] = True
+        summary["vacuumed"] = True
+        summary["bytes_before"] = compact_res["bytes_before"]
+        summary["bytes_after"] = compact_res["bytes_after"]
+        _LOGGER.info(
+            "Migrated legacy frame series (PM: %d caps / %d frames, CFX: %d caps / %d frames).",
+            summary["pm_captures_migrated"],
+            summary["pm_frames_migrated"],
+            summary["cfx_captures_migrated"],
+            summary["cfx_frames_migrated"],
+        )
+
+    return summary
+
+
 def migrate_db(db_path: Path | None = None) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing Back Porch SQLite database."""
     resolved = _active_db_path(db_path)
@@ -1832,6 +2196,7 @@ def migrate_db(db_path: Path | None = None) -> dict[str, Any]:
         ensure_protocol_and_session_schema(conn)
         ensure_sc_telemetry_schema(conn)
         ensure_frametime_series_schema(conn)
+        ensure_compressed_frame_series_schema(conn)
         ensure_run_environment_schema(conn)
         ensure_pipeline_upscaling_schema(conn)
         ensure_application_scene_schema(conn)
@@ -1840,9 +2205,11 @@ def migrate_db(db_path: Path | None = None) -> dict[str, Any]:
     ensure_test_case_status_schema(resolved)
     ensure_app_settings_model_schema(resolved)
     ensure_system_profile_and_case_env_schema(resolved)
+    series_res = migrate_cold_series_storage(resolved)
     with get_connection(resolved) as conn:
         ensure_application_scene_schema(conn)
         ensure_performance_indexes(conn)
+    res["series_migration"] = series_res
     return res
 
 

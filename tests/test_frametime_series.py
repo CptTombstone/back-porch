@@ -117,10 +117,10 @@ class TestFrametimeSeriesSatellite(unittest.TestCase):
             self.tc_id, csv_bytes, filename="sc_sparse_pcl.csv", ingest_method="FOLDER_WATCH"
         )
 
-        # 1. Verify sat_frametime_series stored all 400 frames while sat_pm_latency has 20 sparse rows
+        # 1. Verify sat_frametime_series stored all 400 frames while sat_pm_frame_series has 20 sparse rows
         with db.get_connection(self.db_path) as conn:
             ft_row = conn.execute("SELECT frame_count, presents_blob, display_blob FROM sat_frametime_series;").fetchone()
-            lat_n = conn.execute("SELECT COUNT(*) FROM sat_pm_latency;").fetchone()[0]
+            lat_n = db.get_pm_frame_count(conn)
         self.assertIsNotNone(ft_row)
         self.assertEqual(int(ft_row["frame_count"]), 400)
         self.assertEqual(lat_n, 20)

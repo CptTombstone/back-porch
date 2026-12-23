@@ -5,6 +5,7 @@ from collections.abc import Iterable, Sequence
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -85,7 +86,23 @@ from analysis.waveform import (
     parse_waveform_flags,
 )
 from capture.process_identity import CaptureProcessSnapshot, format_start_time_local
-from db import get_connection, get_db_cache_token, get_env_bool
+from db import (
+    compact_database_file,
+    get_cfx_frame_count,
+    get_connection,
+    get_database_storage_stats,
+    get_db_cache_token,
+    get_env_bool,
+    get_pm_frame_count,
+    make_frame_sample_id,
+    read_cfx_frame_series_bulk,
+    read_pm_frame_series_bulk,
+    split_frame_sample_id,
+    update_cfx_frame_exclusions,
+    update_pm_frame_exclusions,
+    write_cfx_latency_rows,
+    write_pm_latency_rows,
+)
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv, parse_osltt_raw_csv
 from parsers.presentmon import parse_presentmon_csv
@@ -120,8 +137,6 @@ _REF_TABLES = {
 
 _SOURCE_SAMPLE_TABLE = {
     "OSLTT": "sat_osltt_latency",
-    "PRESENTMON": "sat_pm_latency",
-    "CAPFRAMEX": "sat_cfx_latency",
 }
 
 _METRIC_META: dict[str, dict[str, str]] = {
@@ -972,82 +987,147 @@ def _ensure_captures_cached(
                 "breakdown": bd,
             }
 
-    # 2. PresentMon captures (ONE indexed pass computes exact arrays, pc_stats, AND pipeline breakdowns!)
+    # 2. PresentMon captures (decode compressed columnar BLOBs via series_store; NEVER raw SQL)
     pm_ids = sorted(missing_by_src.get("PRESENTMON") or ())
     if pm_ids:
-        pm_metrics: dict[int, dict[str, list[float]]] = {c: defaultdict(list) for c in pm_ids}
-        pm_counts: dict[int, int] = {c: 0 for c in pm_ids}
-        pm_bd_rows: dict[int, list[tuple[Any, ...]]] = {c: [] for c in pm_ids}
-        for i in range(0, len(pm_ids), 500):
-            chunk = pm_ids[i : i + 500]
-            ph = ", ".join("?" for _ in chunk)
-            for cap_id, pc_ms, ctp_ms, aip_ms, inst_ms, rp_ms, ud_ms in cur.execute(
-                f"""
-                SELECT capture_id,
-                       pc_latency_ms, click_to_photon_ms, all_input_to_photon_ms,
-                       instrumented_latency_ms, render_present_latency_ms, until_displayed_ms
-                FROM sat_pm_latency
-                WHERE capture_id IN ({ph}) AND is_excluded = 0
-                ORDER BY capture_id ASC, frame_idx ASC;
-                """,
-                chunk,
-            ):
-                pm_counts[cap_id] += 1
-                m_map = pm_metrics[cap_id]
-                if pc_ms is not None:
-                    m_map["PM_PC_LATENCY"].append(float(pc_ms))
-                if ctp_ms is not None:
-                    m_map["PM_CLICK_TO_PHOTON"].append(float(ctp_ms))
-                if aip_ms is not None:
-                    m_map["PM_ALL_INPUT_TO_PHOTON"].append(float(aip_ms))
-                if inst_ms is not None:
-                    m_map["PM_INSTRUMENTED"].append(float(inst_ms))
-                if ud_ms is not None and rp_ms is not None:
-                    pm_bd_rows[cap_id].append((pc_ms, ctp_ms, aip_ms, inst_ms, rp_ms, ud_ms))
-
+        pm_series_map = read_pm_frame_series_bulk(
+            conn,
+            pm_ids,
+            columns=(
+                "pc_latency_ms",
+                "click_to_photon_ms",
+                "all_input_to_photon_ms",
+                "instrumented_latency_ms",
+                "render_present_latency_ms",
+                "until_displayed_ms",
+                "is_excluded",
+            ),
+        )
         click_prio = [(0, "PM_PC_LATENCY"), (1, "PM_CLICK_TO_PHOTON"), (2, "PM_ALL_INPUT_TO_PHOTON")]
         move_prio = [(0, "PM_PC_LATENCY"), (2, "PM_ALL_INPUT_TO_PHOTON"), (1, "PM_CLICK_TO_PHOTON")]
+
         for cap_id in pm_ids:
-            m_dict = {k: v for k, v in pm_metrics[cap_id].items() if v}
+            s_cols = pm_series_map.get(cap_id)
+            if not s_cols:
+                newly_loaded[(cap_id, "PRESENTMON")] = {
+                    "metrics": {},
+                    "valid_count": 0,
+                    "pc_stats": {},
+                    "breakdown_click": None,
+                    "breakdown_nonclick": None,
+                }
+                continue
+
+            # Determine row count & valid (non-excluded) mask
+            first_arr = next(iter(s_cols.values()))
+            n_rows = int(first_arr.shape[0])
+            excl = s_cols.get("is_excluded")
+            valid_mask = (excl == 0) if excl is not None else np.ones(n_rows, dtype=bool)
+            valid_count = int(np.count_nonzero(valid_mask))
+
+            def _col_valid(name: str) -> np.ndarray | None:
+                arr = s_cols.get(name)
+                if arr is None:
+                    return None
+                return arr[valid_mask].astype(np.float64, copy=False)
+
+            pc_arr = _col_valid("pc_latency_ms")
+            ctp_arr = _col_valid("click_to_photon_ms")
+            aip_arr = _col_valid("all_input_to_photon_ms")
+            inst_arr = _col_valid("instrumented_latency_ms")
+            rp_arr = _col_valid("render_present_latency_ms")
+            ud_arr = _col_valid("until_displayed_ms")
+
+            m_dict: dict[str, list[float]] = {}
+            for m_key, arr in (
+                ("PM_PC_LATENCY", pc_arr),
+                ("PM_CLICK_TO_PHOTON", ctp_arr),
+                ("PM_ALL_INPUT_TO_PHOTON", aip_arr),
+                ("PM_INSTRUMENTED", inst_arr),
+            ):
+                if arr is not None:
+                    fin = arr[np.isfinite(arr)]
+                    if fin.size > 0:
+                        m_dict[m_key] = fin.tolist()
+
             pc_st: dict[str, dict[str, Any]] = {}
             for m_k in ("PM_PC_LATENCY", "PM_CLICK_TO_PHOTON", "PM_ALL_INPUT_TO_PHOTON"):
                 if m_k in m_dict:
                     pc_st[m_k] = compute_latency_stats(m_dict[m_k])
-            b_rows = pm_bd_rows[cap_id]
+
+            b_rows: list[tuple[Any, ...]] = []
+            if ud_arr is not None and rp_arr is not None and valid_count > 0:
+                bd_mask = np.isfinite(ud_arr) & np.isfinite(rp_arr)
+                if np.any(bd_mask):
+                    idxs = np.flatnonzero(bd_mask)
+                    pc_list = pc_arr[idxs].tolist() if pc_arr is not None else [None] * len(idxs)
+                    ctp_list = ctp_arr[idxs].tolist() if ctp_arr is not None else [None] * len(idxs)
+                    aip_list = aip_arr[idxs].tolist() if aip_arr is not None else [None] * len(idxs)
+                    inst_list = inst_arr[idxs].tolist() if inst_arr is not None else [None] * len(idxs)
+                    rp_list = rp_arr[idxs].tolist()
+                    ud_list = ud_arr[idxs].tolist()
+                    b_rows = [
+                        (
+                            v_pc if (v_pc is not None and math.isfinite(v_pc)) else None,
+                            v_ctp if (v_ctp is not None and math.isfinite(v_ctp)) else None,
+                            v_aip if (v_aip is not None and math.isfinite(v_aip)) else None,
+                            v_inst if (v_inst is not None and math.isfinite(v_inst)) else None,
+                            v_rp,
+                            v_ud,
+                        )
+                        for v_pc, v_ctp, v_aip, v_inst, v_rp, v_ud in zip(
+                            pc_list, ctp_list, aip_list, inst_list, rp_list, ud_list
+                        )
+                    ]
+
             newly_loaded[(cap_id, "PRESENTMON")] = {
                 "metrics": m_dict,
-                "valid_count": pm_counts[cap_id],
+                "valid_count": valid_count,
                 "pc_stats": pc_st,
                 "breakdown_click": _compute_pm_breakdown_for_rows(b_rows, click_prio) if b_rows else None,
                 "breakdown_nonclick": _compute_pm_breakdown_for_rows(b_rows, move_prio) if b_rows else None,
             }
 
-    # 3. CapFrameX captures (single indexed pass)
+    # 3. CapFrameX captures (decode compressed columnar BLOBs via series_store; NEVER raw SQL)
     cfx_ids = sorted(missing_by_src.get("CAPFRAMEX") or ())
     if cfx_ids:
-        cfx_vals: dict[int, list[float]] = {c: [] for c in cfx_ids}
-        cfx_bd_rows: dict[int, list[tuple[Any, Any, Any]]] = {c: [] for c in cfx_ids}
-        for i in range(0, len(cfx_ids), 500):
-            chunk = cfx_ids[i : i + 500]
-            ph = ", ".join("?" for _ in chunk)
-            for cap_id, pc_ms, ud_ms, urc_ms in cur.execute(
-                f"""
-                SELECT capture_id, pc_latency_ms, until_displayed_ms, until_render_complete_ms
-                FROM sat_cfx_latency
-                WHERE capture_id IN ({ph}) AND is_excluded = 0 AND pc_latency_ms IS NOT NULL
-                ORDER BY capture_id ASC, frame_idx ASC;
-                """,
-                chunk,
-            ):
-                cfx_vals[cap_id].append(float(pc_ms))
-                cfx_bd_rows[cap_id].append((pc_ms, ud_ms, urc_ms))
+        cfx_series_map = read_cfx_frame_series_bulk(
+            conn,
+            cfx_ids,
+            columns=("pc_latency_ms", "until_displayed_ms", "until_render_complete_ms", "is_excluded"),
+        )
         for cap_id in cfx_ids:
-            vals = cfx_vals[cap_id]
+            s_cols = cfx_series_map.get(cap_id)
+            if not s_cols or "pc_latency_ms" not in s_cols:
+                newly_loaded[(cap_id, "CAPFRAMEX")] = {
+                    "metrics": {},
+                    "valid_count": 0,
+                    "pc_stats": {},
+                    "breakdown": None,
+                }
+                continue
+            pc_raw = s_cols["pc_latency_ms"].astype(np.float64, copy=False)
+            excl = s_cols.get("is_excluded")
+            valid_mask = ((excl == 0) if excl is not None else np.ones(pc_raw.shape[0], dtype=bool)) & np.isfinite(pc_raw)
+            vals = pc_raw[valid_mask].tolist()
+            ud_raw = s_cols.get("until_displayed_ms")
+            urc_raw = s_cols.get("until_render_complete_ms")
+            ud_list = (
+                [v if math.isfinite(v) else None for v in ud_raw[valid_mask].astype(np.float64, copy=False).tolist()]
+                if ud_raw is not None
+                else [None] * len(vals)
+            )
+            urc_list = (
+                [v if math.isfinite(v) else None for v in urc_raw[valid_mask].astype(np.float64, copy=False).tolist()]
+                if urc_raw is not None
+                else [None] * len(vals)
+            )
+            cfx_bd_rows = list(zip(vals, ud_list, urc_list))
             newly_loaded[(cap_id, "CAPFRAMEX")] = {
                 "metrics": {"CFX_PC_LATENCY": vals} if vals else {},
                 "valid_count": len(vals),
                 "pc_stats": {"CFX_PC_LATENCY": compute_latency_stats(vals)} if vals else {},
-                "breakdown": _compute_cfx_breakdown_for_rows(cfx_bd_rows[cap_id]) if cfx_bd_rows[cap_id] else None,
+                "breakdown": _compute_cfx_breakdown_for_rows(cfx_bd_rows) if cfx_bd_rows else None,
             }
 
     if db_key is not None and newly_loaded:
@@ -4103,12 +4183,12 @@ def pool_run_telemetry(
     return pooled_hw, pooled_ft
 
 
-_SW_METRIC_COL_MAP: dict[str, tuple[str, str, str, str, int, str]] = {
-    "PM_PC_LATENCY": ("sat_pm_latency", "pc_latency_ms", "s.time_in_seconds", "PRESENTMON", 1, "PC_LATENCY"),
-    "CFX_PC_LATENCY": ("sat_cfx_latency", "pc_latency_ms", "NULL", "CAPFRAMEX", 2, "PC_LATENCY"),
-    "PM_CLICK_TO_PHOTON": ("sat_pm_latency", "click_to_photon_ms", "s.time_in_seconds", "PRESENTMON", 3, "PC_LATENCY"),
-    "PM_ALL_INPUT_TO_PHOTON": ("sat_pm_latency", "all_input_to_photon_ms", "s.time_in_seconds", "PRESENTMON", 4, "PC_LATENCY"),
-    "PM_INSTRUMENTED": ("sat_pm_latency", "instrumented_latency_ms", "s.time_in_seconds", "PRESENTMON", 1, "GAME_RENDER_LATENCY"),
+_SW_METRIC_COL_MAP: dict[str, tuple[str, str, bool, int, str]] = {
+    "PM_PC_LATENCY": ("PRESENTMON", "pc_latency_ms", True, 1, "PC_LATENCY"),
+    "CFX_PC_LATENCY": ("CAPFRAMEX", "pc_latency_ms", False, 2, "PC_LATENCY"),
+    "PM_CLICK_TO_PHOTON": ("PRESENTMON", "click_to_photon_ms", True, 3, "PC_LATENCY"),
+    "PM_ALL_INPUT_TO_PHOTON": ("PRESENTMON", "all_input_to_photon_ms", True, 4, "PC_LATENCY"),
+    "PM_INSTRUMENTED": ("PRESENTMON", "instrumented_latency_ms", True, 1, "GAME_RENDER_LATENCY"),
 }
 
 
@@ -4126,43 +4206,71 @@ def _load_sw_measurements_for_runs(
 
     out: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for metric, rids in by_metric.items():
-        table, col, ts_sql, src_sys, prio, stage = _SW_METRIC_COL_MAP[metric]
+        src_sys, col, has_ts, prio, stage = _SW_METRIC_COL_MAP[metric]
+        run_caps: list[tuple[int, int]] = []
         for i in range(0, len(rids), 500):
             chunk = rids[i : i + 500]
             ph = ", ".join("?" for _ in chunk)
             for r in conn.execute(
                 f"""
-                SELECT lrc.test_run_id,
-                       s.capture_id,
-                       s.id AS sample_row_id,
-                       s.frame_idx AS sample_index,
-                       {ts_sql} AS timestamp_s,
-                       s.{col} AS latency_ms,
-                       s.is_excluded
+                SELECT lrc.test_run_id, lrc.capture_id
                 FROM lnk_run_capture lrc
-                JOIN {table} s ON s.capture_id = lrc.capture_id
-                WHERE lrc.test_run_id IN ({ph}) AND s.{col} IS NOT NULL
-                ORDER BY lrc.test_run_id ASC, s.frame_idx ASC;
+                JOIN hub_capture hc ON hc.id = lrc.capture_id
+                WHERE lrc.test_run_id IN ({ph}) AND hc.source_system = ?
+                ORDER BY lrc.test_run_id ASC, lrc.capture_id ASC;
                 """,
-                chunk,
+                (*chunk, src_sys),
             ):
-                out[int(r["test_run_id"])].append(
+                run_caps.append((int(r["test_run_id"]), int(r["capture_id"])))
+        if not run_caps:
+            continue
+
+        cap_ids = sorted({cid for _, cid in run_caps})
+        if src_sys == "PRESENTMON":
+            req_cols = ("frame_idx", "time_in_seconds", col, "is_excluded")
+            series_map = read_pm_frame_series_bulk(conn, cap_ids, columns=req_cols)
+        else:
+            req_cols = ("frame_idx", col, "is_excluded")
+            series_map = read_cfx_frame_series_bulk(conn, cap_ids, columns=req_cols)
+
+        for rid, cap_id in run_caps:
+            s_cols = series_map.get(cap_id)
+            if not s_cols or col not in s_cols or "frame_idx" not in s_cols:
+                continue
+            lat_arr = s_cols[col].astype(np.float64, copy=False)
+            fidx_arr = s_cols["frame_idx"]
+            ts_arr = s_cols.get("time_in_seconds") if has_ts else None
+            excl_arr = s_cols.get("is_excluded")
+            fin_idxs = np.flatnonzero(np.isfinite(lat_arr))
+            for pos in fin_idxs.tolist():
+                fidx = int(fidx_arr[pos])
+                s_rid = make_frame_sample_id(cap_id, fidx)
+                ts_val = (
+                    float(ts_arr[pos])
+                    if (ts_arr is not None and math.isfinite(float(ts_arr[pos])))
+                    else None
+                )
+                is_excl = int(excl_arr[pos]) if excl_arr is not None else 0
+                out[rid].append(
                     {
-                        "id": int(r["sample_row_id"]),
-                        "test_run_id": int(r["test_run_id"]),
-                        "capture_id": int(r["capture_id"]),
-                        "sample_row_id": int(r["sample_row_id"]),
+                        "id": s_rid,
+                        "test_run_id": rid,
+                        "capture_id": cap_id,
+                        "sample_row_id": s_rid,
                         "latency_stage": stage,
                         "measurement_class": "SOFTWARE_ESTIMATE",
                         "source_system": src_sys,
                         "source_metric": metric,
                         "stage_priority": prio,
-                        "sample_index": int(r["sample_index"]),
-                        "timestamp_s": r["timestamp_s"],
-                        "latency_ms": float(r["latency_ms"]),
-                        "is_excluded": int(r["is_excluded"]),
+                        "sample_index": fidx,
+                        "timestamp_s": ts_val,
+                        "latency_ms": float(lat_arr[pos]),
+                        "is_excluded": is_excl,
                     }
                 )
+        for rid in rids:
+            if rid in out:
+                out[rid].sort(key=lambda item: item["sample_index"])
     return out
 
 
@@ -4325,28 +4433,44 @@ def _load_framerate_series_for_runs(
                 if d_row.get("presents_blob"):
                     avail_sources.add("present")
 
-    # 2. Legacy fallback: query sat_pm_latency ONLY for runs lacking sat_frametime_series
+    # 2. Legacy fallback: read timestamps from sat_pm_frame_series ONLY for runs lacking sat_frametime_series
     fallback_rids = [rid for rid in uniq_runs if rid not in series_by_run]
     rows_by_run: dict[int, list[tuple[int, float]]] = defaultdict(list)
     if fallback_rids:
-        cur = conn.cursor()
-        cur.row_factory = None
+        fb_run_caps: list[tuple[int, int]] = []
         for i in range(0, len(fallback_rids), 500):
             chunk = fallback_rids[i : i + 500]
             ph = ", ".join("?" for _ in chunk)
-            for rid, fidx, ts in cur.execute(
+            for row in conn.execute(
                 f"""
-                SELECT lrc.test_run_id, s.frame_idx, s.time_in_seconds
+                SELECT lrc.test_run_id, lrc.capture_id
                 FROM lnk_run_capture lrc
-                JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-                WHERE lrc.test_run_id IN ({ph})
-                  AND s.is_excluded = 0
-                  AND s.time_in_seconds IS NOT NULL
-                ORDER BY lrc.test_run_id ASC, s.frame_idx ASC;
+                JOIN hub_capture hc ON hc.id = lrc.capture_id
+                WHERE lrc.test_run_id IN ({ph}) AND hc.source_system = 'PRESENTMON'
+                ORDER BY lrc.test_run_id ASC, lrc.capture_id ASC;
                 """,
                 chunk,
             ):
-                rows_by_run[int(rid)].append((int(fidx), float(ts)))
+                fb_run_caps.append((int(row["test_run_id"]), int(row["capture_id"])))
+        if fb_run_caps:
+            fb_series = read_pm_frame_series_bulk(
+                conn,
+                [cid for _, cid in fb_run_caps],
+                columns=("frame_idx", "time_in_seconds", "is_excluded"),
+            )
+            for rid, cid in fb_run_caps:
+                s_cols = fb_series.get(cid)
+                if not s_cols or "frame_idx" not in s_cols or "time_in_seconds" not in s_cols:
+                    continue
+                fi_arr = s_cols["frame_idx"]
+                ts_arr = s_cols["time_in_seconds"].astype(np.float64, copy=False)
+                ex_arr = s_cols.get("is_excluded")
+                keep = ((ex_arr == 0) if ex_arr is not None else np.ones(ts_arr.shape[0], dtype=bool)) & np.isfinite(ts_arr)
+                if np.any(keep):
+                    for fi_v, ts_v in zip(fi_arr[keep].tolist(), ts_arr[keep].tolist()):
+                        rows_by_run[rid].append((int(fi_v), float(ts_v)))
+            for rid in rows_by_run:
+                rows_by_run[rid].sort(key=lambda pair: pair[0])
 
     samples_by_run: dict[int, list[dict[str, Any]]] = {}
     stats_by_run: dict[int, dict[str, Any]] = {}
@@ -4621,29 +4745,32 @@ def list_test_runs(
                 # Fallback for all-excluded SW runs so Level 3 still lists excluded frames across any PM metric
                 cap_srcs = {str(c["source_system"]).upper() for c in caps_by_run.get(rid, [])}
                 if "PRESENTMON" in cap_srcs:
-                    pm_row = conn.execute(
-                        """
-                        SELECT
-                            MAX(CASE WHEN s.pc_latency_ms IS NOT NULL THEN 1 ELSE 0 END) AS has_pc,
-                            MAX(CASE WHEN s.click_to_photon_ms IS NOT NULL THEN 1 ELSE 0 END) AS has_ctp,
-                            MAX(CASE WHEN s.all_input_to_photon_ms IS NOT NULL THEN 1 ELSE 0 END) AS has_aip,
-                            MAX(CASE WHEN s.instrumented_latency_ms IS NOT NULL THEN 1 ELSE 0 END) AS has_inst
-                        FROM lnk_run_capture lrc
-                        JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-                        WHERE lrc.test_run_id = ?;
-                        """,
-                        (rid,),
-                    ).fetchone()
+                    pm_cap_ids = [
+                        int(c["id"])
+                        for c in caps_by_run.get(rid, [])
+                        if str(c["source_system"]).upper() == "PRESENTMON"
+                    ]
+                    pm_series = read_pm_frame_series_bulk(
+                        conn,
+                        pm_cap_ids,
+                        columns=(
+                            "pc_latency_ms",
+                            "click_to_photon_ms",
+                            "all_input_to_photon_ms",
+                            "instrumented_latency_ms",
+                        ),
+                    )
                     present_pm: set[str] = set()
-                    if pm_row:
-                        if pm_row["has_pc"]:
-                            present_pm.add("PM_PC_LATENCY")
-                        if pm_row["has_ctp"]:
-                            present_pm.add("PM_CLICK_TO_PHOTON")
-                        if pm_row["has_aip"]:
-                            present_pm.add("PM_ALL_INPUT_TO_PHOTON")
-                        if pm_row["has_inst"]:
-                            present_pm.add("PM_INSTRUMENTED")
+                    for s_cols in pm_series.values():
+                        for col_n, m_k in (
+                            ("pc_latency_ms", "PM_PC_LATENCY"),
+                            ("click_to_photon_ms", "PM_CLICK_TO_PHOTON"),
+                            ("all_input_to_photon_ms", "PM_ALL_INPUT_TO_PHOTON"),
+                            ("instrumented_latency_ms", "PM_INSTRUMENTED"),
+                        ):
+                            arr = s_cols.get(col_n)
+                            if arr is not None and np.any(np.isfinite(arr)):
+                                present_pm.add(m_k)
                     pm = _pick_metric_series(present_pm, stimulus) or "PM_PC_LATENCY"
                 elif "CAPFRAMEX" in cap_srcs:
                     pm = "CFX_PC_LATENCY"
@@ -6146,31 +6273,7 @@ def import_presentmon_bytes(
             _upsert_row(conn, "sat_pm_frametime", {"capture_id": capture_id, **parsed["frametime"]})
             _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
             if parsed["latency_samples"]:
-                conn.executemany(
-                    """
-                    INSERT INTO sat_pm_latency (
-                        capture_id, frame_idx, time_in_seconds, click_to_photon_ms,
-                        all_input_to_photon_ms, pc_latency_ms, instrumented_latency_ms,
-                        render_present_latency_ms, until_displayed_ms, gpu_latency_ms, is_excluded
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    [
-                        (
-                            capture_id,
-                            s["frame_idx"],
-                            s["time_in_seconds"],
-                            s["click_to_photon_ms"],
-                            s["all_input_to_photon_ms"],
-                            s["pc_latency_ms"],
-                            s["instrumented_latency_ms"],
-                            s["render_present_latency_ms"],
-                            s["until_displayed_ms"],
-                            s["gpu_latency_ms"],
-                            int(s["is_excluded"]),
-                        )
-                        for s in parsed["latency_samples"]
-                    ],
-                )
+                write_pm_latency_rows(conn, capture_id, parsed["latency_samples"])
 
         if sc_telemetry is not None:
             _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
@@ -6217,28 +6320,15 @@ def import_capframex_bytes(
             _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
             lat_rows = parsed.get("latency_samples")
             if lat_rows:
-                conn.executemany(
-                    """
-                    INSERT INTO sat_cfx_latency (
-                        capture_id, frame_idx, pc_latency_ms, until_displayed_ms,
-                        until_render_complete_ms, is_excluded
-                    ) VALUES (?, ?, ?, ?, ?, 0);
-                    """,
-                    [
-                        (
-                            capture_id,
-                            s["frame_idx"],
-                            s["pc_latency_ms"],
-                            s.get("until_displayed_ms"),
-                            s.get("until_render_complete_ms"),
-                        )
-                        for s in lat_rows
-                    ],
-                )
+                write_cfx_latency_rows(conn, capture_id, lat_rows)
             elif parsed["pc_latency_samples"]:
-                conn.executemany(
-                    "INSERT INTO sat_cfx_latency (capture_id, frame_idx, pc_latency_ms, is_excluded) VALUES (?, ?, ?, 0);",
-                    [(capture_id, idx, val) for idx, val in parsed["pc_latency_samples"]],
+                write_cfx_latency_rows(
+                    conn,
+                    capture_id,
+                    [
+                        {"frame_idx": idx, "pc_latency_ms": val, "is_excluded": 0}
+                        for idx, val in parsed["pc_latency_samples"]
+                    ],
                 )
 
         _saved_run_id, deleted_caps = _finalize_run_capture(
@@ -6262,8 +6352,8 @@ def set_sample_excluded(source_system: str, sample_row_id: int, is_excluded: boo
 
 def set_samples_excluded_batch(source_system: str, sample_row_ids: list[int], is_excluded: bool) -> int:
     t0 = time.perf_counter()
-    table = _SOURCE_SAMPLE_TABLE.get(source_system.upper())
-    if not table:
+    src_u = source_system.upper()
+    if src_u not in ("OSLTT", "PRESENTMON", "CAPFRAMEX"):
         raise ValueError(f"Unsupported sample source_system: {source_system}")
     ids = [int(i) for i in sample_row_ids]
     if not ids:
@@ -6273,31 +6363,60 @@ def set_samples_excluded_batch(source_system: str, sample_row_ids: list[int], is
     touched_projects: set[int] = set()
     touched_captures: set[int] = set()
     with get_connection() as conn:
-        for i in range(0, len(ids), chunk_size):
-            chunk = ids[i : i + chunk_size]
-            placeholders = ", ".join("?" for _ in chunk)
-            cur = conn.execute(
-                f"UPDATE {table} SET is_excluded = ? WHERE id IN ({placeholders});",
-                (int(is_excluded), *chunk),
-            )
-            updated_total += int(cur.rowcount)
-            cap_rows = conn.execute(
-                f"SELECT DISTINCT capture_id FROM {table} WHERE id IN ({placeholders});",
-                chunk,
-            ).fetchall()
-            touched_captures.update(int(r[0]) for r in cap_rows)
-            proj_rows = conn.execute(
-                f"""
-                SELECT DISTINCT tc.project_id
-                FROM {table} s
-                JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
-                JOIN test_run tr ON tr.id = lrc.test_run_id
-                JOIN test_case tc ON tc.id = tr.test_case_id
-                WHERE s.id IN ({placeholders});
-                """,
-                chunk,
-            ).fetchall()
-            touched_projects.update(int(r["project_id"]) for r in proj_rows)
+        if src_u == "OSLTT":
+            table = _SOURCE_SAMPLE_TABLE["OSLTT"]
+            for i in range(0, len(ids), chunk_size):
+                chunk = ids[i : i + chunk_size]
+                placeholders = ", ".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"UPDATE {table} SET is_excluded = ? WHERE id IN ({placeholders});",
+                    (int(is_excluded), *chunk),
+                )
+                updated_total += int(cur.rowcount)
+                cap_rows = conn.execute(
+                    f"SELECT DISTINCT capture_id FROM {table} WHERE id IN ({placeholders});",
+                    chunk,
+                ).fetchall()
+                touched_captures.update(int(r[0]) for r in cap_rows)
+                proj_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT tc.project_id
+                    FROM {table} s
+                    JOIN lnk_run_capture lrc ON lrc.capture_id = s.capture_id
+                    JOIN test_run tr ON tr.id = lrc.test_run_id
+                    JOIN test_case tc ON tc.id = tr.test_case_id
+                    WHERE s.id IN ({placeholders});
+                    """,
+                    chunk,
+                ).fetchall()
+                touched_projects.update(int(r["project_id"]) for r in proj_rows)
+        else:
+            by_cap: dict[int, list[int]] = defaultdict(list)
+            for s_rid in ids:
+                cap_id, frame_idx = split_frame_sample_id(s_rid)
+                by_cap[cap_id].append(frame_idx)
+            updater = update_pm_frame_exclusions if src_u == "PRESENTMON" else update_cfx_frame_exclusions
+            for cap_id, frame_indices in by_cap.items():
+                n_upd = updater(conn, cap_id, frame_indices, bool(is_excluded))
+                if n_upd > 0:
+                    updated_total += n_upd
+                    touched_captures.add(cap_id)
+            if touched_captures:
+                cap_list = sorted(touched_captures)
+                for i in range(0, len(cap_list), chunk_size):
+                    chunk = cap_list[i : i + chunk_size]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    proj_rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT tc.project_id
+                        FROM lnk_run_capture lrc
+                        JOIN test_run tr ON tr.id = lrc.test_run_id
+                        JOIN test_case tc ON tc.id = tr.test_case_id
+                        WHERE lrc.capture_id IN ({placeholders});
+                        """,
+                        chunk,
+                    ).fetchall()
+                    touched_projects.update(int(r["project_id"]) for r in proj_rows)
         for pid in touched_projects:
             _touch_project(conn, pid)
     _mark_services_mutation(
@@ -6397,8 +6516,8 @@ def get_db_status_summary() -> dict[str, Any]:
     with get_connection() as conn:
         mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).upper()
         osltt_n = int(conn.execute("SELECT COUNT(*) FROM sat_osltt_latency WHERE is_excluded = 0;").fetchone()[0])
-        pm_n = int(conn.execute("SELECT COUNT(*) FROM sat_pm_latency WHERE is_excluded = 0;").fetchone()[0])
-        cfx_n = int(conn.execute("SELECT COUNT(*) FROM sat_cfx_latency WHERE is_excluded = 0;").fetchone()[0])
+        pm_n = get_pm_frame_count(conn, valid_only=True)
+        cfx_n = get_cfx_frame_count(conn, valid_only=True)
     return {
         "journal_mode": mode,
         "sample_count": osltt_n + pm_n + cfx_n,
@@ -6406,3 +6525,16 @@ def get_db_status_summary() -> dict[str, Any]:
         "pm_samples": pm_n,
         "cfx_samples": cfx_n,
     }
+
+
+def get_db_storage_stats() -> dict[str, Any]:
+    """Return active DB footprint, reclaimable freelist space, and compressed series counts."""
+    return get_database_storage_stats()
+
+
+def compact_database() -> dict[str, Any]:
+    """Checkpoint WAL, run SQLite VACUUM, clear caches, and return before/after sizes."""
+    invalidate_summary_cache()
+    res = compact_database_file()
+    invalidate_summary_cache()
+    return res
