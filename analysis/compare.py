@@ -280,12 +280,15 @@ def list_compare_candidates(
                        p.name AS project_name,
                        a.title AS app_title,
                        a.executable_name AS app_executable,
-                       a.version AS app_version,
+                       COALESCE(av.version_label, a.version) AS app_version,
+                       av.version_label AS app_version_label,
                        ap.name AS app_preset_name,
+                       ap.settings_json AS app_settings_json,
                        d.model AS display_model
                 FROM test_case tc
                 JOIN project p ON p.id = tc.project_id
                 JOIN application a ON a.id = tc.application_id
+                LEFT JOIN application_version av ON av.id = tc.application_version_id
                 LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
                 JOIN display d ON d.id = tc.display_id
                 {where_sql}

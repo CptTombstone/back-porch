@@ -62,13 +62,38 @@ CREATE TABLE IF NOT EXISTS peripheral (
 );
 
 CREATE TABLE IF NOT EXISTS application (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    title           TEXT NOT NULL,
-    executable_name TEXT,
-    version         TEXT
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    title                  TEXT NOT NULL,
+    executable_name        TEXT,
+    version                TEXT,
+    tech_compat_configured INTEGER NOT NULL DEFAULT 0 CHECK (tech_compat_configured IN (0, 1))
 );
 
 CREATE INDEX IF NOT EXISTS idx_application_title ON application(LOWER(TRIM(title)));
+
+CREATE TABLE IF NOT EXISTS application_version (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id  INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+    version_label   TEXT NOT NULL,
+    release_notes   TEXT,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(application_id, version_label)
+);
+
+CREATE INDEX IF NOT EXISTS idx_application_version_app ON application_version(application_id);
+
+CREATE TABLE IF NOT EXISTS application_setting_def (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id      INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+    setting_key         TEXT NOT NULL,
+    display_label       TEXT NOT NULL,
+    value_type          TEXT NOT NULL DEFAULT 'choice' CHECK (value_type IN ('choice', 'boolean', 'number', 'text')),
+    allowed_values_json TEXT NOT NULL DEFAULT '[]',
+    sort_order          INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(application_id, setting_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_application_setting_def_app ON application_setting_def(application_id, sort_order);
 
 CREATE TABLE IF NOT EXISTS application_presets (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,7 +104,7 @@ CREATE TABLE IF NOT EXISTS application_presets (
 
 CREATE INDEX IF NOT EXISTS idx_application_presets_app ON application_presets(application_id);
 
--- Composable Pipeline Technologies (unifies Latency Reduction, Frame Gen, and Frame Warp)
+-- Composable Pipeline Technologies (unifies Reconstruction, Frame Gen, and Latency Reduction)
 CREATE TABLE IF NOT EXISTS pipeline_technology (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     name              TEXT NOT NULL UNIQUE,
@@ -90,31 +115,52 @@ CREATE TABLE IF NOT EXISTS pipeline_technology (
     mechanism         TEXT NOT NULL CHECK (
         mechanism IN ('CPU_GPU_SYNC', 'QUEUE_LIMIT', 'AI_INTERP', 'OPTICAL_FLOW', 'REPROJECTION_WARP', 'OTHER')
     ),
+    stage_category    TEXT NOT NULL DEFAULT 'other' CHECK (
+        stage_category IN ('reconstruction', 'frame_gen', 'latency', 'other')
+    ),
     reduces_latency   INTEGER NOT NULL DEFAULT 0 CHECK (reduces_latency IN (0, 1)),
-    generates_frames  INTEGER NOT NULL DEFAULT 0 CHECK (generates_frames IN (0, 1))
+    generates_frames  INTEGER NOT NULL DEFAULT 0 CHECK (generates_frames IN (0, 1)),
+    upscales_frames   INTEGER NOT NULL DEFAULT 0 CHECK (upscales_frames IN (0, 1)),
+    denoises_frames   INTEGER NOT NULL DEFAULT 0 CHECK (denoises_frames IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS pipeline_tech_config (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    technology_id  INTEGER NOT NULL REFERENCES pipeline_technology(id) ON DELETE RESTRICT,
-    app_version    TEXT,
-    model_version  TEXT,
-    quality_preset TEXT,
-    mode           TEXT NOT NULL DEFAULT 'ON' CHECK (
-        mode IN ('ON', 'BOOST', 'FIXED', 'ADAPTIVE', 'DYNAMIC', 'WARP_ONLY', 'WARP_EXTRA_FRAMES', 'CUSTOM')
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    technology_id    INTEGER NOT NULL REFERENCES pipeline_technology(id) ON DELETE RESTRICT,
+    app_version      TEXT,
+    model_version    TEXT,
+    quality_preset   TEXT,
+    scaling_mode     TEXT,
+    render_scale_pct REAL CHECK (render_scale_pct IS NULL OR (render_scale_pct > 0 AND render_scale_pct <= 200)),
+    model_preset     TEXT,
+    model_variant    TEXT,
+    instruction      TEXT,
+    mode             TEXT NOT NULL DEFAULT 'ON' CHECK (
+        mode IN ('ON', 'OFF', 'BOOST', 'FIXED', 'ADAPTIVE', 'DYNAMIC', 'WARP_ONLY', 'WARP_EXTRA_FRAMES', 'CUSTOM')
     ),
-    multiplier     REAL CHECK (multiplier IS NULL OR multiplier > 0),
-    target_fps     INTEGER CHECK (target_fps IS NULL OR target_fps > 0),
-    extra_params   TEXT  -- Canonical JSON (e.g. LSFG capture_api/queue_target/flow_scale; Reflex 2 draw_ahead/input_delay)
+    multiplier       REAL CHECK (multiplier IS NULL OR multiplier > 0),
+    target_fps       INTEGER CHECK (target_fps IS NULL OR target_fps > 0),
+    extra_params     TEXT  -- Canonical JSON (e.g. LSFG capture_api/queue_target/flow_scale; Reflex 2 draw_ahead/input_delay)
 );
 
 CREATE INDEX IF NOT EXISTS idx_pipeline_tech_config_tech ON pipeline_tech_config(technology_id);
+
+CREATE TABLE IF NOT EXISTS lnk_app_supported_tech (
+    application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+    technology_id  INTEGER NOT NULL REFERENCES pipeline_technology(id) ON DELETE CASCADE,
+    PRIMARY KEY (application_id, technology_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_app ON lnk_app_supported_tech(application_id);
+CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_tech ON lnk_app_supported_tech(technology_id);
 
 CREATE TABLE IF NOT EXISTS test_case (
     id                            INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id                    INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
     application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
+    application_version_id        INTEGER REFERENCES application_version(id) ON DELETE SET NULL,
     application_preset_id         INTEGER REFERENCES application_presets(id) ON DELETE SET NULL,
+    setting_overrides_json        TEXT NOT NULL DEFAULT '{}',
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
     display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
@@ -145,6 +191,7 @@ CREATE TABLE IF NOT EXISTS test_case (
 
 CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);
+CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);
@@ -824,19 +871,25 @@ WHERE s.until_displayed_ms IS NOT NULL;
 -- 6. SEED DATA (Canonical Pipeline Technologies)
 -- ============================================================================
 
-INSERT OR IGNORE INTO pipeline_technology (name, vendor, integration_layer, mechanism, reduces_latency, generates_frames) VALUES
-    ('Reflex',                       'NVIDIA',           'IN_GAME',      'CPU_GPU_SYNC',      1, 0),
-    ('Reflex 2 Frame Warp',          'NVIDIA',           'IN_GAME',      'REPROJECTION_WARP', 1, 1),
-    ('Reflex 2 Frame Warp (Mod)',    'NVIDIA/Community', 'INJECTOR_MOD', 'REPROJECTION_WARP', 1, 1),
-    ('ULLM',                         'NVIDIA',           'DRIVER',       'QUEUE_LIMIT',       1, 0),
-    ('LLM',                          'NVIDIA',           'DRIVER',       'QUEUE_LIMIT',       1, 0),
-    ('ANTI-LAG1',                    'AMD',              'DRIVER',       'QUEUE_LIMIT',       1, 0),
-    ('ANTI-LAG2',                    'AMD',              'IN_GAME',      'CPU_GPU_SYNC',      1, 0),
-    ('XELL',                         'Intel',            'IN_GAME',      'CPU_GPU_SYNC',      1, 0),
-    ('DLSS-FG',                      'NVIDIA',           'IN_GAME',      'AI_INTERP',         0, 1),
-    ('DLSS-MFG',                     'NVIDIA',           'IN_GAME',      'AI_INTERP',         0, 1),
-    ('Smooth Motion',                'NVIDIA',           'DRIVER',       'AI_INTERP',         0, 1),
-    ('FSR-FG',                       'AMD',              'IN_GAME',      'OPTICAL_FLOW',      0, 1),
-    ('AFMF',                         'AMD',              'DRIVER',       'OPTICAL_FLOW',      0, 1),
-    ('XeFG',                         'Intel',            'IN_GAME',      'AI_INTERP',         0, 1),
-    ('LSFG',                         'Lossless Scaling', 'EXTERNAL_APP', 'OPTICAL_FLOW',      0, 1);
+INSERT OR IGNORE INTO pipeline_technology (name, vendor, integration_layer, mechanism, stage_category, reduces_latency, generates_frames, upscales_frames, denoises_frames) VALUES
+    ('Reflex',                       'NVIDIA',           'IN_GAME',      'CPU_GPU_SYNC',      'latency',        1, 0, 0, 0),
+    ('Reflex 2 Frame Warp',          'NVIDIA',           'IN_GAME',      'REPROJECTION_WARP', 'latency',        1, 1, 0, 0),
+    ('Reflex 2 Frame Warp (Mod)',    'NVIDIA/Community', 'INJECTOR_MOD', 'REPROJECTION_WARP', 'latency',        1, 1, 0, 0),
+    ('ULLM',                         'NVIDIA',           'DRIVER',       'QUEUE_LIMIT',       'latency',        1, 0, 0, 0),
+    ('LLM',                          'NVIDIA',           'DRIVER',       'QUEUE_LIMIT',       'latency',        1, 0, 0, 0),
+    ('ANTI-LAG1',                    'AMD',              'DRIVER',       'QUEUE_LIMIT',       'latency',        1, 0, 0, 0),
+    ('ANTI-LAG2',                    'AMD',              'IN_GAME',      'CPU_GPU_SYNC',      'latency',        1, 0, 0, 0),
+    ('XELL',                         'Intel',            'IN_GAME',      'CPU_GPU_SYNC',      'latency',        1, 0, 0, 0),
+    ('DLSS-FG',                      'NVIDIA',           'IN_GAME',      'AI_INTERP',         'frame_gen',      0, 1, 0, 0),
+    ('DLSS-MFG',                     'NVIDIA',           'IN_GAME',      'AI_INTERP',         'frame_gen',      0, 1, 0, 0),
+    ('Smooth Motion',                'NVIDIA',           'DRIVER',       'AI_INTERP',         'frame_gen',      0, 1, 0, 0),
+    ('FSR-FG',                       'AMD',              'IN_GAME',      'OPTICAL_FLOW',      'frame_gen',      0, 1, 0, 0),
+    ('AFMF',                         'AMD',              'DRIVER',       'OPTICAL_FLOW',      'frame_gen',      0, 1, 0, 0),
+    ('XeFG',                         'Intel',            'IN_GAME',      'AI_INTERP',         'frame_gen',      0, 1, 0, 0),
+    ('LSFG',                         'Lossless Scaling', 'EXTERNAL_APP', 'OPTICAL_FLOW',      'frame_gen',      0, 1, 0, 0),
+    ('DLSS-SR',                      'NVIDIA',           'IN_GAME',      'AI_INTERP',         'reconstruction', 0, 0, 1, 0),
+    ('DLSS-RR',                      'NVIDIA',           'IN_GAME',      'AI_INTERP',         'reconstruction', 0, 0, 1, 1),
+    ('AMD FSR',                      'AMD',              'IN_GAME',      'AI_INTERP',         'reconstruction', 0, 0, 1, 0),
+    ('Intel XeSS',                   'Intel',            'IN_GAME',      'AI_INTERP',         'reconstruction', 0, 0, 1, 0),
+    ('Unreal TSR',                   'Epic Games',       'IN_GAME',      'OTHER',             'reconstruction', 0, 0, 1, 0),
+    ('Native',                       'Generic',          'IN_GAME',      'OTHER',             'reconstruction', 0, 0, 1, 0);

@@ -27,6 +27,14 @@ from analysis.case_matrix import (
     normalize_tech_stack,
     seed_matrix_from_cases,
 )
+from analysis.settings import (
+    coerce_setting_value,
+    format_setting_label,
+    format_setting_value,
+    is_reconstruction_tech,
+    parse_allowed_values,
+    parse_json_dict,
+)
 import services
 from ui.case_matrix_dialogs import (
     _ancestors_for_config,
@@ -34,8 +42,10 @@ from ui.case_matrix_dialogs import (
     _collect_scoped_leaf_ids,
     _presets_by_app_map,
     _render_tech_tree_browser,
+    _versions_by_app_map,
     open_inline_new_preset_dialog,
     open_inline_new_tech_config_dialog,
+    open_inline_new_version_dialog,
 )
 from ui.helpers import segmented_toggle
 
@@ -43,6 +53,7 @@ from ui.helpers import segmented_toggle
 # Ordered dimensions exposed in the Experiment Matrix Planner
 MATRIX_DIM_ORDER: tuple[str, ...] = (
     "application_id",
+    "application_version_id",
     "application_preset_id",
     "tech_config_ids",
     "framerate_cap_pair",
@@ -125,6 +136,7 @@ def build_matrix_planner_state(
     else:
         seed_consts = {
             "application_id": default_app_id,
+            "application_version_id": None,
             "application_preset_id": None,
             "display_id": default_disp_id,
             "tested_refresh_rate_hz": default_hz,
@@ -146,6 +158,7 @@ def build_matrix_planner_state(
     const_vals: dict[str, Any] = {}
     var_vals: dict[str, list[Any]] = {}
     nullable_var_dims = (
+        "application_version_id",
         "application_preset_id",
         "framerate_cap_pair",
         "tested_v_sync_provider",
@@ -231,7 +244,37 @@ def build_matrix_planner_state(
         "custom_caps": custom_caps,
         "custom_hzs": custom_hzs,
         "custom_resolutions": custom_resolutions,
+        "setting_sweeps": {},
+        "setting_sweep_enabled": set(),
+        "show_unsupported_techs": False,
         "unchecked_sigs": set(),
+    }
+
+
+def visible_tech_configs_for_state(m_state: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    """Return (visible_configs, hidden_unsupported_count) applying single-app IN_GAME compatibility filtering."""
+    rd = m_state.get("ref_data") or {}
+    all_cfgs: list[dict[str, Any]] = list(rd.get("pipeline_tech_configs") or [])
+    if m_state.get("modes", {}).get("application_id") != "const":
+        return all_cfgs, 0
+    app_id = m_state.get("const_vals", {}).get("application_id")
+    if app_id in (None, ""):
+        return all_cfgs, 0
+    compat = services.build_app_compat_map(rd).get(int(app_id))
+    if not compat or not compat.get("configured"):
+        return all_cfgs, 0
+
+    compatible = [c for c in all_cfgs if services.is_tech_compatible_for_app(c, compat)]
+    unsupported_cnt = len(all_cfgs) - len(compatible)
+    if m_state.get("show_unsupported_techs"):
+        return all_cfgs, unsupported_cnt
+    return compatible, unsupported_cnt
+
+
+def _preset_settings_by_id_map(ref_data: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    return {
+        int(p["id"]): parse_json_dict(p.get("settings_json"))
+        for p in (ref_data.get("application_presets") or [])
     }
 
 
@@ -247,28 +290,77 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
         else:
             consts[k] = m_state["const_vals"].get(k)
 
+    rd = m_state["ref_data"]
+    # Collect enabled tracked-setting sweeps (ordered by application_setting_def sort_order)
+    active_app_ids = (
+        [int(a) for a in m_state["var_vals"]["application_id"] if a is not None]
+        if m_state["modes"]["application_id"] == "var"
+        else ([int(m_state["const_vals"]["application_id"])] if m_state["const_vals"].get("application_id") is not None else [])
+    )
+    app_defs = [
+        d
+        for d in (rd.get("application_setting_defs") or [])
+        if int(d["application_id"]) in set(active_app_ids)
+    ]
+    enabled_sweeps: set[str] = set(m_state.get("setting_sweep_enabled") or set())
+    raw_sweeps: dict[str, list[Any]] = dict(m_state.get("setting_sweeps") or {})
+    ordered_setting_sweeps: dict[str, list[Any]] = {}
+    seen_skeys: set[str] = set()
+    for sd in app_defs:
+        sk = str(sd["setting_key"])
+        if sk in enabled_sweeps and sk not in seen_skeys:
+            vals = list(raw_sweeps.get(sk) or [])
+            if vals:
+                ordered_setting_sweeps[sk] = vals
+                seen_skeys.add(sk)
+    # Include any custom/test-injected setting sweeps not yet matched by app_defs
+    for sk, vals in raw_sweeps.items():
+        if sk in enabled_sweeps and sk not in seen_skeys and vals:
+            ordered_setting_sweeps[sk] = list(vals)
+            seen_skeys.add(sk)
+
+    versions_map = _versions_by_app_map(rd)
+    presets_map = _presets_by_app_map(rd)
+    preset_settings_map = _preset_settings_by_id_map(rd)
+    tech_configs_by_id = {int(c["id"]): c for c in (rd.get("pipeline_tech_configs") or [])}
+
     # Support legacy callers/tests that explicitly assign m_state["varied_tech_stacks"]
     if "varied_tech_stacks" in m_state and m_state["varied_tech_stacks"] is not None:
         rows = generate_matrix_permutations(
             consts,
             vars_dict,
-            _presets_by_app_map(m_state["ref_data"]),
+            presets_map,
             m_state["existing_sigs"],
             pinned_tech_ids=m_state["pinned_tech_ids"],
             varied_tech_stacks=m_state["varied_tech_stacks"],
+            tech_configs_by_id=tech_configs_by_id,
+            versions_by_app=versions_map,
+            setting_sweeps=ordered_setting_sweeps or None,
+            preset_settings_by_id=preset_settings_map,
         )
-        composed_stacks = compose_tech_stacks(m_state["pinned_tech_ids"], m_state["varied_tech_stacks"])
+        composed_stacks = compose_tech_stacks(
+            m_state["pinned_tech_ids"], m_state["varied_tech_stacks"], configs_by_id=tech_configs_by_id
+        )
     else:
         vary_axes = m_state.get("vary_axes") or []
         rows = generate_matrix_permutations(
             consts,
             vars_dict,
-            _presets_by_app_map(m_state["ref_data"]),
+            presets_map,
             m_state["existing_sigs"],
             pinned_tech_ids=m_state["pinned_tech_ids"],
             tech_vary_axes=vary_axes,
+            tech_configs_by_id=tech_configs_by_id,
+            versions_by_app=versions_map,
+            setting_sweeps=ordered_setting_sweeps or None,
+            preset_settings_by_id=preset_settings_map,
         )
-        composed_stacks = [tuple(s) for s in compose_tech_stack_axes(m_state["pinned_tech_ids"], vary_axes)]
+        composed_stacks = [
+            tuple(s)
+            for s in compose_tech_stack_axes(
+                m_state["pinned_tech_ids"], vary_axes, configs_by_id=tech_configs_by_id
+            )
+        ]
 
     tech_is_varying = len(composed_stacks) > 1
     other_dims = [k for k in MATRIX_DIM_ORDER if k != "tech_config_ids"]
@@ -278,8 +370,9 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
         if (k == "tech_config_ids" and tech_is_varying)
         or (k != "tech_config_ids" and m_state["modes"][k] == "var")
     ]
+    active_setting_keys = list(ordered_setting_sweeps.keys())
     const_keys = [k for k in other_dims if m_state["modes"][k] == "const"]
-    if not active_var_keys:
+    if not active_var_keys and not active_setting_keys:
         active_var_keys = ["application_id", "tech_config_ids"]
 
     new_rows = [r for r in rows if not r["exists"]]
@@ -292,6 +385,7 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
         "exist_rows": exist_rows,
         "selected_rows": selected_rows,
         "active_var_keys": active_var_keys,
+        "active_setting_keys": active_setting_keys,
         "const_keys": const_keys,
         "composed_stacks": composed_stacks,
         "tech_is_varying": tech_is_varying,
@@ -303,12 +397,20 @@ def render_matrix_planner_workspace(
     *,
     render_footer: Callable[[list[dict[str, Any]]], None] | None = None,
     on_selection_changed: Callable[[list[dict[str, Any]]], None] | None = None,
+    scoped_workload: bool = False,
 ) -> dict[str, Callable[[], None]]:
     """Render the reusable 3-column Experiment Matrix Planner workspace inside the current NiceGUI container.
 
     Works identically in Existing Project Mode (m_state['existing_sigs'] populated) and
-    Draft / New Project Mode (m_state['existing_sigs'] empty).
+    Draft / New Project Mode (m_state['existing_sigs'] empty). When ``scoped_workload=True``
+    (New Project Wizard Step 3), Application / Version / Preset are displayed in a compact top
+    context strip instead of repeating selectors in Column 2.
     """
+    tree_refresh_ref: dict[str, Callable[[], None] | None] = {"fn": None}
+
+    def _refresh_tree() -> None:
+        if tree_refresh_ref["fn"] is not None:
+            tree_refresh_ref["fn"]()
 
     def _active_app_ids() -> list[int]:
         if m_state["modes"]["application_id"] == "var":
@@ -322,10 +424,12 @@ def render_matrix_planner_workspace(
         m_state["modes"][k] = new_mode
         if new_mode == "var" and not m_state["var_vals"][k]:
             cv = m_state["const_vals"].get(k)
-            if cv is not None or k in ("application_preset_id", "framerate_cap_pair", "tested_v_sync_provider"):
+            if cv is not None or k in ("application_version_id", "application_preset_id", "framerate_cap_pair", "tested_v_sync_provider"):
                 m_state["var_vals"][k] = [cv]
         elif new_mode == "const" and m_state["var_vals"][k]:
             m_state["const_vals"][k] = m_state["var_vals"][k][0]
+        if k == "application_id":
+            _refresh_tree()
         left_pane.refresh()
         right_pane.refresh()
 
@@ -334,11 +438,21 @@ def render_matrix_planner_workspace(
         if val in lst:
             lst.remove(val)
             if k == "application_id":
-                # Prune orphaned settings presets belonging to the removed application
+                # Prune orphaned versions & settings presets belonging to the removed application
+                valid_vids: set[int] = set()
+                v_map = _versions_by_app_map(m_state["ref_data"])
                 valid_pids: set[int] = set()
                 p_map = _presets_by_app_map(m_state["ref_data"])
                 for aid in lst:
+                    valid_vids.update(v_map.get(int(aid), []))
                     valid_pids.update(p_map.get(int(aid), []))
+                m_state["var_vals"]["application_version_id"] = [
+                    v for v in m_state["var_vals"].get("application_version_id", [])
+                    if v is None or int(v) in valid_vids
+                ]
+                cur_v = m_state["const_vals"].get("application_version_id")
+                if cur_v is not None and int(cur_v) not in valid_vids:
+                    m_state["const_vals"]["application_version_id"] = None
                 m_state["var_vals"]["application_preset_id"] = [
                     p for p in m_state["var_vals"].get("application_preset_id", [])
                     if p is None or int(p) in valid_pids
@@ -365,7 +479,6 @@ def render_matrix_planner_workspace(
     with ui.row().classes("w-full flex-1 min-h-0 gap-3 flex-nowrap overflow-hidden"):
         # COLUMN 1 (34%): Dedicated Full-Height Composable Pipeline Tech Stack Column
         with ui.column().classes("h-full min-h-0 ll-panel p-2.5 gap-2 flex-nowrap overflow-hidden").style("flex: 0 0 34%;"):
-            tree_refresh_ref: dict[str, Callable[[], None] | None] = {"fn": None}
 
             def _get_axes() -> list[dict[str, Any]]:
                 axes = m_state.get("vary_axes")
@@ -487,6 +600,10 @@ def render_matrix_planner_workspace(
                 if cid in pinned:
                     pinned.remove(cid)
                 else:
+                    cfgs_by_id = {int(c["id"]): c for c in (m_state["ref_data"].get("pipeline_tech_configs") or [])}
+                    if is_reconstruction_tech(cfgs_by_id.get(int(cid))):
+                        # Enforce at most one pinned Reconstruction config
+                        pinned[:] = [p for p in pinned if not is_reconstruction_tech(cfgs_by_id.get(int(p)))]
                     pinned.append(cid)
                     pinned.sort()
                     for ax in _get_axes():
@@ -592,7 +709,7 @@ def render_matrix_planner_workspace(
                 pinned = m_state["pinned_tech_ids"]
                 axes = _get_axes()
                 act_idx = int(m_state.get("active_axis_index", 0))
-                composed = compose_tech_stack_axes(pinned, axes)
+                composed = compose_tech_stack_axes(pinned, axes, configs_by_id=cfgs_by_id)
                 opt_lists = axis_option_lists_from_vary_axes(axes)
                 multi_axes = len(axes) > 1
                 populated_counts = [len(ol) for ol in opt_lists if len(ol) > 1 or (multi_axes and len(ol) >= 1)]
@@ -771,8 +888,12 @@ def render_matrix_planner_workspace(
 
             tech_header_and_summary()
 
+            def _toggle_show_unsupported() -> None:
+                m_state["show_unsupported_techs"] = not bool(m_state.get("show_unsupported_techs"))
+                _sync_tech_views()
+
             tree_refresh_ref["fn"] = _render_tech_tree_browser(
-                lambda: m_state["ref_data"].get("pipeline_tech_configs") or [],
+                lambda: visible_tech_configs_for_state(m_state)[0],
                 m_state["tech_tree_expanded"],
                 m_state["tech_tree_search"],
                 get_extra_filters=lambda: _active_axis()["active_facets"],
@@ -790,6 +911,11 @@ def render_matrix_planner_workspace(
                 on_toggle_configure=_toggle_configure,
                 on_clear_scope=_clear_scope,
                 on_facets_changed=_on_facets_changed,
+                get_unsupported_toggle=lambda: (
+                    visible_tech_configs_for_state(m_state)[1],
+                    bool(m_state.get("show_unsupported_techs")),
+                ),
+                on_toggle_show_unsupported=_toggle_show_unsupported,
             )
 
         # COLUMN 2 (31%): Additional Variation Axes & Shared Constants
@@ -817,7 +943,31 @@ def render_matrix_planner_workspace(
                     is_var = m_state["modes"][k] == "var"
 
                     extra_fn: Callable[[], None] | None = None
-                    if k == "application_preset_id":
+                    if k == "application_version_id":
+                        def _on_new_version(new_vid: int, aid: int) -> None:
+                            m_state["ref_data"] = services.get_reference_data()
+                            if m_state["modes"]["application_id"] == "const":
+                                m_state["const_vals"]["application_id"] = aid
+                            elif aid not in m_state["var_vals"]["application_id"]:
+                                m_state["var_vals"]["application_id"].append(aid)
+                            if m_state["modes"]["application_version_id"] == "var":
+                                if new_vid not in m_state["var_vals"]["application_version_id"]:
+                                    m_state["var_vals"]["application_version_id"].append(new_vid)
+                            else:
+                                m_state["const_vals"]["application_version_id"] = new_vid
+                            left_pane.refresh()
+                            right_pane.refresh()
+
+                        extra_fn = lambda: ui.button(
+                            "+ New",
+                            color=None,
+                            on_click=lambda: open_inline_new_version_dialog(
+                                m_state["ref_data"],
+                                default_app_id=app_ids_active[0] if app_ids_active else None,
+                                on_created=_on_new_version,
+                            ),
+                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
+                    elif k == "application_preset_id":
                         def _on_new_preset(new_pid: int, aid: int) -> None:
                             m_state["ref_data"] = services.get_reference_data()
                             if m_state["modes"]["application_id"] == "const":
@@ -1002,7 +1152,7 @@ def render_matrix_planner_workspace(
                                     ui.button("+ Add", color=None, on_click=_add_act).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0")
                             return
 
-                        parent_arg = app_ids_active if k == "application_preset_id" else None
+                        parent_arg = app_ids_active if k in ("application_version_id", "application_preset_id") else None
                         raw_opts = spec.options_loader(rd, parent_arg) if spec.options_loader else []
                         if not is_var:
                             opt_dict = {v: lbl for v, lbl in raw_opts}
@@ -1014,6 +1164,13 @@ def render_matrix_planner_workspace(
                             def _on_const_sel(e: Any, key: str = k) -> None:
                                 m_state["const_vals"][key] = e.value
                                 if key == "application_id":
+                                    valid_v = set(_versions_by_app_map(m_state["ref_data"]).get(int(e.value), ()))
+                                    if m_state["const_vals"].get("application_version_id") not in valid_v:
+                                        m_state["const_vals"]["application_version_id"] = None
+                                    m_state["var_vals"]["application_version_id"] = [
+                                        v for v in m_state["var_vals"]["application_version_id"]
+                                        if v is None or int(v) in valid_v
+                                    ] or [None]
                                     valid_p = set(_presets_by_app_map(m_state["ref_data"]).get(int(e.value), ()))
                                     if m_state["const_vals"].get("application_preset_id") not in valid_p:
                                         m_state["const_vals"]["application_preset_id"] = None
@@ -1021,6 +1178,8 @@ def render_matrix_planner_workspace(
                                         p for p in m_state["var_vals"]["application_preset_id"]
                                         if p is None or int(p) in valid_p
                                     ] or [None]
+                                    m_state["show_unsupported_techs"] = False
+                                    _refresh_tree()
                                 elif key == "input_stimulus":
                                     if m_state["modes"]["input_action"] == "const":
                                         m_state["const_vals"]["input_action"] = DEFAULT_ACTION_BY_STIMULUS.get(str(e.value), "")
@@ -1041,17 +1200,160 @@ def render_matrix_planner_workspace(
                                         on_click=lambda v=opt_val, key=k: _toggle_var_chip(key, v),
                                     ).props("flat dense no-caps").classes("ll-chip-on" if is_on else "ll-chip-off")
 
+                _WORKLOAD_DIMS: tuple[str, ...] = (
+                    "application_id",
+                    "application_version_id",
+                    "application_preset_id",
+                )
                 other_dims = [k for k in MATRIX_DIM_ORDER if k != "tech_config_ids"]
-                var_keys = [k for k in other_dims if m_state["modes"][k] == "var"]
-                const_keys = [k for k in other_dims if m_state["modes"][k] == "const"]
+                non_workload_dims = [k for k in other_dims if k not in _WORKLOAD_DIMS]
+                var_keys = [k for k in non_workload_dims if m_state["modes"][k] == "var"]
+                const_keys = [k for k in non_workload_dims if m_state["modes"][k] == "const"]
 
-                ui.label(f"1. Additional Variation Axes ({len(var_keys)})").classes("ll-section-label")
-                if not var_keys:
-                    ui.label("Toggle any dimension below to 'Var' to sweep across multiple values.").classes("text-xs ll-text-subtle")
-                for vk in var_keys:
-                    _render_dim_control(vk)
+                # Tracked Settings Sweep Axes for selected Application(s)
+                # (Exclude legacy 'upscaling'/'upscaler'/'ray_reconstruction' keys because Reconstruction lives in Pipeline Tech Stack)
+                _RECON_LEGACY_SETTING_KEYS = {"upscaling", "upscaler", "ray_reconstruction"}
+                app_setting_defs = [
+                    sd
+                    for sd in (rd.get("application_setting_defs") or [])
+                    if int(sd["application_id"]) in set(app_ids_active)
+                    and str(sd.get("setting_key") or "").strip().lower() not in _RECON_LEGACY_SETTING_KEYS
+                ]
+                seen_sd_keys: set[str] = set()
+                unique_app_defs: list[dict[str, Any]] = []
+                for sd in app_setting_defs:
+                    sk = str(sd["setting_key"])
+                    if sk not in seen_sd_keys:
+                        seen_sd_keys.add(sk)
+                        unique_app_defs.append(sd)
 
-                ui.label(f"2. Shared Constants ({len(const_keys)})").classes("ll-section-label pt-2")
+                enabled_sweeps: set[str] = m_state.setdefault("setting_sweep_enabled", set())
+                sweep_vals_map: dict[str, list[Any]] = m_state.setdefault("setting_sweeps", {})
+                active_setting_defs = [sd for sd in unique_app_defs if str(sd["setting_key"]) in enabled_sweeps]
+                inactive_defs = [sd for sd in unique_app_defs if str(sd["setting_key"]) not in enabled_sweeps]
+
+                def _render_setting_sweep_card(sd: dict[str, Any]) -> None:
+                    skey = str(sd["setting_key"])
+                    slabel = str(sd["display_label"])
+                    stype = str(sd.get("value_type") or "choice")
+                    allowed = parse_allowed_values(sd.get("allowed_values_json"))
+                    is_on = skey in enabled_sweeps
+                    cur_vals: list[Any] = sweep_vals_map.setdefault(skey, [])
+
+                    def _toggle_setting_mode(nm: str, k: str = skey, t: str = stype, al: list[str] = allowed) -> None:
+                        if nm == "var":
+                            enabled_sweeps.add(k)
+                            if not sweep_vals_map.get(k):
+                                if t == "choice" and al:
+                                    sweep_vals_map[k] = list(al)
+                                elif t == "boolean":
+                                    sweep_vals_map[k] = [False, True]
+                        else:
+                            enabled_sweeps.discard(k)
+                        left_pane.refresh()
+                        right_pane.refresh()
+
+                    def _toggle_sval(val: Any, k: str = skey, al: list[str] = allowed, t: str = stype) -> None:
+                        lst = sweep_vals_map.setdefault(k, [])
+                        if val in lst:
+                            lst.remove(val)
+                        else:
+                            lst.append(val)
+                            # Keep exact allowed_values order for choice settings
+                            if t == "choice" and al:
+                                order_idx = {v: i for i, v in enumerate(al)}
+                                lst.sort(key=lambda x: (order_idx.get(str(x), 9999), str(x)))
+                        left_pane.refresh()
+                        right_pane.refresh()
+
+                    with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
+                        with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap"):
+                            ui.label(slabel).classes("text-xs font-semibold ll-text truncate")
+                            segmented_toggle(
+                                [("const", "Preset", None), ("var", "Sweep", None)],
+                                "var" if is_on else "const",
+                                lambda nm: _toggle_setting_mode(nm),
+                            )
+                        if is_on:
+                            if stype == "choice":
+                                if allowed:
+                                    with ui.row().classes("w-full gap-1 flex-wrap"):
+                                        for opt_v in allowed:
+                                            ui.button(
+                                                opt_v,
+                                                color=None,
+                                                on_click=lambda v=opt_v: _toggle_sval(v),
+                                            ).props("flat dense no-caps").classes(
+                                                "ll-chip-on" if opt_v in cur_vals else "ll-chip-off"
+                                            )
+                                else:
+                                    ui.label("No choices defined on this setting yet.").classes("text-[0.6875rem] ll-text-subtle")
+                            elif stype == "boolean":
+                                with ui.row().classes("w-full gap-1 flex-wrap"):
+                                    for b_val, b_lbl in ((False, "Off"), (True, "On")):
+                                        ui.button(
+                                            b_lbl,
+                                            color=None,
+                                            on_click=lambda v=b_val: _toggle_sval(v),
+                                        ).props("flat dense no-caps").classes(
+                                            "ll-chip-on" if b_val in cur_vals else "ll-chip-off"
+                                        )
+                            else:
+                                with ui.row().classes("w-full gap-1 flex-wrap"):
+                                    for sv in list(cur_vals):
+                                        ui.button(
+                                            format_setting_value(sv),
+                                            color=None,
+                                            on_click=lambda v=sv: _toggle_sval(v),
+                                        ).props("flat dense no-caps").classes("ll-chip-on")
+                                with ui.row().classes("w-full items-center gap-1.5 pt-1 flex-nowrap"):
+                                    c_in = (
+                                        ui.number("Add Value", placeholder="e.g. 90").props("dense outlined").classes("flex-1 ll-num")
+                                        if stype == "number"
+                                        else ui.input("Add Value", placeholder="Value...").props("dense outlined").classes("flex-1")
+                                    )
+
+                                    def _add_sv(inp=c_in, k: str = skey, t: str = stype) -> None:
+                                        coerced = coerce_setting_value(inp.value, t)
+                                        if coerced is None:
+                                            return
+                                        lst = sweep_vals_map.setdefault(k, [])
+                                        if coerced not in lst:
+                                            lst.append(coerced)
+                                        left_pane.refresh()
+                                        right_pane.refresh()
+
+                                    ui.button("+ Add", color=None, on_click=_add_sv).props("dense no-caps").classes(
+                                        "ll-btn-secondary text-[0.6875rem] px-2 shrink-0"
+                                    )
+
+                # 1. Target Workload Strip (promoted above Tracked Settings in single-screen Workbench mode)
+                if not scoped_workload:
+                    ui.label("Target Workload").classes("ll-section-label")
+                    for wk in _WORKLOAD_DIMS:
+                        _render_dim_control(wk)
+
+                # 2. Additional Variation Axes (hidden completely when empty to eliminate dead space)
+                extra_var_cnt = len(var_keys) + len(active_setting_defs)
+                if extra_var_cnt > 0:
+                    ui.label(f"Active Variation Axes ({extra_var_cnt})").classes(
+                        "ll-section-label" + (" pt-2" if not scoped_workload else "")
+                    )
+                    for vk in var_keys:
+                        _render_dim_control(vk)
+                    for sd in active_setting_defs:
+                        _render_setting_sweep_card(sd)
+
+                # 3. Tracked Settings (available to sweep)
+                if inactive_defs:
+                    ui.label(f"Tracked Settings ({len(inactive_defs)})").classes(
+                        "ll-section-label" + (" pt-2" if (not scoped_workload or extra_var_cnt > 0) else "")
+                    )
+                    for sd in inactive_defs:
+                        _render_setting_sweep_card(sd)
+
+                # 4. Shared Constants (Display, Refresh, Resolution, V-Sync, VRR, Cap, Input, System, OS, Peripheral)
+                ui.label(f"Shared Constants ({len(const_keys)})").classes("ll-section-label pt-2")
                 for ck in const_keys:
                     _render_dim_control(ck)
 
@@ -1068,9 +1370,14 @@ def render_matrix_planner_workspace(
                 exist_rows = plan["exist_rows"]
                 selected_rows = plan["selected_rows"]
                 active_var_keys = plan["active_var_keys"]
+                active_setting_keys = plan.get("active_setting_keys") or []
                 const_keys = plan["const_keys"]
                 composed_stacks = plan["composed_stacks"]
                 tech_is_varying = plan["tech_is_varying"]
+                sd_label_by_key = {
+                    str(d["setting_key"]): str(d["display_label"])
+                    for d in (rd.get("application_setting_defs") or [])
+                }
 
                 if on_selection_changed is not None:
                     on_selection_changed(selected_rows)
@@ -1128,6 +1435,8 @@ def render_matrix_planner_workspace(
                             ui.label("").classes("w-7 shrink-0")
                             for vk in active_var_keys:
                                 ui.label(CASE_FIELD_BY_KEY[vk].label).classes("flex-1 min-w-[6rem]")
+                            for sk in active_setting_keys:
+                                ui.label(sd_label_by_key.get(sk) or format_setting_label(sk)).classes("flex-1 min-w-[6rem]")
                             ui.label("Status").classes("w-24 text-right shrink-0")
 
                         for r in rows:
@@ -1155,6 +1464,9 @@ def render_matrix_planner_workspace(
 
                                 for vk in active_var_keys:
                                     ui.label(_format_cell(vk, r)).classes("flex-1 min-w-[6rem] truncate ll-text")
+                                for sk in active_setting_keys:
+                                    s_val = (r.get("setting_sweep_values") or {}).get(sk)
+                                    ui.label(format_setting_value(s_val)).classes("flex-1 min-w-[6rem] truncate ll-text font-medium")
 
                                 with ui.row().classes("w-24 justify-end shrink-0"):
                                     if is_ex:

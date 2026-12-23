@@ -5,6 +5,7 @@ import hashlib
 from typing import Any
 
 from analysis.invariants import fg_stages_for_case, fg_stages_or_fallback, format_quality_preset
+from analysis.settings import format_model_preset, is_reconstruction_tech
 
 
 # --- Official Brand & Semantic Palettes (Single Source of Truth) ---
@@ -255,6 +256,18 @@ def bar_color_for_case(tc: dict[str, Any]) -> str:
     fg_stages = fg_stages_for_case(tc)
     fg_tech = tc.get("fg_technology")
     if not fg_tech and not fg_stages:
+        # If there is a non-Native reconstruction stage, use its vendor color; otherwise neutral Baseline
+        stack = tc.get("tech_stack") or []
+        ups_stages = [
+            s
+            for s in stack
+            if is_reconstruction_tech(s)
+            and str(s.get("technology_name") or "").strip().lower() != "native"
+        ]
+        if ups_stages:
+            primary_ups = ups_stages[0]
+            family = vendor_family_for_tech(primary_ups.get("technology_name"), vendor=primary_ups.get("vendor"))
+            return VENDOR_COLORS.get(family, VENDOR_COLORS["OTHER"])
         return BASELINE_COLORS["with_lat_tech"] if tc.get("tested_latency_reduction_tech") else BASELINE_COLORS["plain"]
 
     vendor = None
@@ -316,13 +329,19 @@ def resolve_tech_pill_colors(
 
     - ``fg`` (Frame Generation): base vendor color.
     - ``warp`` (Frame Warp / Reprojection): fixed +20° hue shift from vendor base.
+    - ``upscaling`` (Super Resolution): fixed -28° hue shift (crisp distinct tint; neutral slate for Native).
+    - ``denoiser`` (Ray Reconstruction / Denoiser): fixed +42° hue shift with moderated saturation.
     - ``latency`` (Latency Tech): muted / desaturated tint of vendor base.
     - ``baseline``: neutral slate.
     - When ``version_key`` is supplied (with 2+ ``distinct_versions`` in the group, or standalone),
       applies a deterministic HSL hue shift keyed by ``(tech, version)`` — never by row index.
     """
     r_norm = str(role or "fg").strip().lower()
-    if r_norm == "baseline" or not str(tech_name or "").strip():
+    if (
+        r_norm == "baseline"
+        or not str(tech_name or "").strip()
+        or (r_norm == "upscaling" and str(tech_name or "").strip().lower() == "native")
+    ):
         if dark_mode:
             return {
                 "accent": BASELINE_COLORS["plain"],
@@ -345,6 +364,14 @@ def resolve_tech_pill_colors(
     if r_norm == "warp":
         role_h = (h + 20.0 / 360.0) % 1.0
         role_l, role_s = l, s
+    elif r_norm == "upscaling":
+        role_h = (h - 28.0 / 360.0) % 1.0
+        role_s = max(0.32, min(0.88, s * 0.85))
+        role_l = max(0.38, min(0.54, l))
+    elif r_norm == "denoiser":
+        role_h = (h + 42.0 / 360.0) % 1.0
+        role_s = max(0.28, min(0.75, s * 0.72))
+        role_l = max(0.40, min(0.56, l))
     elif r_norm == "latency":
         role_h = h
         role_s = max(0.20, min(0.45, s * 0.42))
@@ -395,15 +422,24 @@ def pill_style_css(colors: dict[str, str]) -> str:
 # --- Procedural HSL Shifts (Chart Studio Bars / Range) ---
 
 
-def case_vendor_variant_key(tc: dict[str, Any]) -> tuple[tuple[str, str, str, str], ...]:
-    """Semantic variant key per FG/warp case: distinguishes stacked techs & different versions/presets."""
+def case_vendor_variant_key(tc: dict[str, Any]) -> tuple[tuple[str, ...], ...]:
+    """Semantic variant key per FG/warp/reconstruction case: distinguishes stacked techs, versions, presets & variants."""
     stages = fg_stages_or_fallback(tc)
+    if not stages:
+        stages = [
+            s
+            for s in (tc.get("tech_stack") or [])
+            if is_reconstruction_tech(s)
+            and str(s.get("technology_name") or "").strip().lower() != "native"
+        ]
     return tuple(
         (
             str(st.get("technology_name") or "").strip().upper(),
             str(st.get("app_version") or "").strip(),
             str(st.get("model_version") or "").strip(),
-            str(format_quality_preset(st.get("quality_preset")) or "").strip(),
+            str(format_model_preset(st.get("model_preset")) or format_quality_preset(st.get("quality_preset")) or "").strip(),
+            str(st.get("model_variant") or "").strip(),
+            str(st.get("instruction") or "").strip(),
         )
         for st in stages
     )
