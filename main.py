@@ -516,6 +516,8 @@ def main_page() -> None:
         new_seq, events = capture_mgr.events_since(state["last_event_seq"])
         if not events:
             post_run_coalescer.tick()
+            if capture_mgr.standalone_bridge_snapshot().active:
+                capture_ui.refresh_live_progress()
             return
         state["last_event_seq"] = new_seq
 
@@ -579,7 +581,7 @@ def main_page() -> None:
                     ui.notify(ev.get("message") or "OSLTT notice", type="negative" if kind == "error" else "warning")
                     need_deck_refresh = True
             elif src == "PM_BRIDGE":
-                if kind == "recording":
+                if kind in ("recording", "standalone_tick"):
                     need_progress_refresh = True
                 elif kind in ("started", "session_open", "waiting_for_process", "waiting_for_frames", "locked", "recording_started", "stopped_event", "finished"):
                     if kind == "finished":

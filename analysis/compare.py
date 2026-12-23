@@ -10,6 +10,11 @@ from typing import Any
 
 import numpy as np
 
+from analysis.frametime_series import (
+    FRAMETIME_SERIES_ENCODING,
+    cumulative_seconds,
+    decode_float32_series,
+)
 from analysis.waveform import decode_waveform, downsample_trace_minmax, normalize_waveform, parse_waveform_flags
 from db import get_connection, get_db_cache_token
 import services
@@ -643,6 +648,23 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
         ):
             cfx_ft_by_run[int(r["test_run_id"])] = dict(r)
 
+        # Full per-frame compressed frametime & display-time series (prefers PresentMon over CapFrameX)
+        ft_series_by_run: dict[int, dict[str, Any]] = {}
+        for r in conn.execute(
+            f"""
+            SELECT lrc.test_run_id, hc.source_system, s.frame_count, s.encoding, s.presents_blob, s.display_blob
+            FROM lnk_run_capture lrc
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            JOIN sat_frametime_series s ON s.capture_id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph})
+            ORDER BY CASE WHEN hc.source_system = 'PRESENTMON' THEN 0 ELSE 1 END ASC, s.capture_id DESC;
+            """,
+            run_ids,
+        ):
+            rid_k = int(r["test_run_id"])
+            if rid_k not in ft_series_by_run:
+                ft_series_by_run[rid_k] = dict(r)
+
         # Fetch per-frame sat_pm_latency rows ONLY for these specific compare runs
         pm_rows_by_run: dict[int, list[tuple[Any, ...]]] = defaultdict(list)
         cur = conn.cursor()
@@ -686,10 +708,11 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
         for r in runs:
             rid = int(r["id"])
             ft_row = ft_by_run.get(rid) or cfx_ft_by_run.get(rid)
+            ft_s_rec = ft_series_by_run.get(rid)
             pm_rows = pm_rows_by_run.get(rid, [])
             cfx_rows = cfx_rows_by_run.get(rid, [])
 
-            if not pm_rows and not cfx_rows and not ft_row:
+            if not pm_rows and not cfx_rows and not ft_row and not ft_s_rec:
                 continue
 
             entry: dict[str, Any] = {
@@ -700,33 +723,64 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
                 "series": {},
             }
 
+            # 1. Preferred: true 100% per-frame series from sat_frametime_series
+            if ft_s_rec is not None:
+                enc = str(ft_s_rec.get("encoding") or FRAMETIME_SERIES_ENCODING)
+                pres_arr = decode_float32_series(ft_s_rec.get("presents_blob"), enc)
+                if pres_arr.size > 0:
+                    pres_t = cumulative_seconds(pres_arr)
+                    entry["series"]["frametime"] = (pres_t, pres_arr)
+                    entry["duration_s"] = max(entry["duration_s"], float(pres_t[-1]))
+                disp_arr = decode_float32_series(ft_s_rec.get("display_blob"), enc)
+                if disp_arr.size > 0:
+                    disp_t = cumulative_seconds(disp_arr)
+                    entry["series"]["display_time"] = (disp_t, disp_arr)
+                    entry["duration_s"] = max(entry["duration_s"], float(disp_t[-1]))
+
             if pm_rows:
                 fi = np.array([int(x[0]) for x in pm_rows], dtype=np.int64)
                 ts_raw = np.array([float(x[1]) if x[1] is not None else np.nan for x in pm_rows], dtype=np.float64)
                 valid_ts_mask = np.isfinite(ts_raw)
                 t0 = float(np.nanmin(ts_raw)) if np.any(valid_ts_mask) else 0.0
                 rel_t = ts_raw - t0 if np.any(valid_ts_mask) else np.arange(len(pm_rows), dtype=np.float64) * 0.01
-                entry["duration_s"] = float(np.nanmax(rel_t)) if rel_t.size else 0.0
+                entry["duration_s"] = max(entry["duration_s"], float(np.nanmax(rel_t)) if rel_t.size else 0.0)
 
-                # Frametime (ms between consecutive presents)
-                if ts_raw.size >= 2 and np.any(valid_ts_mask):
-                    contig = (np.diff(fi) == 1) & valid_ts_mask[:-1] & valid_ts_mask[1:]
+                # Legacy fallback Frametime when sat_frametime_series is absent
+                if "frametime" not in entry["series"] and ts_raw.size >= 2 and np.any(valid_ts_mask):
+                    df = np.diff(fi)
                     dt_pres = np.diff(ts_raw) * 1000.0
-                    keep = contig & (dt_pres > 0.0) & (dt_pres < 2000.0)
-                    if np.any(keep):
-                        entry["series"]["frametime"] = (rel_t[1:][keep], dt_pres[keep])
+                    valid_pair = valid_ts_mask[:-1] & valid_ts_mask[1:] & (df > 0) & (dt_pres > 0.0)
+                    contig = valid_pair & (df == 1) & (dt_pres < 2000.0)
+                    if np.count_nonzero(contig) >= 10:
+                        entry["series"]["frametime"] = (rel_t[1:][contig], dt_pres[contig])
+                    else:
+                        # Sparse PC-latency capture: normalize elapsed time by Δframe_idx so multi-frame gaps don't fake stutters
+                        norm_ms = np.where(df > 0, dt_pres / np.maximum(df, 1), np.nan)
+                        keep_s = valid_pair & (norm_ms > 0.0) & (norm_ms < 2000.0)
+                        if np.any(keep_s):
+                            entry["series"]["frametime"] = (rel_t[1:][keep_s], norm_ms[keep_s])
 
-                # Display Time (ms between consecutive display changes derived from time_in_seconds + until_displayed_ms)
+                # Legacy fallback Display Time when sat_frametime_series is absent (guards against sparse frame gaps!)
                 ud_raw = np.array([float(x[3]) if x[3] is not None else np.nan for x in pm_rows], dtype=np.float64)
-                both_valid = valid_ts_mask & np.isfinite(ud_raw)
-                if np.count_nonzero(both_valid) >= 2:
-                    t_disp = np.sort(ts_raw[both_valid] + ud_raw[both_valid] / 1000.0)
-                    dt_disp = np.diff(t_disp) * 1000.0
-                    keep_d = (dt_disp > 0.0) & (dt_disp < 2000.0)
-                    if np.any(keep_d):
-                        td_rel = t_disp[1:][keep_d] - float(t_disp[0])
-                        entry["series"]["display_time"] = (td_rel, dt_disp[keep_d])
-                        entry["duration_s"] = max(entry["duration_s"], float(td_rel[-1]))
+                if "display_time" not in entry["series"]:
+                    both_valid = valid_ts_mask & np.isfinite(ud_raw)
+                    if np.count_nonzero(both_valid) >= 2:
+                        fi_b = fi[both_valid]
+                        t_disp_b = ts_raw[both_valid] + ud_raw[both_valid] / 1000.0
+                        df_b = np.diff(fi_b)
+                        dt_disp_b = np.diff(t_disp_b) * 1000.0
+                        td_rel_b = t_disp_b[1:] - float(t_disp_b[0])
+                        valid_d = (df_b > 0) & (dt_disp_b > 0.0)
+                        contig_d = valid_d & (df_b == 1) & (dt_disp_b < 2000.0)
+                        if np.count_nonzero(contig_d) >= 10:
+                            entry["series"]["display_time"] = (td_rel_b[contig_d], dt_disp_b[contig_d])
+                            entry["duration_s"] = max(entry["duration_s"], float(td_rel_b[contig_d][-1]))
+                        else:
+                            norm_d = np.where(df_b > 0, dt_disp_b / np.maximum(df_b, 1), np.nan)
+                            keep_d = valid_d & (norm_d > 0.0) & (norm_d < 2000.0)
+                            if np.any(keep_d):
+                                entry["series"]["display_time"] = (td_rel_b[keep_d], norm_d[keep_d])
+                                entry["duration_s"] = max(entry["duration_s"], float(td_rel_b[keep_d][-1]))
 
                 # PC Latency (prefer pc_latency_ms, fallback to click_to_photon / all_input)
                 pc_vals = np.array([float(x[2]) if x[2] is not None else np.nan for x in pm_rows], dtype=np.float64)

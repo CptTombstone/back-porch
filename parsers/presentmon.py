@@ -211,5 +211,10 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
         "file_hash": file_hash,
         "hw_telemetry": hw_telemetry,
         "frametime": frametime,
+        "frametime_series": {
+            "frame_count": max(total_frames, len(buckets["presents"]), len(buckets["disp_change"])),
+            "presents_ms": buckets["presents"],
+            "display_ms": buckets["disp_change"],
+        },
         "latency_samples": latency_samples,
     }

@@ -20,9 +20,12 @@ from ui.matrix_planner import open_matrix_planner_dialog
 from ui.colors import INK_ON_DARK, INK_ON_WARN, bar_color_for_case, pill_style_css, resolve_tech_pill_colors
 from ui.echart_helpers import (
     build_case_boxplot_option,
+    build_case_framerate_boxplot_option,
+    build_case_framerate_timeline_option,
     build_case_timeline_option,
     build_group_bars_option,
     build_group_range_option,
+    build_run_framerate_scatter_option,
     build_run_scatter_option,
     echart_palette,
     echart_renderer_for_points,
@@ -48,6 +51,11 @@ from ui.helpers import (
     short_run_label,
 )
 from ui.refresh_coalescer import guard_refreshable
+from ui.sc_telemetry_views import (
+    render_sc_case_confounds_banner,
+    render_sc_run_badges,
+    render_sc_run_telemetry_panel,
+)
 from ui.waveform_inspector import (
     render_case_waveform_pane,
     render_run_waveform_pane,
@@ -84,6 +92,8 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
             "seen_case_ids": set(),
             "group_chart_mode": "range",
             "case_chart_mode": "timeline",
+            "case_display_metric": "latency",  # "latency" | "framerate"
+            "case_fps_source": "display",      # "display" | "present"
             "run_chart_mode": "scatter",
             "protocol_drawer_open": False,
             "sel": {"level": 1, "group_key": None, "case_id": None, "run_id": None},
@@ -99,6 +109,8 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
         wb["protocol_drawer_open"] = False
         wb["sel"] = {"level": 1, "group_key": None, "case_id": None, "run_id": None}
     wb.setdefault("seen_case_ids", set())
+    wb.setdefault("case_display_metric", "latency")
+    wb.setdefault("case_fps_source", "display")
     wb.setdefault("run_chart_mode", "scatter")
     wb.setdefault("protocol_drawer_open", False)
     return wb
@@ -1182,6 +1194,21 @@ def render_workbench(
                                                                         ui.icon("warning_amber", size="11px")
                                                                         ui.label(str(c_sw.get("summary_label") or "Same launch"))
 
+                                                                c_sc = tc.get("sc_telemetry_summary")
+                                                                if isinstance(c_sc, dict) and c_sc.get("warnings"):
+                                                                    sc_warns = c_sc["warnings"]
+                                                                    sc_tip = "\n".join(str(w.get("detail") or "") for w in sc_warns)
+                                                                    sc_b_cls = (
+                                                                        "ll-badge-danger"
+                                                                        if any(w.get("severity") == "danger" for w in sc_warns)
+                                                                        else "ll-badge-warn"
+                                                                    )
+                                                                    with ui.row().classes(
+                                                                        f"ll-badge {sc_b_cls} items-center gap-0.5 shrink-0 text-[0.625rem]"
+                                                                    ).tooltip(sc_tip):
+                                                                        ui.icon("public", size="11px")
+                                                                        ui.label(str(sc_warns[0].get("badge") or "SC Confound"))
+
                                                                 with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
                                                                     "click.stop", lambda: None
                                                                 ):
@@ -1948,7 +1975,36 @@ def render_workbench(
                         out.append((idx, r, vals, pooled_outs))
                 return out
 
-            def _format_agg_summary(agg_in: dict[str, Any]) -> tuple[str, str]:
+            def _extract_runs_with_fps(runs_in: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any], list[dict[str, Any]]]]:
+                out: list[tuple[int, dict[str, Any], list[dict[str, Any]]]] = []
+                for idx, r in enumerate(runs_in):
+                    fps_samps = list(r.get("framerate_samples") or [])
+                    if fps_samps or (r.get("framerate_stats") or {}).get("avg_fps") is not None:
+                        out.append((idx, r, fps_samps))
+                return out
+
+            def _format_agg_summary(data_in: dict[str, Any], metric_mode: str) -> tuple[str, str]:
+                if metric_mode == "framerate":
+                    f_agg = data_in.get("aggregate_framerate_stats") or {}
+                    src_tag = "Present" if f_agg.get("source") == "present" else "Display"
+                    if f_agg.get("count", 0) > 0:
+                        unit_lbl = "frames" if f_agg.get("is_full_frame") else "framerate windows"
+                        return (
+                            f"Combined {src_tag} ({int(f_agg['count']):,} {unit_lbl}): Avg {fmt(f_agg.get('avg_fps'), 1)} FPS · "
+                            f"Median {fmt(f_agg.get('median'), 1)} FPS · SD ±{fmt(f_agg.get('stddev'), 1)} · "
+                            f"P05 {fmt(f_agg.get('p05'), 1)} · P95 {fmt(f_agg.get('p95'), 1)} FPS",
+                            "text-[0.72rem] ll-text-muted ll-num",
+                        )
+                    if f_agg.get("avg_fps") is not None:
+                        return (
+                            f"Combined {src_tag} Framerate: Avg {fmt(f_agg.get('avg_fps'), 1)} FPS (run-level summary)",
+                            "text-[0.72rem] ll-text-muted ll-num",
+                        )
+                    return (
+                        "No framerate telemetry recorded for this case yet.",
+                        "text-[0.72rem] ll-text-subtle",
+                    )
+                agg_in = data_in["aggregate_stats"]
                 if agg_in["count"] > 0:
                     return (
                         f"Combined ({agg_in['count']} valid samples): Geomean {fmt(agg_in['geomean'])} ms · "
@@ -1961,8 +2017,20 @@ def render_workbench(
                 )
 
             target_prec_ms = _resolve_target_prec()
-            data = services.list_test_runs(cid, target_moe_ms=target_prec_ms)
-            l2_ctx: dict[str, Any] = {"tc": tc, "data": data, "target_prec_ms": target_prec_ms}
+            fps_source = "present" if wb.get("case_fps_source") == "present" else "display"
+            fps_src_label = "Present" if fps_source == "present" else "Display"
+            data = services.list_test_runs(cid, target_moe_ms=target_prec_ms, framerate_source=fps_source)
+            has_fps_data = bool(data.get("has_framerate_data"))
+            display_metric = str(wb.get("case_display_metric") or "latency")
+            if display_metric == "framerate" and not has_fps_data:
+                display_metric = "latency"
+            l2_ctx: dict[str, Any] = {
+                "tc": tc,
+                "data": data,
+                "target_prec_ms": target_prec_ms,
+                "display_metric": display_metric,
+                "fps_source": fps_source,
+            }
             is_armed = capture_mgr.armed_case_id == cid
             groups = get_visible_groups()
             back_group_key = wb["sel"].get("group_key") or (groups[0]["key"] if groups else "")
@@ -1991,15 +2059,48 @@ def render_workbench(
 
                             l2_header_pattern()
 
-                        sum_txt, sum_cls = _format_agg_summary(data["aggregate_stats"])
+                        sum_txt, sum_cls = _format_agg_summary(data, display_metric)
                         l2_summary_lbl = ui.label(sum_txt).classes(sum_cls)
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
                         has_any_osltt = any(r.get("has_osltt") for r in data["runs"])
                         chart_mode = wb.get("case_chart_mode", "timeline")
-                        if chart_mode == "waveforms" and not has_any_osltt:
+                        if chart_mode == "waveforms" and (not has_any_osltt or display_metric == "framerate"):
                             chart_mode = "timeline"
-                            wb["case_chart_mode"] = "timeline"
+                            if not has_any_osltt:
+                                wb["case_chart_mode"] = "timeline"
+
+                        if has_fps_data:
+                            def set_case_display_metric(metric_val: str) -> None:
+                                if wb.get("case_display_metric") != metric_val:
+                                    wb["case_display_metric"] = metric_val
+                                    if metric_val == "framerate" and wb.get("case_chart_mode") == "waveforms":
+                                        wb["case_chart_mode"] = "timeline"
+                                    _refresh_detail_safe()
+
+                            segmented_toggle(
+                                [
+                                    ("latency", "Latency", "timer"),
+                                    ("framerate", "Framerate", "speed"),
+                                ],
+                                display_metric,
+                                set_case_display_metric,
+                            )
+
+                            if display_metric == "framerate":
+                                def set_case_fps_source(src_val: str) -> None:
+                                    if wb.get("case_fps_source") != src_val:
+                                        wb["case_fps_source"] = src_val
+                                        _refresh_detail_safe()
+
+                                segmented_toggle(
+                                    [
+                                        ("display", "Display", "monitor"),
+                                        ("present", "Present", "layers"),
+                                    ],
+                                    fps_source,
+                                    set_case_fps_source,
+                                )
 
                         def set_case_chart_mode(mode: str) -> None:
                             if wb.get("case_chart_mode") != mode:
@@ -2007,12 +2108,16 @@ def render_workbench(
                                 _refresh_detail_safe()
 
                         l2_chart_opts: list[tuple[str, str, str]] = []
-                        if has_any_osltt:
+                        if has_any_osltt and display_metric == "latency":
                             l2_chart_opts.append(("waveforms", "Waveforms", "waves"))
                         l2_chart_opts.extend(
                             [
                                 ("boxplot", "Boxplot", "candlestick_chart"),
-                                ("timeline", "Shots Over Time", "show_chart"),
+                                (
+                                    "timeline",
+                                    "FPS Over Time" if display_metric == "framerate" else "Shots Over Time",
+                                    "show_chart",
+                                ),
                             ]
                         )
                         segmented_toggle(l2_chart_opts, chart_mode, set_case_chart_mode)
@@ -2094,18 +2199,62 @@ def render_workbench(
                             on_click=lambda gk=back_group_key: select_level1(gk),
                         ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2")
 
-            # Upper ECharts Pane (~47%): Waveforms | Run-to-Run Boxplot | Multi-Run Shots Over Time
+            # Upper ECharts Pane (~47%): Waveforms | Run-to-Run Boxplot | Multi-Run Shots / FPS Over Time
             l2_chart_state: dict[str, Any] = {
                 "chart": None,
                 "wf_handle": None,
                 "mode": chart_mode,
+                "metric": display_metric,
+                "fps_source": fps_source,
                 "renderer": None,
                 "run_ids_by_idx": [],
             }
             with ui.element("div").classes("ll-upper-chart"):
                 runs_with_vals = _extract_runs_with_vals(data["runs"])
+                runs_with_fps = _extract_runs_with_fps(data["runs"])
                 pooled_fences = data.get("pooled_fences")
-                if l2_chart_state["mode"] == "waveforms":
+                if l2_chart_state["metric"] == "framerate":
+                    fps_has_timeline = any(bool(samps) for _, _, samps in runs_with_fps)
+                    if not runs_with_fps:
+                        with ui.column().classes("w-full h-full items-center justify-center gap-2"):
+                            ui.label(f"No framerate telemetry recorded for Case #{cid} yet.").classes("text-xs ll-text-muted")
+                    elif l2_chart_state["mode"] == "timeline" and fps_has_timeline:
+                        tl_opt = build_case_framerate_timeline_option(
+                            runs_with_fps,
+                            data.get("aggregate_framerate_stats") or {},
+                            pal,
+                            source_label=fps_src_label,
+                        )
+
+                        def on_fps_timeline_click(e: Any) -> None:
+                            if isinstance(e.data, dict) and e.data.get("runId"):
+                                select_level3(cid, int(e.data["runId"]))
+
+                        fps_pts = sum(len(s) for _, _, s in runs_with_fps)
+                        l2_chart_state["renderer"] = echart_renderer_for_points(fps_pts)
+                        l2_chart_state["chart"] = ui.echart(
+                            tl_opt,
+                            on_point_click=on_fps_timeline_click,
+                            renderer=l2_chart_state["renderer"],
+                        ).classes("ll-echart-box")
+                    else:
+                        box_opt, run_ids_by_idx = build_case_framerate_boxplot_option(
+                            runs_with_fps, pal, source_label=fps_src_label
+                        )
+                        l2_chart_state["run_ids_by_idx"] = list(run_ids_by_idx)
+
+                        def on_fps_box_click(e: Any) -> None:
+                            rids_now = l2_chart_state["run_ids_by_idx"]
+                            if isinstance(e.data, dict) and e.data.get("runId"):
+                                select_level3(cid, int(e.data["runId"]))
+                            elif isinstance(e.data_index, int) and 0 <= e.data_index < len(rids_now):
+                                select_level3(cid, rids_now[e.data_index])
+
+                        l2_chart_state["renderer"] = "svg"
+                        l2_chart_state["chart"] = ui.echart(
+                            box_opt, on_point_click=on_fps_box_click, renderer="svg"
+                        ).classes("ll-echart-box")
+                elif l2_chart_state["mode"] == "waveforms":
                     l2_chart_state["wf_handle"] = render_case_waveform_pane(
                         cid,
                         dark_mode=dark_mode,
@@ -2237,6 +2386,8 @@ def render_workbench(
                                 if suff.get("guidance"):
                                     ui.label(str(suff["guidance"])).classes("text-[0.72rem] ll-text")
 
+                        render_sc_case_confounds_banner(cur_data.get("sc_confounds"))
+
                         with ui.element("div").classes("ll-col-scroll"):
                             if matching_sources:
                                 with ui.element("div").classes("p-2 ll-border-b"):
@@ -2245,14 +2396,17 @@ def render_workbench(
                                     )
 
                             if runs:
+                                is_fps_view = l2_ctx.get("display_metric") == "framerate"
                                 with ui.row().classes("w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"):
                                     ui.label("Run").classes("w-14 shrink-0")
                                     ui.label("Capture").classes("flex-1 min-w-0")
                                     ui.label("Valid").classes("w-14 text-right shrink-0")
-                                    ui.label("Geomean").classes("w-20 text-right shrink-0")
+                                    ui.label("Avg FPS" if is_fps_view else "Geomean").classes("w-20 text-right shrink-0")
                                     ui.label("SD").classes("w-14 text-right shrink-0")
-                                    ui.label("Outliers").classes("w-16 text-right shrink-0").tooltip(
-                                        "Pooled case fences: Hard anomalies (<3 ms or >3× IQR) / Soft tails (1.5×–3× IQR)"
+                                    ui.label("P05" if is_fps_view else "Outliers").classes("w-16 text-right shrink-0").tooltip(
+                                        "5th-percentile low framerate (FPS)"
+                                        if is_fps_view
+                                        else "Pooled case fences: Hard anomalies (<3 ms or >3× IQR) / Soft tails (1.5×–3× IQR)"
                                     )
                                     ui.label("Δ Run 1").classes("w-16 text-right shrink-0")
                                     ui.label("GPU Clock").classes("w-20 text-right shrink-0").tooltip(
@@ -2263,6 +2417,9 @@ def render_workbench(
                                 first_agg_run = next((x for x in runs if x.get("included_in_aggregate", True) and x["stats"]["geomean"] is not None), None)
                                 first_gm = first_agg_run["stats"]["geomean"] if first_agg_run else None
                                 first_agg_id = int(first_agg_run["id"]) if first_agg_run else None
+                                first_fps_run = next((x for x in runs if (x.get("framerate_stats") or {}).get("avg_fps") is not None), None)
+                                first_fps = float(first_fps_run["framerate_stats"]["avg_fps"]) if first_fps_run else None
+                                first_fps_id = int(first_fps_run["id"]) if first_fps_run else None
                                 run_clocks = [
                                     float(x["gpu_clock_mhz"])
                                     for x in runs
@@ -2276,9 +2433,16 @@ def render_workbench(
                                     hard_cnt = int(pa.get("hard_count") or 0)
                                     soft_cnt = int(pa.get("soft_count") or 0)
                                     gm = r["stats"]["geomean"]
-                                    d_txt = "—"
-                                    if in_agg and rid != first_agg_id and gm is not None and first_gm is not None:
-                                        d_txt = f"{(float(gm) - float(first_gm)):+.2f}"
+                                    if is_fps_view:
+                                        f_st = r.get("framerate_stats") or {}
+                                        r_avg_fps = f_st.get("avg_fps")
+                                        d_txt = "—"
+                                        if rid != first_fps_id and r_avg_fps is not None and first_fps is not None:
+                                            d_txt = f"{(float(r_avg_fps) - float(first_fps)):+.1f}"
+                                    else:
+                                        d_txt = "—"
+                                        if in_agg and rid != first_agg_id and gm is not None and first_gm is not None:
+                                            d_txt = f"{(float(gm) - float(first_gm)):+.2f}"
 
                                     run_pickers = (
                                         (lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_osltt()))
@@ -2338,34 +2502,53 @@ def render_workbench(
                                                 ).tooltip(
                                                     "Unpaired PresentMon/CapFrameX run kept separate from OSLTT HW E2E aggregate"
                                                 )
-                                        ui.label(f"{r['stats']['count']}/{len(r['measurements'])}").classes(
-                                            "w-14 text-right shrink-0 ll-num"
-                                        )
-                                        ui.label(f"{fmt(gm)} ms").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
-                                        ui.label(f"±{fmt(r['stats']['stddev'])}").classes("w-14 text-right shrink-0 ll-num ll-text-muted")
-                                        anom_tip = (
-                                            f"Pooled case fences: {hard_cnt} hard anomal"
-                                            f"{'y' if hard_cnt == 1 else 'ies'} (<3.0 ms or >3× IQR), "
-                                            f"{soft_cnt} soft tail{'s' if soft_cnt != 1 else ''} (1.5×–3× IQR)"
-                                        )
-                                        with ui.row().classes(
-                                            "w-16 justify-end items-center gap-0.5 shrink-0 ll-num"
-                                        ).tooltip(anom_tip):
-                                            if hard_cnt == 0 and soft_cnt == 0:
-                                                ui.label("0").classes("ll-text-subtle")
-                                            else:
-                                                if hard_cnt > 0:
-                                                    ui.icon("flag", size="12px").classes("ll-text-danger")
+                                            if r.get("sc_telemetry"):
+                                                render_sc_run_badges(r["sc_telemetry"], compact=True)
+                                        if is_fps_view:
+                                            f_st = r.get("framerate_stats") or {}
+                                            r_avg_fps = f_st.get("avg_fps")
+                                            ui.label(f"{int(f_st.get('count') or 0)}").classes(
+                                                "w-14 text-right shrink-0 ll-num"
+                                            )
+                                            ui.label(
+                                                f"{fmt(r_avg_fps, 1)} FPS" if r_avg_fps is not None else "—"
+                                            ).classes("w-20 text-right shrink-0 ll-num font-semibold ll-text-positive")
+                                            ui.label(
+                                                f"±{fmt(f_st.get('stddev'), 1)}" if f_st.get("stddev") is not None else "—"
+                                            ).classes("w-14 text-right shrink-0 ll-num ll-text-muted")
+                                            ui.label(
+                                                f"{fmt(f_st.get('p05'), 1)}" if f_st.get("p05") is not None else "—"
+                                            ).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
+                                            ui.label(d_txt).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
+                                        else:
+                                            ui.label(f"{r['stats']['count']}/{len(r['measurements'])}").classes(
+                                                "w-14 text-right shrink-0 ll-num"
+                                            )
+                                            ui.label(f"{fmt(gm)} ms").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
+                                            ui.label(f"±{fmt(r['stats']['stddev'])}").classes("w-14 text-right shrink-0 ll-num ll-text-muted")
+                                            anom_tip = (
+                                                f"Pooled case fences: {hard_cnt} hard anomal"
+                                                f"{'y' if hard_cnt == 1 else 'ies'} (<3.0 ms or >3× IQR), "
+                                                f"{soft_cnt} soft tail{'s' if soft_cnt != 1 else ''} (1.5×–3× IQR)"
+                                            )
+                                            with ui.row().classes(
+                                                "w-16 justify-end items-center gap-0.5 shrink-0 ll-num"
+                                            ).tooltip(anom_tip):
+                                                if hard_cnt == 0 and soft_cnt == 0:
+                                                    ui.label("0").classes("ll-text-subtle")
                                                 else:
-                                                    ui.icon("flag", size="12px").classes("ll-text-warning")
-                                                ui.label(str(hard_cnt)).classes(
-                                                    "ll-text-danger font-semibold" if hard_cnt > 0 else "ll-text-subtle"
-                                                )
-                                                ui.label("/").classes("ll-text-subtle")
-                                                ui.label(str(soft_cnt)).classes(
-                                                    "ll-text-warning font-semibold" if soft_cnt > 0 else "ll-text-subtle"
-                                                )
-                                        ui.label(d_txt).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
+                                                    if hard_cnt > 0:
+                                                        ui.icon("flag", size="12px").classes("ll-text-danger")
+                                                    else:
+                                                        ui.icon("flag", size="12px").classes("ll-text-warning")
+                                                    ui.label(str(hard_cnt)).classes(
+                                                        "ll-text-danger font-semibold" if hard_cnt > 0 else "ll-text-subtle"
+                                                    )
+                                                    ui.label("/").classes("ll-text-subtle")
+                                                    ui.label(str(soft_cnt)).classes(
+                                                        "ll-text-warning font-semibold" if soft_cnt > 0 else "ll-text-subtle"
+                                                    )
+                                            ui.label(d_txt).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
                                         r_clk = r.get("gpu_clock_mhz")
                                         if r_clk is not None and float(r_clk) > 0.0:
                                             clk_i = round(float(r_clk))
@@ -2534,9 +2717,44 @@ def render_workbench(
                     return False
                 if l2_chart_state["mode"] != wb.get("case_chart_mode", "timeline"):
                     return False
+                if l2_chart_state["metric"] != str(wb.get("case_display_metric") or "latency"):
+                    return False
+                cur_fps_src = "present" if wb.get("case_fps_source") == "present" else "display"
+                if l2_chart_state["fps_source"] != cur_fps_src:
+                    return False
                 fresh_prec = _resolve_target_prec()
-                fresh_data = services.list_test_runs(cid, target_moe_ms=fresh_prec)
-                if l2_chart_state["mode"] == "waveforms":
+                fresh_data = services.list_test_runs(
+                    cid, target_moe_ms=fresh_prec, framerate_source=cur_fps_src
+                )
+                if bool(fresh_data.get("has_framerate_data")) != has_fps_data:
+                    return False
+                if l2_chart_state["metric"] == "framerate":
+                    fresh_rwf = _extract_runs_with_fps(fresh_data["runs"])
+                    chart_el = l2_chart_state["chart"]
+                    if (chart_el is None) != (not fresh_rwf):
+                        return False
+                    if chart_el is not None and fresh_rwf:
+                        fps_has_tl = any(bool(s) for _, _, s in fresh_rwf)
+                        src_lbl_now = "Present" if cur_fps_src == "present" else "Display"
+                        if l2_chart_state["mode"] == "timeline" and fps_has_tl:
+                            fps_pts = sum(len(s) for _, _, s in fresh_rwf)
+                            if echart_renderer_for_points(fps_pts) != l2_chart_state["renderer"]:
+                                return False
+                            new_opt = build_case_framerate_timeline_option(
+                                fresh_rwf,
+                                fresh_data.get("aggregate_framerate_stats") or {},
+                                pal,
+                                source_label=src_lbl_now,
+                            )
+                        else:
+                            new_opt, new_rids = build_case_framerate_boxplot_option(
+                                fresh_rwf, pal, source_label=src_lbl_now
+                            )
+                            l2_chart_state["run_ids_by_idx"] = list(new_rids)
+                        chart_el.options.clear()
+                        chart_el.options.update(new_opt)
+                        chart_el.update()
+                elif l2_chart_state["mode"] == "waveforms":
                     wf_h = l2_chart_state.get("wf_handle")
                     if wf_h is None or not any(r.get("has_osltt") for r in fresh_data["runs"]):
                         return False
@@ -2567,7 +2785,7 @@ def render_workbench(
                 l2_ctx["data"] = fresh_data
                 l2_ctx["target_prec_ms"] = fresh_prec
 
-                new_txt, new_cls = _format_agg_summary(fresh_data["aggregate_stats"])
+                new_txt, new_cls = _format_agg_summary(fresh_data, l2_chart_state["metric"])
                 l2_summary_lbl.set_text(new_txt)
                 l2_summary_lbl.classes(replace=new_cls)
                 if status_sel.value != fresh_tc["status"]:
@@ -2588,7 +2806,9 @@ def render_workbench(
         # =====================================================================
         def _render_level3_run(tc: dict[str, Any], run_id: int) -> None:
             cid = int(tc["id"])
-            data = services.list_test_runs(cid)
+            l3_fps_source = "present" if wb.get("case_fps_source") == "present" else "display"
+            l3_fps_src_label = "Present" if l3_fps_source == "present" else "Display"
+            data = services.list_test_runs(cid, framerate_source=l3_fps_source)
             r = next((x for x in data["runs"] if int(x["id"]) == run_id), None)
             if not r:
                 _render_level2_case(tc)
@@ -2614,14 +2834,14 @@ def render_workbench(
             soft_tail_ids = {int(x) for x in (diag.get("soft_tail_shot_ids") or [])}
             within_pooled_ids = {int(x) for x in (diag.get("within_pooled_iqr_shot_ids") or [])}
             active_hard_ids = [
-                int(m.get("sample_row_id", m["id"]))
+                int(m["sample_row_id"] if m.get("sample_row_id") is not None else m["id"])
                 for m in measurements
-                if not m.get("is_excluded") and int(m.get("sample_row_id", m["id"])) in hard_out_ids
+                if not m.get("is_excluded") and int(m["sample_row_id"] if m.get("sample_row_id") is not None else m["id"]) in hard_out_ids
             ]
             active_soft_ids = [
-                int(m.get("sample_row_id", m["id"]))
+                int(m["sample_row_id"] if m.get("sample_row_id") is not None else m["id"])
                 for m in measurements
-                if not m.get("is_excluded") and int(m.get("sample_row_id", m["id"])) in soft_tail_ids
+                if not m.get("is_excluded") and int(m["sample_row_id"] if m.get("sample_row_id") is not None else m["id"]) in soft_tail_ids
             ]
             hard_cnt = len(active_hard_ids)
             soft_cnt = len(active_soft_ids)
@@ -2736,11 +2956,48 @@ def render_workbench(
                             )
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
+                        r_fps_samples = list(r.get("framerate_samples") or [])
+                        r_fps_stats = r.get("framerate_stats") or {}
+                        run_has_fps = bool(r_fps_samples)
+                        run_display_metric = str(wb.get("case_display_metric") or "latency")
+                        if run_display_metric == "framerate" and not run_has_fps:
+                            run_display_metric = "latency"
+
+                        if run_has_fps:
+                            def set_run_display_metric(metric_val: str) -> None:
+                                if wb.get("case_display_metric") != metric_val:
+                                    wb["case_display_metric"] = metric_val
+                                    _refresh_detail_safe()
+
+                            segmented_toggle(
+                                [
+                                    ("latency", "Latency", "timer"),
+                                    ("framerate", "Framerate", "speed"),
+                                ],
+                                run_display_metric,
+                                set_run_display_metric,
+                            )
+
+                            if run_display_metric == "framerate":
+                                def set_run_fps_source(src_val: str) -> None:
+                                    if wb.get("case_fps_source") != src_val:
+                                        wb["case_fps_source"] = src_val
+                                        _refresh_detail_safe()
+
+                                segmented_toggle(
+                                    [
+                                        ("display", "Display", "monitor"),
+                                        ("present", "Present", "layers"),
+                                    ],
+                                    l3_fps_source,
+                                    set_run_fps_source,
+                                )
+
                         run_chart_mode = wb.get("run_chart_mode", "scatter")
-                        if not r.get("has_osltt"):
+                        if not r.get("has_osltt") or run_display_metric == "framerate":
                             run_chart_mode = "scatter"
 
-                        if r.get("has_osltt"):
+                        if r.get("has_osltt") and run_display_metric == "latency":
                             def set_run_chart_mode(mode: str) -> None:
                                 if wb.get("run_chart_mode") != mode:
                                     wb["run_chart_mode"] = mode
@@ -2805,11 +3062,19 @@ def render_workbench(
                             on_click=lambda: select_level2(cid),
                         ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2")
 
-            # Upper ECharts Pane (~46%): Inline Waveforms OR Shot-by-Shot Scatter
+            # Upper ECharts Pane (~46%): Inline Waveforms OR Framerate Over Time OR Shot-by-Shot Scatter
             l3_wf_handle: dict[str, Any] | None = None
             l3_sel_refresh_ref: dict[str, Callable[[], None] | None] = {"fn": None}
             with ui.element("div").classes("ll-upper-chart").style("flex: 0 0 46%;"):
-                if r.get("has_osltt") and run_chart_mode == "waveforms":
+                if run_display_metric == "framerate" and r_fps_samples:
+                    fps_opt = build_run_framerate_scatter_option(
+                        r_fps_samples, r_fps_stats, pal, source_label=l3_fps_src_label
+                    )
+                    ui.echart(
+                        fps_opt,
+                        renderer=echart_renderer_for_points(len(r_fps_samples)),
+                    ).classes("ll-echart-box")
+                elif r.get("has_osltt") and run_chart_mode == "waveforms":
                     l3_wf_handle = render_run_waveform_pane(
                         run_id,
                         cid,
@@ -2874,10 +3139,17 @@ def render_workbench(
                     with ui.element("div").classes("ll-col-scroll"):
                         if r.get("note"):
                             ui.label(f"Note: {r['note']}").classes("text-xs ll-text-muted px-3 py-2 ll-divider-b")
+                        if r.get("sc_telemetry"):
+                            render_sc_run_telemetry_panel(
+                                run_id,
+                                r["sc_telemetry"],
+                                dark_mode=dark_mode,
+                                ui_density=str(pal.get("density") or "comfortable"),
+                            )
                         cells = _telemetry_cells_from_run(r)
                         if cells:
                             _render_telemetry_cells(cells, tooltips=_telemetry_tooltips_from_run(r))
-                        else:
+                        elif not r.get("sc_telemetry"):
                             ui.label("No companion PresentMon / CapFrameX telemetry attached to this run.").classes(
                                 "text-xs ll-text-subtle p-3"
                             )
@@ -2934,7 +3206,7 @@ def render_workbench(
                                     ui.label("Exclude").classes("w-14 text-right shrink-0")
 
                                 for m in measurements:
-                                    s_rid = int(m.get("sample_row_id", m["id"]))
+                                    s_rid = int(m["sample_row_id"] if m.get("sample_row_id") is not None else m["id"])
                                     is_excl = bool(m.get("is_excluded"))
                                     is_hard = (not is_excl) and (s_rid in hard_out_ids)
                                     is_soft = (not is_excl) and (not is_hard) and (s_rid in soft_tail_ids)

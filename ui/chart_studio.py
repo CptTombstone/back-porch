@@ -17,6 +17,7 @@ import services
 from ui.chart_renderers import (
     ChartConfig,
     METRIC_SPECS,
+    OPTIONAL_PILL_GROUPS,
     PILL_GROUPS,
     TELEMETRY_KEYS,
     build_grouped_subtitle_pills,
@@ -213,6 +214,16 @@ def _preview_cache_key(
             bool(c.get("pipeline_breakdown")),
             str(c.get("tested_app") or ""),
             str(c.get("tech_stack_key") or ""),
+            (
+                (
+                    (c.get("sc_telemetry_summary") or {}).get("dominant_location"),
+                    (c.get("sc_telemetry_summary") or {}).get("dominant_shard_id"),
+                    _r((c.get("sc_telemetry_summary") or {}).get("server_fps_mean_avg"), 1),
+                    _r((c.get("sc_telemetry_summary") or {}).get("ping_ms_mean_avg"), 0),
+                )
+                if isinstance(c.get("sc_telemetry_summary"), dict)
+                else None
+            ),
         )
         for c in chosen
     )
@@ -1251,7 +1262,10 @@ def render_chart_studio_workspace(
                     with ui.column().classes("w-full gap-1"):
                         ui.label("Visible Pill Groups").classes("text-[0.6875rem] ll-text-subtle")
                         with ui.row().classes("w-full gap-1 flex-wrap"):
-                            for gid, glabel in PILL_GROUPS:
+                            groups_to_show = list(PILL_GROUPS)
+                            if any(isinstance(c.get("sc_telemetry_summary"), dict) for c in measured):
+                                groups_to_show.extend(OPTIONAL_PILL_GROUPS)
+                            for gid, glabel in groups_to_show:
                                 is_on = gid in cfg.pill_groups
 
                                 def _toggle_grp(group_id: str = gid) -> None:

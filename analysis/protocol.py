@@ -98,7 +98,12 @@ def _load_case_labels_conn(conn: sqlite3.Connection, project_id: int) -> dict[in
         fg_items = [s for s in st if s.get("generates_frames")]
         lat_items = [s for s in st if s.get("reduces_latency") and not s.get("generates_frames")]
         if fg_items:
-            fg_txt = " + ".join(fg_factor_label(s) for s in fg_items)
+            fg_parts: list[str] = []
+            for s in fg_items:
+                t_name = str(s.get("technology_name") or "").strip()
+                fac = fg_factor_label(s.get("mode"), s.get("multiplier"), s.get("target_fps"))
+                fg_parts.append(f"{t_name} {fac}".strip() if fac else t_name)
+            fg_txt = " + ".join(p for p in fg_parts if p) or "Baseline"
         else:
             fg_txt = "Baseline"
         if lat_items:

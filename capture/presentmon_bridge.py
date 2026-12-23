@@ -127,12 +127,12 @@ def is_lossless_scaling_case(tc: dict[str, Any] | None) -> bool:
 
 
 def infer_target_process_from_case(tc: dict[str, Any] | None) -> str:
-    """Default to LosslessScaling.exe for LSFG test cases, else the case's application executable."""
+    """Default to LosslessScaling.exe for LSFG test cases, else the case's application/project executable."""
     if not tc:
         return ""
     if is_lossless_scaling_case(tc):
         return _LOSSLESS_EXE
-    return str(tc.get("app_executable") or "").strip()
+    return str(tc.get("app_executable") or tc.get("target_game_exe") or "").strip()
 
 
 def play_audio_cue(
@@ -216,6 +216,7 @@ class PresentMonBridgeController:
         *,
         event_bus: Any = None,
         on_session_complete: Callable[[dict[str, Any]], None] | None = None,
+        on_recording_started: Callable[[int], None] | None = None,
         popen_factory: Callable[..., Any] | None = None,
         beep_fn: Callable[[int, int], Any] | None = None,
         staging_dir: Path | None = None,
@@ -223,6 +224,7 @@ class PresentMonBridgeController:
     ) -> None:
         self._events = event_bus
         self._on_session_complete = on_session_complete
+        self._on_recording_started = on_recording_started
         self._popen_factory = popen_factory or subprocess.Popen
         self._beep_fn = beep_fn
         self._async_audio = async_audio
@@ -238,6 +240,8 @@ class PresentMonBridgeController:
         self._audio_enabled = True
         self._had_error = False
         self._warned_this_run = False
+        self._recording_started_notified = False
+        self._recording_started_mono: float | None = None
 
     def _copy_snap_locked(self) -> BridgeSnapshot:
         return replace(
@@ -372,6 +376,8 @@ class PresentMonBridgeController:
             self._audio_enabled = bool(audio_enabled)
             self._had_error = False
             self._warned_this_run = False
+            self._recording_started_notified = False
+            self._recording_started_mono = None
             self._snap = BridgeSnapshot(
                 state="STARTING",
                 case_id=int(case_id),
@@ -473,6 +479,7 @@ class PresentMonBridgeController:
         play_kind: str | None = None
         emit_kind: str | None = None
         emit_extra: dict[str, Any] = {}
+        notify_rec_case_id: int | None = None
 
         with self._lock:
             if ev == "session_open":
@@ -500,6 +507,10 @@ class PresentMonBridgeController:
                 self._snap.fullscreen_window = dict(fs_win) if isinstance(fs_win, dict) else None
                 self._snap.frames = int(obj.get("frames") or 0)
                 play_kind = "locked" if self._snap.wait_for_start else "recording_started"
+                if not self._snap.wait_for_start and not self._recording_started_notified:
+                    self._recording_started_notified = True
+                    self._recording_started_mono = time.monotonic()
+                    notify_rec_case_id = self._snap.case_id
                 emit_kind = "locked"
                 emit_extra.update(
                     {
@@ -513,9 +524,17 @@ class PresentMonBridgeController:
             elif ev == "recording_started":
                 self._snap.state = "RECORDING"
                 play_kind = "recording_started"
+                if not self._recording_started_notified:
+                    self._recording_started_notified = True
+                    self._recording_started_mono = time.monotonic()
+                    notify_rec_case_id = self._snap.case_id
                 emit_kind = "recording_started"
             elif ev == "recording":
                 self._snap.state = "RECORDING"
+                if not self._recording_started_notified:
+                    self._recording_started_notified = True
+                    self._recording_started_mono = time.monotonic()
+                    notify_rec_case_id = self._snap.case_id
                 self._snap.frames = int(obj.get("frames") or self._snap.frames)
                 for key in ("gpu_power_w", "gpu_load_pct", "gpu_temp_c", "gpu_clock_mhz", "vram_used_mb", "cpu_load_pct"):
                     if obj.get(key) is not None:
@@ -547,6 +566,11 @@ class PresentMonBridgeController:
 
         if play_kind:
             self._play_cue(play_kind)
+        if notify_rec_case_id is not None and self._on_recording_started is not None:
+            try:
+                self._on_recording_started(int(notify_rec_case_id))
+            except Exception:
+                pass
         if emit_kind:
             self._emit(emit_kind, **emit_extra)
 
@@ -641,12 +665,18 @@ class PresentMonBridgeController:
             elif (not discard) and (final_snap.frames > 0):
                 self._play_cue("stopped")
 
+            elapsed_s = (
+                max(0.0, time.monotonic() - self._recording_started_mono)
+                if self._recording_started_mono is not None
+                else None
+            )
             result = {
                 "case_id": case_id,
                 "process_name": final_snap.process_name,
                 "pid": final_snap.pid,
                 "swapchain": final_snap.swapchain,
                 "frames": final_snap.frames,
+                "duration_s": elapsed_s,
                 "stop_reason": stop_reason,
                 "early_stop": early_stop,
                 "returncode": rc,

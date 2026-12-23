@@ -275,11 +275,20 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
         "avg_pc_latency_ms": safe_mean(all_pc_latency, positive_only=True),
     }
 
+    valid_presents = [
+        f for v in all_presents if (f := parse_finite_float(v, positive_only=True)) is not None
+    ]
+
     return {
         "file_name": filename,
         "capture_hash": capture_hash,
         "hw_telemetry": hw_telemetry,
         "frametime": frametime,
+        "frametime_series": {
+            "frame_count": max(len(valid_presents), len(all_valid_disp_change)),
+            "presents_ms": valid_presents,
+            "display_ms": all_valid_disp_change,
+        },
         "pc_latency_samples": pc_latency_samples,
         "latency_samples": latency_samples,
     }

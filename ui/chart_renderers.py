@@ -34,6 +34,7 @@ from analysis.pareto import (
     extract_effective_fps,
     format_pareto_metric,
 )
+from analysis.sc_telemetry import build_sc_chart_studio_pill
 from stats import (
     compute_cluster_ci95,
     compute_metric_omnibus,
@@ -234,7 +235,10 @@ PILL_GROUPS: tuple[tuple[str, str], ...] = (
     ("tech_versions", "Tech Versions"),
     ("stats", "Stats"),
 )
-DEFAULT_PILL_GROUPS: tuple[str, ...] = tuple(k for k, _ in PILL_GROUPS)
+OPTIONAL_PILL_GROUPS: tuple[tuple[str, str], ...] = (
+    ("sc_telemetry", "Star Citizen"),
+)
+DEFAULT_PILL_GROUPS: tuple[str, ...] = tuple(k for k, _ in (*PILL_GROUPS, *OPTIONAL_PILL_GROUPS))
 
 
 @dataclass
@@ -792,6 +796,12 @@ def build_grouped_subtitle_pills(
                     "grad_ec": [s["ec"] for s in v_styles],
                 }
             pills.append((pill_text, style))
+
+    # 5b. sc_telemetry: Compact Star Citizen context pill when all included cases share consistent SC metadata
+    if "sc_telemetry" in enabled:
+        sc_pill = build_sc_chart_studio_pill(cases)
+        if sc_pill:
+            pills.append(sc_pill)
 
     # 6. stats: Combined Kruskal-Wallis stats pill (latency sample+run KW, or run-level KW for telemetry metrics)
     _pareto_has_latency = cfg.chart_type == "pareto" and (
