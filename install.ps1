@@ -30,8 +30,9 @@ function Find-Python311Plus {
         $cmd = Get-Command $c.Exe -ErrorAction SilentlyContinue
         if (-not $cmd) { continue }
         try {
-            $candidateArgs = $c.Prefix + @("-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")
-            $verStr = (& $c.Exe @candidateArgs 2>$null | Select-Object -First 1).Trim()
+            $candidateArgs = $c.Prefix + @("-")
+            $verCode = "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')"
+            $verStr = ($verCode | & $c.Exe @candidateArgs 2>$null | Select-Object -First 1).Trim()
             if ($verStr -match '^(\d+)\.(\d+)\.(\d+)$') {
                 $maj = [int]$Matches[1]
                 $min = [int]$Matches[2]
@@ -96,7 +97,7 @@ if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
 
 # 4. Verify core + optional packages
 Write-Step "Verifying installed packages"
-$verifyScript = @"
+$verifyScript = @'
 import importlib, importlib.metadata as md
 pkgs = [
     ("nicegui", "nicegui"),
@@ -109,8 +110,8 @@ pkgs = [
 for mod, dist in pkgs:
     importlib.import_module(mod)
     print(f"  [OK] {dist:<12} {md.version(dist)}")
-"@
-& $venvPy -c $verifyScript
+'@
+$verifyScript | & $venvPy -
 if ($LASTEXITCODE -ne 0) { throw "Package verification failed." }
 
 function Invoke-FetchLatestReleaseDb {
@@ -214,15 +215,15 @@ function Invoke-FetchLatestReleaseDb {
         Move-Item -LiteralPath $stageTarget -Destination $TargetDbPath -Force
         Write-Host "Installed $($extractedDb.Name) from release '$releaseTag' -> $TargetDbPath" -ForegroundColor Green
 
-        $migCode = @"
+        $migCode = @'
 import db
 res = db.init_db()
 if res.get('migrated'):
     print(f"[OK] Release DB migrated: {res['presets_created']} preset(s) created, {res['apps_deduplicated']} duplicate app(s) merged, {res['cases_updated']} case(s) updated.")
 else:
     print("[OK] Release DB schema verified and up to date.")
-"@
-        & $VenvPython -c $migCode
+'@
+        $migCode | & $VenvPython -
         if ($LASTEXITCODE -ne 0) {
             throw "Automatic schema migration failed for downloaded release database."
         }
@@ -235,7 +236,7 @@ else:
 }
 
 # 5. Optional: Fetch latest GitHub release dataset, then initialize or migrate SQLite database
-$dbPath = (& $venvPy -c "import db; print(db.resolve_db_path())").Trim()
+$dbPath = ("import db; print(db.resolve_db_path())" | & $venvPy - | Select-Object -First 1).Trim()
 if (-not $dbPath) {
     $dbPath = Join-Path $PSScriptRoot "back_porch.db"
 }
@@ -259,9 +260,9 @@ if ($shouldFetchDb) {
 
 if (-not $fetchedReleaseDb) {
     Write-Step "Checking SQLite database state ($dbName)"
-    $dbState = (& $venvPy -c @"
-import sqlite3, pathlib
-p = pathlib.Path(r'$dbPath')
+    $dbStateScript = @'
+import sqlite3, pathlib, sys
+p = pathlib.Path(sys.argv[1])
 if not p.exists():
     print('MISSING')
 else:
@@ -274,7 +275,8 @@ else:
         print('V1')
     else:
         print('EMPTY')
-"@).Trim()
+'@
+    $dbState = ($dbStateScript | & $venvPy - $dbPath | Select-Object -First 1).Trim()
 
     switch ($dbState) {
         "V1" {
@@ -293,7 +295,16 @@ else:
         }
         "V2" {
             Write-Host "Verifying & migrating existing database ($dbName)..." -ForegroundColor Cyan
-            & $venvPy -c "import db; p = db.resolve_db_path(); res = db.init_db(p); print('[OK] Migrated database (' + str(res['presets_created']) + ' presets, ' + str(res['apps_deduplicated']) + ' merged apps).' if res.get('migrated') else f'[OK] Existing database verified ({p.name}).')"
+            $verifyDbScript = @'
+import db
+p = db.resolve_db_path()
+res = db.init_db(p)
+if res.get('migrated'):
+    print(f"[OK] Migrated database ({res['presets_created']} presets, {res['apps_deduplicated']} merged apps).")
+else:
+    print(f"[OK] Existing database verified ({p.name}).")
+'@
+            $verifyDbScript | & $venvPy -
             if ($LASTEXITCODE -ne 0) { throw "Database verification/migration failed." }
         }
         default {
