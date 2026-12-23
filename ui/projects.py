@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Callable
 
 from nicegui import run, ui
 
+from analysis.metrics import (
+    DEFAULT_CI_TARGET_MODE,
+    DEFAULT_CI_TARGET_PCT,
+    PRECISION_TIERS,
+    format_project_precision_summary,
+    normalize_ci_target_mode,
+    precision_tier_for_config,
+)
 import publish_release as release_exporter
 import services
 from stats import DEFAULT_TARGET_MOE_MS
@@ -12,6 +21,118 @@ from ui.matrix_planner import (
     open_matrix_planner_dialog,
     render_matrix_planner_workspace,
 )
+
+
+_PRECISION_PRESET_OPTIONS: dict[str, str] = {
+    "screening": PRECISION_TIERS["screening"]["label"],
+    "standard": PRECISION_TIERS["standard"]["label"],
+    "strict": PRECISION_TIERS["strict"]["label"],
+    "custom_pct": "Custom (%)",
+    "absolute": "Custom Fixed (native unit)",
+}
+
+
+def _render_precision_target_selector(
+    *,
+    init_mode: str = DEFAULT_CI_TARGET_MODE,
+    init_pct: float = DEFAULT_CI_TARGET_PCT,
+    init_abs: float = DEFAULT_TARGET_MOE_MS,
+) -> Callable[[], tuple[str, float, float]]:
+    """Render unified Project Precision Target selector with live resolvable-delta helper."""
+    norm_mode = normalize_ci_target_mode(init_mode)
+    cur_pct = max(0.1, float(init_pct or DEFAULT_CI_TARGET_PCT))
+    cur_abs = max(0.1, float(init_abs or DEFAULT_TARGET_MOE_MS))
+    init_preset = precision_tier_for_config(norm_mode, cur_pct)
+
+    state: dict[str, Any] = {
+        "preset": init_preset,
+        "pct": cur_pct,
+        "abs": cur_abs,
+    }
+
+    def _helper_text() -> str:
+        p = state["preset"]
+        if p == "absolute":
+            v = max(0.05, float(state["abs"] or DEFAULT_TARGET_MOE_MS))
+            res_d = math.sqrt(2.0) * v
+            return (
+                f"Fixed (±{v:g} native units) · Resolves ≥ {res_d:.2g}-unit two-case differences "
+                "using the active metric's native unit (ms, FPS, W, or mJ/frame)."
+            )
+        pct_v = float(PRECISION_TIERS[p]["pct"]) if p in PRECISION_TIERS else max(0.1, float(state["pct"] or DEFAULT_CI_TARGET_PCT))
+        res_pct = math.sqrt(2.0) * pct_v
+        tier_lbl = PRECISION_TIERS[p]["label"] if p in PRECISION_TIERS else f"Custom (±{pct_v:g}%)"
+        return (
+            f"{tier_lbl} · Resolves ≥ {res_pct:.1f}% differences across Latency, FPS, Frametime, "
+            "and Energy (with practical measurement noise floors)."
+        )
+
+    with ui.column().classes("w-full gap-1.5"):
+        with ui.row().classes("w-full gap-2.5 items-center flex-nowrap"):
+            preset_sel = ui.select(
+                _PRECISION_PRESET_OPTIONS,
+                value=init_preset,
+                label="Precision Target",
+            ).props("dense outlined options-dense").classes("flex-1")
+
+            custom_pct_in = ui.number(
+                "Target (± %)",
+                value=cur_pct,
+                min=0.1,
+                max=50.0,
+                step=0.25,
+                format="%.2f",
+            ).props("dense outlined").classes("w-36 ll-num")
+
+            custom_abs_in = ui.number(
+                "Fixed (± unit)",
+                value=cur_abs,
+                min=0.1,
+                max=5000.0,
+                step=0.1,
+                format="%.2f",
+            ).props("dense outlined").classes("w-36 ll-num")
+
+        helper_lbl = ui.label(_helper_text()).classes("text-[0.6875rem] ll-text-subtle leading-snug")
+
+    def _sync_vis() -> None:
+        p = str(preset_sel.value or "standard")
+        state["preset"] = p
+        custom_pct_in.set_visibility(p == "custom_pct")
+        custom_abs_in.set_visibility(p == "absolute")
+        helper_lbl.set_text(_helper_text())
+
+    def _on_pct_change(e: Any) -> None:
+        try:
+            state["pct"] = max(0.1, min(50.0, float(e.value)))
+        except (TypeError, ValueError):
+            pass
+        helper_lbl.set_text(_helper_text())
+
+    def _on_abs_change(e: Any) -> None:
+        try:
+            state["abs"] = max(0.05, float(e.value))
+        except (TypeError, ValueError):
+            pass
+        helper_lbl.set_text(_helper_text())
+
+    preset_sel.on_value_change(lambda _e: _sync_vis())
+    custom_pct_in.on_value_change(_on_pct_change)
+    custom_abs_in.on_value_change(_on_abs_change)
+    _sync_vis()
+
+    def _read() -> tuple[str, float, float]:
+        p = str(preset_sel.value or "standard")
+        if p == "absolute":
+            val_abs = max(0.1, float(custom_abs_in.value if custom_abs_in.value not in (None, "") else cur_abs))
+            return ("absolute", cur_pct, val_abs)
+        if p in PRECISION_TIERS:
+            val_pct = float(PRECISION_TIERS[p]["pct"])
+        else:
+            val_pct = max(0.1, min(50.0, float(custom_pct_in.value if custom_pct_in.value not in (None, "") else cur_pct)))
+        return ("relative", val_pct, cur_abs)
+
+    return _read
 
 
 def format_compact_sample_count(count: int | None) -> str:
@@ -31,7 +152,7 @@ def open_edit_project_dialog(
     *,
     on_saved: Callable[[], None],
 ) -> None:
-    """Open the Edit Project modal with target runs, min shots, and CI target (± ms)."""
+    """Open the Edit Project modal with target runs, min shots, and unified Precision Target."""
     with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-md p-5 gap-3"):
         with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
             ui.label(f"Edit Project #{editing_proj['id']}").classes("text-base font-semibold ll-text")
@@ -52,13 +173,12 @@ def open_edit_project_dialog(
                 value=int(editing_proj.get("min_valid_shots_per_run") or 30),
                 min=1,
             ).props("dense outlined").classes("flex-1 ll-num")
-            ci_in = ui.number(
-                "CI Target (± ms)",
-                value=float(editing_proj.get("target_ci_moe_ms") or DEFAULT_TARGET_MOE_MS),
-                min=0.1,
-                step=0.1,
-                format="%.1f",
-            ).props("dense outlined").classes("flex-1 ll-num")
+
+        read_precision = _render_precision_target_selector(
+            init_mode=str(editing_proj.get("ci_target_mode") or DEFAULT_CI_TARGET_MODE),
+            init_pct=float(editing_proj.get("ci_target_pct") or DEFAULT_CI_TARGET_PCT),
+            init_abs=float(editing_proj.get("target_ci_moe_ms") or DEFAULT_TARGET_MOE_MS),
+        )
 
         def save_proj() -> None:
             name_val = (name_in.value or "").strip()
@@ -67,7 +187,7 @@ def open_edit_project_dialog(
                 return
             t_runs = max(1, int(runs_in.value or 3))
             m_shots = max(1, int(shots_in.value or 30))
-            ci_val = max(0.1, float(ci_in.value if ci_in.value not in (None, "") else DEFAULT_TARGET_MOE_MS))
+            ci_mode, ci_pct, ci_abs = read_precision()
             try:
                 services.update_project(
                     int(editing_proj["id"]),
@@ -75,7 +195,9 @@ def open_edit_project_dialog(
                     description=desc_in.value,
                     target_runs_per_case=t_runs,
                     min_valid_shots_per_run=m_shots,
-                    target_ci_moe_ms=ci_val,
+                    target_ci_moe_ms=ci_abs,
+                    ci_target_mode=ci_mode,
+                    ci_target_pct=ci_pct,
                 )
             except Exception as exc:
                 ui.notify(f"Failed updating project: {exc}", type="negative")
@@ -135,28 +257,27 @@ def open_new_project_wizard(
                         shots_in = ui.number(
                             "Min Valid Shots / Run", value=30, min=1
                         ).props("dense outlined").classes("flex-1 ll-num")
-                        ci_in = ui.number(
-                            "CI Target (± ms)",
-                            value=DEFAULT_TARGET_MOE_MS,
-                            min=0.1,
-                            step=0.1,
-                            format="%.1f",
-                        ).props("dense outlined").classes("flex-1 ll-num")
+
+                    read_precision = _render_precision_target_selector(
+                        init_mode=DEFAULT_CI_TARGET_MODE,
+                        init_pct=DEFAULT_CI_TARGET_PCT,
+                        init_abs=DEFAULT_TARGET_MOE_MS,
+                    )
 
                     def _read_step1() -> dict[str, Any] | None:
                         name_val = (name_in.value or "").strip()
                         if not name_val:
                             ui.notify("Project name is required", type="warning")
                             return None
+                        ci_mode, ci_pct, ci_abs = read_precision()
                         return {
                             "name": name_val,
                             "description": desc_in.value,
                             "target_runs_per_case": max(1, int(runs_in.value or 3)),
                             "min_valid_shots_per_run": max(1, int(shots_in.value or 30)),
-                            "target_ci_moe_ms": max(
-                                0.1,
-                                float(ci_in.value if ci_in.value not in (None, "") else DEFAULT_TARGET_MOE_MS),
-                            ),
+                            "target_ci_moe_ms": ci_abs,
+                            "ci_target_mode": ci_mode,
+                            "ci_target_pct": ci_pct,
                         }
 
                     def _create_empty() -> None:
@@ -423,6 +544,9 @@ def render_projects_tab(
                 osltt_n = int(p.get("osltt_sample_count") or 0)
                 pm_n = int(p.get("presentmon_sample_count") or 0)
                 ci_target = float(p.get("target_ci_moe_ms") or DEFAULT_TARGET_MOE_MS)
+                ci_mode = normalize_ci_target_mode(p.get("ci_target_mode"))
+                ci_pct_cfg = float(p.get("ci_target_pct") or DEFAULT_CI_TARGET_PCT)
+                ci_summary_lbl = format_project_precision_summary(ci_mode, ci_pct_cfg, ci_target)
                 ci_total = int(p.get("ci_target_case_count", p.get("publishable_case_count", total_c)) or 0)
                 ci_conv = int(p.get("ci_converged_count") or 0)
                 ci_pct = p.get("ci_converged_pct")
@@ -454,7 +578,7 @@ def render_projects_tab(
                         if p.get("description"):
                             desc_bits.append(str(p["description"]))
                         desc_bits.append(
-                            f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} samples/run · CI ±{ci_target:g} ms"
+                            f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} samples/run · CI {ci_summary_lbl}"
                         )
                         ui.label(" · ".join(desc_bits)).classes("text-xs ll-text-muted truncate")
 
@@ -477,7 +601,7 @@ def render_projects_tab(
                         ui.label(pm_txt).classes("text-[0.6875rem] ll-text-muted whitespace-nowrap")
 
                     # CI Target Convergence column (excludes COMPLETED-PRIVATE cases)
-                    ci_tip = f"Publishable cases converged within ±{ci_target:g} ms 95% CI ({ci_conv} of {ci_total}"
+                    ci_tip = f"Publishable cases converged within {ci_summary_lbl} 95% CI ({ci_conv} of {ci_total}"
                     ci_tip += f", {priv_c} private excluded)" if priv_c > 0 else ")"
                     with ui.column().classes("w-36 shrink-0 gap-0.5").tooltip(ci_tip):
                         if ci_total == 0 or ci_pct is None:

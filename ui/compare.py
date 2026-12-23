@@ -84,6 +84,7 @@ def ensure_compare_state(ui_state: dict[str, Any], active_project_id: int | None
             "wf_show_raw": True,
             "wf_show_iqr": True,
             "show_labels": True,
+            "sort_best_first": False,
             "show_slider": True,
             "picker_open": True,
             "picker_scope": "active",  # "active" | "all" | int project_id
@@ -94,6 +95,7 @@ def ensure_compare_state(ui_state: dict[str, Any], active_project_id: int | None
         },
     )
     cs.setdefault("expanded_cases", set())
+    cs.setdefault("sort_best_first", False)
     cs["last_active_pid"] = active_project_id
     return cs
 
@@ -293,6 +295,7 @@ def render_compare_tab(
                     dom,
                     metric,
                     agg=cs["osltt_agg"],
+                    sort_best_first=bool(cs.get("sort_best_first", False)),
                 )
             elif subtab == "lines":
                 metric = cs["osltt_metric"] if dom == "OSLTT" else cs["pm_line_metric"]
@@ -829,6 +832,14 @@ def render_compare_tab(
                             )
 
                     with ui.row().classes("items-center gap-2 flex-wrap"):
+                        if subtab == "bars":
+                            ui.checkbox(
+                                "Best First",
+                                value=bool(cs.get("sort_best_first", False)),
+                                on_change=lambda e: (cs.__setitem__("sort_best_first", bool(e.value)), _trigger_chart_reload()),
+                            ).props("dense").classes("text-xs ll-text-muted").tooltip(
+                                "Sort bars by metric polarity (higher FPS first, lower latency/power first)"
+                            )
                         if subtab in ("bars", "variances"):
                             ui.checkbox(
                                 "Labels",

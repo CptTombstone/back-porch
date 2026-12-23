@@ -4,6 +4,8 @@ from collections.abc import Sequence
 import math
 from typing import Any, NamedTuple
 
+from analysis.metrics import compute_energy_per_frame_mj, get_metric_spec
+
 
 class ParetoResult(NamedTuple):
     """Result of 2D Pareto frontier analysis."""
@@ -12,85 +14,102 @@ class ParetoResult(NamedTuple):
     dominated_by: dict[int, int]
 
 
+def _pareto_from_spec(
+    key: str,
+    metric_id: str,
+    *,
+    label: str | None = None,
+    short_label: str | None = None,
+    unit: str | None = None,
+    fmt: str | None = None,
+) -> dict[str, Any]:
+    spec = get_metric_spec(metric_id)
+    return {
+        "key": key,
+        "metric_id": spec.id,
+        "label": label or spec.label,
+        "short_label": short_label or spec.short_label,
+        "unit": unit if unit is not None else spec.unit,
+        "direction": spec.direction,
+        "higher_is_better": spec.higher_is_better,
+        "direction_hint": spec.direction_hint,
+        "fmt": fmt or spec.fmt_str,
+        "is_latency": spec.is_latency,
+    }
+
+
 PARETO_AXIS_METRICS: dict[str, dict[str, Any]] = {
-    "effective_fps": {
-        "key": "effective_fps",
-        "label": "Effective FPS",
-        "short_label": "FPS",
-        "unit": "FPS",
-        "direction": "higher",
-        "fmt": "{:.0f}",
-        "is_latency": False,
-    },
-    "latency_geomean_ms": {
-        "key": "latency_geomean_ms",
-        "label": "E2E Latency (Geomean)",
-        "short_label": "Latency",
-        "unit": "ms",
-        "direction": "lower",
-        "fmt": "{:.2f}",
-        "is_latency": True,
-    },
-    "latency_median_ms": {
-        "key": "latency_median_ms",
-        "label": "E2E Latency (Median)",
-        "short_label": "Med Latency",
-        "unit": "ms",
-        "direction": "lower",
-        "fmt": "{:.2f}",
-        "is_latency": True,
-    },
-    "latency_p95_ms": {
-        "key": "latency_p95_ms",
-        "label": "E2E Latency (P95)",
-        "short_label": "P95 Latency",
-        "unit": "ms",
-        "direction": "lower",
-        "fmt": "{:.2f}",
-        "is_latency": True,
-    },
-    "gpu_power_w": {
-        "key": "gpu_power_w",
-        "label": "GPU Power (W)",
-        "short_label": "Power",
-        "unit": "W",
-        "direction": "lower",
-        "fmt": "{:.0f}",
-        "is_latency": False,
-    },
+    "effective_fps": _pareto_from_spec(
+        "effective_fps",
+        "pm_fps_display",
+        label="Effective FPS",
+        short_label="FPS",
+        fmt="{:.0f}",
+    ),
+    "latency_geomean_ms": _pareto_from_spec(
+        "latency_geomean_ms",
+        "osltt_stock_ms",
+        label="E2E Latency (Geomean)",
+        short_label="Latency",
+    ),
+    "latency_median_ms": _pareto_from_spec(
+        "latency_median_ms",
+        "osltt_stock_ms",
+        label="E2E Latency (Median)",
+        short_label="Med Latency",
+    ),
+    "latency_p95_ms": _pareto_from_spec(
+        "latency_p95_ms",
+        "osltt_stock_ms",
+        label="E2E Latency (P95)",
+        short_label="P95 Latency",
+    ),
+    "gpu_power_w": _pareto_from_spec(
+        "gpu_power_w",
+        "pm_gpu_power_w",
+        label="GPU Power (W)",
+        short_label="Power",
+    ),
     "gpu_work_index_pct": {
         "key": "gpu_work_index_pct",
+        "metric_id": None,
         "label": "GPU Work Index (%)",
         "short_label": "GPU Work",
         "unit": "%",
         "direction": "lower",
+        "higher_is_better": False,
+        "direction_hint": "lower is better",
         "fmt": "{:.1f}",
         "is_latency": False,
     },
-    "mj_per_frame": {
-        "key": "mj_per_frame",
-        "label": "Energy / Frame (mJ)",
-        "short_label": "mJ/frame",
-        "unit": "mJ",
-        "direction": "lower",
-        "fmt": "{:.0f}",
-        "is_latency": False,
-    },
+    "mj_per_frame": _pareto_from_spec(
+        "mj_per_frame",
+        "pm_energy_per_frame_mj",
+        label="Energy / Frame (mJ)",
+        short_label="mJ/frame",
+        unit="mJ",
+    ),
     "fps_per_watt": {
         "key": "fps_per_watt",
+        "metric_id": None,
         "label": "Efficiency (FPS / Watt)",
         "short_label": "FPS/W",
         "unit": "FPS/W",
         "direction": "higher",
+        "higher_is_better": True,
+        "direction_hint": "higher is better",
         "fmt": "{:.2f}",
         "is_latency": False,
     },
     "weighted_score": {
         "key": "weighted_score",
+        "metric_id": None,
         "label": "Weighted Score (0–100)",
         "short_label": "Score",
         "unit": "pts",
         "direction": "higher",
+        "higher_is_better": True,
+        "direction_hint": "higher is better",
         "fmt": "{:.1f}",
         "is_latency": False,
     },
@@ -196,7 +215,7 @@ def extract_case_pareto_metrics(
         tc.get("mj_per_frame") if tc.get("mj_per_frame") is not None else wm.get("mj_per_frame")
     )
     if mj_frame is None and pwr is not None and fps is not None and fps > 0.0:
-        mj_frame = (1000.0 * pwr) / fps
+        mj_frame = compute_energy_per_frame_mj(pwr, 1000.0 / fps)
 
     return {
         "latency_geomean_ms": lat_gm,

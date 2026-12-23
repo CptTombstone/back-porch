@@ -25,6 +25,7 @@ from analysis.invariants import (
     fg_stages_or_fallback,
     short_tech_pill_name,
 )
+from analysis.metrics import get_metric_spec
 from analysis.pareto import (
     PARETO_AXIS_METRICS,
     compute_pareto_frontier_2d,
@@ -99,117 +100,130 @@ def _register_bundled_fonts(fonts_dir: Path | None = None) -> list[Path]:
 _register_bundled_fonts()
 
 
+def _studio_metric_entry(
+    *,
+    label: str,
+    suffix: str,
+    fmt: str,
+    metric_id: str | None = None,
+    higher_is_better: bool | None = None,
+    include_direction: bool = True,
+    is_latency: bool | None = None,
+    pct_scale: bool = False,
+) -> dict[str, Any]:
+    spec = get_metric_spec(metric_id) if metric_id else None
+    hib = spec.higher_is_better if spec is not None else bool(higher_is_better)
+    dir_hint = spec.direction_hint if spec is not None else ("higher is better" if hib else "lower is better")
+    lat_flag = spec.is_latency if (spec is not None and is_latency is None) else bool(is_latency)
+    axis = f"{label}\n{dir_hint}" if include_direction else label
+    v_axis = f"{label} — {dir_hint}" if include_direction else label
+    entry: dict[str, Any] = {
+        "metric_id": spec.id if spec is not None else None,
+        "label": label,
+        "axis": axis,
+        "v_axis": v_axis,
+        "fmt": fmt,
+        "suffix": suffix,
+        "unit": spec.unit if spec is not None else suffix.strip(),
+        "is_latency": lat_flag,
+        "higher_is_better": hib,
+        "direction_hint": dir_hint if include_direction else "",
+    }
+    if pct_scale:
+        entry["pct_scale"] = True
+    return entry
+
+
 METRIC_SPECS: dict[str, dict[str, Any]] = {
-    "geomean": {
-        "label": "Latency · Geomean (ms)",
-        "axis": "Latency · Geomean (ms)\nlower is better",
-        "v_axis": "Latency · Geomean (ms) — lower is better",
-        "fmt": "{:.2f}",
-        "suffix": " ms",
-        "is_latency": True,
-    },
-    "mean": {
-        "label": "Latency · Mean (ms)",
-        "axis": "Latency · Mean (ms)\nlower is better",
-        "v_axis": "Latency · Mean (ms) — lower is better",
-        "fmt": "{:.2f}",
-        "suffix": " ms",
-        "is_latency": True,
-    },
-    "median": {
-        "label": "Latency · Median (ms)",
-        "axis": "Latency · Median (ms)\nlower is better",
-        "v_axis": "Latency · Median (ms) — lower is better",
-        "fmt": "{:.2f}",
-        "suffix": " ms",
-        "is_latency": True,
-    },
-    "gpu_power_w": {
-        "label": "GPU Power (W)",
-        "axis": "GPU Power (W)\nlower is better",
-        "v_axis": "GPU Power (W) — lower is better",
-        "fmt": "{:.0f}",
-        "suffix": " W",
-        "is_latency": False,
-    },
-    "gpu_load_pct": {
-        "label": "GPU Load (%)",
-        "axis": "GPU Load (%)\nlower is better",
-        "v_axis": "GPU Load (%) — lower is better",
-        "fmt": "{:.1f}",
-        "suffix": "%",
-        "is_latency": False,
-        "pct_scale": True,
-    },
-    "gpu_busy_pct": {
-        "label": "GPU Busy (%)",
-        "axis": "GPU Busy (%)\nlower is better",
-        "v_axis": "GPU Busy (%) — lower is better",
-        "fmt": "{:.1f}",
-        "suffix": "%",
-        "is_latency": False,
-        "pct_scale": True,
-    },
-    "gpu_clock_mhz": {
-        "label": "GPU Clock (MHz)",
-        "axis": "GPU Clock (MHz)",
-        "v_axis": "GPU Clock (MHz)",
-        "fmt": "{:.0f}",
-        "suffix": " MHz",
-        "is_latency": False,
-    },
-    "gpu_work_index_pct": {
-        "label": "GPU Work Index (%)",
-        "axis": "GPU Work Index (%)\nlower is better",
-        "v_axis": "GPU Work Index (%) — lower is better",
-        "fmt": "{:.1f}",
-        "suffix": "%",
-        "is_latency": False,
-        "pct_scale": True,
-    },
-    "clock_norm_load_pct": {
-        "label": "Clock-Normalized Load (%)",
-        "axis": "Clock-Normalized Load (%)\nlower is better",
-        "v_axis": "Clock-Normalized Load (%) — lower is better",
-        "fmt": "{:.1f}",
-        "suffix": "%",
-        "is_latency": False,
-        "pct_scale": True,
-    },
-    "mj_per_frame": {
-        "label": "Energy / Frame (mJ)",
-        "axis": "Energy / Frame (mJ)\nlower is better",
-        "v_axis": "Energy / Frame (mJ) — lower is better",
-        "fmt": "{:.0f}",
-        "suffix": " mJ",
-        "is_latency": False,
-    },
-    "vram_used_mb": {
-        "label": "VRAM Used (MB)",
-        "axis": "VRAM Used (MB)\nlower is better",
-        "v_axis": "VRAM Used (MB) — lower is better",
-        "fmt": "{:.0f}",
-        "suffix": " MB",
-        "is_latency": False,
-    },
-    "presented_fps": {
-        "label": "Presented FPS",
-        "axis": "Presented FPS\nhigher is better",
-        "v_axis": "Presented FPS — higher is better",
-        "fmt": "{:.1f}",
-        "suffix": " FPS",
-        "is_latency": False,
-        "higher_is_better": True,
-    },
-    "displayed_fps": {
-        "label": "Displayed FPS",
-        "axis": "Displayed FPS\nhigher is better",
-        "v_axis": "Displayed FPS — higher is better",
-        "fmt": "{:.1f}",
-        "suffix": " FPS",
-        "is_latency": False,
-        "higher_is_better": True,
-    },
+    "geomean": _studio_metric_entry(
+        label="Latency · Geomean (ms)",
+        suffix=" ms",
+        fmt="{:.2f}",
+        metric_id="osltt_stock_ms",
+    ),
+    "mean": _studio_metric_entry(
+        label="Latency · Mean (ms)",
+        suffix=" ms",
+        fmt="{:.2f}",
+        metric_id="osltt_stock_ms",
+    ),
+    "median": _studio_metric_entry(
+        label="Latency · Median (ms)",
+        suffix=" ms",
+        fmt="{:.2f}",
+        metric_id="osltt_stock_ms",
+    ),
+    "gpu_power_w": _studio_metric_entry(
+        label="GPU Power (W)",
+        suffix=" W",
+        fmt="{:.0f}",
+        metric_id="pm_gpu_power_w",
+    ),
+    "gpu_load_pct": _studio_metric_entry(
+        label="GPU Load (%)",
+        suffix="%",
+        fmt="{:.1f}",
+        higher_is_better=False,
+        is_latency=False,
+        pct_scale=True,
+    ),
+    "gpu_busy_pct": _studio_metric_entry(
+        label="GPU Busy (%)",
+        suffix="%",
+        fmt="{:.1f}",
+        higher_is_better=False,
+        is_latency=False,
+        pct_scale=True,
+    ),
+    "gpu_clock_mhz": _studio_metric_entry(
+        label="GPU Clock (MHz)",
+        suffix=" MHz",
+        fmt="{:.0f}",
+        higher_is_better=True,
+        include_direction=False,
+        is_latency=False,
+    ),
+    "gpu_work_index_pct": _studio_metric_entry(
+        label="GPU Work Index (%)",
+        suffix="%",
+        fmt="{:.1f}",
+        higher_is_better=False,
+        is_latency=False,
+        pct_scale=True,
+    ),
+    "clock_norm_load_pct": _studio_metric_entry(
+        label="Clock-Normalized Load (%)",
+        suffix="%",
+        fmt="{:.1f}",
+        higher_is_better=False,
+        is_latency=False,
+        pct_scale=True,
+    ),
+    "mj_per_frame": _studio_metric_entry(
+        label="Energy / Frame (mJ)",
+        suffix=" mJ",
+        fmt="{:.0f}",
+        metric_id="pm_energy_per_frame_mj",
+    ),
+    "vram_used_mb": _studio_metric_entry(
+        label="VRAM Used (MB)",
+        suffix=" MB",
+        fmt="{:.0f}",
+        higher_is_better=False,
+        is_latency=False,
+    ),
+    "presented_fps": _studio_metric_entry(
+        label="Presented FPS",
+        suffix=" FPS",
+        fmt="{:.1f}",
+        metric_id="pm_fps_present",
+    ),
+    "displayed_fps": _studio_metric_entry(
+        label="Displayed FPS",
+        suffix=" FPS",
+        fmt="{:.1f}",
+        metric_id="pm_fps_display",
+    ),
 }
 
 TELEMETRY_KEYS = (
@@ -2530,7 +2544,8 @@ def _draw_waterfall_stacked(
     ax.set_yticks(np.arange(len(plot_cases)))
     ax.set_yticklabels([_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases], color=pal["text"], fontsize=9)
     ax.set_xlim(0, max_x)
-    _style_axes(ax, pal, horizontal=True, xlabel="Pipeline Stage Breakdown (Mean ms · lower is better)")
+    lat_hint = get_metric_spec("osltt_stock_ms").direction_hint
+    _style_axes(ax, pal, horizontal=True, xlabel=f"Pipeline Stage Breakdown (Mean ms · {lat_hint})")
 
     sw_tags = {
         _sw_source_names(tc["pipeline_breakdown"])[1]
@@ -4486,10 +4501,12 @@ def _draw_pareto_frontier(
         sm = plt.cm.ScalarMappable(cmap=cmap_obj, norm=norm_obj)
         sm.set_array([])
         cbar = fig.colorbar(sm, ax=ax, pad=0.022, fraction=0.032, aspect=26)
+        pwr_spec = PARETO_AXIS_METRICS["gpu_power_w"]
+        ws_spec = PARETO_AXIS_METRICS["weighted_score"]
         cbar_lbl = (
-            "GPU Power (W) — lower is better"
+            f"{pwr_spec['label']} — {pwr_spec['direction_hint']}"
             if cfg.pareto_third_dim == "gpu_power_w"
-            else "Weighted Score (0–100) — higher is better"
+            else f"{ws_spec['label']} — {ws_spec['direction_hint']}"
         )
         cbar.set_label(cbar_lbl, color=pal["text_muted"], fontsize=8.8 * font_scale, labelpad=8)
         cbar.ax.tick_params(colors=pal["text_muted"], labelsize=8.2 * font_scale)
@@ -4680,8 +4697,8 @@ def _draw_pareto_frontier(
                     return lbl.replace("E2E Latency", "Latency")
         return lbl
 
-    x_dir_txt = "higher is better" if x_dir == "higher" else "lower is better"
-    y_dir_txt = "higher is better" if y_dir == "higher" else "lower is better"
+    x_dir_txt = str(x_spec.get("direction_hint") or ("higher is better" if x_dir == "higher" else "lower is better"))
+    y_dir_txt = str(y_spec.get("direction_hint") or ("higher is better" if y_dir == "higher" else "lower is better"))
     ax.set_xlabel(f"{_pareto_axis_label(x_key, x_spec)} — {x_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
     ax.set_ylabel(f"{_pareto_axis_label(y_key, y_spec)} — {y_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
 

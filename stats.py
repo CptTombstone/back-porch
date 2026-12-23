@@ -7,6 +7,21 @@ from typing import Any
 import numpy as np
 from scipy.stats import gmean, kruskal, mannwhitneyu, spearmanr, t as student_t
 
+from analysis.metrics import (
+    DEFAULT_CI_TARGET_LATENCY_MS,
+    DEFAULT_CI_TARGET_MODE,
+    DEFAULT_CI_TARGET_PCT,
+    MetricSpec,
+    ResolvedCITarget,
+    classify_delta,
+    compute_energy_per_frame_mj,
+    compute_metric_from_frametimes,
+    delta_method_fps_se,
+    format_metric_delta,
+    get_metric_spec,
+    resolve_effective_ci_target,
+)
+
 
 def _safe_kruskal(arrays: list[np.ndarray]) -> tuple[float | None, float | None]:
     if len(arrays) < 2:
@@ -78,6 +93,8 @@ def build_consistency_banner(
     case_pattern: Any = None,
     *,
     is_consistent: bool | None = None,
+    metric_spec: MetricSpec | None = None,
+    ci_target: float | None = None,
 ) -> dict[str, Any] | None:
     """Build a generic, pattern-aware Run-to-Run Consistency diagnostic banner for Level 2.
 
@@ -87,8 +104,12 @@ def build_consistency_banner(
     if n_runs < 2:
         return None
 
+    spec = metric_spec or get_metric_spec("osltt_stock_ms")
+    unit = spec.unit or "ms"
+    is_latency_domain = spec.domain in ("latency_hw", "latency_sw")
     consistent = (kw_p is None or kw_p >= 0.05) if is_consistent is None else bool(is_consistent)
     span = max(0.0, float(median_span_ms))
+    span_fmt = f"{span:.1f} {unit}"
 
     # 1. Significant run-to-run variance
     if not consistent:
@@ -96,7 +117,7 @@ def build_consistency_banner(
             "kind": "inconsistent",
             "severity": "warning",
             "badge": "Run-to-Run Drift",
-            "summary": f"Run medians span {span:.1f} ms and differ significantly.",
+            "summary": f"Run medians span {span_fmt} and differ significantly.",
             "advice": "Check for background load, thermal/power shifts, or state changes between runs.",
         }
 
@@ -143,14 +164,20 @@ def build_consistency_banner(
         }
 
     # 5. Consistent & stable (or insufficient waveform samples), low run count with borderline spread
-    borderline = span >= 2.5 or (kw_p is not None and kw_p < 0.20 and span >= 1.0)
+    if is_latency_domain:
+        hi_thresh, lo_thresh = 2.5, 1.0
+    else:
+        tgt = float(ci_target) if (ci_target is not None and float(ci_target) > 0) else spec.default_ci_target
+        hi_thresh = max(0.25, tgt * 1.25)
+        lo_thresh = max(0.1, tgt * 0.5)
+    borderline = span >= hi_thresh or (kw_p is not None and kw_p < 0.20 and span >= lo_thresh)
     if n_runs < 4 and borderline:
         p_txt = f"{kw_p:.4f}" if kw_p is not None else "n/a"
         return {
             "kind": "low_sample_borderline",
             "severity": "info",
             "badge": f"Low Sample · Borderline Spread (n={n_runs})",
-            "summary": f"Runs pass KW (p = {p_txt}), but medians span {span:.1f} ms across only {n_runs} runs.",
+            "summary": f"Runs pass KW (p = {p_txt}), but medians span {span_fmt} across only {n_runs} runs.",
             "advice": "Add 1–2 more runs to tighten confidence.",
         }
 
@@ -1023,7 +1050,7 @@ def compute_metric_omnibus(
     }
 
 
-DEFAULT_TARGET_MOE_MS: float = 2.0
+DEFAULT_TARGET_MOE_MS: float = DEFAULT_CI_TARGET_LATENCY_MS
 _MAX_ADDITIONAL_RUNS_CAP: int = 25
 
 
@@ -1033,7 +1060,7 @@ def _projected_cluster_moe_ms(
     sigma2_between: float,
     sigma2_within: float,
 ) -> float:
-    """Project cluster-aware 95% MoE (ms) for `r_runs` independent runs of `n_per_run` samples."""
+    """Project cluster-aware 95% MoE for `r_runs` independent runs of `n_per_run` samples."""
     if r_runs < 2 or n_per_run <= 0.0:
         return float("inf")
     var_mean = (sigma2_between / float(r_runs)) + (sigma2_within / (float(r_runs) * float(n_per_run)))
@@ -1041,40 +1068,32 @@ def _projected_cluster_moe_ms(
     return float(student_t.ppf(0.975, df=r_runs - 1) * se)
 
 
-def analyze_sampling_sufficiency(
-    runs_samples: Sequence[Sequence[float] | np.ndarray],
-    target_moe_ms: float = DEFAULT_TARGET_MOE_MS,
-    *,
-    case_pattern: Any = None,
+def compute_fps_cluster_ci95(
+    runs_frametimes_ms: Sequence[Sequence[float] | np.ndarray],
 ) -> dict[str, Any]:
-    """
-    Two-level random-effects ANOVA sampling sufficiency & precision advisor.
+    """Compute hierarchical run-to-run 95% CI & variance decomposition in FPS units via the delta method.
 
-    Decomposes latency variance into within-run (`sigma2_within`) and between-run
-    (`sigma2_between`) components, computes cluster-aware 95% Margin of Error (`moe_95_ms`),
-    tests for chronological monotonic drift via Spearman rank correlation, and forecasts
-    how many additional independent runs are needed to reach `target_moe_ms`.
+    Each element of ``runs_frametimes_ms`` is a run's positive per-frame duration array in ms
+    (or a 1-element array ``[avg_frametime_ms]`` when only a run-level summary exists):
+      - Per-run harmonic Avg FPS: ``avg_fps_i = 1000.0 / mean(ft_i)``
+      - Within-run frametime SE:  ``se_ft_i = sqrt(var(ft_i, ddof=1) / n_i)``
+      - Delta-method FPS SE:      ``se_fps_i = (avg_fps_i ** 2 / 1000.0) * se_ft_i``
+      - Between-run variance:     ``sigma2_between = max(0, var(avg_fps_i, ddof=1) - mean(se_fps_i ** 2))``
     """
-    target = max(0.1, float(target_moe_ms))
     arrays: list[np.ndarray] = []
-    for raw in runs_samples:
+    for raw in runs_frametimes_ms:
         arr = np.asarray(raw, dtype=float)
-        arr = arr[np.isfinite(arr)]
+        arr = arr[np.isfinite(arr) & (arr > 0.0)]
         if arr.size >= 1:
             arrays.append(arr)
 
-    ci = compute_cluster_ci95(arrays)
-    r_cnt = int(ci["run_count"])
-    total_n = int(ci["total_samples"])
+    r_cnt = len(arrays)
+    total_n = int(sum(a.size for a in arrays))
 
     if r_cnt == 0:
         return {
-            "status": "insufficient_runs",
-            "verdict_label": "Need Baseline Runs",
-            "severity": "info",
             "run_count": 0,
             "total_samples": 0,
-            "target_moe_ms": target,
             "n0": None,
             "ms_within": None,
             "ms_between": None,
@@ -1083,88 +1102,362 @@ def analyze_sampling_sufficiency(
             "icc": None,
             "n_eff": None,
             "between_error_share": None,
-            "se_cluster_ms": None,
-            "moe_95_ms": None,
-            "geomean_ms": None,
-            "geomean_ci_low_ms": None,
-            "geomean_ci_high_ms": None,
-            "geomean_moe_pct": None,
-            "drift_rho": None,
-            "drift_p_value": None,
-            "drift_direction": None,
-            "median_span_ms": 0.0,
-            "is_monotonic_drift": False,
-            "additional_runs_needed": 3,
-            "capped": False,
-            "projections": [],
-            "guidance": "Record at least 3 independent runs to assess between-run variance and convergence.",
+            "se_cluster": None,
+            "ci_half_width": None,
+            "estimate": None,
+            "ci_low": None,
+            "ci_high": None,
+            "run_estimates": [],
+            "run_within_se": [],
         }
 
-    run_medians = [float(np.median(a)) for a in arrays]
-    median_span_ms = float(max(run_medians) - min(run_medians)) if len(run_medians) >= 2 else 0.0
+    run_fps: list[float] = []
+    run_se_fps: list[float] = []
+    run_s2_within_fps: list[float] = []
+    ns = np.array([float(a.size) for a in arrays], dtype=float)
+
+    for a in arrays:
+        n_i = int(a.size)
+        mean_ft = float(np.mean(a))
+        avg_fps_i = 1000.0 / mean_ft
+        if n_i > 1:
+            s2_ft = float(np.var(a, ddof=1))
+            se_ft = math.sqrt(max(0.0, s2_ft / float(n_i)))
+            se_fps = delta_method_fps_se(avg_fps_i, se_ft)
+            s2_w_fps = float(n_i) * (se_fps ** 2)
+        else:
+            se_fps = 0.0
+            s2_w_fps = 0.0
+        run_fps.append(avg_fps_i)
+        run_se_fps.append(se_fps)
+        run_s2_within_fps.append(s2_w_fps)
 
     if r_cnt == 1:
+        a0 = arrays[0]
+        n0 = float(a0.size)
+        est = run_fps[0]
+        se0 = run_se_fps[0]
+        s2_w0 = run_s2_within_fps[0]
+        ci_hw = float(student_t.ppf(0.975, df=a0.size - 1) * se0) if a0.size > 1 else None
         return {
-            "status": "insufficient_runs",
-            "verdict_label": "Need Baseline Runs",
-            "severity": "info",
             "run_count": 1,
             "total_samples": total_n,
-            "target_moe_ms": target,
-            "n0": ci["n0"],
-            "ms_within": ci["ms_within"],
+            "n0": n0,
+            "ms_within": s2_w0,
             "ms_between": None,
-            "sigma2_within": ci["sigma2_within"],
+            "sigma2_within": s2_w0,
             "sigma2_between": 0.0,
             "icc": 0.0,
-            "n_eff": ci["n_eff"],
+            "n_eff": n0,
             "between_error_share": 0.0,
-            "se_cluster_ms": ci["se_cluster_ms"],
-            "moe_95_ms": ci["moe_95_ms"],
-            "geomean_ms": ci["geomean_ms"],
-            "geomean_ci_low_ms": ci["geomean_ci_low"],
-            "geomean_ci_high_ms": ci["geomean_ci_high"],
-            "geomean_moe_pct": ci["geomean_moe_pct"],
-            "drift_rho": None,
-            "drift_p_value": None,
-            "drift_direction": None,
-            "median_span_ms": 0.0,
-            "is_monotonic_drift": False,
-            "additional_runs_needed": 2,
-            "capped": False,
-            "projections": [],
-            "guidance": "Only 1 run recorded — collect 2 more independent runs (target ≥ 3) to measure between-run variance.",
+            "se_cluster": se0,
+            "ci_half_width": ci_hw,
+            "estimate": est,
+            "ci_low": (est - ci_hw) if ci_hw is not None else None,
+            "ci_high": (est + ci_hw) if ci_hw is not None else None,
+            "run_estimates": run_fps,
+            "run_within_se": run_se_fps,
         }
 
-    n0 = float(ci["n0"])
-    ms_between = float(ci["ms_between"])
-    ms_within = float(ci["ms_within"])
-    sigma2_within = float(ci["sigma2_within"])
-    sigma2_between = float(ci["sigma2_between"])
-    icc = float(ci["icc"])
-    n_eff = float(ci["n_eff"])
-    between_error_share = float(ci["between_error_share"])
-    se_cluster = float(ci["se_cluster_ms"])
-    moe_95_ms = float(ci["moe_95_ms"])
-    gm_val = ci["geomean_ms"]
-    gm_lo = ci["geomean_ci_low"]
-    gm_hi = ci["geomean_ci_high"]
-    gm_pct = ci["geomean_moe_pct"]
+    # R >= 2: hierarchical decomposition in FPS units
+    n0 = float((float(total_n) - float(np.sum(ns * ns)) / float(total_n)) / float(r_cnt - 1))
+    run_fps_arr = np.asarray(run_fps, dtype=float)
+    var_runs = float(np.var(run_fps_arr, ddof=1))
+    bar_v_within = float(np.mean([se ** 2 for se in run_se_fps]))
+
+    # Pooled per-frame within-run FPS variance (exact delta-method propagation)
+    dof_within = sum(max(0, int(a.size) - 1) for a in arrays)
+    if dof_within > 0:
+        sigma2_within_pooled = (
+            sum(max(0, int(a.size) - 1) * s2 for a, s2 in zip(arrays, run_s2_within_fps))
+            / float(dof_within)
+        )
+    else:
+        sigma2_within_pooled = 0.0
+
+    # Effective within-run per-frame variance matching bar_v_within = sigma2_within_eff / n0
+    sigma2_within_eff = bar_v_within * n0 if n0 > 0.0 else sigma2_within_pooled
+    sigma2_between = max(0.0, var_runs - bar_v_within)
+
+    var_between = sigma2_between / float(r_cnt)
+    var_within = bar_v_within / float(r_cnt)
+    var_mean = var_between + var_within
+    se_cluster = math.sqrt(max(0.0, var_mean))
+
+    denom_icc = sigma2_between + sigma2_within_pooled
+    icc = (sigma2_between / denom_icc) if denom_icc > 0.0 else (1.0 if sigma2_between > 0.0 else 0.0)
+    design_effect = 1.0 + max(0.0, n0 - 1.0) * icc
+    n_eff = float(total_n) / design_effect if design_effect > 0.0 else float(total_n)
+
+    between_error_share = (var_between / var_mean) if var_mean > 0.0 else 0.0
+    t_crit = float(student_t.ppf(0.975, df=r_cnt - 1))
+    ci_hw = float(t_crit * se_cluster)
+
+    all_ft = np.concatenate(arrays)
+    grand_est = (1000.0 / float(np.mean(all_ft))) if all_ft.size > 0 else float(np.mean(run_fps_arr))
+    return {
+        "run_count": r_cnt,
+        "total_samples": total_n,
+        "n0": n0,
+        "ms_within": sigma2_within_eff,
+        "ms_between": var_runs * n0,
+        "sigma2_within": sigma2_within_eff,
+        "sigma2_between": sigma2_between,
+        "icc": icc,
+        "n_eff": n_eff,
+        "between_error_share": between_error_share,
+        "se_cluster": se_cluster,
+        "ci_half_width": ci_hw,
+        "estimate": grand_est,
+        "ci_low": grand_est - ci_hw,
+        "ci_high": grand_est + ci_hw,
+        "run_estimates": run_fps,
+        "run_within_se": run_se_fps,
+    }
+
+
+def _ci_fmt_decimals(spec: MetricSpec, target: float) -> tuple[int, int, int]:
+    """Return ``(ci_dec, target_dec, proj_dec)`` for crisp guidance formatting in any native unit."""
+    if spec.domain in ("latency_hw", "latency_sw"):
+        return (2, 1, 1)
+    if spec.domain == "framerate":
+        return (2, 1, 1)
+    if spec.domain in ("frametime", "pacing"):
+        return (2, 2 if target < 1.0 else 1, 2 if target < 1.0 else 1)
+    # efficiency (W, mJ/frame)
+    return (1, 0 if target >= 10.0 and float(target).is_integer() else 1, 1)
+
+
+def analyze_sampling_sufficiency(
+    runs_samples: Sequence[Sequence[float] | np.ndarray],
+    target_moe_ms: float = DEFAULT_TARGET_MOE_MS,
+    *,
+    case_pattern: Any = None,
+    metric_spec: MetricSpec | None = None,
+    ci_target: float | None = None,
+    ci_target_mode: str | None = None,
+    ci_target_pct: float | None = None,
+    ci_target_abs: float | None = None,
+) -> dict[str, Any]:
+    """
+    Metric-aware two-level random-effects ANOVA sampling sufficiency & precision advisor.
+
+    Decomposes variance into within-run (`sigma2_within`) and between-run (`sigma2_between`)
+    components in the active metric's native unit, computes cluster-aware 95% Margin of Error,
+    tests for chronological monotonic drift via Spearman rank correlation, and forecasts how
+    many additional independent runs are needed to reach the resolved CI precision target.
+
+    Supports both project-level relative `%` targets with practical floors (``ci_target_mode="relative"``)
+    and fixed absolute targets (``ci_target_mode="absolute"`` or explicit ``ci_target`` / ``target_moe_ms``).
+
+    When ``metric_spec.estimator == "harmonic_fps"``, ``runs_samples`` are per-run frametime
+    arrays (in ms) and within-run SE is propagated into FPS units via the delta method.
+    """
+    spec = metric_spec or get_metric_spec("osltt_stock_ms")
+    is_harmonic_fps = spec.estimator == "harmonic_fps"
+    unit = spec.unit or "ms"
+
+    arrays: list[np.ndarray] = []
+    for raw in runs_samples:
+        arr = np.asarray(raw, dtype=float)
+        if is_harmonic_fps:
+            arr = arr[np.isfinite(arr) & (arr > 0.0)]
+        else:
+            arr = arr[np.isfinite(arr)]
+        if arr.size >= 1:
+            arrays.append(arr)
+
+    if is_harmonic_fps:
+        fps_ci = compute_fps_cluster_ci95(arrays)
+        r_cnt = int(fps_ci["run_count"])
+        total_n = int(fps_ci["total_samples"])
+        ci_hw = fps_ci["ci_half_width"]
+        se_cluster = fps_ci["se_cluster"]
+        est_val = fps_ci["estimate"]
+        run_summaries = list(fps_ci["run_estimates"])
+        gm_val = gm_lo = gm_hi = gm_pct = None
+        n0_v = fps_ci["n0"]
+        ms_within_v = fps_ci["ms_within"]
+        ms_between_v = fps_ci["ms_between"]
+        s2_w_v = fps_ci["sigma2_within"]
+        s2_b_v = fps_ci["sigma2_between"]
+        icc_v = fps_ci["icc"]
+        n_eff_v = fps_ci["n_eff"]
+        share_v = fps_ci["between_error_share"]
+    else:
+        ci = compute_cluster_ci95(arrays)
+        r_cnt = int(ci["run_count"])
+        total_n = int(ci["total_samples"])
+        ci_hw = ci["moe_95_ms"]
+        se_cluster = ci["se_cluster_ms"]
+        est_val = ci["geomean_ms"] if spec.estimator == "geomean" else ci["mean_ms"]
+        run_summaries = [float(np.median(a)) for a in arrays]
+        gm_val = ci["geomean_ms"] if spec.estimator == "geomean" else None
+        gm_lo = ci["geomean_ci_low"] if spec.estimator == "geomean" else None
+        gm_hi = ci["geomean_ci_high"] if spec.estimator == "geomean" else None
+        gm_pct = ci["geomean_moe_pct"] if spec.estimator == "geomean" else None
+        n0_v = ci["n0"]
+        ms_within_v = ci["ms_within"]
+        ms_between_v = ci["ms_between"]
+        s2_w_v = ci["sigma2_within"]
+        s2_b_v = ci["sigma2_between"]
+        icc_v = ci["icc"]
+        n_eff_v = ci["n_eff"]
+        share_v = ci["between_error_share"]
+
+    # Resolve precision target (relative % with floor vs. fixed absolute)
+    if ci_target_mode is not None:
+        resolved_tgt: ResolvedCITarget = resolve_effective_ci_target(
+            spec,
+            est_val,
+            mode=ci_target_mode,
+            target_pct=float(ci_target_pct) if ci_target_pct is not None else DEFAULT_CI_TARGET_PCT,
+            target_abs=(
+                ci_target_abs
+                if ci_target_abs is not None
+                else (ci_target if ci_target is not None else target_moe_ms)
+            ),
+        )
+    else:
+        raw_abs = ci_target if ci_target is not None else (
+            target_moe_ms if metric_spec is None else spec.default_ci_target
+        )
+        resolved_tgt = resolve_effective_ci_target(
+            spec,
+            est_val,
+            mode="absolute",
+            target_abs=max(0.05, float(raw_abs)),
+        )
+
+    target = max(0.05, float(resolved_tgt.effective_target))
+    ci_dec, tgt_dec, proj_dec = _ci_fmt_decimals(spec, target)
+
+    # Current resolvable two-case delta (sqrt(2) * CI half-width)
+    cur_res_delta = (math.sqrt(2.0) * float(ci_hw)) if (ci_hw is not None and math.isfinite(float(ci_hw))) else None
+    cur_res_delta_pct = (
+        (cur_res_delta / abs(float(est_val))) * 100.0
+        if (cur_res_delta is not None and est_val is not None and math.isfinite(float(est_val)) and abs(float(est_val)) > 0.0)
+        else None
+    )
+
+    def _base_result(
+        *,
+        status: str,
+        verdict_label: str,
+        severity: str,
+        additional_runs_needed: int | None,
+        capped: bool,
+        projections: list[dict[str, Any]],
+        guidance: str,
+        median_span: float,
+        drift_rho: float | None = None,
+        drift_p: float | None = None,
+        drift_dir: str | None = None,
+        is_monotonic_drift: bool = False,
+    ) -> dict[str, Any]:
+        between_pct = round(float(share_v) * 100.0, 1) if share_v is not None else None
+        within_pct = round((1.0 - float(share_v)) * 100.0, 1) if share_v is not None else None
+        return {
+            "metric_id": spec.id,
+            "domain": spec.domain,
+            "unit": unit,
+            "higher_is_better": spec.higher_is_better,
+            "status": status,
+            "verdict_label": verdict_label,
+            "severity": severity,
+            "run_count": r_cnt,
+            "total_samples": total_n,
+            "ci_target": target,
+            "ci_target_mode": resolved_tgt.mode,
+            "ci_target_pct": resolved_tgt.target_pct,
+            "ci_floor_applied": resolved_tgt.floor_applied,
+            "ci_tier_key": resolved_tgt.tier_key,
+            "target_resolvable_delta": resolved_tgt.target_resolvable_delta,
+            "target_resolvable_delta_pct": resolved_tgt.target_resolvable_delta_pct,
+            "current_resolvable_delta": cur_res_delta,
+            "current_resolvable_delta_pct": cur_res_delta_pct,
+            "target_moe_ms": target,
+            "ci_half_width": ci_hw,
+            "target_met": bool(status == "converged"),
+            "estimate": est_val,
+            "n0": n0_v,
+            "ms_within": ms_within_v,
+            "ms_between": ms_between_v,
+            "sigma2_within": s2_w_v,
+            "sigma2_between": s2_b_v,
+            "icc": icc_v,
+            "n_eff": n_eff_v,
+            "between_error_share": share_v,
+            "between_run_pct": between_pct,
+            "within_run_pct": within_pct,
+            "se_cluster_ms": se_cluster,
+            "moe_95_ms": ci_hw,
+            "geomean_ms": gm_val,
+            "geomean_ci_low_ms": gm_lo,
+            "geomean_ci_high_ms": gm_hi,
+            "geomean_moe_pct": gm_pct,
+            "drift_rho": drift_rho,
+            "drift_p_value": drift_p,
+            "drift_direction": drift_dir,
+            "median_span": median_span,
+            "median_span_ms": median_span,
+            "is_monotonic_drift": is_monotonic_drift,
+            "additional_runs_needed": additional_runs_needed,
+            "capped": capped,
+            "projections": projections,
+            "forecast_steps": projections,
+            "guidance": guidance,
+        }
+
+    if r_cnt == 0:
+        return _base_result(
+            status="insufficient_runs",
+            verdict_label="Need Baseline Runs",
+            severity="info",
+            additional_runs_needed=3,
+            capped=False,
+            projections=[],
+            guidance="Record at least 3 independent runs to assess between-run variance and convergence.",
+            median_span=0.0,
+        )
+
+    median_span = float(max(run_summaries) - min(run_summaries)) if len(run_summaries) >= 2 else 0.0
+
+    if r_cnt == 1:
+        return _base_result(
+            status="insufficient_runs",
+            verdict_label="Need Baseline Runs",
+            severity="info",
+            additional_runs_needed=2,
+            capped=False,
+            projections=[],
+            guidance="Only 1 run recorded — collect 2 more independent runs (target ≥ 3) to measure between-run variance.",
+            median_span=0.0,
+        )
+
+    n0 = float(n0_v)
+    sigma2_within = float(s2_w_v)
+    sigma2_between = float(s2_b_v)
+    icc = float(icc_v)
+    n_eff = float(n_eff_v)
+    between_error_share = float(share_v)
+    moe_95 = float(ci_hw)
 
     # --- Monotonic Chronological Drift Test (R >= 4) ---
     drift_rho: float | None = None
     drift_p: float | None = None
     drift_dir: str | None = None
     is_monotonic_drift = False
-    if r_cnt >= 4 and median_span_ms > 0.0:
+    min_drift_span = 1.5 if spec.domain in ("latency_hw", "latency_sw") else max(0.1, 0.75 * target)
+    if r_cnt >= 4 and median_span > 0.0:
         run_idx = np.arange(1, r_cnt + 1, dtype=float)
-        sp = spearmanr(run_idx, np.asarray(run_medians, dtype=float))
+        sp = spearmanr(run_idx, np.asarray(run_summaries, dtype=float))
         rho_raw = float(sp.statistic) if hasattr(sp, "statistic") else float(sp[0])
         p_raw = float(sp.pvalue) if hasattr(sp, "pvalue") else float(sp[1])
         if np.isfinite(rho_raw) and np.isfinite(p_raw):
             drift_rho = rho_raw
             drift_p = p_raw
-            is_monotonic_drift = bool(abs(drift_rho) >= 0.85 and drift_p <= 0.05 and median_span_ms >= 1.5)
+            is_monotonic_drift = bool(abs(drift_rho) >= 0.85 and drift_p <= 0.05 and median_span >= min_drift_span)
             if is_monotonic_drift:
                 drift_dir = "upward" if drift_rho > 0 else "downward"
 
@@ -1172,8 +1465,20 @@ def analyze_sampling_sufficiency(
     proj_p2 = _projected_cluster_moe_ms(r_cnt + 2, n0, sigma2_between, sigma2_within)
     proj_p4 = _projected_cluster_moe_ms(r_cnt + 4, n0, sigma2_between, sigma2_within)
     projections = [
-        {"add_runs": 2, "total_runs": r_cnt + 2, "projected_moe_ms": round(proj_p2, 2)},
-        {"add_runs": 4, "total_runs": r_cnt + 4, "projected_moe_ms": round(proj_p4, 2)},
+        {
+            "add_runs": 2,
+            "total_runs": r_cnt + 2,
+            "projected_ci": round(proj_p2, 2),
+            "projected_moe_ms": round(proj_p2, 2),
+            "label": f"+2 runs → ±{proj_p2:.{proj_dec}f} {unit}",
+        },
+        {
+            "add_runs": 4,
+            "total_runs": r_cnt + 4,
+            "projected_ci": round(proj_p4, 2),
+            "projected_moe_ms": round(proj_p4, 2),
+            "label": f"+4 runs → ±{proj_p4:.{proj_dec}f} {unit}",
+        },
     ]
 
     # --- Verdict & Additional Runs Forecast ---
@@ -1189,7 +1494,7 @@ def analyze_sampling_sufficiency(
         verdict_label = "Systemic Drift"
         severity = "danger"
         additional_runs_needed = None
-    elif moe_95_ms <= target:
+    elif moe_95 <= target:
         status = "converged"
         verdict_label = "Converged"
         severity = "ok"
@@ -1222,22 +1527,28 @@ def analyze_sampling_sufficiency(
     elif pat_code in ("spikes", "regime_shift"):
         pat_note = " Note: intra-run anomalies detected — inspect individual runs."
 
+    sample_noun = "frames" if spec.domain in ("framerate", "frametime", "pacing") else "shots"
+    tgt_str = f"±{target:.{tgt_dec}f} {unit}"
+    ci_str = f"±{moe_95:.{ci_dec}f} {unit}"
+    p2_str = f"±{proj_p2:.{proj_dec}f} {unit}"
+    p4_str = f"±{proj_p4:.{proj_dec}f} {unit}"
+
     if status == "insufficient_runs":
         need_base = 3 - r_cnt
         guidance = (
-            f"Only {r_cnt} runs recorded (95% CI ±{moe_95_ms:.2f} ms with df={r_cnt - 1}) — "
+            f"Only {r_cnt} runs recorded (95% CI {ci_str} with df={r_cnt - 1}) — "
             f"add {need_base} more independent run{'s' if need_base != 1 else ''} to establish baseline convergence."
         )
     elif status == "systemic_drift":
         dir_txt = f" {drift_dir}" if drift_dir else ""
         guidance = (
             f"Monotonic{dir_txt} drift detected across {r_cnt} runs "
-            f"(Spearman ρ = {drift_rho:+.2f}, p = {drift_p:.3f}, span {median_span_ms:.1f} ms) — "
+            f"(Spearman ρ = {drift_rho:+.2f}, p = {drift_p:.3f}, span {median_span:.1f} {unit}) — "
             f"check thermals, clocks, or background load before adding runs."
         )
     elif status == "converged":
         guidance = (
-            f"95% CI (±{moe_95_ms:.2f} ms) is within your ±{target:.1f} ms target across {r_cnt} runs "
+            f"95% CI ({ci_str}) is within your {tgt_str} target across {r_cnt} runs "
             f"(N_eff = {n_eff:.0f} / {total_n} samples).{pat_note}"
         )
     elif status == "add_runs":
@@ -1248,8 +1559,8 @@ def analyze_sampling_sufficiency(
             else f"~{additional_runs_needed} more run{'s' if additional_runs_needed != 1 else ''}"
         )
         guidance = (
-            f"{share_pct:.0f}% of uncertainty is between runs — more shots per run won't help. "
-            f"+2 runs → ~±{proj_p2:.1f} ms, +4 runs → ~±{proj_p4:.1f} ms; {need_txt} for ±{target:.1f} ms.{pat_note}"
+            f"{share_pct:.0f}% of uncertainty is between runs — more {sample_noun} per run won't help. "
+            f"+2 runs → ~{p2_str}, +4 runs → ~{p4_str}; {need_txt} for {tgt_str}.{pat_note}"
         )
     else:  # add_samples
         within_pct = round((1.0 - between_error_share) * 100.0)
@@ -1260,40 +1571,23 @@ def analyze_sampling_sufficiency(
         )
         guidance = (
             f"Within-run variance accounts for {within_pct:.0f}% of uncertainty (ICC = {icc:.2f}). "
-            f"Increase shots per run or add {need_txt} (+2 runs → ~±{proj_p2:.1f} ms) for ±{target:.1f} ms.{pat_note}"
+            f"Increase {sample_noun} per run or add {need_txt} (+2 runs → ~{p2_str}) for {tgt_str}.{pat_note}"
         )
 
-    return {
-        "status": status,
-        "verdict_label": verdict_label,
-        "severity": severity,
-        "run_count": r_cnt,
-        "total_samples": total_n,
-        "target_moe_ms": target,
-        "n0": n0,
-        "ms_within": ms_within,
-        "ms_between": ms_between,
-        "sigma2_within": sigma2_within,
-        "sigma2_between": sigma2_between,
-        "icc": icc,
-        "n_eff": n_eff,
-        "between_error_share": between_error_share,
-        "se_cluster_ms": se_cluster,
-        "moe_95_ms": moe_95_ms,
-        "geomean_ms": gm_val,
-        "geomean_ci_low_ms": gm_lo,
-        "geomean_ci_high_ms": gm_hi,
-        "geomean_moe_pct": gm_pct,
-        "drift_rho": drift_rho,
-        "drift_p_value": drift_p,
-        "drift_direction": drift_dir,
-        "median_span_ms": median_span_ms,
-        "is_monotonic_drift": is_monotonic_drift,
-        "additional_runs_needed": additional_runs_needed,
-        "capped": capped,
-        "projections": projections,
-        "guidance": guidance,
-    }
+    return _base_result(
+        status=status,
+        verdict_label=verdict_label,
+        severity=severity,
+        additional_runs_needed=additional_runs_needed,
+        capped=capped,
+        projections=projections,
+        guidance=guidance,
+        median_span=median_span,
+        drift_rho=drift_rho,
+        drift_p=drift_p,
+        drift_dir=drift_dir,
+        is_monotonic_drift=is_monotonic_drift,
+    )
 
 
 def compute_run_consistency(
@@ -1301,53 +1595,156 @@ def compute_run_consistency(
     case_pattern: Any = None,
     *,
     target_moe_ms: float = DEFAULT_TARGET_MOE_MS,
+    metric_spec: MetricSpec | None = None,
+    ci_target: float | None = None,
+    ci_target_mode: str | None = None,
+    ci_target_pct: float | None = None,
+    ci_target_abs: float | None = None,
+    run_series: Sequence[tuple[dict[str, Any], Sequence[float] | np.ndarray]] | None = None,
 ) -> dict[str, Any]:
-    valid_runs: list[tuple[dict[str, Any], np.ndarray]] = []
-    for r in runs:
-        vals = [
-            _sample_latency(m)
-            for m in r.get("measurements", [])
-            if not m.get("is_excluded")
-        ]
-        if len(vals) >= 2:
-            valid_runs.append((r, np.asarray(vals, dtype=float)))
+    """Compute metric-aware run-to-run consistency, sufficiency, and polarity-annotated pairwise tests.
 
-    sufficiency = analyze_sampling_sufficiency(
-        [arr for _, arr in valid_runs],
-        target_moe_ms=target_moe_ms,
-        case_pattern=case_pattern,
+    Backward compatible with legacy calls ``compute_run_consistency(runs, case_pattern, target_moe_ms=...)``.
+    When ``metric_spec`` and ``run_series`` are provided, operates in ``metric_spec.unit`` and evaluates
+    convergence against the project precision config (relative `%` with practical floor, or fixed absolute).
+    """
+    spec = metric_spec or get_metric_spec("osltt_stock_ms")
+    is_harmonic_fps = spec.estimator == "harmonic_fps"
+    eff_target_abs = (
+        float(ci_target_abs)
+        if ci_target_abs is not None
+        else (
+            float(ci_target)
+            if ci_target is not None
+            else (float(target_moe_ms) if metric_spec is None else spec.default_ci_target)
+        )
     )
 
-    if len(valid_runs) < 2:
+    valid_runs: list[tuple[dict[str, Any], np.ndarray]] = []
+    if run_series is not None:
+        for r, raw_vals in run_series:
+            arr = np.asarray(raw_vals, dtype=float)
+            arr = arr[np.isfinite(arr) & (arr > 0.0)] if is_harmonic_fps else arr[np.isfinite(arr)]
+            if arr.size >= 1:
+                valid_runs.append((r, arr))
+    else:
+        for r in runs:
+            vals = [
+                _sample_latency(m)
+                for m in r.get("measurements", [])
+                if not m.get("is_excluded")
+            ]
+            if len(vals) >= 2:
+                valid_runs.append((r, np.asarray(vals, dtype=float)))
+
+    eff_pattern = case_pattern if spec.domain in ("latency_hw", "latency_sw") else None
+    sufficiency = analyze_sampling_sufficiency(
+        [arr for _, arr in valid_runs],
+        target_moe_ms=eff_target_abs,
+        case_pattern=eff_pattern,
+        metric_spec=spec,
+        ci_target=ci_target,
+        ci_target_mode=ci_target_mode,
+        ci_target_pct=ci_target_pct,
+        ci_target_abs=ci_target_abs,
+    )
+    eff_target = float(sufficiency.get("ci_target") or eff_target_abs)
+
+    def _pack(
+        *,
+        omnibus_p: float | None,
+        is_consistent: bool,
+        median_span: float,
+        pairwise: list[dict[str, Any]],
+        banner: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         return {
+            "metric_id": spec.id,
+            "domain": spec.domain,
+            "unit": spec.unit,
+            "higher_is_better": spec.higher_is_better,
             "run_count": len(valid_runs),
-            "omnibus_p": None,
-            "is_consistent": True,
-            "median_span_ms": 0.0,
-            "pairwise": [],
-            "pattern": None,
+            "omnibus_p": omnibus_p,
+            "is_consistent": is_consistent,
+            "median_span": median_span,
+            "median_span_ms": median_span,
+            "ci_half_width": sufficiency.get("ci_half_width"),
+            "ci_target": sufficiency.get("ci_target"),
+            "ci_target_mode": sufficiency.get("ci_target_mode"),
+            "ci_target_pct": sufficiency.get("ci_target_pct"),
+            "ci_floor_applied": bool(sufficiency.get("ci_floor_applied")),
+            "target_resolvable_delta": sufficiency.get("target_resolvable_delta"),
+            "target_resolvable_delta_pct": sufficiency.get("target_resolvable_delta_pct"),
+            "current_resolvable_delta": sufficiency.get("current_resolvable_delta"),
+            "current_resolvable_delta_pct": sufficiency.get("current_resolvable_delta_pct"),
+            "target_met": bool(sufficiency.get("target_met")),
+            "icc": sufficiency.get("icc"),
+            "between_run_pct": sufficiency.get("between_run_pct"),
+            "within_run_pct": sufficiency.get("within_run_pct"),
+            "forecast_steps": list(sufficiency.get("forecast_steps") or ()),
+            "pairwise": pairwise,
+            "pairwise_tests": pairwise,
+            "pattern": banner,
             "sufficiency": sufficiency,
         }
 
-    _, omnibus_p = _safe_kruskal([arr for _, arr in valid_runs])
+    if len(valid_runs) < 2:
+        return _pack(
+            omnibus_p=None,
+            is_consistent=True,
+            median_span=0.0,
+            pairwise=[],
+            banner=None,
+        )
+
+    # For rank tests (Kruskal-Wallis & Mann-Whitney U), require >= 2 samples per run
+    rank_runs: list[tuple[dict[str, Any], np.ndarray, float]] = []
+    run_summaries: list[float] = []
+    for r, arr in valid_runs:
+        if is_harmonic_fps:
+            summ = compute_metric_from_frametimes(arr, spec.id)
+            rank_arr = 1000.0 / arr
+        else:
+            summ = float(np.median(arr)) if arr.size >= 2 else float(arr[0])
+            rank_arr = arr
+        run_summaries.append(summ)
+        if rank_arr.size >= 2:
+            rank_runs.append((r, rank_arr, summ))
+
+    median_span = float(max(run_summaries) - min(run_summaries)) if len(run_summaries) >= 2 else 0.0
+
+    if len(rank_runs) < 2:
+        return _pack(
+            omnibus_p=None,
+            is_consistent=True,
+            median_span=median_span,
+            pairwise=[],
+            banner=None,
+        )
+
+    _, omnibus_p = _safe_kruskal([arr for _, arr, _ in rank_runs])
 
     raw_pairs: list[dict[str, Any]] = []
-    for i, (r_a, arr_a) in enumerate(valid_runs):
-        med_a = float(np.median(arr_a))
-        for r_b, arr_b in valid_runs[i + 1 :]:
-            med_b = float(np.median(arr_b))
+    for i, (r_a, arr_a, summ_a) in enumerate(rank_runs):
+        for r_b, arr_b, summ_b in rank_runs[i + 1 :]:
             try:
                 _, p_raw = mannwhitneyu(arr_a, arr_b, alternative="two-sided")
                 p_raw_val = float(p_raw) if np.isfinite(p_raw) else 1.0
             except ValueError:
                 p_raw_val = 1.0
+            diff_val = float(summ_b - summ_a)
             raw_pairs.append(
                 {
                     "run_a_id": r_a["id"],
                     "run_b_id": r_b["id"],
                     "run_a_title": r_a["title"],
                     "run_b_title": r_b["title"],
-                    "median_diff_ms": med_b - med_a,
+                    "metric_id": spec.id,
+                    "unit": spec.unit,
+                    "diff": diff_val,
+                    "median_diff_ms": diff_val,
+                    "formatted_diff": format_metric_delta(spec.id, diff_val),
+                    "polarity": classify_delta(spec.id, diff_val),
                     "p_raw": p_raw_val,
                 }
             )
@@ -1362,26 +1759,24 @@ def compute_run_consistency(
     is_consistent = (omnibus_p is None or omnibus_p >= 0.05) and not any(
         p["significant"] for p in raw_pairs
     )
-    meds = [float(np.median(arr)) for _, arr in valid_runs]
-    median_span_ms = float(max(meds) - min(meds))
 
     banner = build_consistency_banner(
         omnibus_p,
-        len(valid_runs),
-        median_span_ms,
-        case_pattern=case_pattern,
+        len(rank_runs),
+        median_span,
+        case_pattern=eff_pattern,
         is_consistent=is_consistent,
+        metric_spec=spec,
+        ci_target=eff_target,
     )
 
-    return {
-        "run_count": len(valid_runs),
-        "omnibus_p": omnibus_p,
-        "is_consistent": is_consistent,
-        "median_span_ms": median_span_ms,
-        "pairwise": raw_pairs,
-        "pattern": banner,
-        "sufficiency": sufficiency,
-    }
+    return _pack(
+        omnibus_p=omnibus_p,
+        is_consistent=is_consistent,
+        median_span=median_span,
+        pairwise=raw_pairs,
+        banner=banner,
+    )
 
 
 def compute_gpu_work_metrics(
@@ -1450,7 +1845,7 @@ def compute_gpu_work_metrics(
 
     mj_per_frame: float | None = None
     if pwr_v is not None and fps_v is not None and fps_v > 0.0:
-        mj_per_frame = (1000.0 * pwr_v) / fps_v
+        mj_per_frame = compute_energy_per_frame_mj(pwr_v, 1000.0 / fps_v)
 
     return {
         "clock_norm_load_pct": clock_norm_load_pct,

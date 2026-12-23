@@ -387,20 +387,6 @@ def open_watcher_settings_dialog(
 
                 sc_test_btn.on_click(_do_test_sc_conn)
 
-            with ui.column().classes("w-full pt-3 ll-divider-t gap-2"):
-                ui.label("Sampling Sufficiency & Precision Target").classes("ll-section-label")
-                with ui.row().classes("w-full items-center gap-3 flex-wrap"):
-                    target_prec_in = ui.number(
-                        "Target 95% CI Precision (± ms)",
-                        value=float(getattr(s, "target_precision_ms", 2.0) or 2.0),
-                        min=0.1,
-                        max=25.0,
-                        step=0.25,
-                    ).props("dense outlined").classes("w-56 ll-num")
-                    ui.label(
-                        "Used by Level 2 Run-to-Run Consistency to judge convergence and forecast how many independent runs are needed."
-                    ).classes("text-[0.6875rem] ll-text-subtle flex-1 min-w-[12.5rem]")
-
         def _close_dlg() -> None:
             manager.resume_bridge_hotkey("settings_edit")
             dlg.close()
@@ -436,13 +422,12 @@ def open_watcher_settings_dialog(
                 bridge_capture_duration_s=max(0, min(600, int(bridge_dur_in.value if bridge_dur_in.value not in (None, "") else 20))),
                 bridge_hotkey_delay_s=max(0, min(15, int(bridge_delay_in.value if bridge_delay_in.value not in (None, "") else 0))),
                 bridge_block_duplicate_pid=bool(bridge_dup_blk_chk.value),
-                target_precision_ms=max(0.1, min(25.0, float(target_prec_in.value or 2.0))),
                 sc_telemetry_enabled=bool(sc_enabled_chk.value),
                 sc_telemetry_auto_star_citizen_only=bool(sc_auto_chk.value),
                 sc_telemetry_endpoint=(sc_ep_in.value or "").strip() or DEFAULT_SC_ENDPOINT,
                 sc_telemetry_passphrase=str(sc_pw_in.value or ""),
             )
-            ui.notify("Capture, bridge & precision settings saved", type="positive")
+            ui.notify("Capture & bridge settings saved", type="positive")
             dlg.close()
             on_saved()
 

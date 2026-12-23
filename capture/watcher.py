@@ -13,6 +13,14 @@ import threading
 import time
 from typing import Any, Callable
 
+from analysis.metrics import (
+    DEFAULT_CI_TARGET_EFFICIENCY_MJ,
+    DEFAULT_CI_TARGET_FPS,
+    DEFAULT_CI_TARGET_FRAMETIME_MS,
+    DEFAULT_CI_TARGET_LATENCY_MS,
+    MetricSpec,
+    resolve_ci_target_for_metric,
+)
 from capture.auto_converge import AutoConvergeConfig, AutoConvergeController, AutoConvergeSnapshot
 from capture.hotkey import HotkeySender, parse_hotkey, send_hotkey
 from capture.hotkey_listener import GlobalHotkeyListener, HotkeyListenerStatus, parse_hotkey_spec
@@ -112,7 +120,11 @@ class CaptureSettings:
     bridge_capture_duration_s: int = 20  # 0 = Manual Toggle
     bridge_hotkey_delay_s: int = 0  # 0-5s optional lead-in countdown
     bridge_block_duplicate_pid: bool = False
-    target_precision_ms: float = 2.0
+    target_precision_ms: float = DEFAULT_CI_TARGET_LATENCY_MS
+    ci_target_latency_ms: float = DEFAULT_CI_TARGET_LATENCY_MS
+    ci_target_frametime_ms: float = DEFAULT_CI_TARGET_FRAMETIME_MS
+    ci_target_fps: float = DEFAULT_CI_TARGET_FPS
+    ci_target_efficiency_mj: float = DEFAULT_CI_TARGET_EFFICIENCY_MJ
     ui_density: str = "comfortable"  # 'comfortable' | 'compact'
     auto_converge_max_runs: int = 10
     auto_converge_ls_hotkey: str = "Ctrl+Alt+S"
@@ -152,6 +164,52 @@ class CaptureSettings:
         self.sc_telemetry_endpoint = ep or DEFAULT_SC_ENDPOINT
         self.sc_telemetry_passphrase = str(self.sc_telemetry_passphrase or "")
 
+        # Keep legacy target_precision_ms and ci_target_latency_ms synchronized & clamped
+        try:
+            raw_leg = float(self.target_precision_ms)
+        except (TypeError, ValueError):
+            raw_leg = DEFAULT_CI_TARGET_LATENCY_MS
+        try:
+            raw_lat = float(self.ci_target_latency_ms)
+        except (TypeError, ValueError):
+            raw_lat = raw_leg
+        if (
+            abs(raw_leg - DEFAULT_CI_TARGET_LATENCY_MS) > 1e-9
+            and abs(raw_lat - DEFAULT_CI_TARGET_LATENCY_MS) <= 1e-9
+        ):
+            eff_lat = raw_leg
+        else:
+            eff_lat = raw_lat
+        eff_lat = max(0.1, min(25.0, eff_lat))
+        self.ci_target_latency_ms = eff_lat
+        self.target_precision_ms = eff_lat
+
+        try:
+            self.ci_target_frametime_ms = max(0.05, min(25.0, float(self.ci_target_frametime_ms)))
+        except (TypeError, ValueError):
+            self.ci_target_frametime_ms = DEFAULT_CI_TARGET_FRAMETIME_MS
+        try:
+            self.ci_target_fps = max(0.1, min(100.0, float(self.ci_target_fps)))
+        except (TypeError, ValueError):
+            self.ci_target_fps = DEFAULT_CI_TARGET_FPS
+        try:
+            self.ci_target_efficiency_mj = max(1.0, min(5000.0, float(self.ci_target_efficiency_mj)))
+        except (TypeError, ValueError):
+            self.ci_target_efficiency_mj = DEFAULT_CI_TARGET_EFFICIENCY_MJ
+
+    def ci_target_for_metric(
+        self,
+        metric_or_spec: str | MetricSpec,
+        *,
+        project_latency_override_ms: float | None = None,
+    ) -> float:
+        """Return configured 95% CI precision target in the active metric's native unit."""
+        return resolve_ci_target_for_metric(
+            metric_or_spec,
+            self,
+            project_latency_override_ms=project_latency_override_ms,
+        )
+
     def effective_bridge_hotkey_combo(self) -> str:
         """Return active Bridge listener hotkey combo (falls back to shared Capture Hotkey)."""
         return (self.bridge_hotkey_combo or self.hotkey_combo or "Shift+PageDown").strip()
@@ -162,8 +220,18 @@ class CaptureSettings:
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
+                    merged = dict(raw)
+                    # Backward-compatible migration from legacy latency CI target keys
+                    if "ci_target_latency_ms" not in merged:
+                        for legacy_key in ("target_precision_ms", "target_ci_ms", "precision_target_ms"):
+                            if merged.get(legacy_key) not in (None, ""):
+                                merged["ci_target_latency_ms"] = merged[legacy_key]
+                                merged["target_precision_ms"] = merged[legacy_key]
+                                break
+                    elif "target_precision_ms" not in merged:
+                        merged["target_precision_ms"] = merged["ci_target_latency_ms"]
                     valid_fields = set(cls.__dataclass_fields__)
-                    loaded = cls(**{k: v for k, v in raw.items() if k in valid_fields})
+                    loaded = cls(**{k: v for k, v in merged.items() if k in valid_fields})
                     if not (loaded.presentmon_bridge_path or "").strip():
                         loaded.presentmon_bridge_path = default_bridge_exe_path()
                     return loaded
@@ -394,7 +462,7 @@ class CaptureManager:
         *,
         override: float | None = None,
     ) -> float:
-        """Resolve effective 95% CI target precision: explicit override > project target > global setting."""
+        """Resolve effective 95% CI target precision for latency: explicit override > project target > global setting."""
         if override is not None and float(override) > 0:
             return max(0.1, float(override))
         if (
@@ -403,7 +471,27 @@ class CaptureManager:
             and float(tc_brief["project_target_ci_moe_ms"]) > 0
         ):
             return max(0.1, float(tc_brief["project_target_ci_moe_ms"]))
-        return max(0.1, float(self.settings.target_precision_ms or 2.0))
+        return max(0.1, float(self.settings.ci_target_latency_ms or self.settings.target_precision_ms or DEFAULT_CI_TARGET_LATENCY_MS))
+
+    def effective_ci_target(
+        self,
+        metric_or_spec: str | MetricSpec,
+        tc_brief: dict[str, Any] | None = None,
+        *,
+        override: float | None = None,
+    ) -> float:
+        """Resolve effective 95% CI precision target in the active metric's native unit."""
+        if override is not None and float(override) > 0:
+            return max(0.05, float(override))
+        proj_lat_ov = (
+            tc_brief.get("project_target_ci_moe_ms")
+            if isinstance(tc_brief, dict)
+            else None
+        )
+        return self.settings.ci_target_for_metric(
+            metric_or_spec,
+            project_latency_override_ms=proj_lat_ov,
+        )
 
     def _resolve_bridge_target(
         self,
@@ -533,6 +621,10 @@ class CaptureManager:
 
     def patch_settings(self, **changes: Any) -> CaptureSettings:
         """Atomically patch selected fields on current settings and persist."""
+        if "ci_target_latency_ms" in changes and "target_precision_ms" not in changes:
+            changes["target_precision_ms"] = changes["ci_target_latency_ms"]
+        elif "target_precision_ms" in changes and "ci_target_latency_ms" not in changes:
+            changes["ci_target_latency_ms"] = changes["target_precision_ms"]
         updated = replace(self.settings, **changes)
         self.update_settings(updated)
         return updated
