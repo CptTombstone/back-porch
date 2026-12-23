@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import os
+from pathlib import Path
 import time
 from typing import Any, Callable
 
 from nicegui import app, background_tasks, run, ui
 
 from capture.watcher import CaptureSettings, get_capture_manager
-from db import init_db
+from db import get_env_bool, init_db, resolve_db_path
 import services
 from ui.capture_deck import create_capture_drawer
 from ui.chart_studio import render_chart_studio_workspace
@@ -19,6 +19,11 @@ from ui.refresh_coalescer import PostRunRefreshCoalescer, RefreshBatch, guard_re
 from ui.theme import apply_density_js, install_theme, normalize_ui_density, register_static_fonts
 from ui.workbench import WorkbenchHandles, ensure_wb_state, render_workbench
 
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_FAVICON_PATH = _STATIC_DIR / "favicon.svg"
+_BRAND_ICON_PATH = _STATIC_DIR / "back_porch_icon.svg"
+_BRAND_ICON_SVG = _BRAND_ICON_PATH.read_text(encoding="utf-8").strip() if _BRAND_ICON_PATH.is_file() else ""
 
 _NAV_TABS: tuple[tuple[str, str], ...] = (
     ("projects", "1. Projects"),
@@ -325,8 +330,9 @@ def main_page() -> None:
     with ui.header().classes("ll-header items-center justify-between flex-nowrap"):
         with ui.row().classes("items-center gap-0 flex-nowrap h-full"):
             with ui.row().classes("items-center gap-1.5 pr-3 mr-1 flex-nowrap"):
-                ui.icon("show_chart", size="18px").classes("text-white")
-                ui.label("Latency Lab").classes("text-sm font-semibold tracking-tight text-white whitespace-nowrap")
+                if _BRAND_ICON_SVG:
+                    ui.html(_BRAND_ICON_SVG, sanitize=False, tag="span").classes("ll-brand-icon")
+                ui.label("Back Porch").classes("text-sm font-semibold tracking-tight text-white whitespace-nowrap")
 
             @ui.refreshable
             def nav_tabs() -> None:
@@ -510,7 +516,7 @@ def main_page() -> None:
                         f"SQLite {db_info['journal_mode']} · {db_info['sample_count']:,} samples"
                     ).classes("ll-text-muted whitespace-nowrap")
                     ui.element("span").classes("ll-status-sep")
-                    ui.label("Latency Lab v2").classes("ll-text-subtle whitespace-nowrap")
+                    ui.label("Back Porch v3.0").classes("ll-text-subtle whitespace-nowrap")
 
         status_bar()
         refresh_refs["status_bar"] = guard_refreshable(status_bar)
@@ -786,8 +792,15 @@ def main_page() -> None:
     refresh_refs["main_view"] = guard_refreshable(main_view)
 
 
-init_db()
+_active_db = resolve_db_path()
+init_db(_active_db)
 register_static_fonts(app)
 app.on_shutdown(lambda: get_capture_manager().shutdown())
-_dev_reload = os.environ.get("LATENCY_LAB_RELOAD", "").strip().lower() in ("1", "true", "yes")
-ui.run(title="Latency Lab", port=8080, reload=_dev_reload)
+_dev_reload = get_env_bool("RELOAD", default=False)
+print(f"Back Porch v3.0 | DB: {_active_db.name} | http://localhost:8080")
+ui.run(
+    title="Back Porch",
+    favicon=_FAVICON_PATH if _FAVICON_PATH.is_file() else None,
+    port=8080,
+    reload=_dev_reload,
+)

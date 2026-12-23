@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import closing, contextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -22,12 +23,39 @@ from analysis.settings import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "latency_lab.db"
+DEFAULT_DB_FILENAME = "back_porch.db"
+LEGACY_DB_FILENAME = "latency_lab.db"
 SCHEMA_PATH = BASE_DIR / "schema.sql"
 EXPECTED_SCHEMA_VERSION = 2
 
+_LOGGER = logging.getLogger("back_porch.db")
+_LEGACY_LOG_LOCK = threading.Lock()
+_LOGGED_LEGACY_DB_PATHS: set[str] = set()
+
 _DB_VERSION_LOCK = threading.Lock()
 _DB_MUTATION_VERSIONS: dict[str, int] = defaultdict(int)
+
+
+def get_env_var(suffix: str, default: str = "") -> str:
+    """Resolve ``BACK_PORCH_<SUFFIX>`` with non-empty fallback to legacy ``LATENCY_LAB_<SUFFIX>``."""
+    key = suffix.strip().upper()
+    if key.startswith("BACK_PORCH_"):
+        key = key[len("BACK_PORCH_") :]
+    elif key.startswith("LATENCY_LAB_"):
+        key = key[len("LATENCY_LAB_") :]
+    for prefix in ("BACK_PORCH_", "LATENCY_LAB_"):
+        val = os.environ.get(f"{prefix}{key}")
+        if val is not None and val.strip() != "":
+            return val.strip()
+    return default
+
+
+def get_env_bool(suffix: str, default: bool = False) -> bool:
+    """Resolve a boolean flag from ``BACK_PORCH_<SUFFIX>`` with fallback to ``LATENCY_LAB_<SUFFIX>``."""
+    raw = get_env_var(suffix)
+    if not raw:
+        return default
+    return raw.lower() in ("1", "true", "yes")
 
 
 def _norm_db_key(db_path: Path | str) -> str:
@@ -40,17 +68,66 @@ def _norm_db_key(db_path: Path | str) -> str:
         return raw
 
 
-def bump_db_mutation_version(db_path: Path | str = DB_PATH) -> int:
+def resolve_db_path(data_dir: Path | str | None = None) -> Path:
+    """Resolve the active SQLite database path with non-destructive legacy fallback.
+
+    Precedence:
+    1. Explicit ``BACK_PORCH_DB`` env var (if set and non-empty), else legacy ``LATENCY_LAB_DB``.
+    2. ``back_porch.db`` in ``data_dir`` (default ``BASE_DIR``) if it already exists.
+    3. ``latency_lab.db`` in ``data_dir`` if it already exists (logs a concise info note;
+       never auto-renames or creates a competing empty ``back_porch.db``).
+    4. ``back_porch.db`` in ``data_dir`` for fresh installs where neither file exists.
+    """
+    env_override = get_env_var("DB")
+    if env_override:
+        return Path(env_override).expanduser()
+
+    root = Path(data_dir) if data_dir is not None else BASE_DIR
+    primary = root / DEFAULT_DB_FILENAME
+    if primary.exists():
+        return primary
+
+    legacy = root / LEGACY_DB_FILENAME
+    if legacy.exists():
+        resolved_key = _norm_db_key(legacy)
+        with _LEGACY_LOG_LOCK:
+            should_log = resolved_key not in _LOGGED_LEGACY_DB_PATHS
+            if should_log:
+                _LOGGED_LEGACY_DB_PATHS.add(resolved_key)
+        if should_log:
+            _LOGGER.info(
+                "Legacy DB fallback active: using existing '%s' (leaving '%s' uncreated).",
+                legacy.name,
+                DEFAULT_DB_FILENAME,
+            )
+        return legacy
+
+    return primary
+
+
+DB_PATH = resolve_db_path()
+_INITIAL_DB_PATH = DB_PATH
+
+
+def _active_db_path(db_path: Path | str | None) -> Path:
+    if db_path is not None:
+        return Path(db_path)
+    if DB_PATH != _INITIAL_DB_PATH:
+        return Path(DB_PATH)
+    return resolve_db_path()
+
+
+def bump_db_mutation_version(db_path: Path | str | None = None) -> int:
     """Increment and return the in-process mutation counter for ``db_path``."""
-    key = _norm_db_key(db_path)
+    key = _norm_db_key(_active_db_path(db_path))
     with _DB_VERSION_LOCK:
         _DB_MUTATION_VERSIONS[key] += 1
         return _DB_MUTATION_VERSIONS[key]
 
 
-def get_db_mutation_version(db_path: Path | str = DB_PATH) -> int:
+def get_db_mutation_version(db_path: Path | str | None = None) -> int:
     """Return the current in-process mutation counter for ``db_path``."""
-    key = _norm_db_key(db_path)
+    key = _norm_db_key(_active_db_path(db_path))
     with _DB_VERSION_LOCK:
         return _DB_MUTATION_VERSIONS[key]
 
@@ -81,8 +158,9 @@ def get_db_cache_token(conn: sqlite3.Connection) -> tuple[str, int, tuple[int, i
 
 
 @contextmanager
-def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(db_path, timeout=30.0)
+def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
+    resolved = _active_db_path(db_path)
+    conn = sqlite3.connect(resolved, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA synchronous = NORMAL;")
@@ -94,7 +172,7 @@ def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
         mutated = conn.total_changes > 0
         conn.commit()
         if mutated:
-            bump_db_mutation_version(db_path)
+            bump_db_mutation_version(resolved)
     except Exception:
         conn.rollback()
         raise
@@ -304,13 +382,14 @@ def _needs_application_presets_migration(conn: sqlite3.Connection) -> bool:
     return dup_row is not None
 
 
-def migrate_application_presets(db_path: Path = DB_PATH) -> dict[str, Any]:
+def migrate_application_presets(db_path: Path | None = None) -> dict[str, Any]:
     """
     Idempotently normalize legacy application(preset_name, settings_json) into application_presets
     and test_case.application_preset_id, deduplicating application rows by (title, executable_name, version).
     Creates a one-time `<db>.pre_presets.bak` backup before modifying an older DB.
     """
-    with get_connection(db_path) as probe_conn:
+    resolved = _active_db_path(db_path)
+    with get_connection(resolved) as probe_conn:
         needs = _needs_application_presets_migration(probe_conn)
     if not needs:
         return {
@@ -321,12 +400,12 @@ def migrate_application_presets(db_path: Path = DB_PATH) -> dict[str, Any]:
             "cases_updated": 0,
         }
 
-    backup_path = _create_pre_presets_backup(db_path)
+    backup_path = _create_pre_presets_backup(resolved)
     presets_created = 0
     apps_deduplicated = 0
     cases_updated = 0
 
-    with get_connection(db_path) as conn:
+    with get_connection(resolved) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS application_presets (
@@ -572,9 +651,10 @@ CREATE TABLE test_case__new (
 """
 
 
-def ensure_test_case_status_schema(db_path: Path = DB_PATH) -> bool:
+def ensure_test_case_status_schema(db_path: Path | None = None) -> bool:
     """Idempotently widen test_case.status CHECK constraint to allow 'COMPLETED-PRIVATE'."""
-    with get_connection(db_path) as conn:
+    resolved = _active_db_path(db_path)
+    with get_connection(resolved) as conn:
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='test_case';"
         ).fetchone()
@@ -614,7 +694,7 @@ def ensure_test_case_status_schema(db_path: Path = DB_PATH) -> bool:
             raise
         finally:
             conn.execute("PRAGMA foreign_keys = ON;")
-    bump_db_mutation_version(db_path)
+    bump_db_mutation_version(resolved)
     return True
 
 
@@ -1097,7 +1177,7 @@ def ensure_pipeline_upscaling_schema(conn: sqlite3.Connection) -> bool:
     return changed
 
 
-def ensure_app_settings_model_schema(db_path: Path = DB_PATH) -> dict[str, int]:
+def ensure_app_settings_model_schema(db_path: Path | None = None) -> dict[str, int]:
     """Idempotently normalize application_version, application_setting_def, and test_case overrides.
 
     - Creates `application_version` and `application_setting_def` tables.
@@ -1107,6 +1187,7 @@ def ensure_app_settings_model_schema(db_path: Path = DB_PATH) -> dict[str, int]:
       setting defs, and test cases inside a single transaction without deleting any user presets.
     - Auto-harvests existing `application_presets.settings_json` keys into `application_setting_def`.
     """
+    resolved = _active_db_path(db_path)
     summary = {
         "versions_created": 0,
         "apps_deduplicated": 0,
@@ -1114,7 +1195,7 @@ def ensure_app_settings_model_schema(db_path: Path = DB_PATH) -> dict[str, int]:
         "setting_defs_harvested": 0,
     }
     mutated = False
-    with get_connection(db_path) as conn:
+    with get_connection(resolved) as conn:
         tables = {
             r["name"]
             for r in conn.execute(
@@ -1421,7 +1502,7 @@ def ensure_app_settings_model_schema(db_path: Path = DB_PATH) -> dict[str, int]:
             raise RuntimeError(f"Foreign key check failed during app settings model migration: {fk_issues[:3]}")
 
     if mutated:
-        bump_db_mutation_version(db_path)
+        bump_db_mutation_version(resolved)
     return summary
 
 
@@ -1447,9 +1528,10 @@ CREATE TABLE pipeline_tech_config__new (
 """
 
 
-def ensure_pipeline_tech_config_mode_schema(db_path: Path = DB_PATH) -> bool:
+def ensure_pipeline_tech_config_mode_schema(db_path: Path | None = None) -> bool:
     """Idempotently widen pipeline_tech_config.mode CHECK constraint to allow 'OFF' on legacy DBs."""
-    with get_connection(db_path) as conn:
+    resolved = _active_db_path(db_path)
+    with get_connection(resolved) as conn:
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='pipeline_tech_config';"
         ).fetchone()
@@ -1481,7 +1563,7 @@ def ensure_pipeline_tech_config_mode_schema(db_path: Path = DB_PATH) -> bool:
             raise
         finally:
             conn.execute("PRAGMA foreign_keys = ON;")
-    bump_db_mutation_version(db_path)
+    bump_db_mutation_version(resolved)
     return True
 
 
@@ -1534,7 +1616,7 @@ def _rebuild_table_preserve_data(
         conn.execute("PRAGMA foreign_keys = ON;")
 
 
-def ensure_system_profile_and_case_env_schema(db_path: Path = DB_PATH) -> dict[str, int]:
+def ensure_system_profile_and_case_env_schema(db_path: Path | None = None) -> dict[str, int]:
     """Idempotently decouple gpu_driver_version from system_profile and relax test_case.input_stimulus to nullable.
 
     - Rebuilds `system_profile` if legacy `gpu_driver` is NOT NULL and ensures `ram` + `tuning_notes` columns exist.
@@ -1544,13 +1626,14 @@ def ensure_system_profile_and_case_env_schema(db_path: Path = DB_PATH) -> dict[s
       `test_case.gpu_driver_version` rows BEFORE deduplicating hardware-identical profiles onto the lowest `id`.
     - Strictly idempotent and never merges profiles with distinct tuning/power/clock specs.
     """
+    resolved = _active_db_path(db_path)
     summary = {
         "cases_driver_backfilled": 0,
         "profiles_deduplicated": 0,
         "profiles_cleaned": 0,
     }
     mutated = False
-    with get_connection(db_path) as conn:
+    with get_connection(resolved) as conn:
         tables = {
             r["name"]
             for r in conn.execute(
@@ -1686,7 +1769,7 @@ def ensure_system_profile_and_case_env_schema(db_path: Path = DB_PATH) -> dict[s
             raise RuntimeError(f"Foreign key check failed during system_profile migration: {fk_issues[:3]}")
 
     if mutated:
-        bump_db_mutation_version(db_path)
+        bump_db_mutation_version(resolved)
     return summary
 
 
@@ -1735,9 +1818,10 @@ def ensure_application_scene_schema(conn: sqlite3.Connection) -> bool:
     return changed
 
 
-def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
-    """Run all idempotent schema migrations against an existing v2 SQLite database."""
-    with get_connection(db_path) as conn:
+def migrate_db(db_path: Path | None = None) -> dict[str, Any]:
+    """Run all idempotent schema migrations against an existing Back Porch SQLite database."""
+    resolved = _active_db_path(db_path)
+    with get_connection(resolved) as conn:
         ensure_project_published_column(conn)
         ensure_project_primary_domain_column(conn)
         ensure_project_target_ci_column(conn)
@@ -1751,20 +1835,21 @@ def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         ensure_run_environment_schema(conn)
         ensure_pipeline_upscaling_schema(conn)
         ensure_application_scene_schema(conn)
-    ensure_pipeline_tech_config_mode_schema(db_path)
-    res = migrate_application_presets(db_path)
-    ensure_test_case_status_schema(db_path)
-    ensure_app_settings_model_schema(db_path)
-    ensure_system_profile_and_case_env_schema(db_path)
-    with get_connection(db_path) as conn:
+    ensure_pipeline_tech_config_mode_schema(resolved)
+    res = migrate_application_presets(resolved)
+    ensure_test_case_status_schema(resolved)
+    ensure_app_settings_model_schema(resolved)
+    ensure_system_profile_and_case_env_schema(resolved)
+    with get_connection(resolved) as conn:
         ensure_application_scene_schema(conn)
         ensure_performance_indexes(conn)
     return res
 
 
-def init_db(db_path: Path = DB_PATH) -> dict[str, Any]:
-    """Initialize a fresh v2 database (with WAL enabled) or migrate an existing v2 DB cleanly."""
-    with get_connection(db_path) as conn:
+def init_db(db_path: Path | None = None) -> dict[str, Any]:
+    """Initialize a fresh Back Porch database (with WAL enabled) or migrate an existing DB cleanly."""
+    resolved = _active_db_path(db_path)
+    with get_connection(resolved) as conn:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         user_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
@@ -1776,18 +1861,19 @@ def init_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         }
         if tables and "hub_capture" not in tables and "latency_measurement" in tables:
             raise RuntimeError(
-                f"Database '{db_path.name}' uses the legacy Latency Lab v1 schema (user_version={user_ver}). "
-                f"Back up or move '{db_path.name}' before launching to initialize a fresh v2 database."
+                f"Database '{resolved.name}' uses the legacy Latency Lab v1 schema (user_version={user_ver}). "
+                f"Back up or move '{resolved.name}' before launching to initialize a fresh Back Porch database."
             )
         if not tables or user_ver < EXPECTED_SCHEMA_VERSION:
             schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
             conn.executescript(schema_sql)
-    return migrate_db(db_path)
+    return migrate_db(resolved)
 
 
 if __name__ == "__main__":
-    init_db()
-    with get_connection() as conn:
+    active_db = resolve_db_path()
+    init_db(active_db)
+    with get_connection(active_db) as conn:
         ver = conn.execute("PRAGMA user_version;").fetchone()[0]
         tables = [
             row["name"]
@@ -1801,4 +1887,4 @@ if __name__ == "__main__":
                 "SELECT name FROM sqlite_master WHERE type='view' ORDER BY name;"
             )
         ]
-    print(f"Initialized {DB_PATH.name} (schema v{ver}) with {len(tables)} tables and {len(views)} views.")
+    print(f"Initialized {active_db.name} (schema v{ver}) with {len(tables)} tables and {len(views)} views.")

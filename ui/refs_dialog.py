@@ -1569,8 +1569,8 @@ def _render_applications_tab(
                             with ui.row().classes(
                                 "w-full items-center text-xs px-2.5 py-1.5 ll-divider-t ll-row-hover flex-nowrap gap-2"
                             ):
-                                with ui.row().classes("w-40 shrink-0 items-center gap-1 min-w-0 flex-nowrap"):
-                                    ui.label(sc_name).classes("font-medium ll-text truncate").tooltip(sc_name)
+                                with ui.row().classes("w-40 shrink-0 items-center gap-1 min-w-0 flex-nowrap overflow-hidden"):
+                                    ui.label(sc_name).classes("min-w-0 font-medium ll-text truncate").tooltip(sc_name)
                                     if sc_cnt > 0:
                                         ui.label(f"({sc_cnt})").classes("ll-num text-[0.65rem] ll-text-subtle shrink-0")
                                 with ui.row().classes("w-28 shrink-0 items-center"):
@@ -1610,12 +1610,12 @@ def _render_applications_tab(
             )
 
             # -----------------------------------------------------------------
-            # SECTION D: Tracked Settings ("Settings We Care About")
+            # SECTION D: Tracked Settings
             # -----------------------------------------------------------------
             with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     with ui.column().classes("gap-0"):
-                        ui.label(f'D. Tracked Settings ("Settings We Care About") · {len(app_defs)}').classes("ll-section-label")
+                        ui.label(f"D. Tracked Settings · {len(app_defs)}").classes("ll-section-label")
                         ui.label("Define knobs once with exact quality order (Low → Medium → High → Ultra) for presets, overrides, and Plan Matrix sweeps.").classes(
                             "text-[0.6875rem] ll-text-subtle"
                         )
@@ -1833,7 +1833,7 @@ def _render_applications_tab(
                 else:
                     with ui.element("div").classes("w-full ll-border").style("border-radius: 2px;"):
                         with ui.row().classes("w-full ll-table-head px-2.5 py-1 flex-nowrap gap-2"):
-                            ui.label("Setting").classes("w-36 shrink-0")
+                            ui.label("Setting").classes("w-60 shrink-0")
                             ui.label("Type").classes("w-16 shrink-0")
                             ui.label("Allowed Values (Ordered)").classes("flex-1 min-w-0")
                             ui.label("Actions").classes("w-24 text-right shrink-0")
@@ -1857,9 +1857,13 @@ def _render_applications_tab(
                                     on_changed()
 
                             with ui.row().classes("w-full items-center text-xs px-2.5 py-1.5 ll-divider-t ll-row-hover flex-nowrap gap-2"):
-                                with ui.column().classes("w-36 shrink-0 gap-0 min-w-0"):
-                                    ui.label(sd["display_label"]).classes("font-medium ll-text truncate")
-                                    ui.label(sd["setting_key"]).classes("ll-num text-[0.625rem] ll-text-subtle truncate")
+                                with ui.column().classes("w-60 shrink-0 gap-0 min-w-0 overflow-hidden"):
+                                    ui.label(sd["display_label"]).classes("w-full font-medium ll-text truncate").tooltip(
+                                        str(sd["display_label"])
+                                    )
+                                    ui.label(sd["setting_key"]).classes(
+                                        "w-full ll-num text-[0.625rem] ll-text-subtle truncate"
+                                    ).tooltip(str(sd["setting_key"]))
                                 ui.label(_SETTING_TYPE_LABELS.get(stype, stype)).classes(
                                     "w-16 shrink-0 ll-tag ll-tag-neutral text-center"
                                 )

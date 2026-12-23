@@ -1,4 +1,4 @@
-"""Single source of truth for all analyzable benchmark metrics across Latency Lab.
+"""Single source of truth for all analyzable benchmark metrics across Back Porch.
 
 Defines ``MetricSpec`` metadata (domain, source, unit, optimization polarity,
 statistical estimator, decimal precision, default CI precision targets, and axis

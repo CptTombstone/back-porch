@@ -16,16 +16,17 @@ import numpy as np
 
 from analysis.case_matrix import format_tech_config_chip_label, utc_now_iso
 from analysis.pareto import extract_effective_fps
-from db import BASE_DIR, DB_PATH, ensure_project_published_column, get_connection, init_db
+from db import BASE_DIR, ensure_project_published_column, get_connection, init_db, resolve_db_path
 from services import _load_hw_and_ft_for_runs, aggregate_case_run_metrics
 
 
 _DEFAULT_SETTINGS_PATH = BASE_DIR / "lab_settings.json"
 
 
-def set_project_published(project_id: int, published: bool = True, db_path: Path = DB_PATH) -> str:
-    init_db(db_path)
-    with get_connection(db_path) as conn:
+def set_project_published(project_id: int, published: bool = True, db_path: Path | None = None) -> str:
+    resolved_db = db_path if db_path is not None else resolve_db_path()
+    init_db(resolved_db)
+    with get_connection(resolved_db) as conn:
         ensure_project_published_column(conn)
         row = conn.execute("SELECT id, name FROM project WHERE id = ?;", (int(project_id),)).fetchone()
         if not row:
@@ -38,9 +39,10 @@ def set_project_published(project_id: int, published: bool = True, db_path: Path
         return str(row["name"])
 
 
-def list_projects_summary(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
-    init_db(db_path)
-    with get_connection(db_path) as conn:
+def list_projects_summary(db_path: Path | None = None) -> list[dict[str, Any]]:
+    resolved_db = db_path if db_path is not None else resolve_db_path()
+    init_db(resolved_db)
+    with get_connection(resolved_db) as conn:
         ensure_project_published_column(conn)
         rows = conn.execute(
             """
@@ -405,7 +407,7 @@ def _collect_exports(
 def publish_release(
     tag: str,
     *,
-    db_path: Path = DB_PATH,
+    db_path: Path | None = None,
     settings_path: Path = _DEFAULT_SETTINGS_PATH,
     out_zip: Path | None = None,
     project_ids: list[int] | None = None,
@@ -417,8 +419,9 @@ def publish_release(
     if not clean_tag:
         raise ValueError("Release tag is required (e.g. dataset-v1).")
 
-    init_db(db_path)
-    out_path = out_zip or (BASE_DIR / "dist" / f"latency-lab-{clean_tag}.zip")
+    resolved_db = db_path if db_path is not None else resolve_db_path()
+    init_db(resolved_db)
+    out_path = out_zip or (BASE_DIR / "dist" / f"back_porch_{clean_tag}.zip")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     settings = _load_watch_settings(settings_path)
@@ -429,9 +432,9 @@ def publish_release(
             watch_dirs.append((src_sys, Path(raw_dir).expanduser()))
     file_index = _index_watch_files(watch_dirs) if include_raw_captures else {}
 
-    with tempfile.TemporaryDirectory(prefix="llab_release_") as tmp_s:
-        snap_db = Path(tmp_s) / "latency_lab.db"
-        published_ids = _build_snapshot_db(db_path, snap_db, project_ids)
+    with tempfile.TemporaryDirectory(prefix="back_porch_release_") as tmp_s:
+        snap_db = Path(tmp_s) / "back_porch.db"
+        published_ids = _build_snapshot_db(resolved_db, snap_db, project_ids)
         cases_csv, runs_csv, samples_csv, case_summaries, cap_items, total_runs_exported, total_samples_exported = _collect_exports(snap_db)
 
         arc_to_src: dict[str, Path] = {}
@@ -455,7 +458,7 @@ def publish_release(
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         pub_names = sorted({c["project_name"] for c in case_summaries})
         md_lines = [
-            f"# Latency Lab Dataset Release — `{clean_tag}`",
+            f"# Back Porch Dataset Release — `{clean_tag}`",
             "",
             f"- **Generated:** {now_str}",
             f"- **Published Projects ({len(published_ids)}):** {', '.join(pub_names) if pub_names else 'None'}",
@@ -469,7 +472,7 @@ def publish_release(
         md_lines += [
             "## Archive Contents",
             "",
-            "- `latency_lab.db` — Cumulative SQLite snapshot containing all currently published (`is_published = 1`) projects.",
+            "- `back_porch.db` — Cumulative SQLite snapshot containing all currently published (`is_published = 1`) projects.",
             "- `csv/test_cases.csv` — Aggregated test case metrics, rig/display/cap metadata, and pipeline stacks.",
             "- `csv/test_runs.csv` — Per-run latency stats, frame times, and GPU/CPU telemetry.",
             "- `csv/latency_samples.csv` — Individual non-excluded latency samples across OSLTT, PresentMon, and CapFrameX.",
@@ -496,7 +499,7 @@ def publish_release(
         readme_bytes = ("\n".join(md_lines) + "\n").encode("utf-8")
 
         with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.write(snap_db, arcname="latency_lab.db")
+            zf.write(snap_db, arcname="back_porch.db")
             zf.writestr("README.md", readme_bytes)
             zf.writestr("csv/test_cases.csv", cases_csv)
             zf.writestr("csv/test_runs.csv", runs_csv)
@@ -509,7 +512,7 @@ def publish_release(
 
 def _cli() -> None:
     parser = argparse.ArgumentParser(
-        description="Publish a cumulative Latency Lab release ZIP (SQLite snapshot + CSVs + optional watch-folder captures)."
+        description="Publish a cumulative Back Porch release ZIP (SQLite snapshot + CSVs + optional watch-folder captures)."
     )
     parser.add_argument("--list", action="store_true", help="List projects and their is_published status.")
     parser.add_argument("--publish-project", type=int, metavar="ID", help="Mark project ID as is_published = 1.")
@@ -519,7 +522,7 @@ def _cli() -> None:
     parser.add_argument("--no-raw", action="store_true", help="Skip copying PresentMon / CapFrameX files from watch dirs.")
     parser.add_argument("--notes", type=str, default="", help="Optional release notes included in archive README.md.")
     parser.add_argument("--out-zip", type=str, default="", help="Optional custom output .zip path.")
-    parser.add_argument("--db", type=str, default=str(DB_PATH), help="Path to source SQLite DB.")
+    parser.add_argument("--db", type=str, default=str(resolve_db_path()), help="Path to source SQLite DB.")
     parser.add_argument("--settings", type=str, default=str(_DEFAULT_SETTINGS_PATH), help="Path to lab_settings.json.")
     args = parser.parse_args()
 

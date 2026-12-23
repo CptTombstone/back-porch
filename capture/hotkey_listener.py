@@ -8,7 +8,7 @@ Design invariants:
   listens via Raw Input (``RIDEV_INPUTSINK``), strictly dropping software-injected events where
   ``raw.header.hDevice == 0``.
 - Built-in debounce (default 400 ms) and pause/resume guards prevent self-trigger loops when
-  Latency Lab itself invokes ``SendInput`` or while editing hotkey settings.
+  Back Porch itself invokes ``SendInput`` or while editing hotkey settings.
 """
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ _VK_TO_MOD_BIT: dict[int, int] = {
     0x5C: MOD_WIN,      # VK_RWIN
 }
 
-_UIPI_NOTE = "Note: if a game runs elevated as Administrator while Latency Lab is non-elevated, Windows UIPI may block global hotkeys."
+_UIPI_NOTE = "Note: if a game runs elevated as Administrator while Back Porch is non-elevated, Windows UIPI may block global hotkeys."
 
 
 @dataclass(frozen=True)

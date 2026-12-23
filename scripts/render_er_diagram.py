@@ -1,5 +1,5 @@
 """Generate Photoshop-safe pure-attribute SVG (zero CSS/<style>/<foreignObject>) and high-DPI PNG
-ER diagrams directly from Latency Lab's schema.sql.
+ER diagrams directly from Back Porch's schema.sql.
 
 Usage:
     python scripts/render_er_diagram.py
@@ -45,10 +45,10 @@ class RelSpec:
 
 
 # ---------------------------------------------------------------------------
-# Authoritative Latency Lab v2 Schema Specification (all 29 tables)
+# Authoritative Back Porch v3.0 Schema Specification (all 29 tables)
 # ---------------------------------------------------------------------------
 
-BANNER_TITLE = "Latency Lab v2 — Database Entity-Relationship Diagram"
+BANNER_TITLE = "Back Porch v3.0 — Database Entity-Relationship Diagram"
 BANNER_SUBTITLE = (
     "Data Vault Architecture · 29 Tables "
     "(11 Reference Dimensions · 4 Design/Execution · 2 Capture Hub · 12 Grain-Adjusted Satellites) "

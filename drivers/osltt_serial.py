@@ -490,7 +490,7 @@ class OslttController:
                 "trigger_mode": cfg.trigger_mode,
                 "sensor_type": {1: "LIGHT", 2: "AUDIO", 3: "CLICK"}.get(cfg.sensor_type, "LIGHT"),
                 "mouse_action": MOUSE_ACTION_OPTIONS.get(cfg.mouse_action, str(cfg.mouse_action)),
-                "osltt_version": "LatencyLab-Direct",
+                "osltt_version": "BackPorch-Direct",
                 "firmware_version": fw,
                 "board_name": board,
                 "measurements": [

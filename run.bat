@@ -8,10 +8,10 @@ if not exist ".venv\Scripts\python.exe" (
     if errorlevel 1 exit /b %errorlevel%
 )
 
-echo Starting Latency Lab on http://localhost:8080 ...
+echo Starting Back Porch on http://localhost:8080 ...
 ".venv\Scripts\python.exe" main.py
 if errorlevel 1 (
     echo.
-    echo Latency Lab exited with error code %ERRORLEVEL%.
+    echo Back Porch exited with error code %ERRORLEVEL%.
     pause
 )

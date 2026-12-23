@@ -1,4 +1,4 @@
--- Latency Lab v2 Schema
+-- Back Porch v3.0 Schema (SQLite user_version = 2)
 -- Data Vault-inspired Capture Hub + Domain Satellites + Composable Pipeline Tech Stack
 -- Target: SQLite 3.35+
 

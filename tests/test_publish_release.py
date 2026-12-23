@@ -116,16 +116,17 @@ class PublishReleaseTests(unittest.TestCase):
 
             with zipfile.ZipFile(out_zip, "r") as zf:
                 names = set(zf.namelist())
-                self.assertIn("latency_lab.db", names)
+                self.assertIn("back_porch.db", names)
                 self.assertIn("README.md", names)
                 self.assertIn("csv/test_cases.csv", names)
                 self.assertIn("csv/test_runs.csv", names)
                 self.assertIn("csv/latency_samples.csv", names)
-                self.assertNotIn("latency_lab.db-wal", names)
-                self.assertNotIn("latency_lab.db-shm", names)
+                self.assertNotIn("back_porch.db-wal", names)
+                self.assertNotIn("back_porch.db-shm", names)
+                self.assertIn("Back Porch Dataset Release", zf.read("README.md").decode("utf-8"))
 
                 extracted_db = root / "extracted.db"
-                extracted_db.write_bytes(zf.read("latency_lab.db"))
+                extracted_db.write_bytes(zf.read("back_porch.db"))
 
             with closing(sqlite3.connect(extracted_db)) as conn:
                 journal_mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
@@ -296,7 +297,7 @@ class PublishReleaseTests(unittest.TestCase):
                 self.assertNotIn(str(priv_run_id), [r["run_id"] for r in runs_rows])
 
                 extracted_db = root / "extracted_priv.db"
-                extracted_db.write_bytes(zf.read("latency_lab.db"))
+                extracted_db.write_bytes(zf.read("back_porch.db"))
 
             with closing(sqlite3.connect(extracted_db)) as conn:
                 case_ids = [int(r[0]) for r in conn.execute("SELECT id FROM test_case;").fetchall()]

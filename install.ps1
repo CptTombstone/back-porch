@@ -2,7 +2,7 @@
 .SYNOPSIS
     Sets up a local Python virtual environment, installs dependencies,
     optionally fetches the latest public release dataset from GitHub,
-    and initializes (or migrates) the Latency Lab v2 SQLite database.
+    and initializes (or migrates) the Back Porch v3.0 SQLite database.
 #>
 [CmdletBinding()]
 param(
@@ -47,7 +47,7 @@ function Find-Python311Plus {
 }
 
 Write-Host "========================================" -ForegroundColor Green
-Write-Host "        Latency Lab v2 Installer        " -ForegroundColor Green
+Write-Host "       Back Porch v3.0 Installer        " -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Green
 
 # 1. Verify Python 3.11+ (required by watchdog 7.1.1+ and modern scientific wheels)
@@ -121,14 +121,14 @@ function Invoke-FetchLatestReleaseDb {
         [switch]$NonInteractive
     )
 
-    $apiUrl = "https://api.github.com/repos/CptTombstone/latency-lab/releases/latest"
-    Write-Step "Fetching latest Latency Lab release dataset from GitHub"
+    $apiUrl = "https://api.github.com/repos/CptTombstone/back-porch/releases/latest"
+    Write-Step "Fetching latest Back Porch release dataset from GitHub"
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     } catch {}
 
     $headers = @{
-        "User-Agent" = "LatencyLab-Installer"
+        "User-Agent" = "BackPorch-Installer"
         "Accept"     = "application/vnd.github+json"
     }
     $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -Method Get
@@ -149,21 +149,22 @@ function Invoke-FetchLatestReleaseDb {
         throw "No *dataset*.zip, *.zip, or *.db asset found in GitHub release '$releaseTag'."
     }
 
+    $dbFileName = Split-Path -Leaf $TargetDbPath
     if (Test-Path -LiteralPath $TargetDbPath) {
         if (-not $ForceOverwrite) {
             if ($NonInteractive) {
                 Write-Host "Skipping release DB download: '$TargetDbPath' already exists (pass -Force to overwrite)." -ForegroundColor Yellow
                 return $false
             }
-            $confirm = Read-Host "Local latency_lab.db already exists. Overwrite with release '$releaseTag'? (Existing DB will be backed up to latency_lab.db.bak) [y/N]"
+            $confirm = Read-Host "Local $dbFileName already exists. Overwrite with release '$releaseTag'? (Existing DB will be backed up to $dbFileName.bak) [y/N]"
             if ($confirm -notmatch '^[Yy]') {
-                Write-Host "Keeping existing latency_lab.db." -ForegroundColor Yellow
+                Write-Host "Keeping existing $dbFileName." -ForegroundColor Yellow
                 return $false
             }
         }
     }
 
-    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("llab_release_dl_" + [Guid]::NewGuid().ToString("N"))
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("back_porch_release_dl_" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
     try {
         $tmpAsset = Join-Path $tmpDir $asset.name
@@ -183,7 +184,10 @@ function Invoke-FetchLatestReleaseDb {
             $extractDir = Join-Path $tmpDir "extracted"
             Expand-Archive -LiteralPath $tmpAsset -DestinationPath $extractDir -Force
             $dbCandidates = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter "*.db")
-            $extractedDb = $dbCandidates | Where-Object { $_.Name -ieq "latency_lab.db" } | Select-Object -First 1
+            $extractedDb = $dbCandidates | Where-Object { $_.Name -ieq "back_porch.db" } | Select-Object -First 1
+            if (-not $extractedDb) {
+                $extractedDb = $dbCandidates | Where-Object { $_.Name -ieq "latency_lab.db" } | Select-Object -First 1
+            }
             if (-not $extractedDb) {
                 $extractedDb = $dbCandidates | Select-Object -First 1
             }
@@ -231,7 +235,11 @@ else:
 }
 
 # 5. Optional: Fetch latest GitHub release dataset, then initialize or migrate SQLite database
-$dbPath = Join-Path $PSScriptRoot "latency_lab.db"
+$dbPath = (& $venvPy -c "import db; print(db.resolve_db_path())").Trim()
+if (-not $dbPath) {
+    $dbPath = Join-Path $PSScriptRoot "back_porch.db"
+}
+$dbName = Split-Path -Leaf $dbPath
 $schemaPath = Join-Path $PSScriptRoot "schema.sql"
 $migrateScript = Join-Path $PSScriptRoot "migrate_v1_to_v2.py"
 
@@ -239,7 +247,7 @@ $fetchedReleaseDb = $false
 $shouldFetchDb = [bool]$FetchLatestDb
 if (-not $shouldFetchDb -and -not $NoPause -and -not (Test-Path -LiteralPath $dbPath)) {
     Write-Step "Optional public dataset download"
-    $dlAns = Read-Host "Download the latest Latency Lab release dataset from GitHub? [y/N]"
+    $dlAns = Read-Host "Download the latest Back Porch release dataset from GitHub? [y/N]"
     if ($dlAns -match '^[Yy]') {
         $shouldFetchDb = $true
     }
@@ -250,7 +258,7 @@ if ($shouldFetchDb) {
 }
 
 if (-not $fetchedReleaseDb) {
-    Write-Step "Checking SQLite database state"
+    Write-Step "Checking SQLite database state ($dbName)"
     $dbState = (& $venvPy -c @"
 import sqlite3, pathlib
 p = pathlib.Path(r'$dbPath')
@@ -270,26 +278,26 @@ else:
 
     switch ($dbState) {
         "V1" {
-            Write-Host "Detected a Latency Lab v1 database at latency_lab.db." -ForegroundColor Yellow
+            Write-Host "Detected a legacy Latency Lab v1 database at $dbName." -ForegroundColor Yellow
             if (Test-Path $migrateScript) {
-                $ans = Read-Host "Upgrade to v2 now? (A timestamped v1 backup is saved automatically) [Y/n]"
+                $ans = Read-Host "Upgrade to the current schema now? (A timestamped v1 backup is saved automatically) [Y/n]"
                 if ($ans -eq "" -or $ans -match '^[Yy]') {
                     & $venvPy $migrateScript --schema $schemaPath --swap
-                    if ($LASTEXITCODE -ne 0) { throw "v1 -> v2 migration failed." }
+                    if ($LASTEXITCODE -ne 0) { throw "v1 -> current schema migration failed." }
                 } else {
                     Write-Host "Skipped migration. Run '.\.venv\Scripts\python.exe migrate_v1_to_v2.py --schema schema.sql --swap' before launching." -ForegroundColor Yellow
                 }
             } else {
-                Write-Host "WARNING: migrate_v1_to_v2.py not found; please upgrade latency_lab.db to v2 before launching." -ForegroundColor Yellow
+                Write-Host "WARNING: migrate_v1_to_v2.py not found; please upgrade $dbName before launching." -ForegroundColor Yellow
             }
         }
         "V2" {
-            Write-Host "Verifying & migrating existing v2 database (latency_lab.db)..." -ForegroundColor Cyan
-            & $venvPy -c "import db; res = db.init_db(); print('[OK] Migrated database (' + str(res['presets_created']) + ' presets, ' + str(res['apps_deduplicated']) + ' merged apps).' if res.get('migrated') else '[OK] Existing v2 database verified (latency_lab.db).')"
+            Write-Host "Verifying & migrating existing database ($dbName)..." -ForegroundColor Cyan
+            & $venvPy -c "import db; p = db.resolve_db_path(); res = db.init_db(p); print('[OK] Migrated database (' + str(res['presets_created']) + ' presets, ' + str(res['apps_deduplicated']) + ' merged apps).' if res.get('migrated') else f'[OK] Existing database verified ({p.name}).')"
             if ($LASTEXITCODE -ne 0) { throw "Database verification/migration failed." }
         }
         default {
-            Write-Host "Initializing fresh v2 database via db.py..." -ForegroundColor Cyan
+            Write-Host "Initializing fresh Back Porch database ($dbName) via db.py..." -ForegroundColor Cyan
             & $venvPy (Join-Path $PSScriptRoot "db.py")
             if ($LASTEXITCODE -ne 0) { throw "Database initialization failed." }
         }

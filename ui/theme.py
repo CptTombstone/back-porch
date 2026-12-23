@@ -368,6 +368,22 @@ body {
 .ll-header .q-icon {
     color: #FFFFFF !important;
 }
+.ll-brand-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    color: #FFFFFF;
+    flex-shrink: 0;
+    line-height: 1;
+    transform: translateY(-0.5px);
+}
+.ll-brand-icon svg {
+    width: 24px;
+    height: 24px;
+    display: block;
+}
 .ll-header .q-btn:hover {
     background-color: var(--ll-header-hover) !important;
 }

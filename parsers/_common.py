@@ -122,7 +122,7 @@ def mean_and_p99(
 
 
 def normalize_present_mode(raw: Any) -> str | None:
-    """Normalize a PresentMon integer enum or string PresentMode into Latency Lab's canonical label."""
+    """Normalize a PresentMon integer enum or string PresentMode into Back Porch's canonical label."""
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):

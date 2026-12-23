@@ -5,6 +5,8 @@ __pycache__/
 *.bak
 *.db-wal
 *.db-shm
+back_porch.db*
+latency_lab.db*
 *.sqlite
 *.sqlite3
 .env

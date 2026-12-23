@@ -408,7 +408,7 @@ def render_compare_tab(
                 "border": border_hex,
                 "text": text_hex,
                 "muted": muted_hex,
-                "filename": f"latency-lab-compare-{subtab}.png",
+                "filename": f"back_porch_compare_{subtab}.png",
             }
         )
         ui.run_javascript(
