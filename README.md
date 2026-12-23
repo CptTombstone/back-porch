@@ -23,7 +23,7 @@ Repository: <https://github.com/CptTombstone/back-porch>
 
 * **Normalized Application Model**: Separates stable **Application** identity (`title`, `executable_name`) from **Versions** (`application_version`), reusable **Scenes / Routes** (`application_scene`), optional per-game **Tracked Settings** (`application_setting_def`), named baseline **Presets** (`application_presets`), and **App Tech Compatibility** — while dynamic test variables (`resolution`, `refresh_rate`, `vsync`, `fps_cap`, `gpu_driver_version`, pipeline stages, and sparse `setting_overrides_json`) live strictly on `test_case`.
 * **Modular Composable Pipeline Stages**: Stack ordered pipeline technologies across **Reconstruction / Upscaling** (`DLSS-SR`, `DLSS-RR`, `FSR`, `XeSS`, `TSR`, `Native`), **Frame Generation** (`DLSS-FG`, `DLSS-MFG`, `FSR-FG`, `AFMF`, `XeFG`, `Smooth Motion`, `LSFG`), and **Latency Reduction / Reprojection** (`Reflex`, `Reflex 2 Frame Warp`, `Anti-Lag 2`) with model versions, preset letters (`A`–`M`), and architecture/quantization variants (`CNN`, `TRN`, `TRNv2`, `INT8`, etc.).
-* **Data Vault SQLite (`back_porch.db`)**: Built on a normalized Hub-and-Satellite SQLite WAL schema (`hub_capture` + `lnk_run_capture` + grain-adjusted satellites) enabling zero-copy capture sharing across projects and automatic orphan cleanup. Defaults to **`back_porch.db`** on fresh installs with **non-destructive, automatic fallback** to any existing **`latency_lab.db`** (never auto-renaming or creating a competing empty database).
+* **Data Vault SQLite (`back_porch.db`)**: Built on a normalized Hub-and-Satellite SQLite WAL schema (`hub_capture` + `lnk_run_capture` + grain-adjusted satellites) enabling zero-copy capture sharing across projects and automatic orphan cleanup. High-frequency per-frame PresentMon & CapFrameX time-series are packed into 1-row-per-capture columnar `zlib` BLOBs (`sat_pm_frame_series`, `sat_cfx_frame_series`, `sat_frametime_series`) via `series_codec.py` + `series_store.py`, alongside compressed `sat_osltt_waveform` and `sat_sc_telemetry_series` BLOBs, with an automatic verify-then-drop migration + one-time `VACUUM` for legacy databases and a **Database Storage & Maintenance** card in `5. Library & DB`. Defaults to **`back_porch.db`** on fresh installs with **non-destructive, automatic fallback** to any existing **`latency_lab.db`**.
 
 ### Modular Live Capture Sources & Host Environment Snapshotting
 
@@ -110,7 +110,9 @@ back-porch/
 ├── run.bat                  # Windows one-click launcher
 ├── requirements.txt         # Pinned Python dependencies
 ├── main.py                  # NiceGUI entry point, 5-tab shell, status bar & event loop
-├── db.py                    # SQLite WAL schema init, migrations, resolve_db_path() & env helpers
+├── db.py                    # SQLite WAL schema init, migrations, VACUUM, resolve_db_path() & env helpers
+├── series_codec.py          # Self-describing columnar binary + zlib codec for cold frame series
+├── series_store.py          # Centralized repository for sat_pm_frame_series & sat_cfx_frame_series
 ├── schema.sql               # Data Vault Hub-and-Satellite schema, curated views & seed tech
 ├── services.py              # Data access, multi-source ingestion, caching & pipeline math
 ├── stats.py                 # Summary stats, MAD/IQR outliers, KW/MWU tests & diagnostics

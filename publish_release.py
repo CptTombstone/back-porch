@@ -16,7 +16,16 @@ import numpy as np
 
 from analysis.case_matrix import format_tech_config_chip_label, utc_now_iso
 from analysis.pareto import extract_effective_fps
-from db import BASE_DIR, ensure_project_published_column, get_connection, init_db, resolve_db_path
+from db import (
+    BASE_DIR,
+    ensure_project_published_column,
+    get_connection,
+    init_db,
+    make_frame_sample_id,
+    read_cfx_frame_series_bulk,
+    read_pm_frame_series_bulk,
+    resolve_db_path,
+)
 from services import _load_hw_and_ft_for_runs, aggregate_case_run_metrics
 
 
@@ -169,6 +178,7 @@ def _collect_exports(
             stack_map[cid] = f"{stack_map[cid]} + {piece}" if cid in stack_map else piece
 
         run_samples: dict[int, list[dict[str, Any]]] = {}
+        # 1. Relational OSLTT samples from vw_run_latency_samples
         for s in conn.execute(
             """
             SELECT test_run_id, sample_row_id, sample_index, timestamp_s,
@@ -180,6 +190,102 @@ def _collect_exports(
             """
         ):
             run_samples.setdefault(int(s["test_run_id"]), []).append(dict(s))
+
+        # 2. Compressed PresentMon & CapFrameX frame series via series_store
+        sw_run_caps = conn.execute(
+            """
+            SELECT lrc.test_run_id, lrc.capture_id, hc.source_system
+            FROM lnk_run_capture lrc
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            WHERE hc.source_system IN ('PRESENTMON', 'CAPFRAMEX')
+            ORDER BY lrc.test_run_id ASC, lrc.capture_id ASC;
+            """
+        ).fetchall()
+        pm_cap_ids = sorted({int(r["capture_id"]) for r in sw_run_caps if str(r["source_system"]).upper() == "PRESENTMON"})
+        cfx_cap_ids = sorted({int(r["capture_id"]) for r in sw_run_caps if str(r["source_system"]).upper() == "CAPFRAMEX"})
+        pm_series = read_pm_frame_series_bulk(
+            conn,
+            pm_cap_ids,
+            columns=(
+                "frame_idx",
+                "time_in_seconds",
+                "pc_latency_ms",
+                "click_to_photon_ms",
+                "all_input_to_photon_ms",
+                "instrumented_latency_ms",
+                "is_excluded",
+            ),
+        )
+        cfx_series = read_cfx_frame_series_bulk(
+            conn,
+            cfx_cap_ids,
+            columns=("frame_idx", "pc_latency_ms", "is_excluded"),
+        )
+        for r in sw_run_caps:
+            rid = int(r["test_run_id"])
+            cid = int(r["capture_id"])
+            src_sys = str(r["source_system"]).upper()
+            if src_sys == "PRESENTMON":
+                sc = pm_series.get(cid)
+                if not sc or "frame_idx" not in sc:
+                    continue
+                fi_arr = sc["frame_idx"]
+                ex_arr = sc.get("is_excluded")
+                valid = (ex_arr == 0) if ex_arr is not None else np.ones(fi_arr.shape[0], dtype=bool)
+                ts_arr = sc.get("time_in_seconds")
+                for col_n, m_name, stage_n in (
+                    ("pc_latency_ms", "PM_PC_LATENCY", "PC_LATENCY"),
+                    ("click_to_photon_ms", "PM_CLICK_TO_PHOTON", "PC_LATENCY"),
+                    ("all_input_to_photon_ms", "PM_ALL_INPUT_TO_PHOTON", "PC_LATENCY"),
+                    ("instrumented_latency_ms", "PM_INSTRUMENTED", "GAME_RENDER_LATENCY"),
+                ):
+                    arr = sc.get(col_n)
+                    if arr is None:
+                        continue
+                    keep = valid & np.isfinite(arr)
+                    for pos in np.flatnonzero(keep).tolist():
+                        fidx = int(fi_arr[pos])
+                        ts_v = (
+                            float(ts_arr[pos])
+                            if (ts_arr is not None and np.isfinite(ts_arr[pos]))
+                            else None
+                        )
+                        run_samples.setdefault(rid, []).append(
+                            {
+                                "test_run_id": rid,
+                                "sample_row_id": make_frame_sample_id(cid, fidx),
+                                "sample_index": fidx,
+                                "timestamp_s": ts_v,
+                                "source_system": "PRESENTMON",
+                                "source_metric": m_name,
+                                "latency_stage": stage_n,
+                                "latency_ms": float(arr[pos]),
+                            }
+                        )
+            else:
+                sc = cfx_series.get(cid)
+                if not sc or "frame_idx" not in sc or "pc_latency_ms" not in sc:
+                    continue
+                fi_arr = sc["frame_idx"]
+                pc_arr = sc["pc_latency_ms"]
+                ex_arr = sc.get("is_excluded")
+                valid = ((ex_arr == 0) if ex_arr is not None else np.ones(fi_arr.shape[0], dtype=bool)) & np.isfinite(pc_arr)
+                for pos in np.flatnonzero(valid).tolist():
+                    fidx = int(fi_arr[pos])
+                    run_samples.setdefault(rid, []).append(
+                        {
+                            "test_run_id": rid,
+                            "sample_row_id": make_frame_sample_id(cid, fidx),
+                            "sample_index": fidx,
+                            "timestamp_s": None,
+                            "source_system": "CAPFRAMEX",
+                            "source_metric": "CFX_PC_LATENCY",
+                            "latency_stage": "PC_LATENCY",
+                            "latency_ms": float(pc_arr[pos]),
+                        }
+                    )
+        for rid in run_samples:
+            run_samples[rid].sort(key=lambda item: (item["source_system"], item["source_metric"], item["sample_index"]))
 
         run_captures: dict[int, list[dict[str, Any]]] = {}
         for cap in conn.execute(

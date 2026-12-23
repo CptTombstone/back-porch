@@ -389,23 +389,15 @@ CREATE TABLE IF NOT EXISTS sat_pm_frametime (
     total_pso_compile_ms          REAL
 );
 
-CREATE TABLE IF NOT EXISTS sat_pm_latency (
-    id                        INTEGER PRIMARY KEY AUTOINCREMENT,
-    capture_id                INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE CASCADE,
-    frame_idx                 INTEGER NOT NULL,
-    time_in_seconds           REAL,
-    click_to_photon_ms        REAL,
-    all_input_to_photon_ms    REAL,
-    pc_latency_ms             REAL,
-    instrumented_latency_ms   REAL,
-    render_present_latency_ms REAL,
-    until_displayed_ms        REAL,
-    gpu_latency_ms            REAL,
-    is_excluded               INTEGER NOT NULL DEFAULT 0 CHECK (is_excluded IN (0, 1)),
-    UNIQUE (capture_id, frame_idx)
+-- Compressed per-frame PresentMon latency & timestamp series (1 row per capture, isolated from hot paths)
+CREATE TABLE IF NOT EXISTS sat_pm_frame_series (
+    capture_id     INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    frame_count    INTEGER NOT NULL,
+    valid_count    INTEGER NOT NULL DEFAULT 0,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    columns_json   TEXT NOT NULL,
+    payload        BLOB NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_sat_pm_lat_cap ON sat_pm_latency(capture_id, is_excluded);
 
 -- 4C. CapFrameX Satellites (Hardware Telemetry + Frame Time + Per-Frame PC Latency)
 CREATE TABLE IF NOT EXISTS sat_cfx_hw_telemetry (
@@ -440,18 +432,15 @@ CREATE TABLE IF NOT EXISTS sat_cfx_frametime (
     avg_pc_latency_ms             REAL  -- Retained for legacy v1 captures lacking per-frame PcLatency
 );
 
-CREATE TABLE IF NOT EXISTS sat_cfx_latency (
-    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
-    capture_id               INTEGER NOT NULL REFERENCES hub_capture(id) ON DELETE CASCADE,
-    frame_idx                INTEGER NOT NULL,
-    pc_latency_ms            REAL NOT NULL,
-    until_displayed_ms       REAL,
-    until_render_complete_ms REAL,
-    is_excluded              INTEGER NOT NULL DEFAULT 0 CHECK (is_excluded IN (0, 1)),
-    UNIQUE (capture_id, frame_idx)
+-- Compressed per-frame CapFrameX latency series (1 row per capture, isolated from hot paths)
+CREATE TABLE IF NOT EXISTS sat_cfx_frame_series (
+    capture_id     INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    frame_count    INTEGER NOT NULL,
+    valid_count    INTEGER NOT NULL DEFAULT 0,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    columns_json   TEXT NOT NULL,
+    payload        BLOB NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_sat_cfx_lat_cap ON sat_cfx_latency(capture_id, is_excluded);
 
 -- Compressed per-frame PresentMon / CapFrameX frametime & display-time traces (isolated from hot paths)
 CREATE TABLE IF NOT EXISTS sat_frametime_series (
@@ -740,166 +729,7 @@ SELECT
     s.is_excluded
 FROM lnk_run_capture lrc
 JOIN sat_osltt_latency s ON s.capture_id = lrc.capture_id
-WHERE s.display_latency_ms IS NOT NULL
-
-UNION ALL
-
--- PresentMon PC Latency (Reflex/PCL counter)
-SELECT
-    lrc.test_run_id,
-    s.capture_id,
-    s.id AS sample_row_id,
-    'PC_LATENCY' AS latency_stage,
-    'SOFTWARE_ESTIMATE' AS measurement_class,
-    'PRESENTMON' AS source_system,
-    'PM_PC_LATENCY' AS source_metric,
-    1 AS stage_priority,
-    s.frame_idx AS sample_index,
-    s.time_in_seconds AS timestamp_s,
-    s.pc_latency_ms AS latency_ms,
-    s.is_excluded
-FROM lnk_run_capture lrc
-JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-WHERE s.pc_latency_ms IS NOT NULL
-
-UNION ALL
-
--- CapFrameX PC Latency (Reflex/PCL counter)
-SELECT
-    lrc.test_run_id,
-    s.capture_id,
-    s.id AS sample_row_id,
-    'PC_LATENCY' AS latency_stage,
-    'SOFTWARE_ESTIMATE' AS measurement_class,
-    'CAPFRAMEX' AS source_system,
-    'CFX_PC_LATENCY' AS source_metric,
-    2 AS stage_priority,
-    s.frame_idx AS sample_index,
-    NULL AS timestamp_s,
-    s.pc_latency_ms AS latency_ms,
-    s.is_excluded
-FROM lnk_run_capture lrc
-JOIN sat_cfx_latency s ON s.capture_id = lrc.capture_id
-
-UNION ALL
-
--- PresentMon Click-to-Photon (Software click -> display flip; maps to PC Latency)
-SELECT
-    lrc.test_run_id,
-    s.capture_id,
-    s.id AS sample_row_id,
-    'PC_LATENCY' AS latency_stage,
-    'SOFTWARE_ESTIMATE' AS measurement_class,
-    'PRESENTMON' AS source_system,
-    'PM_CLICK_TO_PHOTON' AS source_metric,
-    3 AS stage_priority,
-    s.frame_idx AS sample_index,
-    s.time_in_seconds AS timestamp_s,
-    s.click_to_photon_ms AS latency_ms,
-    s.is_excluded
-FROM lnk_run_capture lrc
-JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-WHERE s.click_to_photon_ms IS NOT NULL
-
-UNION ALL
-
--- PresentMon All-Input-to-Photon (Software any-input -> display flip; maps to PC Latency)
-SELECT
-    lrc.test_run_id,
-    s.capture_id,
-    s.id AS sample_row_id,
-    'PC_LATENCY' AS latency_stage,
-    'SOFTWARE_ESTIMATE' AS measurement_class,
-    'PRESENTMON' AS source_system,
-    'PM_ALL_INPUT_TO_PHOTON' AS source_metric,
-    4 AS stage_priority,
-    s.frame_idx AS sample_index,
-    s.time_in_seconds AS timestamp_s,
-    s.all_input_to_photon_ms AS latency_ms,
-    s.is_excluded
-FROM lnk_run_capture lrc
-JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-WHERE s.all_input_to_photon_ms IS NOT NULL
-
-UNION ALL
-
--- PresentMon Instrumented Latency (Sim Start -> Flip)
-SELECT
-    lrc.test_run_id,
-    s.capture_id,
-    s.id AS sample_row_id,
-    'GAME_RENDER_LATENCY' AS latency_stage,
-    'SOFTWARE_ESTIMATE' AS measurement_class,
-    'PRESENTMON' AS source_system,
-    'PM_INSTRUMENTED' AS source_metric,
-    1 AS stage_priority,
-    s.frame_idx AS sample_index,
-    s.time_in_seconds AS timestamp_s,
-    s.instrumented_latency_ms AS latency_ms,
-    s.is_excluded
-FROM lnk_run_capture lrc
-JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-WHERE s.instrumented_latency_ms IS NOT NULL
-
-UNION ALL
-
--- PresentMon Render Present Latency
-SELECT
-    lrc.test_run_id,
-    s.capture_id,
-    s.id AS sample_row_id,
-    'RENDER_LATENCY' AS latency_stage,
-    'SOFTWARE_ESTIMATE' AS measurement_class,
-    'PRESENTMON' AS source_system,
-    'PM_RENDER_PRESENT' AS source_metric,
-    1 AS stage_priority,
-    s.frame_idx AS sample_index,
-    s.time_in_seconds AS timestamp_s,
-    s.render_present_latency_ms AS latency_ms,
-    s.is_excluded
-FROM lnk_run_capture lrc
-JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-WHERE s.render_present_latency_ms IS NOT NULL
-
-UNION ALL
-
--- PresentMon Until Displayed (Present -> Display Flip)
-SELECT
-    lrc.test_run_id,
-    s.capture_id,
-    s.id AS sample_row_id,
-    'RENDER_TO_DISPLAY' AS latency_stage,
-    'SOFTWARE_ESTIMATE' AS measurement_class,
-    'PRESENTMON' AS source_system,
-    'PM_UNTIL_DISPLAYED' AS source_metric,
-    1 AS stage_priority,
-    s.frame_idx AS sample_index,
-    s.time_in_seconds AS timestamp_s,
-    s.until_displayed_ms AS latency_ms,
-    s.is_excluded
-FROM lnk_run_capture lrc
-JOIN sat_pm_latency s ON s.capture_id = lrc.capture_id
-WHERE s.until_displayed_ms IS NOT NULL
-
-UNION ALL
-
--- CapFrameX Until Displayed (Present -> Display Flip)
-SELECT
-    lrc.test_run_id,
-    s.capture_id,
-    s.id AS sample_row_id,
-    'RENDER_TO_DISPLAY' AS latency_stage,
-    'SOFTWARE_ESTIMATE' AS measurement_class,
-    'CAPFRAMEX' AS source_system,
-    'CFX_UNTIL_DISPLAYED' AS source_metric,
-    2 AS stage_priority,
-    s.frame_idx AS sample_index,
-    NULL AS timestamp_s,
-    s.until_displayed_ms AS latency_ms,
-    s.is_excluded
-FROM lnk_run_capture lrc
-JOIN sat_cfx_latency s ON s.capture_id = lrc.capture_id
-WHERE s.until_displayed_ms IS NOT NULL;
+WHERE s.display_latency_ms IS NOT NULL;
 
 
 -- ============================================================================

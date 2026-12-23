@@ -9,7 +9,7 @@ from unittest.mock import patch
 import zipfile
 
 from analysis.invariants import analyze_case_invariants, stage_version_key
-from db import get_connection, init_db
+from db import get_connection, init_db, write_pm_frame_series
 from publish_release import publish_release
 import services
 from ui.capture_deck import resolve_capture_header_status
@@ -103,15 +103,16 @@ class TestHwSwLatencySeparation(unittest.TestCase):
                     "INSERT INTO lnk_run_capture (test_run_id, capture_id, linked_at) VALUES (?, ?, ?);",
                     (run_id, cap_id, now),
                 )
-                for idx, pc_ms in enumerate(pc_lat_values, start=1):
-                    conn.execute(
-                        """
-                        INSERT INTO sat_pm_latency (
-                            capture_id, frame_idx, time_in_seconds, pc_latency_ms, is_excluded
-                        ) VALUES (?, ?, ?, ?, 0);
-                        """,
-                        (cap_id, idx, idx * 0.01, pc_ms),
-                    )
+                write_pm_frame_series(
+                    conn,
+                    cap_id,
+                    {
+                        "frame_idx": list(range(1, len(pc_lat_values) + 1)),
+                        "time_in_seconds": [idx * 0.01 for idx in range(1, len(pc_lat_values) + 1)],
+                        "pc_latency_ms": list(pc_lat_values),
+                        "is_excluded": [0] * len(pc_lat_values),
+                    },
+                )
 
             # Case 1 (HW primary): 2 paired OSLTT+PM runs (~30ms HW, ~20ms PM) + 1 unpaired PM-only run (~12ms SW)
             tc_hw = _insert_case(100)

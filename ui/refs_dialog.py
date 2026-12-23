@@ -1998,7 +1998,99 @@ def _render_technologies_tab(
         st["configs"] += int(t.get("config_count") or 0)
     vendor_names = sorted(vendor_stats.keys(), key=lambda s: (s.lower(), s))
 
-    with ui.column().classes("w-full flex-1 min-h-0 gap-3 flex-nowrap overflow-hidden"):
+    with ui.column().classes("w-full flex-1 min-h-0 gap-3 flex-nowrap overflow-y-auto"):
+        # 0. Database Storage & Maintenance Card
+        @ui.refreshable
+        def storage_card() -> None:
+            st = services.get_db_storage_stats()
+            mb = 1024.0 * 1024.0
+            disk_mb = st["total_disk_bytes"] / mb
+            wal_mb = st["wal_bytes"] / mb
+            reclaim_mb = st["reclaimable_bytes"] / mb
+            payload_mb = st["total_compressed_bytes"] / mb
+
+            with ui.column().classes("w-full ll-panel p-3 gap-2 shrink-0"):
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.row().classes("items-center gap-2 flex-wrap min-w-0"):
+                        ui.label("Database Storage & Maintenance").classes("ll-section-label")
+                        ui.label(f"{st['db_name']}").classes("ll-tag ll-tag-neutral ll-num font-medium").tooltip(
+                            st["db_path"]
+                        )
+                        ui.label(f"SQLite {st['journal_mode']}").classes("text-[0.6875rem] ll-text-subtle ll-num")
+
+                    compact_btn_ref: dict[str, Any] = {"btn": None}
+
+                    async def _do_compact() -> None:
+                        client = current_client()
+                        btn = compact_btn_ref.get("btn")
+                        if btn is not None:
+                            btn.disable()
+                        try:
+                            res = await run.io_bound(services.compact_database)
+                            before_mb = res["bytes_before"] / mb
+                            after_mb = res["bytes_after"] / mb
+                            safe_notify(
+                                f"Compacted {res['db_name']}: {before_mb:.1f} MB → {after_mb:.1f} MB",
+                                client=client,
+                                type="positive",
+                            )
+                            storage_card.refresh()
+                            on_changed()
+                        except Exception as exc:
+                            safe_notify(f"Database compaction failed: {exc}", client=client, type="negative")
+                            if btn is not None:
+                                btn.enable()
+
+                    compact_btn = ui.button(
+                        "Compact Database (VACUUM)",
+                        icon="compress",
+                        color=None,
+                        on_click=_do_compact,
+                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5 shrink-0").tooltip(
+                        "Run PRAGMA wal_checkpoint(TRUNCATE) + VACUUM to reclaim unused SQLite pages"
+                    )
+                    compact_btn_ref["btn"] = compact_btn
+
+                with ui.row().classes("w-full items-center gap-4 flex-wrap text-xs"):
+                    with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                        ui.label("On-Disk Size:").classes("ll-text-muted")
+                        size_txt = f"{disk_mb:.2f} MB" + (f" (WAL {wal_mb:.2f} MB)" if wal_mb >= 0.01 else "")
+                        ui.label(size_txt).classes("font-semibold ll-text ll-num")
+
+                    with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                        ui.label("Reclaimable Free Space:").classes("ll-text-muted")
+                        reclaim_cls = "font-semibold ll-text-warning ll-num" if reclaim_mb >= 1.0 else "font-semibold ll-text ll-num"
+                        ui.label(f"{reclaim_mb:.2f} MB").classes(reclaim_cls).tooltip(
+                            f"{st['freelist_count']:,} free pages × {st['page_size']:,} B"
+                        )
+
+                    with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                        ui.label("Compressed Payloads:").classes("ll-text-muted")
+                        ui.label(
+                            f"{payload_mb:.2f} MB ({st['total_compressed_samples']:,} frames/samples)"
+                        ).classes("font-semibold ll-text ll-num")
+
+                with ui.row().classes("w-full items-center gap-1.5 flex-wrap pt-1 ll-divider-t text-[0.6875rem]"):
+                    ui.label(
+                        f"PM Series: {st['pm_captures']:,} cap · {st['pm_frames']:,} frames ({st['pm_bytes'] / mb:.2f} MB)"
+                    ).classes("ll-tag ll-tag-neutral ll-num")
+                    if st["cfx_captures"] > 0:
+                        ui.label(
+                            f"CFX Series: {st['cfx_captures']:,} cap · {st['cfx_frames']:,} frames ({st['cfx_bytes'] / mb:.2f} MB)"
+                        ).classes("ll-tag ll-tag-neutral ll-num")
+                    ui.label(
+                        f"Frametime Traces: {st['frametime_captures']:,} cap · {st['frametime_frames']:,} frames ({st['frametime_bytes'] / mb:.2f} MB)"
+                    ).classes("ll-tag ll-tag-neutral ll-num")
+                    ui.label(
+                        f"OSLTT Waveforms: {st['waveform_captures']:,} cap / {st['waveform_shots']:,} shots ({st['waveform_bytes'] / mb:.2f} MB)"
+                    ).classes("ll-tag ll-tag-neutral ll-num")
+                    if st["sc_captures"] > 0:
+                        ui.label(
+                            f"SC Telemetry: {st['sc_captures']:,} cap · {st['sc_ticks']:,} ticks ({st['sc_bytes'] / mb:.2f} MB)"
+                        ).classes("ll-tag ll-tag-neutral ll-num")
+
+        storage_card()
+
         # 1. Vendor Normalization & Reconciliation Panel
         with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
             with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):

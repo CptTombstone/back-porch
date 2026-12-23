@@ -132,10 +132,16 @@ class TestDbPerformanceAndIndexes(unittest.TestCase):
                     "INSERT INTO sat_pm_frametime (capture_id, total_frames, avg_ms_between_presents, avg_ms_between_display_change) VALUES (?, 30000, 8.33, 8.33);",
                     (cap_big_pm,),
                 )
-                conn.executemany(
-                    "INSERT INTO sat_pm_latency (capture_id, frame_idx, pc_latency_ms, render_present_latency_ms, until_displayed_ms, is_excluded) "
-                    "VALUES (?, ?, ?, 4.0, 6.0, 0);",
-                    [(cap_big_pm, i, 12.0 + (i % 7) * 0.25) for i in range(1, 30001)],
+                db.write_pm_frame_series(
+                    conn,
+                    cap_big_pm,
+                    {
+                        "frame_idx": list(range(1, 30001)),
+                        "pc_latency_ms": [12.0 + (i % 7) * 0.25 for i in range(1, 30001)],
+                        "render_present_latency_ms": [4.0] * 30000,
+                        "until_displayed_ms": [6.0] * 30000,
+                        "is_excluded": [0] * 30000,
+                    },
                 )
 
                 # Run 2 on case_hw (kept after deletion)
@@ -170,10 +176,16 @@ class TestDbPerformanceAndIndexes(unittest.TestCase):
                     "INSERT INTO lnk_run_capture (test_run_id, capture_id, linked_at) VALUES (?, ?, ?);",
                     (pm_only_run_id, cap_pm_only, now),
                 )
-                conn.executemany(
-                    "INSERT INTO sat_pm_latency (capture_id, frame_idx, pc_latency_ms, render_present_latency_ms, until_displayed_ms, is_excluded) "
-                    "VALUES (?, ?, ?, 3.0, 5.0, 0);",
-                    [(cap_pm_only, idx, val) for idx, val in enumerate(pm_only_vals, start=1)],
+                db.write_pm_frame_series(
+                    conn,
+                    cap_pm_only,
+                    {
+                        "frame_idx": list(range(1, len(pm_only_vals) + 1)),
+                        "pc_latency_ms": pm_only_vals,
+                        "render_present_latency_ms": [3.0] * len(pm_only_vals),
+                        "until_displayed_ms": [5.0] * len(pm_only_vals),
+                        "is_excluded": [0] * len(pm_only_vals),
+                    },
                 )
 
                 # Sibling project run
@@ -218,7 +230,7 @@ class TestDbPerformanceAndIndexes(unittest.TestCase):
                         0,
                     )
                     self.assertEqual(
-                        conn.execute("SELECT COUNT(*) FROM sat_pm_latency WHERE capture_id = ?;", (cap_big_pm,)).fetchone()[0],
+                        db.get_pm_frame_count(conn, [cap_big_pm]),
                         0,
                     )
                     self.assertEqual(

@@ -171,19 +171,26 @@ class TestCompareAnalyticsAndHotPath(unittest.TestCase):
                 )
                 # Inject one single 45 ms stutter spike in r1 at frame 100
                 t_cur = 10.0
-                pm_rows = []
+                fidxs: list[int] = []
+                ts_list: list[float] = []
+                pc_list: list[float] = []
                 for f_i in range(200):
                     step = 0.045 if (rid == r1 and f_i == 100) else dt_s
                     t_cur += step
-                    pm_rows.append((cap_id, f_i, t_cur, 15.0 + (f_i % 3) * 0.2, 6.0, 4.0, 0))
-                conn.executemany(
-                    """
-                    INSERT INTO sat_pm_latency (
-                        capture_id, frame_idx, time_in_seconds, pc_latency_ms,
-                        until_displayed_ms, render_present_latency_ms, is_excluded
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    pm_rows,
+                    fidxs.append(f_i)
+                    ts_list.append(t_cur)
+                    pc_list.append(15.0 + (f_i % 3) * 0.2)
+                db.write_pm_frame_series(
+                    conn,
+                    cap_id,
+                    {
+                        "frame_idx": fidxs,
+                        "time_in_seconds": ts_list,
+                        "pc_latency_ms": pc_list,
+                        "until_displayed_ms": [6.0] * 200,
+                        "render_present_latency_ms": [4.0] * 200,
+                        "is_excluded": [0] * 200,
+                    },
                 )
 
         return {"p1": p1, "p2": p2, "c1": c1, "c2": c2, "r1": r1, "r2": r2, "r3": r3}
@@ -227,7 +234,7 @@ class TestCompareAnalyticsAndHotPath(unittest.TestCase):
                 patch.object(services, "get_connection", side_effect=_traced_conn),
                 patch.object(cmp_mod, "get_connection", side_effect=_traced_conn),
             ):
-                # 1. Cross-project Library Picker NEVER scans sat_pm_latency or sat_osltt_waveform!
+                # 1. Cross-project Library Picker NEVER scans sat_pm_frame_series or sat_osltt_waveform!
                 cands_all = list_compare_candidates(project_id=None)
                 self.assertEqual(len(cands_all), 2)
                 self.assertFalse(
@@ -235,8 +242,8 @@ class TestCompareAnalyticsAndHotPath(unittest.TestCase):
                     "Picker touched sat_osltt_waveform!",
                 )
                 self.assertFalse(
-                    any("sat_pm_latency" in q.lower() for q in executed_sql),
-                    "Picker touched raw sat_pm_latency!",
+                    any("sat_pm_frame_series" in q.lower() or "sat_pm_latency" in q.lower() for q in executed_sql),
+                    "Picker touched compressed PM frame series!",
                 )
                 c1_cand = next(c for c in cands_all if c["id"] == ids["c1"])
                 self.assertEqual(c1_cand["run_count"], 2)
