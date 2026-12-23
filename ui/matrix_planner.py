@@ -27,6 +27,7 @@ from analysis.case_matrix import (
     normalize_tech_stack,
     seed_matrix_from_cases,
 )
+from analysis.metrics import DEFAULT_PROJECT_DOMAIN, normalize_project_domain, project_domain_meta
 from analysis.settings import (
     coerce_setting_value,
     format_setting_label,
@@ -42,8 +43,10 @@ from ui.case_matrix_dialogs import (
     _collect_scoped_leaf_ids,
     _presets_by_app_map,
     _render_tech_tree_browser,
+    _scenes_by_app_map,
     _versions_by_app_map,
     open_inline_new_preset_dialog,
+    open_inline_new_scene_dialog,
     open_inline_new_tech_config_dialog,
     open_inline_new_version_dialog,
 )
@@ -55,19 +58,26 @@ MATRIX_DIM_ORDER: tuple[str, ...] = (
     "application_id",
     "application_version_id",
     "application_preset_id",
+    "scene_id",
     "tech_config_ids",
+    "resolution",
     "framerate_cap_pair",
     "tested_v_sync_condition",
     "tested_v_sync_provider",
     "tested_vrr_condition",
     "display_id",
     "tested_refresh_rate_hz",
-    "resolution",
+    "system_profile_id",
+    "gpu_driver_version",
+    "operating_system_id",
     "input_stimulus",
     "input_action",
-    "system_profile_id",
-    "operating_system_id",
     "peripheral_id",
+)
+
+_LATENCY_INPUT_DIMS: frozenset[str] = frozenset({"input_stimulus", "input_action", "peripheral_id"})
+_PASSIVE_ENV_DIMS: frozenset[str] = frozenset(
+    {"display_id", "tested_refresh_rate_hz", "system_profile_id", "gpu_driver_version", "operating_system_id"}
 )
 
 
@@ -110,6 +120,7 @@ def build_matrix_planner_state(
     *,
     project_id: int | None = None,
     seed_cases: list[dict[str, Any]] | None = None,
+    primary_domain: str | None = None,
 ) -> dict[str, Any]:
     """Initialize mutable Matrix Planner state for either an existing project or a draft new project.
 
@@ -121,6 +132,13 @@ def build_matrix_planner_state(
         if project_id is not None
         else set()
     )
+    resolved_domain = primary_domain
+    if resolved_domain is None and project_id is not None:
+        proj_match = next((p for p in services.list_projects() if int(p["id"]) == int(project_id)), None)
+        if proj_match is not None:
+            resolved_domain = proj_match.get("primary_domain")
+    eff_domain = normalize_project_domain(resolved_domain or DEFAULT_PROJECT_DOMAIN)
+    is_latency_domain = bool(project_domain_meta(eff_domain)["requires_latency_inputs"])
 
     default_app_id = int(ref_data["applications"][0]["id"]) if ref_data.get("applications") else None
     default_disp = ref_data["displays"][0] if ref_data.get("displays") else {}
@@ -129,7 +147,11 @@ def build_matrix_planner_state(
     default_res = normalize_resolution(default_disp.get("max_resolution_w"), default_disp.get("max_resolution_h"))
     default_sys = int(ref_data["system_profiles"][0]["id"]) if ref_data.get("system_profiles") else None
     default_os = int(ref_data["operating_systems"][0]["id"]) if ref_data.get("operating_systems") else None
-    default_periph = int(ref_data["peripherals"][0]["id"]) if ref_data.get("peripherals") else None
+    default_periph = (
+        int(ref_data["peripherals"][0]["id"])
+        if (is_latency_domain and ref_data.get("peripherals"))
+        else None
+    )
 
     if seed_cases:
         seed_consts, seed_vars = seed_matrix_from_cases(seed_cases)
@@ -138,6 +160,7 @@ def build_matrix_planner_state(
             "application_id": default_app_id,
             "application_version_id": None,
             "application_preset_id": None,
+            "scene_id": None,
             "display_id": default_disp_id,
             "tested_refresh_rate_hz": default_hz,
             "resolution": default_res,
@@ -145,9 +168,10 @@ def build_matrix_planner_state(
             "tested_v_sync_provider": None,
             "tested_vrr_condition": True,
             "framerate_cap_pair": (None, None),
-            "input_stimulus": "CLICK",
-            "input_action": DEFAULT_ACTION_BY_STIMULUS["CLICK"],
+            "input_stimulus": "CLICK" if is_latency_domain else None,
+            "input_action": DEFAULT_ACTION_BY_STIMULUS["CLICK"] if is_latency_domain else None,
             "system_profile_id": default_sys,
+            "gpu_driver_version": None,
             "operating_system_id": default_os,
             "peripheral_id": default_periph,
             "status": "PLANNED",
@@ -160,12 +184,15 @@ def build_matrix_planner_state(
     nullable_var_dims = (
         "application_version_id",
         "application_preset_id",
+        "scene_id",
         "framerate_cap_pair",
         "tested_v_sync_provider",
         "system_profile_id",
+        "gpu_driver_version",
         "operating_system_id",
         "peripheral_id",
         "resolution",
+        "input_stimulus",
         "input_action",
     )
     for k in MATRIX_DIM_ORDER:
@@ -229,8 +256,23 @@ def build_matrix_planner_state(
         if isinstance(r_pair, tuple) and r_pair[0] and r_pair[1] and r_pair not in custom_resolutions:
             custom_resolutions.append((int(r_pair[0]), int(r_pair[1])))
 
+    custom_drivers: list[str] = [
+        str(d).strip() for d in (ref_data.get("gpu_driver_versions") or []) if str(d).strip()
+    ]
+    for drv_v in ([const_vals.get("gpu_driver_version")] + list(var_vals.get("gpu_driver_version") or [])):
+        if drv_v not in (None, "") and str(drv_v).strip() not in custom_drivers:
+            custom_drivers.append(str(drv_v).strip())
+
+    has_seeded_lat = any(
+        (modes.get(dk) == "var") or (const_vals.get(dk) not in (None, ""))
+        for dk in _LATENCY_INPUT_DIMS
+    )
+
     return {
         "project_id": int(project_id) if project_id is not None else None,
+        "primary_domain": eff_domain,
+        "show_latency_inputs": is_latency_domain or (bool(seed_cases) and has_seeded_lat),
+        "env_section_open": False,
         "ref_data": ref_data,
         "existing_sigs": existing_sigs,
         "modes": modes,
@@ -244,6 +286,7 @@ def build_matrix_planner_state(
         "custom_caps": custom_caps,
         "custom_hzs": custom_hzs,
         "custom_resolutions": custom_resolutions,
+        "custom_drivers": custom_drivers,
         "setting_sweeps": {},
         "setting_sweep_enabled": set(),
         "show_unsupported_techs": False,
@@ -321,6 +364,7 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
 
     versions_map = _versions_by_app_map(rd)
     presets_map = _presets_by_app_map(rd)
+    scenes_map = _scenes_by_app_map(rd)
     preset_settings_map = _preset_settings_by_id_map(rd)
     tech_configs_by_id = {int(c["id"]): c for c in (rd.get("pipeline_tech_configs") or [])}
 
@@ -335,6 +379,7 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
             varied_tech_stacks=m_state["varied_tech_stacks"],
             tech_configs_by_id=tech_configs_by_id,
             versions_by_app=versions_map,
+            scenes_by_app=scenes_map,
             setting_sweeps=ordered_setting_sweeps or None,
             preset_settings_by_id=preset_settings_map,
         )
@@ -352,6 +397,7 @@ def compute_matrix_plan(m_state: dict[str, Any]) -> dict[str, Any]:
             tech_vary_axes=vary_axes,
             tech_configs_by_id=tech_configs_by_id,
             versions_by_app=versions_map,
+            scenes_by_app=scenes_map,
             setting_sweeps=ordered_setting_sweeps or None,
             preset_settings_by_id=preset_settings_map,
         )
@@ -424,7 +470,7 @@ def render_matrix_planner_workspace(
         m_state["modes"][k] = new_mode
         if new_mode == "var" and not m_state["var_vals"][k]:
             cv = m_state["const_vals"].get(k)
-            if cv is not None or k in ("application_version_id", "application_preset_id", "framerate_cap_pair", "tested_v_sync_provider"):
+            if cv is not None or k in ("application_version_id", "application_preset_id", "scene_id", "framerate_cap_pair", "tested_v_sync_provider"):
                 m_state["var_vals"][k] = [cv]
         elif new_mode == "const" and m_state["var_vals"][k]:
             m_state["const_vals"][k] = m_state["var_vals"][k][0]
@@ -438,14 +484,17 @@ def render_matrix_planner_workspace(
         if val in lst:
             lst.remove(val)
             if k == "application_id":
-                # Prune orphaned versions & settings presets belonging to the removed application
+                # Prune orphaned versions, settings presets, & scenes belonging to the removed application
                 valid_vids: set[int] = set()
                 v_map = _versions_by_app_map(m_state["ref_data"])
                 valid_pids: set[int] = set()
                 p_map = _presets_by_app_map(m_state["ref_data"])
+                valid_sids: set[int] = set()
+                s_map = _scenes_by_app_map(m_state["ref_data"])
                 for aid in lst:
                     valid_vids.update(v_map.get(int(aid), []))
                     valid_pids.update(p_map.get(int(aid), []))
+                    valid_sids.update(s_map.get(int(aid), []))
                 m_state["var_vals"]["application_version_id"] = [
                     v for v in m_state["var_vals"].get("application_version_id", [])
                     if v is None or int(v) in valid_vids
@@ -460,6 +509,13 @@ def render_matrix_planner_workspace(
                 cur_p = m_state["const_vals"].get("application_preset_id")
                 if cur_p is not None and int(cur_p) not in valid_pids:
                     m_state["const_vals"]["application_preset_id"] = None
+                m_state["var_vals"]["scene_id"] = [
+                    s for s in m_state["var_vals"].get("scene_id", [])
+                    if s is None or int(s) in valid_sids
+                ]
+                cur_s = m_state["const_vals"].get("scene_id")
+                if cur_s is not None and int(cur_s) not in valid_sids:
+                    m_state["const_vals"]["scene_id"] = None
         else:
             lst.append(val)
         left_pane.refresh()
@@ -991,6 +1047,32 @@ def render_matrix_planner_workspace(
                                 on_created=_on_new_preset,
                             ),
                         ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
+                    elif k == "scene_id":
+                        def _on_new_scene(new_sid: int, aid: int) -> None:
+                            m_state["ref_data"] = services.get_reference_data()
+                            if m_state["modes"]["application_id"] == "const":
+                                m_state["const_vals"]["application_id"] = aid
+                            elif aid not in m_state["var_vals"]["application_id"]:
+                                m_state["var_vals"]["application_id"].append(aid)
+                            if m_state["modes"]["scene_id"] == "var":
+                                if m_state["var_vals"]["scene_id"] == [None]:
+                                    m_state["var_vals"]["scene_id"] = [new_sid]
+                                elif new_sid not in m_state["var_vals"]["scene_id"]:
+                                    m_state["var_vals"]["scene_id"].append(new_sid)
+                            else:
+                                m_state["const_vals"]["scene_id"] = new_sid
+                            left_pane.refresh()
+                            right_pane.refresh()
+
+                        extra_fn = lambda: ui.button(
+                            "+ New",
+                            color=None,
+                            on_click=lambda: open_inline_new_scene_dialog(
+                                m_state["ref_data"],
+                                default_app_id=app_ids_active[0] if app_ids_active else None,
+                                on_created=_on_new_scene,
+                            ),
+                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
 
                     with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
                         _dim_header(k, extra_btn=extra_fn)
@@ -1120,6 +1202,81 @@ def render_matrix_planner_workspace(
                                         ).props("flat dense no-caps").classes("ll-chip-on" if r_p in sel_res else "ll-chip-off")
                             return
 
+                        if k == "gpu_driver_version":
+                            known_drvs = list(m_state.setdefault("custom_drivers", []))
+                            if not is_var:
+                                cur_drv = m_state["const_vals"].get(k) or ""
+                                drv_in = ui.input(
+                                    value=str(cur_drv),
+                                    placeholder="Auto (Observed) — e.g. 621.47",
+                                    on_change=lambda e: (
+                                        m_state["const_vals"].__setitem__(k, (e.value or "").strip() or None),
+                                        right_pane.refresh(),
+                                    ),
+                                ).props("dense outlined").classes("w-full ll-num")
+                                if known_drvs:
+                                    with ui.row().classes("w-full gap-1 flex-wrap pt-0.5"):
+                                        ui.button(
+                                            "Auto",
+                                            color=None,
+                                            on_click=lambda: (
+                                                m_state["const_vals"].__setitem__(k, None),
+                                                left_pane.refresh(),
+                                                right_pane.refresh(),
+                                            ),
+                                        ).props("flat dense no-caps").classes(
+                                            "ll-chip-on" if not cur_drv else "ll-chip-off"
+                                        )
+                                        for dv in known_drvs[:8]:
+                                            ui.button(
+                                                dv,
+                                                color=None,
+                                                on_click=lambda v=dv: (
+                                                    m_state["const_vals"].__setitem__(k, v),
+                                                    left_pane.refresh(),
+                                                    right_pane.refresh(),
+                                                ),
+                                            ).props("flat dense no-caps").classes(
+                                                ("ll-chip-on" if str(cur_drv) == dv else "ll-chip-off") + " ll-num"
+                                            )
+                            else:
+                                sel_drvs = m_state["var_vals"][k]
+                                all_drv_chips = list(known_drvs)
+                                for sv in sel_drvs:
+                                    if sv not in (None, "") and str(sv) not in all_drv_chips:
+                                        all_drv_chips.append(str(sv))
+                                if all_drv_chips:
+                                    with ui.row().classes("w-full gap-1 flex-wrap"):
+                                        for dv in all_drv_chips:
+                                            ui.button(
+                                                dv,
+                                                color=None,
+                                                on_click=lambda v=dv: _toggle_var_chip(k, v),
+                                            ).props("flat dense no-caps").classes(
+                                                ("ll-chip-on" if dv in sel_drvs else "ll-chip-off") + " ll-num"
+                                            )
+                                with ui.row().classes("w-full items-center gap-1.5 pt-1 flex-nowrap"):
+                                    cdrv_in = ui.input("Add Driver", placeholder="e.g. 621.47").props("dense outlined").classes("flex-1 ll-num")
+
+                                    def _add_drv() -> None:
+                                        dv = (cdrv_in.value or "").strip()
+                                        if not dv:
+                                            return
+                                        if dv not in m_state["custom_drivers"]:
+                                            m_state["custom_drivers"].append(dv)
+                                        # Drop placeholder None when user adds explicit drivers to sweep
+                                        if None in m_state["var_vals"][k]:
+                                            m_state["var_vals"][k].remove(None)
+                                        if dv not in m_state["var_vals"][k]:
+                                            m_state["var_vals"][k].append(dv)
+                                        left_pane.refresh()
+                                        right_pane.refresh()
+
+                                    ui.button("+ Add", color=None, on_click=_add_drv).props("dense no-caps").classes(
+                                        "ll-btn-secondary text-[0.6875rem] px-2 shrink-0"
+                                    )
+                            return
+
                         if k == "input_action":
                             if not is_var:
                                 ui.input(
@@ -1152,7 +1309,7 @@ def render_matrix_planner_workspace(
                                     ui.button("+ Add", color=None, on_click=_add_act).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0")
                             return
 
-                        parent_arg = app_ids_active if k in ("application_version_id", "application_preset_id") else None
+                        parent_arg = app_ids_active if k in ("application_version_id", "application_preset_id", "scene_id") else None
                         raw_opts = spec.options_loader(rd, parent_arg) if spec.options_loader else []
                         if not is_var:
                             opt_dict = {v: lbl for v, lbl in raw_opts}
@@ -1177,6 +1334,13 @@ def render_matrix_planner_workspace(
                                     m_state["var_vals"]["application_preset_id"] = [
                                         p for p in m_state["var_vals"]["application_preset_id"]
                                         if p is None or int(p) in valid_p
+                                    ] or [None]
+                                    valid_s = set(_scenes_by_app_map(m_state["ref_data"]).get(int(e.value), ()))
+                                    if m_state["const_vals"].get("scene_id") not in valid_s:
+                                        m_state["const_vals"]["scene_id"] = None
+                                    m_state["var_vals"]["scene_id"] = [
+                                        s for s in m_state["var_vals"]["scene_id"]
+                                        if s is None or int(s) in valid_s
                                     ] or [None]
                                     m_state["show_unsupported_techs"] = False
                                     _refresh_tree()
@@ -1204,11 +1368,27 @@ def render_matrix_planner_workspace(
                     "application_id",
                     "application_version_id",
                     "application_preset_id",
+                    "scene_id",
                 )
+                eff_dom = normalize_project_domain(m_state.get("primary_domain"))
+                is_lat_dom = bool(project_domain_meta(eff_dom)["requires_latency_inputs"])
+                show_lat = is_lat_dom or bool(m_state.get("show_latency_inputs"))
+
                 other_dims = [k for k in MATRIX_DIM_ORDER if k != "tech_config_ids"]
-                non_workload_dims = [k for k in other_dims if k not in _WORKLOAD_DIMS]
+                non_workload_dims = [
+                    k for k in other_dims
+                    if k not in _WORKLOAD_DIMS and (show_lat or k not in _LATENCY_INPUT_DIMS)
+                ]
                 var_keys = [k for k in non_workload_dims if m_state["modes"][k] == "var"]
+                if scoped_workload and m_state["modes"].get("scene_id") == "var":
+                    var_keys = ["scene_id", *var_keys]
                 const_keys = [k for k in non_workload_dims if m_state["modes"][k] == "const"]
+                if is_lat_dom:
+                    primary_const_keys = list(const_keys)
+                    passive_env_const_keys: list[str] = []
+                else:
+                    primary_const_keys = [k for k in const_keys if k not in _PASSIVE_ENV_DIMS]
+                    passive_env_const_keys = [k for k in const_keys if k in _PASSIVE_ENV_DIMS]
 
                 # Tracked Settings Sweep Axes for selected Application(s)
                 # (Exclude legacy 'upscaling'/'upscaler'/'ray_reconstruction' keys because Reconstruction lives in Pipeline Tech Stack)
@@ -1352,10 +1532,63 @@ def render_matrix_planner_workspace(
                     for sd in inactive_defs:
                         _render_setting_sweep_card(sd)
 
-                # 4. Shared Constants (Display, Refresh, Resolution, V-Sync, VRR, Cap, Input, System, OS, Peripheral)
-                ui.label(f"Shared Constants ({len(const_keys)})").classes("ll-section-label pt-2")
-                for ck in const_keys:
+                # 4. Shared Constants (domain-tailored: active run controls visible; passive env collapsible on non-latency)
+                with ui.row().classes("w-full items-center justify-between pt-2 gap-2"):
+                    ui.label(f"Shared Constants ({len(primary_const_keys)})").classes("ll-section-label")
+                    if not is_lat_dom:
+                        def _toggle_lat_inputs() -> None:
+                            nxt = not bool(m_state.get("show_latency_inputs"))
+                            m_state["show_latency_inputs"] = nxt
+                            if not nxt:
+                                for lk in _LATENCY_INPUT_DIMS:
+                                    m_state["modes"][lk] = "const"
+                                    m_state["const_vals"][lk] = None
+                                    m_state["var_vals"][lk] = [None]
+                            left_pane.refresh()
+                            right_pane.refresh()
+
+                        ui.button(
+                            "Hide latency inputs" if show_lat else "Show latency inputs",
+                            color=None,
+                            on_click=_toggle_lat_inputs,
+                        ).props("flat dense no-caps").classes("ll-btn-ghost text-[0.6875rem] px-1.5")
+
+                for ck in primary_const_keys:
                     _render_dim_control(ck)
+
+                if passive_env_const_keys:
+                    env_open = bool(m_state.get("env_section_open"))
+                    # Compact 1-line summary of current environment defaults
+                    env_bits: list[str] = []
+                    for ek in passive_env_const_keys:
+                        ev = m_state["const_vals"].get(ek)
+                        if ev in (None, ""):
+                            continue
+                        sp = CASE_FIELD_BY_KEY[ek]
+                        fv = sp.formatter(ev, rd) if sp.formatter else str(ev)
+                        if fv and fv not in ("None", "Auto", "—"):
+                            env_bits.append(fv)
+                    env_summary = " · ".join(env_bits[:3]) if env_bits else "Auto-captured from host"
+
+                    def _toggle_env_sec() -> None:
+                        m_state["env_section_open"] = not bool(m_state.get("env_section_open"))
+                        left_pane.refresh()
+
+                    with ui.column().classes("w-full pt-1 gap-1.5"):
+                        with ui.row().classes(
+                            "w-full items-center justify-between gap-1.5 px-2.5 py-1.5 ll-surface-inset ll-border cursor-pointer select-none"
+                        ).style("border-radius: 2px;").on("click", _toggle_env_sec):
+                            with ui.column().classes("min-w-0 flex-1 gap-0"):
+                                with ui.row().classes("items-center gap-1 flex-nowrap"):
+                                    ui.icon("expand_more" if env_open else "chevron_right", size="16px").classes("ll-text-muted shrink-0")
+                                    ui.label("Environment & Display (Auto-Captured)").classes("text-[0.72rem] font-semibold ll-text truncate")
+                                if not env_open:
+                                    ui.label(env_summary).classes("text-[0.66rem] ll-text-muted truncate pl-5")
+                            ui.label(f"{len(passive_env_const_keys)}").classes("ll-badge ll-badge-neutral ll-num shrink-0")
+
+                        if env_open:
+                            for ek in passive_env_const_keys:
+                                _render_dim_control(ek)
 
             left_pane()
 
@@ -1397,7 +1630,18 @@ def render_matrix_planner_workspace(
 
                         for ck in const_keys:
                             cv = m_state["const_vals"].get(ck)
-                            if cv is None and ck in ("system_profile_id", "operating_system_id", "peripheral_id", "tested_v_sync_provider"):
+                            if cv in (None, "") and ck in (
+                                "system_profile_id",
+                                "gpu_driver_version",
+                                "operating_system_id",
+                                "peripheral_id",
+                                "tested_v_sync_provider",
+                                "input_stimulus",
+                                "input_action",
+                                "application_version_id",
+                                "application_preset_id",
+                                "scene_id",
+                            ):
                                 continue
                             spec = CASE_FIELD_BY_KEY[ck]
                             fmt_v = spec.formatter(cv, rd) if spec.formatter else str(cv)
@@ -1491,14 +1735,20 @@ def open_matrix_planner_dialog(
     on_created: Callable[[], None],
     seed_cases: list[dict[str, Any]] | None = None,
     seed_title: str | None = None,
+    primary_domain: str | None = None,
 ) -> None:
     """Open the standalone Experiment Matrix Planner modal for an existing project."""
     ref_data = services.get_reference_data()
     if not ref_data.get("applications") or not ref_data.get("displays"):
-        ui.notify("Add at least one Application and Display in '4. Library & DB' first.", type="warning")
+        ui.notify("Add at least one Application and Display in '5. Library & DB' first.", type="warning")
         return
 
-    m_state = build_matrix_planner_state(ref_data, project_id=int(project_id), seed_cases=seed_cases)
+    m_state = build_matrix_planner_state(
+        ref_data,
+        project_id=int(project_id),
+        seed_cases=seed_cases,
+        primary_domain=primary_domain,
+    )
 
     with ui.dialog() as dlg, ui.card().classes("ll-dialog p-4 gap-3 flex flex-col flex-nowrap overflow-hidden").style(
         "width: 96vw; max-width: 112rem; height: 88vh;"

@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from nicegui import background_tasks, run, ui
 
-from analysis.case_matrix import detect_vendor_casing_duplicates
+from analysis.case_matrix import SCENE_LOAD_PROFILES, detect_vendor_casing_duplicates
 from analysis.settings import (
     COMMON_SETTING_TEMPLATES,
     INSTRUCTION_SUGGESTIONS,
@@ -118,13 +118,14 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
     "system": RefTabSpec(
         collection_key="system_profiles",
         table_name="system_profile",
-        form_title="System Profile",
+        form_title="System Profile (Hardware & Tuning)",
         entity_label="System Profile",
         grid_cols=3,
         fields=(
-            FieldSpec("cpu", "CPU *", required=True),
-            FieldSpec("gpu", "GPU *", required=True),
-            FieldSpec("gpu_driver", "GPU Driver *", required=True),
+            FieldSpec("cpu", "CPU *", required=True, placeholder="e.g. Ryzen 7 9800X3D"),
+            FieldSpec("gpu", "GPU *", required=True, placeholder="e.g. RTX 5090"),
+            FieldSpec("ram", "RAM (optional)", placeholder="e.g. 64GB DDR5-6000 CL30"),
+            FieldSpec("tuning_notes", "Tuning / Notes (optional)", placeholder="e.g. Stock / Undervolt 0.890V / PBO -20"),
             FieldSpec("gpu_ref_clock_mhz", "GPU Ref Clock (MHz)", kind="number", positive=True, min_val=1, step=10, placeholder="e.g. 2950", num_type=float),
             FieldSpec("gpu_idle_power_w", "GPU Idle Power (W)", kind="number", min_val=0, step=1, placeholder="e.g. 40", num_type=float),
             FieldSpec("gpu_tdp_w", "GPU TDP (W)", kind="number", positive=True, min_val=1, step=5, placeholder="e.g. 575", num_type=float),
@@ -133,7 +134,7 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
         columns=(
             ("CPU", "flex-1", lambda s: s["cpu"], "ll-text"),
             ("GPU", "flex-1", lambda s: s["gpu"], "font-medium ll-text"),
-            ("Driver", "w-28", lambda s: s["gpu_driver"], "ll-num ll-text-muted"),
+            ("RAM / Tuning", "flex-1", lambda s: " · ".join(p for p in (s.get("ram"), s.get("tuning_notes")) if p) or "Stock", "ll-text-muted truncate"),
             ("Ref Clock", "w-24", lambda s: f"{s['gpu_ref_clock_mhz']:g} MHz" if s.get("gpu_ref_clock_mhz") is not None else "—", "ll-num ll-text-muted"),
             ("Idle / TDP", "w-28", lambda s: (
                 f"{s['gpu_idle_power_w']:g}W / {s['gpu_tdp_w']:g}W"
@@ -1187,6 +1188,7 @@ def _render_applications_tab(
 ) -> None:
     apps = ref_data.get("applications") or []
     versions = ref_data.get("application_versions") or []
+    scenes = ref_data.get("application_scenes") or []
     setting_defs = ref_data.get("application_setting_defs") or []
     presets = ref_data.get("application_presets") or []
 
@@ -1194,6 +1196,9 @@ def _render_applications_tab(
     versions_by_app: dict[int, list[dict[str, Any]]] = {}
     for v in versions:
         versions_by_app.setdefault(int(v["application_id"]), []).append(v)
+    scenes_by_app: dict[int, list[dict[str, Any]]] = {}
+    for sc in scenes:
+        scenes_by_app.setdefault(int(sc["application_id"]), []).append(sc)
     defs_by_app: dict[int, list[dict[str, Any]]] = {}
     for sd in setting_defs:
         defs_by_app.setdefault(int(sd["application_id"]), []).append(sd)
@@ -1295,6 +1300,7 @@ def _render_applications_tab(
                         aid = int(app["id"])
                         is_sel = sel_app_id == aid
                         v_cnt = len(versions_by_app.get(aid) or [])
+                        sc_cnt = len(scenes_by_app.get(aid) or [])
                         s_cnt = len(defs_by_app.get(aid) or [])
                         p_cnt = len(presets_by_app.get(aid) or [])
                         row_cls = "w-full items-center text-xs px-3 py-2 ll-divider-t cursor-pointer ll-row-hover flex-nowrap gap-2"
@@ -1308,8 +1314,8 @@ def _render_applications_tab(
                                 if app.get("executable_name"):
                                     ui.label(app["executable_name"]).classes("ll-num text-[0.6875rem] ll-text-subtle truncate")
                                 ui.label(
-                                    f"{v_cnt} version{'s' if v_cnt != 1 else ''} · "
-                                    f"{s_cnt} tracked setting{'s' if s_cnt != 1 else ''} · "
+                                    f"{v_cnt} ver · {sc_cnt} scene{'s' if sc_cnt != 1 else ''} · "
+                                    f"{s_cnt} setting{'s' if s_cnt != 1 else ''} · "
                                     f"{p_cnt} preset{'s' if p_cnt != 1 else ''}"
                                 ).classes("text-[0.6875rem] ll-text-muted ll-num truncate")
 
@@ -1341,6 +1347,7 @@ def _render_applications_tab(
 
             sel_app = app_by_id[int(sel_app_id)]
             app_versions = versions_by_app.get(int(sel_app_id), [])
+            app_scenes = scenes_by_app.get(int(sel_app_id), [])
             app_defs = defs_by_app.get(int(sel_app_id), [])
             app_presets = presets_by_app.get(int(sel_app_id), [])
             defs_by_key = {str(d["setting_key"]): d for d in app_defs}
@@ -1436,24 +1443,179 @@ def _render_applications_tab(
                                 ).classes("ll-btn-ghost")
 
             # -----------------------------------------------------------------
-            # SECTION A2: Supported In-Game Technologies (Compatibility Profile)
+            # SECTION B: Benchmark Scenes
+            # -----------------------------------------------------------------
+            def _open_scene_dialog(editing_sc: dict[str, Any] | None = None) -> None:
+                is_sc_edit = editing_sc is not None
+                init_lp = str((editing_sc or {}).get("load_profile") or "").strip() or None
+                lp_opts = list(SCENE_LOAD_PROFILES)
+                if init_lp and init_lp not in lp_opts:
+                    lp_opts.append(init_lp)
+                with ui.dialog() as sc_dlg, ui.card().classes("ll-dialog p-4 gap-3").style(
+                    "width: 30rem; max-width: 92vw;"
+                ):
+                    with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+                        ui.label(
+                            f"Edit Scene — {editing_sc['name']}" if is_sc_edit else f"Add Scene — {sel_app['title']}"
+                        ).classes("text-sm font-semibold ll-text")
+                        ui.button(icon="close", on_click=sc_dlg.close).props("flat round dense size=sm").classes(
+                            "ll-btn-ghost"
+                        )
+                    sc_name_in = ui.input(
+                        "Scene Name *",
+                        value=str((editing_sc or {}).get("name") or ""),
+                        placeholder="e.g. Lorville, Deep Space, Rostok, Built-in Benchmark",
+                    ).props("dense outlined").classes("w-full")
+                    sc_prof_in = ui.select(
+                        lp_opts,
+                        value=init_lp,
+                        label="Load Profile (optional)",
+                        with_input=True,
+                        new_value_mode="add-unique",
+                    ).props("dense outlined clearable").classes("w-full")
+                    sc_notes_in = ui.textarea(
+                        "Route / Save Notes (optional)",
+                        value=str((editing_sc or {}).get("route_notes") or ""),
+                        placeholder="Reproducible route, save slot, weather, or camera instructions",
+                    ).props("dense outlined rows=3").classes("w-full")
+
+                    def _save_scene() -> None:
+                        s_name = (sc_name_in.value or "").strip()
+                        if not s_name:
+                            ui.notify("Scene Name is required.", type="warning")
+                            return
+                        lp_v = str(sc_prof_in.value or "").strip() or None
+                        rn_v = (sc_notes_in.value or "").strip() or None
+                        try:
+                            if is_sc_edit:
+                                services.update_application_scene(
+                                    int(editing_sc["id"]), name=s_name, load_profile=lp_v, route_notes=rn_v
+                                )
+                                ui.notify(f"Updated scene '{s_name}'", type="positive")
+                            else:
+                                services.create_application_scene(
+                                    int(sel_app_id), name=s_name, load_profile=lp_v, route_notes=rn_v
+                                )
+                                ui.notify(f"Added scene '{s_name}'", type="positive")
+                            sc_dlg.close()
+                            refresh_modal()
+                            on_changed()
+                        except Exception as exc:
+                            ui.notify(f"Failed saving scene: {exc}", type="negative")
+
+                    with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
+                        ui.button("Cancel", on_click=sc_dlg.close).props("flat dense no-caps").classes(
+                            "ll-btn-ghost px-3"
+                        )
+                        ui.button("Save Changes" if is_sc_edit else "Add Scene", on_click=_save_scene).props(
+                            "dense no-caps"
+                        ).classes("ll-btn-primary px-3.5")
+                sc_dlg.open()
+
+            with ui.column().classes("w-full ll-panel p-3 gap-2 shrink-0"):
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.column().classes("gap-0"):
+                        ui.label(f"B. Benchmark Scenes ({len(app_scenes)})").classes("ll-section-label")
+                        ui.label(
+                            "Reusable in-game test locations/routes (e.g. Lorville vs. Deep Space) for matrix sweeps & run blocking."
+                        ).classes("text-[0.6875rem] ll-text-subtle")
+                    ui.button(
+                        "+ Add Scene",
+                        icon="add",
+                        color=None,
+                        on_click=lambda: _open_scene_dialog(None),
+                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
+
+                if not app_scenes:
+                    ui.label(
+                        "No scenes defined yet (optional). Add scenes when identical settings run across distinct locations or benchmarks."
+                    ).classes("text-xs ll-text-subtle")
+                else:
+                    with ui.element("div").classes("w-full ll-border").style("border-radius: 2px;"):
+                        with ui.row().classes("w-full ll-table-head px-2.5 py-1 flex-nowrap gap-2"):
+                            ui.label("Scene Name").classes("w-40 shrink-0")
+                            ui.label("Load Profile").classes("w-28 shrink-0")
+                            ui.label("Route / Save Notes").classes("flex-1 min-w-0")
+                            ui.label("Actions").classes("w-20 text-right shrink-0")
+
+                        for sc in app_scenes:
+                            sc_id = int(sc["id"])
+                            sc_name = str(sc["name"])
+                            sc_lp = str(sc.get("load_profile") or "").strip()
+                            sc_notes = str(sc.get("route_notes") or "").strip()
+                            sc_cnt = int(sc.get("case_count") or 0)
+
+                            def _del_scene(xid: int = sc_id, nm: str = sc_name, cnt: int = sc_cnt) -> None:
+                                if cnt > 0:
+                                    confirm_dialog(
+                                        f"Scene '{nm}' is referenced by {cnt} test case(s). Deleting it will detach those test cases from this scene (cases and runs remain intact). Continue?",
+                                        on_confirm=lambda: (
+                                            services.delete_application_scene(xid, force_detach=True),
+                                            ui.notify(f"Deleted scene '{nm}' ({cnt} case(s) detached)", type="info"),
+                                            refresh_modal(),
+                                            on_changed(),
+                                        ),
+                                        confirm_label="Detach & Delete",
+                                    )
+                                else:
+                                    try:
+                                        services.delete_application_scene(xid, force_detach=True)
+                                        ui.notify(f"Deleted scene '{nm}'", type="info")
+                                        refresh_modal()
+                                        on_changed()
+                                    except Exception as exc:
+                                        ui.notify(f"Cannot delete scene: {exc}", type="negative")
+
+                            with ui.row().classes(
+                                "w-full items-center text-xs px-2.5 py-1.5 ll-divider-t ll-row-hover flex-nowrap gap-2"
+                            ):
+                                with ui.row().classes("w-40 shrink-0 items-center gap-1 min-w-0 flex-nowrap"):
+                                    ui.label(sc_name).classes("font-medium ll-text truncate").tooltip(sc_name)
+                                    if sc_cnt > 0:
+                                        ui.label(f"({sc_cnt})").classes("ll-num text-[0.65rem] ll-text-subtle shrink-0")
+                                with ui.row().classes("w-28 shrink-0 items-center"):
+                                    if sc_lp:
+                                        ui.label(sc_lp).classes("ll-tag ll-tag-neutral text-[0.6875rem]")
+                                    else:
+                                        ui.label("—").classes("ll-text-subtle")
+                                notes_lbl = ui.label(sc_notes or "—").classes(
+                                    "flex-1 min-w-0 truncate " + ("ll-text-muted" if sc_notes else "ll-text-subtle")
+                                )
+                                if sc_notes:
+                                    notes_lbl.tooltip(sc_notes)
+                                with ui.row().classes("w-20 justify-end gap-0.5 shrink-0 flex-nowrap"):
+                                    ui.button(
+                                        icon="edit",
+                                        color=None,
+                                        on_click=lambda row=sc: _open_scene_dialog(row),
+                                    ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip("Edit scene")
+                                    ui.button(
+                                        icon="delete_outline",
+                                        color=None,
+                                        on_click=_del_scene,
+                                    ).props("flat round dense size=xs").classes("ll-btn-danger-ghost").tooltip(
+                                        "Delete scene"
+                                    )
+
+            # -----------------------------------------------------------------
+            # SECTION C: Supported In-Game Technologies (Compatibility Profile)
             # -----------------------------------------------------------------
             compat_map = services.build_app_compat_map(ref_data)
             render_app_tech_compat_picker(
                 int(sel_app_id),
                 ref_data.get("pipeline_technologies") or [],
                 initial_compat=compat_map.get(int(sel_app_id)),
-                title="B. Supported In-Game Technologies",
+                title="C. Supported In-Game Technologies",
                 on_changed=lambda _c: on_changed(),
             )
 
             # -----------------------------------------------------------------
-            # SECTION C: Tracked Settings ("Settings We Care About")
+            # SECTION D: Tracked Settings ("Settings We Care About")
             # -----------------------------------------------------------------
             with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     with ui.column().classes("gap-0"):
-                        ui.label(f'C. Tracked Settings ("Settings We Care About") · {len(app_defs)}').classes("ll-section-label")
+                        ui.label(f'D. Tracked Settings ("Settings We Care About") · {len(app_defs)}').classes("ll-section-label")
                         ui.label("Define knobs once with exact quality order (Low → Medium → High → Ultra) for presets, overrides, and Plan Matrix sweeps.").classes(
                             "text-[0.6875rem] ll-text-subtle"
                         )
@@ -1733,11 +1895,11 @@ def _render_applications_tab(
                                     ).props("flat round dense size=xs").classes("ll-btn-danger-ghost").tooltip("Delete setting")
 
             # -----------------------------------------------------------------
-            # SECTION D: Presets (Form-Driven, Zero JSON Required)
+            # SECTION E: Presets (Form-Driven, Zero JSON Required)
             # -----------------------------------------------------------------
             with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                    ui.label(f"D. Presets ({len(app_presets)})").classes("ll-section-label")
+                    ui.label(f"E. Presets ({len(app_presets)})").classes("ll-section-label")
                     ui.button(
                         "+ New Preset",
                         icon="add",

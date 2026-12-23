@@ -19,9 +19,11 @@ from analysis.metrics import (
     DEFAULT_CI_TARGET_FRAMETIME_MS,
     DEFAULT_CI_TARGET_LATENCY_MS,
     MetricSpec,
+    default_capture_source_for_domain,
     resolve_ci_target_for_metric,
 )
 from capture.auto_converge import AutoConvergeConfig, AutoConvergeController, AutoConvergeSnapshot
+from capture.env_snapshot import capture_host_environment
 from capture.hotkey import HotkeySender, parse_hotkey, send_hotkey
 from capture.hotkey_listener import GlobalHotkeyListener, HotkeyListenerStatus, parse_hotkey_spec
 from capture.presentmon_bridge import (
@@ -68,9 +70,40 @@ HOTKEY_MODE_OPTIONS: dict[str, str] = {
 }
 
 CAPTURE_SOURCE_OPTIONS: dict[str, str] = {
-    "WATCH_FOLDERS": "Watch Folders (PM GUI / CFX)",
     "PRESENTMON_BRIDGE": "PresentMon Bridge (Managed SDK)",
+    "OSLTT_COMPANION": "OSLTT + Companion (HW E2E + PM)",
+    "WATCH_FOLDERS": "Watch Folders (PM GUI / CFX)",
 }
+
+CAPTURE_SOURCE_DESCRIPTIONS: dict[str, tuple[str, str, str]] = {
+    "PRESENTMON_BRIDGE": ("PresentMon Bridge", "speed", "Managed SDK · Framerate, Frametime, Efficiency, SW Latency"),
+    "OSLTT_COMPANION": ("OSLTT + Companion", "sensors", "Hardware Photodiode E2E Latency + optional PresentMon pairing"),
+    "WATCH_FOLDERS": ("Watch Folders", "folder_open", "Passive auto-ingest for OSLTT / PresentMon / CapFrameX exports"),
+}
+
+
+def resolve_capture_source_for_project(
+    primary_domain: str | None,
+    *,
+    current_source: str | None = None,
+    manual_override: str | None = None,
+    capture_active: bool = False,
+) -> str:
+    """Resolve the active Live Capture source for a project's primary_domain.
+
+    - Preserves ``current_source`` if a live capture (OSLTT burst or Bridge recording) is active.
+    - Preserves an explicit ``manual_override`` chosen by the user.
+    - Otherwise maps ``framerate`` / ``frametime`` / ``efficiency`` -> ``PRESENTMON_BRIDGE``
+      and ``latency`` -> ``OSLTT_COMPANION``.
+    """
+    valid = set(CAPTURE_SOURCE_OPTIONS.keys())
+    cur = str(current_source or "").strip().upper()
+    if capture_active and cur in valid:
+        return cur
+    ov = str(manual_override or "").strip().upper()
+    if ov in valid:
+        return ov
+    return default_capture_source_for_domain(primary_domain)
 
 
 class EventBus:
@@ -532,7 +565,7 @@ class CaptureManager:
         target_case = int(case_id) if case_id is not None else self.armed_case_id
         if target_case is None:
             raise ValueError("Arm a Test Case before starting Auto-Converge.")
-        use_bridge = self.settings.capture_source == "PRESENTMON_BRIDGE"
+        use_bridge = self.settings.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION")
         tc_brief = services.get_test_case_brief(target_case)
         if use_bridge:
             eff_proc, eff_fs = self._resolve_bridge_target(
@@ -634,6 +667,30 @@ class CaptureManager:
             bool((d or "").strip())
             for d in (self.settings.osltt_dir, self.settings.presentmon_dir, self.settings.capframex_dir)
         )
+
+    def apply_project_domain_source(
+        self,
+        primary_domain: str | None,
+        *,
+        manual_override: str | None = None,
+    ) -> str:
+        """Suggest/apply the domain-matched capture source when switching projects without disrupting active captures."""
+        osltt_snap = self.osltt.snapshot()
+        capture_active = (
+            osltt_snap.state in ("ARMED", "RUNNING")
+            or self.bridge.is_active()
+            or self.auto_converge.snapshot().running
+            or self.standalone_bridge_snapshot().active
+        )
+        target = resolve_capture_source_for_project(
+            primary_domain,
+            current_source=self.settings.capture_source,
+            manual_override=manual_override,
+            capture_active=capture_active,
+        )
+        if target != self.settings.capture_source:
+            self.patch_settings(capture_source=target)
+        return target
 
     @property
     def armed_case_id(self) -> int | None:
@@ -1160,7 +1217,7 @@ class CaptureManager:
         proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=False)
         live_game_exe = proc_snap.game.exe if proc_snap.game is not None else None
         self._start_sc_telemetry_if_applicable(case_id, process_name=live_game_exe)
-        if self.settings.capture_source == "PRESENTMON_BRIDGE":
+        if self.settings.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION"):
             if self.bridge.is_active():
                 if self.bridge.begin_recording():
                     self._emit_ui(
@@ -1197,7 +1254,7 @@ class CaptureManager:
                     daemon=True,
                 ).start()
             return
-        if self.settings.capture_source == "PRESENTMON_BRIDGE":
+        if self.settings.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION"):
             # Normal OSLTT completion stops & pairs the bridge deterministically in _handle_osltt_direct_run.
             return
         if not self.settings.hotkey_enabled or self.settings.hotkey_mode != "TOGGLE":
@@ -1310,6 +1367,7 @@ class CaptureManager:
             pm_pid = int(pm_pid_raw) if pm_pid_raw is not None else None
             proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=pm_pid, merge_cached=True)
             sc_result = self._stop_sc_telemetry_safe(discard=False)
+            run_env = capture_host_environment(capture_source="presentmon_bridge")
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "PRESENTMON")
                 run_id = services.import_presentmon_bytes(
@@ -1320,6 +1378,7 @@ class CaptureManager:
                     ingest_method="FOLDER_WATCH",
                     process_snapshot=proc_snap,
                     sc_telemetry=sc_result,
+                    run_environment=run_env,
                 )
                 self._record_run_activity(case_id, run_id, "PRESENTMON")
             tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
@@ -1388,6 +1447,7 @@ class CaptureManager:
         b_pid = b_snap_pre.pid if (self.bridge.is_active() and b_snap_pre.case_id == case_id) else None
         proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=True)
         sc_result = self._stop_sc_telemetry_safe(discard=False)
+        run_env = capture_host_environment(capture_source="osltt_direct")
         try:
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "OSLTT")
@@ -1408,6 +1468,7 @@ class CaptureManager:
                     run_id=pair_run_id,
                     process_snapshot=proc_snap,
                     sc_telemetry=sc_result,
+                    run_environment=run_env,
                 )
                 self._record_run_activity(case_id, run_id, "OSLTT")
             saved_ok = True

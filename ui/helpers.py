@@ -496,6 +496,7 @@ def render_pipeline_tech_tags(
     *,
     invariants: dict[str, Any] | None = None,
     dark_mode: bool = True,
+    show_scene_tag: bool = True,
 ) -> None:
     """Render compact, flat vendor-colored tags with group invariant collapsing and version shading."""
     ups_stages = upscaling_stages_for_case(tc)
@@ -507,10 +508,17 @@ def render_pipeline_tech_tags(
     common_stim = (invariants or {}).get("common_stimulus")
     show_stim = (stim != "CLICK") and (common_stim is None or common_stim != stim_lbl)
 
-    # Determine whether app_version, upscaling, denoiser, and setting overrides should show on this case
+    # Determine whether app_version, scene, upscaling, denoiser, and setting overrides should show on this case
     app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
     show_app_ver = bool(app_ver) and (
         invariants is None or bool(invariants.get("app_version_varies"))
+    )
+
+    scene_name = str(tc.get("scene_name") or "").strip()
+    show_scene = (
+        show_scene_tag
+        and bool(scene_name)
+        and (invariants is None or bool(invariants.get("scene_varies")))
     )
 
     show_ups = bool(ups_stages) and (
@@ -535,9 +543,19 @@ def render_pipeline_tech_tags(
             if tok:
                 setting_diff_tokens.append(tok)
 
-    with ui.row().classes("gap-1 flex-wrap items-center"):
+    with ui.row().classes("w-full min-w-0 gap-1 flex-wrap items-center"):
         if show_app_ver:
             ui.label(f"v{app_ver}").classes("ll-tag ll-tag-neutral ll-num")
+
+        if show_scene:
+            sc_tip = str(tc.get("scene_load_profile") or "").strip()
+            sc_notes = str(tc.get("scene_route_notes") or "").strip()
+            full_sc_tip = " · ".join(p for p in (scene_name, sc_tip) if p)
+            if sc_notes:
+                full_sc_tip = f"{full_sc_tip}\n{sc_notes}"
+            sc_lbl = ui.label(scene_name).classes("ll-tag ll-badge-info")
+            if sc_tip or sc_notes:
+                sc_lbl.tooltip(full_sc_tip)
 
         if show_ups:
             for st in ups_stages:
@@ -546,7 +564,7 @@ def render_pipeline_tech_tags(
                 pill_txt = format_upscaling_stage_label(st, invariants=invariants)
                 full_tip = format_upscaling_stage_label(st, invariants=None)
                 lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
-                if full_tip and full_tip != pill_txt:
+                if full_tip:
                     lbl.tooltip(full_tip)
 
         if show_den:
@@ -555,7 +573,7 @@ def render_pipeline_tech_tags(
                 pill_txt = format_upscaling_stage_label(st, invariants=invariants)
                 full_tip = format_upscaling_stage_label(st, invariants=None)
                 lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
-                if full_tip and full_tip != pill_txt:
+                if full_tip:
                     lbl.tooltip(full_tip)
 
         if not fg_stages and not show_ups and not setting_diff_tokens:
@@ -567,7 +585,7 @@ def render_pipeline_tech_tags(
             clrs = _stage_pill_colors_for_group(st, role, invariants, dark_mode=dark_mode)
             pill_txt, tip_txt, extra_tags = format_stage_pill(st, invariants=invariants)
             lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
-            if tip_txt and tip_txt != pill_txt:
+            if tip_txt:
                 lbl.tooltip(tip_txt)
             for tag_txt, tag_cls in extra_tags:
                 ui.label(tag_txt).classes(tag_cls)
@@ -577,7 +595,7 @@ def render_pipeline_tech_tags(
                 clrs = _stage_pill_colors_for_group(st, "latency", invariants, dark_mode=dark_mode)
                 pill_txt, tip_txt, extra_tags = format_stage_pill(st, invariants=invariants)
                 lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
-                if tip_txt and tip_txt != pill_txt:
+                if tip_txt:
                     lbl.tooltip(tip_txt)
                 for tag_txt, tag_cls in extra_tags:
                     ui.label(tag_txt).classes(tag_cls)

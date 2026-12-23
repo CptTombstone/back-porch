@@ -114,6 +114,7 @@ def _build_case_label(tc: dict[str, Any], *, include_project: bool = False) -> s
     app = str(tc.get("tested_app") or "").strip()
     short_app = app.split("(")[0].strip() if app else ""
     app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
+    sc_name = str(tc.get("scene_name") or "").strip()
     ups_stages = upscaling_stages_for_case(tc)
     ups_txt = " + ".join(format_upscaling_stage_label(s) for s in ups_stages) if ups_stages else ""
     fg_txt = fg_title(tc)
@@ -126,6 +127,8 @@ def _build_case_label(tc: dict[str, Any], *, include_project: bool = False) -> s
         parts.append(f"{short_app} v{app_ver}" if app_ver else short_app)
     elif app_ver:
         parts.append(f"v{app_ver}")
+    if sc_name:
+        parts.append(sc_name)
 
     if ups_txt:
         parts.append(ups_txt)
@@ -671,7 +674,7 @@ def render_compare_tab(
                                                 ui.icon("expand_more" if is_exp else "chevron_right", size="16px")
 
                                             ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
-                                            with ui.element("div").classes("flex-1 min-w-0"):
+                                            with ui.element("div").classes("flex-1 min-w-0 overflow-hidden"):
                                                 render_pipeline_tech_tags(tc, dark_mode=dark_mode)
 
                                             ui.button(
@@ -707,6 +710,9 @@ def render_compare_tab(
                                             app_ver_r = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
                                             if app_ver_r:
                                                 run_bits.append(f"v{app_ver_r}")
+                                            sc_name_r = str(tc.get("scene_name") or "").strip()
+                                            if sc_name_r:
+                                                run_bits.append(sc_name_r)
                                             if ups_txt:
                                                 run_bits.append(ups_txt)
                                             fg_r = fg_title(tc)

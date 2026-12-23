@@ -49,13 +49,17 @@ def _load_case_labels_conn(conn: sqlite3.Connection, project_id: int) -> dict[in
         """
         SELECT tc.id,
                tc.status,
+               tc.scene_id,
                tc.tested_framerate_cap,
                tc.tested_refresh_rate_hz,
                a.title AS app_title,
                a.executable_name AS app_executable,
+               sc.name AS scene_name,
+               sc.load_profile AS scene_load_profile,
                (SELECT COUNT(*) FROM test_run tr WHERE tr.test_case_id = tc.id) AS run_count
         FROM test_case tc
         JOIN application a ON a.id = tc.application_id
+        LEFT JOIN application_scene sc ON sc.id = tc.scene_id
         WHERE tc.project_id = ?
         ORDER BY tc.id ASC;
         """,
@@ -90,6 +94,8 @@ def _load_case_labels_conn(conn: sqlite3.Connection, project_id: int) -> dict[in
 
     distinct_apps = {str(r["app_title"] or "").strip() for r in tc_rows if str(r["app_title"] or "").strip()}
     multi_app = len(distinct_apps) > 1
+    distinct_scenes = {int(r["scene_id"]) for r in tc_rows if r["scene_id"] is not None}
+    multi_scene = len(distinct_scenes) >= 2
 
     labels: dict[int, dict[str, Any]] = {}
     for r in tc_rows:
@@ -113,10 +119,20 @@ def _load_case_labels_conn(conn: sqlite3.Connection, project_id: int) -> dict[in
             tech_txt = fg_txt
 
         app_title = str(r["app_title"] or "Unknown")
+        sc_id = int(r["scene_id"]) if r["scene_id"] is not None else None
+        sc_name = str(r["scene_name"] or "").strip() or None
+        sc_profile = str(r["scene_load_profile"] or "").strip() or None
         cap = r["tested_framerate_cap"]
         cap_bit = f" · {int(cap)}cap" if cap else ""
-        short_label = f"#{cid} {tech_txt}{cap_bit}"
-        full_label = f"#{cid} {app_title} · {tech_txt}{cap_bit}" if multi_app else short_label
+        sc_short = f" · {sc_name}" if (sc_name and multi_scene) else ""
+        sc_full = f" · {sc_name}" if sc_name else ""
+        short_label = f"#{cid}{sc_short} · {tech_txt}{cap_bit}" if sc_short else f"#{cid} {tech_txt}{cap_bit}"
+        if multi_app:
+            full_label = f"#{cid} {app_title}{sc_full} · {tech_txt}{cap_bit}"
+        elif sc_name:
+            full_label = f"#{cid} {sc_name} · {tech_txt}{cap_bit}"
+        else:
+            full_label = short_label
         labels[cid] = {
             "test_case_id": cid,
             "case_label": full_label,
@@ -124,26 +140,93 @@ def _load_case_labels_conn(conn: sqlite3.Connection, project_id: int) -> dict[in
             "tech_label": tech_txt,
             "app_title": app_title,
             "app_executable": r["app_executable"],
+            "scene_id": sc_id,
+            "scene_name": sc_name,
+            "scene_load_profile": sc_profile,
             "status": str(r["status"] or "PLANNED"),
             "run_count": int(r["run_count"] or 0),
         }
     return labels
 
 
-def _active_case_ids_conn(conn: sqlite3.Connection, project_id: int) -> list[int]:
-    """Return IDs of active (non-excluded/non-archived) test cases in a project."""
+def _active_case_scene_map_conn(conn: sqlite3.Connection, project_id: int) -> dict[int, int | None]:
+    """Return ordered `{test_case_id: scene_id}` for active (non-excluded) test cases in a project."""
     excl = tuple(sorted(EXCLUDED_FROM_PUBLISH_STATUSES))
     ph = ", ".join("?" for _ in excl)
     rows = conn.execute(
         f"""
-        SELECT id
+        SELECT id, scene_id
         FROM test_case
         WHERE project_id = ? AND UPPER(COALESCE(status, 'PLANNED')) NOT IN ({ph})
         ORDER BY id ASC;
         """,
         [int(project_id), *excl],
     ).fetchall()
-    return [int(r["id"]) for r in rows]
+    return {
+        int(r["id"]): (int(r["scene_id"]) if r["scene_id"] is not None else None)
+        for r in rows
+    }
+
+
+def _active_case_ids_conn(conn: sqlite3.Connection, project_id: int) -> list[int]:
+    """Return IDs of active (non-excluded/non-archived) test cases in a project."""
+    return list(_active_case_scene_map_conn(conn, project_id).keys())
+
+
+def _resolve_block_by_scene_conn(
+    conn: sqlite3.Connection,
+    project_id: int,
+    override: bool | None = None,
+) -> bool:
+    if override is not None:
+        return bool(override)
+    try:
+        row = conn.execute(
+            "SELECT block_queue_by_scene FROM project WHERE id = ?;",
+            (int(project_id),),
+        ).fetchone()
+        if row is not None and row["block_queue_by_scene"] is not None:
+            return bool(int(row["block_queue_by_scene"]))
+    except sqlite3.OperationalError:
+        pass
+    return True
+
+
+def _shuffle_cases_for_block(
+    case_ids: list[int],
+    scene_by_case: dict[int, int | None],
+    *,
+    block_by_scene: bool,
+    prev_last_case_id: int | None,
+    rand: random.Random,
+) -> list[int]:
+    """Shuffle case_ids for one RCBD block, optionally grouping contiguously by scene_id."""
+    groups: dict[int | None, list[int]] = defaultdict(list)
+    for cid in case_ids:
+        groups[scene_by_case.get(int(cid))].append(int(cid))
+
+    if not block_by_scene or len(groups) <= 1:
+        shuffled = list(case_ids)
+        rand.shuffle(shuffled)
+        if len(shuffled) >= 2 and prev_last_case_id is not None and shuffled[0] == int(prev_last_case_id):
+            swap_idx = rand.randint(1, len(shuffled) - 1)
+            shuffled[0], shuffled[swap_idx] = shuffled[swap_idx], shuffled[0]
+        return shuffled
+
+    scene_keys = list(groups.keys())
+    rand.shuffle(scene_keys)
+    if prev_last_case_id is not None and int(prev_last_case_id) in scene_by_case:
+        prev_scene = scene_by_case.get(int(prev_last_case_id))
+        if scene_keys[0] == prev_scene and len(scene_keys) >= 2:
+            swap_idx = rand.randint(1, len(scene_keys) - 1)
+            scene_keys[0], scene_keys[swap_idx] = scene_keys[swap_idx], scene_keys[0]
+
+    ordered: list[int] = []
+    for sk in scene_keys:
+        grp = list(groups[sk])
+        rand.shuffle(grp)
+        ordered.extend(grp)
+    return ordered
 
 
 def _last_case_of_block_conn(conn: sqlite3.Connection, project_id: int, block_index: int) -> int | None:
@@ -180,15 +263,18 @@ def _generate_next_block_conn(
     project_id: int,
     *,
     last_completed_case_id: int | None = None,
+    block_by_scene: bool | None = None,
     rng: random.Random | None = None,
 ) -> int | None:
     """Create `block_index + 1` with a randomly shuffled permutation of active cases obeying boundary anti-repeat."""
     pid = int(project_id)
-    active_ids = _active_case_ids_conn(conn, pid)
+    scene_by_case = _active_case_scene_map_conn(conn, pid)
+    active_ids = list(scene_by_case.keys())
     if not active_ids:
         return None
 
     rand = rng if rng is not None else random.Random()
+    eff_block_by_scene = _resolve_block_by_scene_conn(conn, pid, block_by_scene)
     row = conn.execute(
         "SELECT COALESCE(MAX(block_index), 0) AS max_b FROM project_run_queue WHERE project_id = ?;",
         (pid,),
@@ -199,11 +285,13 @@ def _generate_next_block_conn(
     if prev_last is None and max_block > 0:
         prev_last = _last_case_of_block_conn(conn, pid, max_block)
 
-    shuffled = list(active_ids)
-    rand.shuffle(shuffled)
-    if len(shuffled) >= 2 and prev_last is not None and shuffled[0] == int(prev_last):
-        swap_idx = rand.randint(1, len(shuffled) - 1)
-        shuffled[0], shuffled[swap_idx] = shuffled[swap_idx], shuffled[0]
+    shuffled = _shuffle_cases_for_block(
+        active_ids,
+        scene_by_case,
+        block_by_scene=eff_block_by_scene,
+        prev_last_case_id=prev_last,
+        rand=rand,
+    )
 
     next_block = max_block + 1
     conn.executemany(
@@ -220,6 +308,7 @@ def sync_queue_with_project_cases_conn(
     conn: sqlite3.Connection,
     project_id: int,
     *,
+    block_by_scene: bool | None = None,
     rng: random.Random | None = None,
 ) -> bool:
     """
@@ -231,8 +320,10 @@ def sync_queue_with_project_cases_conn(
     """
     pid = int(project_id)
     rand = rng if rng is not None else random.Random()
-    active_ids = _active_case_ids_conn(conn, pid)
+    scene_by_case = _active_case_scene_map_conn(conn, pid)
+    active_ids = list(scene_by_case.keys())
     active_set = set(active_ids)
+    eff_block_by_scene = _resolve_block_by_scene_conn(conn, pid, block_by_scene)
     mutated = False
 
     max_row = conn.execute(
@@ -243,7 +334,7 @@ def sync_queue_with_project_cases_conn(
 
     if max_block == 0:
         if active_ids:
-            _generate_next_block_conn(conn, pid, rng=rand)
+            _generate_next_block_conn(conn, pid, block_by_scene=eff_block_by_scene, rng=rand)
             return True
         return False
 
@@ -277,18 +368,29 @@ def sync_queue_with_project_cases_conn(
     existing_case_ids = {int(r["test_case_id"]) for r in rows}
     missing_ids = [cid for cid in active_ids if cid not in existing_case_ids]
 
-    # 2. If active block still has pending slots, insert newly created cases into random remaining slots
+    # 2. If active block still has pending slots, insert newly created cases into remaining slots
     if pending_rows and missing_ids:
         max_pos = max((int(r["position"]) for r in rows), default=-1)
         avail_positions = sorted(int(r["position"]) for r in pending_rows) + [
             max_pos + 1 + i for i in range(len(missing_ids))
         ]
-        combined: list[tuple[str, int]] = [("existing", int(r["id"])) for r in pending_rows]
+        combined: list[tuple[str, int, int | None]] = [
+            ("existing", int(r["id"]), scene_by_case.get(int(r["test_case_id"]))) for r in pending_rows
+        ]
+        use_scene_insert = eff_block_by_scene and len(set(scene_by_case.values())) >= 2
         for cid in missing_ids:
-            ins_at = rand.randint(0, len(combined))
-            combined.insert(ins_at, ("new", cid))
+            sc_id = scene_by_case.get(cid)
+            if use_scene_insert:
+                same_indices = [i for i, item in enumerate(combined) if item[2] == sc_id]
+                if same_indices:
+                    ins_at = rand.randint(same_indices[0], same_indices[-1] + 1)
+                else:
+                    ins_at = len(combined)
+            else:
+                ins_at = rand.randint(0, len(combined))
+            combined.insert(ins_at, ("new", cid, sc_id))
 
-        for pos, (kind, val) in zip(avail_positions, combined):
+        for pos, (kind, val, _sc) in zip(avail_positions, combined):
             if kind == "existing":
                 conn.execute("UPDATE project_run_queue SET position = ? WHERE id = ?;", (pos, val))
             else:
@@ -304,7 +406,7 @@ def sync_queue_with_project_cases_conn(
 
     # 3. If no pending slots remain in the latest block, automatically roll over to Block N+1
     if not pending_rows:
-        _generate_next_block_conn(conn, pid, rng=rand)
+        _generate_next_block_conn(conn, pid, block_by_scene=eff_block_by_scene, rng=rand)
         mutated = True
 
     return mutated
@@ -313,10 +415,15 @@ def sync_queue_with_project_cases_conn(
 def _read_queue_snapshot_conn(conn: sqlite3.Connection, project_id: int) -> dict[str, Any]:
     pid = int(project_id)
     proj_row = conn.execute(
-        "SELECT id, require_restart_between_cases, target_game_exe FROM project WHERE id = ?;",
+        "SELECT id, require_restart_between_cases, block_queue_by_scene, target_game_exe FROM project WHERE id = ?;",
         (pid,),
     ).fetchone()
     req_restart = bool(int(proj_row["require_restart_between_cases"])) if proj_row else True
+    block_by_scene = (
+        bool(int(proj_row["block_queue_by_scene"]))
+        if (proj_row and proj_row["block_queue_by_scene"] is not None)
+        else True
+    )
     target_exe = str(proj_row["target_game_exe"] or "").strip() if proj_row else ""
 
     max_row = conn.execute(
@@ -326,6 +433,9 @@ def _read_queue_snapshot_conn(conn: sqlite3.Connection, project_id: int) -> dict
     block_index = int(max_row["max_b"]) if max_row else 0
 
     case_labels = _load_case_labels_conn(conn, pid)
+    active_scene_map = _active_case_scene_map_conn(conn, pid)
+    distinct_named_scenes = {sid for sid in active_scene_map.values() if sid is not None}
+    distinct_scene_groups = set(active_scene_map.values())
     items: list[dict[str, Any]] = []
     if block_index > 0:
         q_rows = conn.execute(
@@ -354,6 +464,9 @@ def _read_queue_snapshot_conn(conn: sqlite3.Connection, project_id: int) -> dict
                     "short_label": meta.get("short_label") or f"Case #{cid}",
                     "tech_label": meta.get("tech_label") or "",
                     "app_title": meta.get("app_title") or "",
+                    "scene_id": meta.get("scene_id"),
+                    "scene_name": meta.get("scene_name"),
+                    "scene_load_profile": meta.get("scene_load_profile"),
                     "run_count": int(meta.get("run_count") or 0),
                 }
             )
@@ -375,6 +488,9 @@ def _read_queue_snapshot_conn(conn: sqlite3.Connection, project_id: int) -> dict
         "pending_count": len(pending_items),
         "total_count": len(items),
         "require_restart_between_cases": req_restart,
+        "block_queue_by_scene": block_by_scene,
+        "distinct_scene_count": len(distinct_named_scenes),
+        "has_multiple_scenes": len(distinct_scene_groups) >= 2,
         "target_game_exe": target_exe or None,
     }
 
@@ -383,10 +499,13 @@ def get_or_init_project_queue_conn(
     conn: sqlite3.Connection,
     project_id: int,
     *,
+    block_by_scene: bool | None = None,
     rng: random.Random | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Ensure the active RCBD block exists and is synced, returning (queue_dict, mutated)."""
-    mutated = sync_queue_with_project_cases_conn(conn, int(project_id), rng=rng)
+    mutated = sync_queue_with_project_cases_conn(
+        conn, int(project_id), block_by_scene=block_by_scene, rng=rng
+    )
     return _read_queue_snapshot_conn(conn, int(project_id)), mutated
 
 
@@ -396,6 +515,7 @@ def complete_queue_step_for_run_conn(
     test_case_id: int,
     run_id: int,
     *,
+    block_by_scene: bool | None = None,
     rng: random.Random | None = None,
 ) -> bool:
     """
@@ -407,7 +527,7 @@ def complete_queue_step_for_run_conn(
     rid = int(run_id)
     rand = rng if rng is not None else random.Random()
 
-    sync_queue_with_project_cases_conn(conn, pid, rng=rand)
+    sync_queue_with_project_cases_conn(conn, pid, block_by_scene=block_by_scene, rng=rand)
 
     max_row = conn.execute(
         "SELECT COALESCE(MAX(block_index), 0) AS max_b FROM project_run_queue WHERE project_id = ?;",
@@ -440,7 +560,9 @@ def complete_queue_step_for_run_conn(
         (pid, max_block),
     ).fetchone()
     if rem and int(rem[0]) == 0:
-        _generate_next_block_conn(conn, pid, last_completed_case_id=cid, rng=rand)
+        _generate_next_block_conn(
+            conn, pid, last_completed_case_id=cid, block_by_scene=block_by_scene, rng=rand
+        )
     return True
 
 
@@ -448,6 +570,7 @@ def skip_queue_step_conn(
     conn: sqlite3.Connection,
     queue_item_id: int,
     *,
+    block_by_scene: bool | None = None,
     rng: random.Random | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Mark a pending queue step as 'skipped' and roll over to Block N+1 if none remain."""
@@ -466,7 +589,7 @@ def skip_queue_step_conn(
             (pid, b_idx),
         ).fetchone()
         if rem and int(rem[0]) == 0:
-            _generate_next_block_conn(conn, pid, rng=rng)
+            _generate_next_block_conn(conn, pid, block_by_scene=block_by_scene, rng=rng)
     return pid, _read_queue_snapshot_conn(conn, pid)
 
 
@@ -474,12 +597,14 @@ def reshuffle_pending_block_conn(
     conn: sqlite3.Connection,
     project_id: int,
     *,
+    block_by_scene: bool | None = None,
     rng: random.Random | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Randomly reorder ONLY 'pending' rows in the active block, never touching 'completed' or 'skipped' rows."""
     pid = int(project_id)
     rand = rng if rng is not None else random.Random()
-    mutated = sync_queue_with_project_cases_conn(conn, pid, rng=rand)
+    eff_block_by_scene = _resolve_block_by_scene_conn(conn, pid, block_by_scene)
+    mutated = sync_queue_with_project_cases_conn(conn, pid, block_by_scene=eff_block_by_scene, rng=rand)
 
     max_row = conn.execute(
         "SELECT COALESCE(MAX(block_index), 0) AS max_b FROM project_run_queue WHERE project_id = ?;",
@@ -523,17 +648,63 @@ def reshuffle_pending_block_conn(
     positions = [int(r["position"]) for r in pending]
     orig_ids = [int(r["id"]) for r in pending]
     case_by_row = {int(r["id"]): int(r["test_case_id"]) for r in pending}
+    scene_by_case = _active_case_scene_map_conn(conn, pid)
+    pending_scene_groups: dict[int | None, list[int]] = defaultdict(list)
+    for rid in orig_ids:
+        pending_scene_groups[scene_by_case.get(case_by_row[rid])].append(rid)
 
     new_ids = list(orig_ids)
-    for _ in range(8):
-        rand.shuffle(new_ids)
-        if prev_last_case is not None and case_by_row[new_ids[0]] == prev_last_case:
-            alt = [i for i in range(1, len(new_ids)) if case_by_row[new_ids[i]] != prev_last_case]
-            if alt:
-                swap_i = rand.choice(alt)
-                new_ids[0], new_ids[swap_i] = new_ids[swap_i], new_ids[0]
-        if new_ids != orig_ids:
-            break
+    if eff_block_by_scene and len(pending_scene_groups) >= 2:
+        in_progress_scene: int | None = None
+        has_in_progress_scene = False
+        if done_in_block > 0:
+            last_done = _last_case_of_block_conn(conn, pid, max_block)
+            if last_done is not None and last_done in scene_by_case:
+                cand_sc = scene_by_case[last_done]
+                if cand_sc in pending_scene_groups:
+                    in_progress_scene = cand_sc
+                    has_in_progress_scene = True
+        prev_block_scene = (
+            scene_by_case.get(prev_last_case)
+            if (prev_last_case is not None and prev_last_case in scene_by_case)
+            else None
+        )
+        has_prev_block_scene = (
+            done_in_block == 0
+            and prev_last_case is not None
+            and prev_last_case in scene_by_case
+            and prev_block_scene in pending_scene_groups
+        )
+
+        for _ in range(8):
+            skeys = list(pending_scene_groups.keys())
+            if has_in_progress_scene:
+                rest_keys = [k for k in skeys if k != in_progress_scene]
+                rand.shuffle(rest_keys)
+                skeys = [in_progress_scene, *rest_keys]
+            else:
+                rand.shuffle(skeys)
+                if has_prev_block_scene and skeys[0] == prev_block_scene and len(skeys) >= 2:
+                    swap_i = rand.randint(1, len(skeys) - 1)
+                    skeys[0], skeys[swap_i] = skeys[swap_i], skeys[0]
+            cand_ids: list[int] = []
+            for sk in skeys:
+                grp_rids = list(pending_scene_groups[sk])
+                rand.shuffle(grp_rids)
+                cand_ids.extend(grp_rids)
+            new_ids = cand_ids
+            if new_ids != orig_ids:
+                break
+    else:
+        for _ in range(8):
+            rand.shuffle(new_ids)
+            if prev_last_case is not None and case_by_row[new_ids[0]] == prev_last_case:
+                alt = [i for i in range(1, len(new_ids)) if case_by_row[new_ids[i]] != prev_last_case]
+                if alt:
+                    swap_i = rand.choice(alt)
+                    new_ids[0], new_ids[swap_i] = new_ids[swap_i], new_ids[0]
+            if new_ids != orig_ids:
+                break
 
     for pos, row_id in zip(positions, new_ids):
         conn.execute("UPDATE project_run_queue SET position = ? WHERE id = ?;", (pos, row_id))

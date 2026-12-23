@@ -8,10 +8,15 @@ from nicegui import run, ui
 from analysis.metrics import (
     DEFAULT_CI_TARGET_MODE,
     DEFAULT_CI_TARGET_PCT,
+    DEFAULT_PROJECT_DOMAIN,
     PRECISION_TIERS,
+    PROJECT_DOMAIN_ORDER,
+    PROJECT_DOMAINS,
     format_project_precision_summary,
     normalize_ci_target_mode,
+    normalize_project_domain,
     precision_tier_for_config,
+    project_domain_meta,
 )
 from analysis.settings import COMMON_SETTING_TEMPLATES
 import publish_release as release_exporter
@@ -20,6 +25,7 @@ from stats import DEFAULT_TARGET_MOE_MS
 from ui.app_compat_picker import render_app_tech_compat_picker
 from ui.case_matrix_dialogs import (
     open_inline_new_preset_dialog,
+    open_inline_new_scene_dialog,
     open_inline_new_version_dialog,
 )
 from ui.matrix_planner import (
@@ -153,16 +159,71 @@ def format_compact_sample_count(count: int | None) -> str:
     return f"{n / 1_000_000.0:.2f}M"
 
 
+def _render_primary_domain_selector(
+    *,
+    init_domain: str = DEFAULT_PROJECT_DOMAIN,
+    on_change: Callable[[str], None] | None = None,
+) -> Callable[[], str]:
+    """Render crisp 4-domain Primary Domain selector with contextual 1-line helper hint."""
+    state: dict[str, str] = {"domain": normalize_project_domain(init_domain)}
+
+    with ui.column().classes("w-full gap-1.5"):
+        ui.label("Primary Benchmark Domain").classes("ll-section-label")
+
+        @ui.refreshable
+        def _pills() -> None:
+            cur = state["domain"]
+            with ui.row().classes("w-full gap-1.5 flex-nowrap"):
+                for dom_key in PROJECT_DOMAIN_ORDER:
+                    meta = PROJECT_DOMAINS[dom_key]
+                    is_on = cur == dom_key
+
+                    def _pick(k: str = dom_key) -> None:
+                        if state["domain"] == k:
+                            return
+                        state["domain"] = k
+                        _pills.refresh()
+                        if on_change is not None:
+                            on_change(k)
+
+                    ui.button(
+                        str(meta["label"]),
+                        icon=str(meta["icon"]),
+                        color=None,
+                        on_click=_pick,
+                    ).props("dense no-caps").classes(
+                        ("ll-btn-primary" if is_on else "ll-btn-secondary") + " text-xs flex-1"
+                    )
+            ui.label(str(PROJECT_DOMAINS[cur]["hint"])).classes("text-[0.6875rem] ll-text-subtle leading-snug")
+
+        _pills()
+
+    return lambda: state["domain"]
+
+
 def open_edit_project_dialog(
     editing_proj: dict[str, Any],
     *,
     on_saved: Callable[[], None],
 ) -> None:
-    """Open the Edit Project modal with target runs, min shots, and unified Precision Target."""
-    with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-md p-5 gap-3"):
+    """Open the Edit Project modal with Primary Domain, target runs, min samples, and Precision Target."""
+    init_dom = normalize_project_domain(editing_proj.get("primary_domain"))
+    init_dom_meta = project_domain_meta(init_dom)
+
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-lg p-5 gap-3"):
         with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
             ui.label(f"Edit Project #{editing_proj['id']}").classes("text-base font-semibold ll-text")
             ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+
+        shots_holder: dict[str, Any] = {"ctrl": None}
+
+        def _on_dom_change(new_dom: str) -> None:
+            ctrl = shots_holder.get("ctrl")
+            if ctrl is not None:
+                ctrl.props(f'label="{project_domain_meta(new_dom)["sample_target_label"]}"')
+                ctrl.update()
+
+        read_domain = _render_primary_domain_selector(init_domain=init_dom, on_change=_on_dom_change)
 
         name_in = ui.input("Name *", value=editing_proj.get("name") or "").props("dense outlined").classes("w-full")
         desc_in = ui.textarea("Description", value=editing_proj.get("description") or "").props(
@@ -175,10 +236,11 @@ def open_edit_project_dialog(
                 min=1,
             ).props("dense outlined").classes("flex-1 ll-num")
             shots_in = ui.number(
-                "Min Valid Shots / Run",
+                str(init_dom_meta["sample_target_label"]),
                 value=int(editing_proj.get("min_valid_shots_per_run") or 30),
                 min=1,
             ).props("dense outlined").classes("flex-1 ll-num")
+            shots_holder["ctrl"] = shots_in
 
         read_precision = _render_precision_target_selector(
             init_mode=str(editing_proj.get("ci_target_mode") or DEFAULT_CI_TARGET_MODE),
@@ -194,11 +256,13 @@ def open_edit_project_dialog(
             t_runs = max(1, int(runs_in.value or 3))
             m_shots = max(1, int(shots_in.value or 30))
             ci_mode, ci_pct, ci_abs = read_precision()
+            prim_dom = read_domain()
             try:
                 services.update_project(
                     int(editing_proj["id"]),
                     name=name_val,
                     description=desc_in.value,
+                    primary_domain=prim_dom,
                     target_runs_per_case=t_runs,
                     min_valid_shots_per_run=m_shots,
                     target_ci_moe_ms=ci_abs,
@@ -240,6 +304,7 @@ def open_new_project_wizard(
         "selected_app_id": init_app_id,
         "selected_version_id": None,
         "selected_preset_id": None,
+        "selected_scene_ids": [],
         "show_new_app_form": not bool(init_apps),
         "m_state": None,
     }
@@ -271,23 +336,41 @@ def open_new_project_wizard(
             # =================================================================
             with ui.step("Project Details & Targets", icon="tune"):
                 with ui.column().classes("w-full py-2 gap-3"):
-                    ui.label("Configure project metadata and statistical precision targets.").classes(
-                        "text-xs ll-text-muted"
+                    wiz_shots_holder: dict[str, Any] = {"ctrl": None, "user_edited": False}
+
+                    def _on_wiz_dom_change(new_dom: str) -> None:
+                        ctrl = wiz_shots_holder.get("ctrl")
+                        dmeta = project_domain_meta(new_dom)
+                        if ctrl is not None:
+                            ctrl.props(f'label="{dmeta["sample_target_label"]}"')
+                            if not wiz_shots_holder["user_edited"]:
+                                ctrl.value = int(dmeta["default_sample_target"])
+                            ctrl.update()
+
+                    read_wiz_domain = _render_primary_domain_selector(
+                        init_domain="framerate",
+                        on_change=_on_wiz_dom_change,
                     )
+
                     name_in = ui.input(
-                        "Name *", placeholder="e.g. Lossless Scaling 3.3.0 Release"
+                        "Name *", placeholder="e.g. Cyberpunk 2077 DLSS-SR Scaling"
                     ).props("dense outlined").classes("w-full")
                     desc_in = ui.textarea(
                         "Description",
-                        placeholder="Hardware rig, driver version, or test matrix notes (optional)",
-                    ).props("dense outlined rows=3").classes("w-full")
+                        placeholder="Hardware rig, test notes, or experiment hypothesis (optional)",
+                    ).props("dense outlined rows=2").classes("w-full")
                     with ui.row().classes("w-full gap-3 flex-nowrap"):
                         runs_in = ui.number(
                             "Target Runs / Case", value=3, min=1
                         ).props("dense outlined").classes("flex-1 ll-num")
+                        init_wmeta = project_domain_meta("framerate")
                         shots_in = ui.number(
-                            "Min Valid Shots / Run", value=30, min=1
+                            str(init_wmeta["sample_target_label"]),
+                            value=int(init_wmeta["default_sample_target"]),
+                            min=1,
+                            on_change=lambda _e: wiz_shots_holder.__setitem__("user_edited", True),
                         ).props("dense outlined").classes("flex-1 ll-num")
+                        wiz_shots_holder["ctrl"] = shots_in
 
                     read_precision = _render_precision_target_selector(
                         init_mode=DEFAULT_CI_TARGET_MODE,
@@ -304,6 +387,7 @@ def open_new_project_wizard(
                         return {
                             "name": name_val,
                             "description": desc_in.value,
+                            "primary_domain": read_wiz_domain(),
                             "target_runs_per_case": max(1, int(runs_in.value or 3)),
                             "min_valid_shots_per_run": max(1, int(shots_in.value or 30)),
                             "target_ci_moe_ms": ci_abs,
@@ -459,6 +543,7 @@ def open_new_project_wizard(
                                             wiz["ref_data"] = fresh_rd
                                             wiz["selected_app_id"] = int(new_aid)
                                             wiz["selected_preset_id"] = None
+                                            wiz["selected_scene_ids"] = []
                                             init_v_row = next(
                                                 (
                                                     av
@@ -496,6 +581,7 @@ def open_new_project_wizard(
                                         wiz["selected_app_id"] = new_aid
                                         wiz["selected_version_id"] = None
                                         wiz["selected_preset_id"] = None
+                                        wiz["selected_scene_ids"] = []
                                         step2_body.refresh()
 
                                 ui.select(
@@ -544,7 +630,18 @@ def open_new_project_wizard(
                             if wiz["selected_preset_id"] not in preset_opts:
                                 wiz["selected_preset_id"] = None
 
-                            with ui.grid(columns=2).classes("w-full gap-3"):
+                            app_scenes = [
+                                sc
+                                for sc in (rd.get("application_scenes") or [])
+                                if int(sc["application_id"]) == int(cur_aid)
+                            ]
+                            valid_scene_ids = {int(sc["id"]) for sc in app_scenes}
+                            wiz["selected_scene_ids"] = [
+                                int(sid) for sid in (wiz.get("selected_scene_ids") or []) if int(sid) in valid_scene_ids
+                            ]
+                            sel_scene_set = set(wiz["selected_scene_ids"])
+
+                            with ui.grid(columns=3).classes("w-full gap-3"):
                                 with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
                                     with ui.row().classes("w-full items-center justify-between"):
                                         ui.label("App Version").classes("text-xs font-semibold ll-text")
@@ -594,6 +691,65 @@ def open_new_project_wizard(
                                         value=wiz["selected_preset_id"],
                                         on_change=lambda e: wiz.__setitem__("selected_preset_id", e.value),
                                     ).props("dense outlined").classes("w-full")
+
+                                with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
+                                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap"):
+                                        with ui.row().classes("items-center gap-1 min-w-0 flex-nowrap"):
+                                            ui.label("Benchmark Scene(s)").classes("text-xs font-semibold ll-text truncate")
+                                            if len(sel_scene_set) >= 2:
+                                                ui.label(f"{len(sel_scene_set)} · Sweep").classes(
+                                                    "ll-badge ll-badge-info ll-num shrink-0"
+                                                )
+                                            elif len(sel_scene_set) == 1:
+                                                ui.label("1 · Const").classes(
+                                                    "ll-badge ll-badge-neutral ll-num shrink-0"
+                                                )
+
+                                        def _on_new_scene(new_sid: int, _aid: int) -> None:
+                                            wiz["ref_data"] = services.get_reference_data()
+                                            if int(new_sid) not in wiz["selected_scene_ids"]:
+                                                wiz["selected_scene_ids"].append(int(new_sid))
+                                            step2_body.refresh()
+
+                                        ui.button(
+                                            "+ New Scene",
+                                            color=None,
+                                            on_click=lambda: open_inline_new_scene_dialog(
+                                                wiz["ref_data"],
+                                                default_app_id=int(cur_aid),
+                                                on_created=_on_new_scene,
+                                            ),
+                                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5 shrink-0")
+
+                                    if app_scenes:
+                                        with ui.row().classes("w-full items-center gap-1 flex-wrap"):
+                                            for sc in app_scenes:
+                                                sid_i = int(sc["id"])
+                                                is_sc_on = sid_i in sel_scene_set
+                                                lp = str(sc.get("load_profile") or "").strip()
+                                                sc_lbl = f"{sc['name']} ({lp})" if lp else str(sc["name"])
+
+                                                def _toggle_wiz_scene(xid: int = sid_i) -> None:
+                                                    cur_l: list[int] = wiz["selected_scene_ids"]
+                                                    if xid in cur_l:
+                                                        cur_l.remove(xid)
+                                                    else:
+                                                        cur_l.append(xid)
+                                                    step2_body.refresh()
+
+                                                btn_sc = ui.button(
+                                                    sc_lbl,
+                                                    color=None,
+                                                    on_click=_toggle_wiz_scene,
+                                                ).props("flat dense no-caps").classes(
+                                                    "ll-chip-on" if is_sc_on else "ll-chip-off"
+                                                )
+                                                if sc.get("route_notes"):
+                                                    btn_sc.tooltip(str(sc["route_notes"]))
+                                    else:
+                                        ui.label(
+                                            "Optional — leave empty or add locations (e.g. Lorville, Deep Space)."
+                                        ).classes("text-[0.6875rem] ll-text-subtle leading-snug")
 
                             # Tracked Settings Snapshot + "+ Add Common Knobs"
                             _RECON_SKIP = {"upscaling", "upscaler", "ray_reconstruction"}
@@ -669,6 +825,7 @@ def open_new_project_wizard(
                             ms = build_matrix_planner_state(
                                 fresh_rd,
                                 project_id=wiz["created_project_id"],
+                                primary_domain=read_wiz_domain(),
                             )
                             ms["modes"]["application_id"] = "const"
                             ms["const_vals"]["application_id"] = int(wiz["selected_app_id"])
@@ -679,6 +836,26 @@ def open_new_project_wizard(
                             ms["modes"]["application_preset_id"] = "const"
                             ms["const_vals"]["application_preset_id"] = wiz.get("selected_preset_id")
                             ms["var_vals"]["application_preset_id"] = [wiz.get("selected_preset_id")]
+                            valid_sids = {
+                                int(sc["id"])
+                                for sc in (fresh_rd.get("application_scenes") or [])
+                                if int(sc["application_id"]) == int(wiz["selected_app_id"])
+                            }
+                            chosen_scenes = [
+                                int(sid) for sid in (wiz.get("selected_scene_ids") or []) if int(sid) in valid_sids
+                            ]
+                            if len(chosen_scenes) >= 2:
+                                ms["modes"]["scene_id"] = "var"
+                                ms["const_vals"]["scene_id"] = chosen_scenes[0]
+                                ms["var_vals"]["scene_id"] = list(chosen_scenes)
+                            elif len(chosen_scenes) == 1:
+                                ms["modes"]["scene_id"] = "const"
+                                ms["const_vals"]["scene_id"] = chosen_scenes[0]
+                                ms["var_vals"]["scene_id"] = [chosen_scenes[0]]
+                            else:
+                                ms["modes"]["scene_id"] = "const"
+                                ms["const_vals"]["scene_id"] = None
+                                ms["var_vals"]["scene_id"] = [None]
                             ms["show_unsupported_techs"] = False
                             wiz["m_state"] = ms
                             step3_body.refresh()
@@ -734,12 +911,26 @@ def open_new_project_wizard(
                         if pid_pr is not None
                         else None
                     )
+                    scene_by_id = {int(sc["id"]): sc for sc in (rd.get("application_scenes") or [])}
                     app_title = str((app_row or {}).get("title") or f"App #{aid}")
                     ctx_bits = [app_title]
                     if ver_row:
                         ctx_bits.append(f"v{ver_row['version_label']}")
                     if pr_row:
                         ctx_bits.append(f"Preset: {pr_row['name']}")
+                    if ms["modes"].get("scene_id") == "var":
+                        var_sc_names = [
+                            str(scene_by_id[int(sid)]["name"])
+                            for sid in (ms["var_vals"].get("scene_id") or [])
+                            if sid is not None and int(sid) in scene_by_id
+                        ]
+                        if var_sc_names:
+                            sc_sum = ", ".join(var_sc_names) if len(var_sc_names) <= 3 else f"{len(var_sc_names)} scenes"
+                            ctx_bits.append(f"Scenes: {sc_sum}")
+                    else:
+                        const_sid = ms["const_vals"].get("scene_id")
+                        if const_sid is not None and int(const_sid) in scene_by_id:
+                            ctx_bits.append(f"Scene: {scene_by_id[int(const_sid)]['name']}")
 
                     def _back_to_step2() -> None:
                         wiz["ref_data"] = services.get_reference_data()
@@ -780,6 +971,7 @@ def open_new_project_wizard(
                                     wiz["ref_data"] = services.get_reference_data()
                                     wiz["selected_version_id"] = None
                                     wiz["selected_preset_id"] = None
+                                    wiz["selected_scene_ids"] = []
                                     step2_body.refresh()
                                     stepper.previous()
                                     dlg_card.style(replace=_step2_style)
@@ -1033,13 +1225,19 @@ def render_projects_tab(
                         ).props("dense").tooltip("Include in cumulative GitHub Release ZIP (is_published)")
 
                     # Name, Description & Targets subtitle
+                    p_dom_meta = project_domain_meta(p.get("primary_domain"))
                     with ui.column().classes("flex-1 min-w-[14rem] gap-0.5"):
-                        ui.label(p["name"]).classes("text-[0.845rem] font-semibold ll-text truncate")
+                        with ui.row().classes("items-center gap-1.5 flex-nowrap min-w-0"):
+                            ui.label(p["name"]).classes("text-[0.845rem] font-semibold ll-text truncate")
+                            ui.label(str(p_dom_meta["short_label"])).classes(
+                                "ll-badge ll-badge-info text-[0.625rem] shrink-0"
+                            ).tooltip(f"Primary Domain: {p_dom_meta['label']}")
                         desc_bits: list[str] = []
                         if p.get("description"):
                             desc_bits.append(str(p["description"]))
+                        unit_word = "shots" if p_dom_meta["requires_latency_inputs"] else "frames"
                         desc_bits.append(
-                            f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} samples/run · CI {ci_summary_lbl}"
+                            f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} {unit_word}/run · CI {ci_summary_lbl}"
                         )
                         ui.label(" · ".join(desc_bits)).classes("text-xs ll-text-muted truncate")
 

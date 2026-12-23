@@ -11,7 +11,9 @@ from analysis.case_matrix import (
     VSYNC_CONDITIONS,
     VSYNC_PROVIDERS,
 )
+from analysis.environment import format_system_profile_label
 from analysis.invariants import format_app_setting_entry
+from analysis.metrics import DEFAULT_PROJECT_DOMAIN, normalize_project_domain, project_domain_meta
 from analysis.settings import (
     coerce_setting_value,
     compute_sparse_overrides,
@@ -23,6 +25,7 @@ from analysis.settings import (
     parse_json_dict,
 )
 import services
+from ui.case_matrix_dialogs import open_inline_new_scene_dialog
 from ui.helpers import app_option, layer_rank, parse_extra, tech_config_option
 
 
@@ -31,6 +34,7 @@ _VSYNC_PROVIDERS = {p: (p if p is not None else "None") for p in VSYNC_PROVIDERS
 _VRR_OPTIONS = {True: "ON", False: "OFF"}
 _CAP_PROVIDERS = dict(CAP_PROVIDER_OPTIONS)
 _STIMULUS_OPTIONS = {
+    None: "None (Not Applicable)",
     "CLICK": "Click (Left Click / Fire)",
     "MOUSE_MOVE": "Mouse Move (Camera Pan / Frame Warp)",
     "HOLD_CLICK": "Hold Click",
@@ -67,17 +71,20 @@ def open_case_dialog(
     on_saved: Callable[[dict[str, Any]], None],
     editing_case: dict[str, Any] | None = None,
     template_case: dict[str, Any] | None = None,
+    primary_domain: str | None = None,
 ) -> None:
-    """Open the v2 Add / Edit Test Case modal with Application picker, Input Stimulus, and Composable Tech Stack."""
+    """Open the v2 Add / Edit Test Case modal with Application picker, domain-gated inputs, and Composable Tech Stack."""
     if not ref_data["displays"]:
-        ui.notify("Add at least one Display in '4. Library & DB' first.", type="warning")
+        ui.notify("Add at least one Display in '5. Library & DB' first.", type="warning")
         return
     if not ref_data["applications"]:
-        ui.notify("Add at least one Application in '4. Library & DB' first.", type="warning")
+        ui.notify("Add at least one Application in '5. Library & DB' first.", type="warning")
         return
 
     src = editing_case or template_case or {}
     is_edit = editing_case is not None
+    eff_domain = normalize_project_domain(primary_domain or DEFAULT_PROJECT_DOMAIN)
+    is_latency_domain = bool(project_domain_meta(eff_domain)["requires_latency_inputs"])
 
     app_opts = _opt_map(ref_data["applications"], app_option, none_label=None)
     all_versions = ref_data.get("application_versions") or []
@@ -112,12 +119,32 @@ def open_case_dialog(
             for pr in presets_by_app.get(int(app_id), []):
                 opts[int(pr["id"])] = str(pr["name"])
         return opts
+
+    scenes_by_app: dict[int, list[dict[str, Any]]] = {}
+
+    def _rebuild_scenes_index(rd_src: dict[str, list[dict[str, Any]]]) -> None:
+        scenes_by_app.clear()
+        for sc in rd_src.get("application_scenes") or []:
+            scenes_by_app.setdefault(int(sc["application_id"]), []).append(sc)
+
+    _rebuild_scenes_index(ref_data)
+
+    def _scene_opts_for(app_id: Any) -> dict[Any, str]:
+        opts: dict[Any, str] = {None: "None (No Scene)"}
+        if app_id is not None:
+            for sc in scenes_by_app.get(int(app_id), []):
+                lp = str(sc.get("load_profile") or "").strip()
+                opts[int(sc["id"])] = f"{sc['name']} ({lp})" if lp else str(sc["name"])
+        return opts
     disp_opts = _opt_map(
         ref_data["displays"],
         lambda d: f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
         none_label=None,
     )
-    sys_opts = _opt_map(ref_data["system_profiles"], lambda s: f"{s['gpu']} / {s['cpu']} ({s['gpu_driver']})")
+    sys_opts = _opt_map(
+        ref_data["system_profiles"],
+        lambda s: format_system_profile_label(s) or f"Profile #{s['id']}",
+    )
     os_opts = _opt_map(
         ref_data["operating_systems"],
         lambda o: " ".join(p for p in (o["type"], o.get("distro"), o["version"]) if p),
@@ -141,8 +168,20 @@ def open_case_dialog(
     init_cap = int(raw_cap) if raw_cap is not None and raw_cap > 0 else None
     init_cap_prov = None if init_cap is None else src.get("tested_framerate_cap_provider")
     init_vrr = True if src.get("tested_vrr_condition") is None else bool(src["tested_vrr_condition"])
-    init_stimulus = str(src.get("input_stimulus") or "CLICK")
-    init_action = src.get("input_action") or _DEFAULT_ACTION_BY_STIMULUS.get(init_stimulus, "")
+    if is_edit or template_case:
+        raw_stim = src.get("input_stimulus")
+        init_stimulus = str(raw_stim).strip().upper() if raw_stim not in (None, "") else None
+        init_action = src.get("input_action") or (_DEFAULT_ACTION_BY_STIMULUS.get(init_stimulus, "") if init_stimulus else "")
+    elif is_latency_domain:
+        init_stimulus = "CLICK"
+        init_action = _DEFAULT_ACTION_BY_STIMULUS["CLICK"]
+    else:
+        init_stimulus = None
+        init_action = ""
+    init_gpu_driver = str(src.get("gpu_driver_version") or "").strip()
+    show_lat_state: dict[str, bool] = {
+        "open": is_latency_domain or bool(init_stimulus) or bool(init_action) or (src.get("peripheral_id") is not None)
+    }
 
     active_stack_ids: list[int] = [
         int(cid) for cid in (src.get("tech_config_ids") or []) if int(cid) in tech_by_id
@@ -172,9 +211,11 @@ def open_case_dialog(
         init_ver_id = _selected("application_version_id", init_ver_opts, None)
         init_preset_opts = _preset_opts_for(init_app_id)
         init_preset_id = _selected("application_preset_id", init_preset_opts, None)
+        init_scene_opts = _scene_opts_for(init_app_id)
+        init_scene_id = _selected("scene_id", init_scene_opts, None)
 
         with ui.column().classes("w-full overflow-y-auto max-h-[74vh] pr-2 gap-3"):
-            with ui.grid(columns=3).classes("w-full gap-3"):
+            with ui.grid(columns=2).classes("w-full gap-3"):
                 app_sel = ui.select(
                     app_opts,
                     value=init_app_id,
@@ -190,6 +231,35 @@ def open_case_dialog(
                     value=init_preset_id,
                     label="Settings Preset (optional)",
                 ).props("dense outlined")
+                with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
+                    scene_sel = ui.select(
+                        init_scene_opts,
+                        value=init_scene_id,
+                        label="Benchmark Scene (optional)",
+                    ).props("dense outlined").classes("flex-1 min-w-0")
+
+                    def _on_new_scene_in_case(new_sid: int, aid: int) -> None:
+                        fresh_rd = services.get_reference_data()
+                        ref_data["application_scenes"] = fresh_rd.get("application_scenes") or []
+                        _rebuild_scenes_index(ref_data)
+                        if app_sel.value != aid:
+                            app_sel.value = aid
+                            app_sel.update()
+                        scene_sel.options = _scene_opts_for(aid)
+                        scene_sel.value = int(new_sid)
+                        scene_sel.update()
+
+                    ui.button(
+                        "+ New",
+                        color=None,
+                        on_click=lambda: open_inline_new_scene_dialog(
+                            ref_data,
+                            default_app_id=int(app_sel.value) if app_sel.value is not None else None,
+                            on_created=_on_new_scene_in_case,
+                        ),
+                    ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0").tooltip(
+                        "Create a new Benchmark Scene for this Application"
+                    )
 
             @ui.refreshable
             def preset_and_overrides_section() -> None:
@@ -356,6 +426,12 @@ def open_case_dialog(
                 if preset_sel.value not in new_opts:
                     preset_sel.value = None
                 preset_sel.update()
+
+                new_sc_opts = _scene_opts_for(e.value)
+                scene_sel.options = new_sc_opts
+                if scene_sel.value not in new_sc_opts:
+                    scene_sel.value = None
+                scene_sel.update()
                 active_overrides.clear()
                 override_ui_state["adding"] = False
                 override_ui_state["picked_key"] = None
@@ -383,15 +459,46 @@ def open_case_dialog(
                 cap_in = ui.number("Framerate Cap", value=init_cap, min=1, placeholder="Uncapped").props("dense outlined")
                 cap_prov = ui.select(_CAP_PROVIDERS, value=init_cap_prov, label="Cap Provider").props("dense outlined")
 
-                stim_sel = ui.select(_STIMULUS_OPTIONS, value=init_stimulus, label="Input Stimulus *").props("dense outlined")
-                action_in = ui.input("Input Action (OSLTT Mouse Action)", value=init_action, placeholder="e.g. Left Click / (L) Small Move").props("dense outlined")
-
                 vrr_sel = ui.select(_VRR_OPTIONS, value=init_vrr, label="VRR *").props("dense outlined")
                 status_sel = ui.select(CASE_STATUS_LABELS, value=src.get("status", "PLANNED") if is_edit else "PLANNED", label="Status").props("dense outlined")
 
                 sys_sel = ui.select(sys_opts, value=_selected("system_profile_id", sys_opts), label="System Profile").props("dense outlined")
-                os_sel = ui.select(os_opts, value=_selected("operating_system_id", os_opts), label="Operating System").props("dense outlined")
+                drv_in = ui.input(
+                    "GPU Driver Version (optional)",
+                    value=init_gpu_driver,
+                    placeholder="Auto (Observed) — pin only for Driver A/B",
+                ).props("dense outlined").classes("ll-num")
+                os_sel = ui.select(os_opts, value=_selected("operating_system_id", os_opts), label="Operating System").props("dense outlined").classes("col-span-2")
+
+            if not is_latency_domain:
+                with ui.row().classes("w-full items-center justify-between pt-1"):
+                    lat_toggle_chk = ui.checkbox(
+                        "Show latency inputs (Input Stimulus, Action & Peripheral)",
+                        value=show_lat_state["open"],
+                    ).props("dense").classes("text-xs ll-text-muted")
+            else:
+                lat_toggle_chk = None
+
+            with ui.grid(columns=2).classes("w-full gap-3") as lat_inputs_grid:
+                stim_sel = ui.select(
+                    _STIMULUS_OPTIONS,
+                    value=init_stimulus if init_stimulus in _STIMULUS_OPTIONS else None,
+                    label="Input Stimulus *" if is_latency_domain else "Input Stimulus (optional)",
+                ).props("dense outlined")
+                action_in = ui.input("Input Action (OSLTT Mouse Action)", value=init_action, placeholder="e.g. Left Click / (L) Small Move").props("dense outlined")
                 periph_sel = ui.select(periph_opts, value=_selected("peripheral_id", periph_opts), label="Peripheral").props("dense outlined").classes("col-span-2")
+
+            lat_inputs_grid.set_visibility(show_lat_state["open"])
+            if lat_toggle_chk is not None:
+                def _on_lat_toggle(e: Any) -> None:
+                    on = bool(e.value)
+                    show_lat_state["open"] = on
+                    lat_inputs_grid.set_visibility(on)
+                    if not on:
+                        stim_sel.value = None
+                        action_in.value = ""
+                        periph_sel.value = None
+                lat_toggle_chk.on_value_change(_on_lat_toggle)
 
             # Composable Pipeline Tech Stack Builder
             with ui.column().classes("w-full pt-3 ll-divider-t gap-2.5"):
@@ -506,6 +613,10 @@ def open_case_dialog(
                 cap_prov.enable()
 
         def on_stimulus_change(e: Any) -> None:
+            if e.value is None:
+                if action_in.value in _DEFAULT_ACTION_BY_STIMULUS.values():
+                    action_in.value = ""
+                return
             if not action_in.value or action_in.value in _DEFAULT_ACTION_BY_STIMULUS.values():
                 action_in.value = _DEFAULT_ACTION_BY_STIMULUS.get(str(e.value), "")
 
@@ -538,11 +649,13 @@ def open_case_dialog(
                 "application_id": int(app_sel.value),
                 "application_version_id": int(ver_sel.value) if ver_sel.value is not None else None,
                 "application_preset_id": sel_pid,
+                "scene_id": int(scene_sel.value) if scene_sel.value is not None else None,
                 "setting_overrides_json": sparse_ov,
                 "display_id": int(disp_sel.value),
                 "operating_system_id": os_sel.value,
                 "system_profile_id": sys_sel.value,
-                "peripheral_id": periph_sel.value,
+                "gpu_driver_version": (drv_in.value or "").strip() or None,
+                "peripheral_id": periph_sel.value if show_lat_state["open"] else None,
                 "tested_resolution_w": int(w_val) if w_val is not None else None,
                 "tested_resolution_h": int(h_val) if h_val is not None else None,
                 "tested_refresh_rate_hz": hz_val,
@@ -551,8 +664,8 @@ def open_case_dialog(
                 "tested_vrr_condition": bool(vrr_sel.value),
                 "tested_framerate_cap": cap_val,
                 "tested_framerate_cap_provider": None if cap_val is None else cap_prov.value,
-                "input_stimulus": stim_sel.value,
-                "input_action": (action_in.value or "").strip() or None,
+                "input_stimulus": stim_sel.value if show_lat_state["open"] else None,
+                "input_action": ((action_in.value or "").strip() or None) if show_lat_state["open"] else None,
                 "tech_config_ids": list(active_stack_ids),
                 "status": status_sel.value,
             }

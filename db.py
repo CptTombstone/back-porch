@@ -9,6 +9,7 @@ import sqlite3
 import threading
 from typing import Any, Iterator
 
+from analysis.environment import extract_trailing_driver_suffix
 from analysis.settings import (
     default_render_scale_for_mode,
     format_model_preset,
@@ -107,6 +108,57 @@ def ensure_project_published_column(conn: sqlite3.Connection) -> None:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
     if "is_published" not in cols:
         conn.execute("ALTER TABLE project ADD COLUMN is_published INTEGER NOT NULL DEFAULT 0;")
+
+
+def ensure_project_primary_domain_column(conn: sqlite3.Connection) -> bool:
+    """Idempotently add `primary_domain` to `project` (defaults safely to 'latency' for legacy projects)."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
+    if not cols:
+        return False
+    changed = False
+    if "primary_domain" not in cols:
+        conn.execute("ALTER TABLE project ADD COLUMN primary_domain TEXT NOT NULL DEFAULT 'latency';")
+        changed = True
+    cur = conn.execute(
+        """
+        UPDATE project
+        SET primary_domain = 'latency'
+        WHERE primary_domain IS NULL
+           OR LOWER(TRIM(primary_domain)) NOT IN ('framerate', 'frametime', 'latency', 'efficiency');
+        """
+    )
+    if cur.rowcount and cur.rowcount > 0:
+        changed = True
+    return changed
+
+
+def ensure_run_environment_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently create the observed runtime host environment satellite (`sat_run_environment`)."""
+    tables = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        )
+    }
+    if "hub_capture" not in tables or "sat_run_environment" in tables:
+        return False
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sat_run_environment (
+            capture_id         INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+            gpu_name           TEXT,
+            gpu_driver_version TEXT,
+            cpu_name           TEXT,
+            os_version         TEXT,
+            display_name       TEXT,
+            display_resolution TEXT,
+            display_refresh_hz REAL,
+            capture_source     TEXT,
+            captured_at        TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
+    return True
 
 
 def ensure_project_target_ci_column(conn: sqlite3.Connection) -> bool:
@@ -454,7 +506,9 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
+        "CREATE INDEX IF NOT EXISTS idx_test_case_scene ON test_case(scene_id);",
         "CREATE INDEX IF NOT EXISTS idx_application_version_app ON application_version(application_id);",
+        "CREATE INDEX IF NOT EXISTS idx_application_scene_app ON application_scene(application_id);",
         "CREATE INDEX IF NOT EXISTS idx_application_setting_def_app ON application_setting_def(application_id, sort_order);",
         "CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_app ON lnk_app_supported_tech(application_id);",
         "CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_tech ON lnk_app_supported_tech(technology_id);",
@@ -485,9 +539,11 @@ CREATE TABLE test_case__new (
     application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
     application_version_id        INTEGER REFERENCES application_version(id) ON DELETE SET NULL,
     application_preset_id         INTEGER REFERENCES application_presets(id) ON DELETE SET NULL,
+    scene_id                      INTEGER REFERENCES application_scene(id) ON DELETE SET NULL,
     setting_overrides_json        TEXT NOT NULL DEFAULT '{}',
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
+    gpu_driver_version            TEXT,
     display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
     peripheral_id                 INTEGER REFERENCES peripheral(id) ON DELETE RESTRICT,
     tested_resolution_w           INTEGER CHECK (tested_resolution_w IS NULL OR tested_resolution_w > 0),
@@ -504,8 +560,8 @@ CREATE TABLE test_case__new (
     tested_framerate_cap_provider TEXT CHECK (
         tested_framerate_cap_provider IS NULL OR tested_framerate_cap_provider IN ('APP', 'DRIVER', 'RTSS', 'SPECIALK')
     ),
-    input_stimulus                TEXT NOT NULL DEFAULT 'CLICK' CHECK (
-        input_stimulus IN ('CLICK', 'MOUSE_MOVE', 'HOLD_CLICK', 'KEY_PRESS', 'GAMEPAD', 'AUDIO')
+    input_stimulus                TEXT CHECK (
+        input_stimulus IS NULL OR input_stimulus IN ('CLICK', 'MOUSE_MOVE', 'HOLD_CLICK', 'KEY_PRESS', 'GAMEPAD', 'AUDIO')
     ),
     input_action                  TEXT,
     tech_stack_key                TEXT NOT NULL DEFAULT '',
@@ -615,6 +671,7 @@ def ensure_osltt_waveform_schema(conn: sqlite3.Connection) -> bool:
 
 _PROJECT_PROTOCOL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("require_restart_between_cases", "INTEGER NOT NULL DEFAULT 1"),
+    ("block_queue_by_scene", "INTEGER NOT NULL DEFAULT 1"),
     ("target_game_exe", "TEXT"),
 )
 
@@ -1231,6 +1288,32 @@ def ensure_app_settings_model_schema(db_path: Path = DB_PATH) -> dict[str, int]:
                         (canon_id, new_name, dp_id),
                     )
 
+                # Repoint / merge application_scene rows if any exist on dup app
+                if "application_scene" in tables:
+                    dup_scenes = conn.execute(
+                        "SELECT id, name, load_profile, route_notes FROM application_scene WHERE application_id = ? ORDER BY id ASC;",
+                        (rid,),
+                    ).fetchall()
+                    for dsc in dup_scenes:
+                        dsc_id = int(dsc["id"])
+                        dsc_name = str(dsc["name"] or "").strip()
+                        ex_sc = conn.execute(
+                            "SELECT id FROM application_scene WHERE application_id = ? AND name = ?;",
+                            (canon_id, dsc_name),
+                        ).fetchone()
+                        if ex_sc:
+                            if "scene_id" in tc_cols:
+                                conn.execute(
+                                    "UPDATE test_case SET scene_id = ? WHERE scene_id = ?;",
+                                    (int(ex_sc["id"]), dsc_id),
+                                )
+                            conn.execute("DELETE FROM application_scene WHERE id = ?;", (dsc_id,))
+                        else:
+                            conn.execute(
+                                "UPDATE application_scene SET application_id = ? WHERE id = ?;",
+                                (canon_id, dsc_id),
+                            )
+
                 # Repoint / merge application_setting_def rows if any exist on dup app
                 dup_defs = conn.execute(
                     "SELECT * FROM application_setting_def WHERE application_id = ? ORDER BY sort_order ASC, id ASC;",
@@ -1402,10 +1485,261 @@ def ensure_pipeline_tech_config_mode_schema(db_path: Path = DB_PATH) -> bool:
     return True
 
 
+_SYSTEM_PROFILE_NEW_DDL = """
+CREATE TABLE system_profile__new (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    cpu               TEXT NOT NULL,
+    gpu               TEXT NOT NULL,
+    ram               TEXT,
+    tuning_notes      TEXT,
+    gpu_driver        TEXT,
+    gpu_ref_clock_mhz REAL CHECK (gpu_ref_clock_mhz IS NULL OR gpu_ref_clock_mhz > 0),
+    gpu_idle_power_w  REAL CHECK (gpu_idle_power_w IS NULL OR gpu_idle_power_w >= 0),
+    gpu_tdp_w         REAL CHECK (gpu_tdp_w IS NULL OR gpu_tdp_w > 0)
+);
+"""
+
+
+def _rebuild_table_preserve_data(
+    conn: sqlite3.Connection,
+    table_name: str,
+    new_table_name: str,
+    new_ddl: str,
+    post_indexes: tuple[str, ...] = (),
+) -> None:
+    """Safely rebuild a SQLite table to relax/update constraints while preserving all existing columns & FK integrity."""
+    existing_cols = [str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table_name});")]
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(f"DROP TABLE IF EXISTS {new_table_name};")
+        conn.execute(new_ddl)
+        target_cols = [str(r["name"]) for r in conn.execute(f"PRAGMA table_info({new_table_name});")]
+        copy_cols = [c for c in target_cols if c in existing_cols]
+        col_list = ", ".join(copy_cols)
+        conn.execute(f"INSERT INTO {new_table_name} ({col_list}) SELECT {col_list} FROM {table_name};")
+        conn.execute(f"DROP TABLE {table_name};")
+        conn.execute(f"ALTER TABLE {new_table_name} RENAME TO {table_name};")
+        for idx_stmt in post_indexes:
+            conn.execute(idx_stmt)
+        fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_issues:
+            raise RuntimeError(f"Foreign key check failed during {table_name} migration: {fk_issues[:3]}")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def ensure_system_profile_and_case_env_schema(db_path: Path = DB_PATH) -> dict[str, int]:
+    """Idempotently decouple gpu_driver_version from system_profile and relax test_case.input_stimulus to nullable.
+
+    - Rebuilds `system_profile` if legacy `gpu_driver` is NOT NULL and ensures `ram` + `tuning_notes` columns exist.
+    - Rebuilds `test_case` if `input_stimulus` is NOT NULL and ensures `gpu_driver_version` column exists.
+    - Preserves any driver version on existing `system_profile` rows (either in `gpu_driver` or as a trailing
+      parenthetical numeric driver suffix like ` (621.47)` on `gpu`/`cpu`/`name`) onto referencing
+      `test_case.gpu_driver_version` rows BEFORE deduplicating hardware-identical profiles onto the lowest `id`.
+    - Strictly idempotent and never merges profiles with distinct tuning/power/clock specs.
+    """
+    summary = {
+        "cases_driver_backfilled": 0,
+        "profiles_deduplicated": 0,
+        "profiles_cleaned": 0,
+    }
+    mutated = False
+    with get_connection(db_path) as conn:
+        tables = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            )
+        }
+        if "system_profile" not in tables or "test_case" not in tables:
+            return summary
+
+        # 1. Ensure system_profile allows NULL gpu_driver and has ram / tuning_notes
+        sp_info = {str(r["name"]): dict(r) for r in conn.execute("PRAGMA table_info(system_profile);")}
+        if sp_info.get("gpu_driver", {}).get("notnull"):
+            _rebuild_table_preserve_data(conn, "system_profile", "system_profile__new", _SYSTEM_PROFILE_NEW_DDL)
+            sp_info = {str(r["name"]): dict(r) for r in conn.execute("PRAGMA table_info(system_profile);")}
+            mutated = True
+        if "ram" not in sp_info:
+            conn.execute("ALTER TABLE system_profile ADD COLUMN ram TEXT;")
+            sp_info["ram"] = {"name": "ram"}
+            mutated = True
+        if "tuning_notes" not in sp_info:
+            conn.execute("ALTER TABLE system_profile ADD COLUMN tuning_notes TEXT;")
+            sp_info["tuning_notes"] = {"name": "tuning_notes"}
+            mutated = True
+
+        # 2. Ensure test_case has gpu_driver_version and nullable input_stimulus
+        tc_info = {str(r["name"]): dict(r) for r in conn.execute("PRAGMA table_info(test_case);")}
+        if "gpu_driver_version" not in tc_info:
+            conn.execute("ALTER TABLE test_case ADD COLUMN gpu_driver_version TEXT;")
+            tc_info["gpu_driver_version"] = {"name": "gpu_driver_version"}
+            mutated = True
+        if tc_info.get("input_stimulus", {}).get("notnull"):
+            _rebuild_table_preserve_data(
+                conn,
+                "test_case",
+                "test_case__new",
+                _TEST_CASE_NEW_DDL,
+                post_indexes=(
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);",
+                ),
+            )
+            mutated = True
+
+        # 3. Extract driver versions onto test_case.gpu_driver_version & deduplicate hardware-identical profiles
+        sp_rows = [dict(r) for r in conn.execute("SELECT * FROM system_profile ORDER BY id ASC;").fetchall()]
+        groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+
+        for row in sp_rows:
+            raw_cpu = str(row.get("cpu") or "").strip()
+            raw_gpu = str(row.get("gpu") or "").strip()
+            raw_drv = str(row.get("gpu_driver") or "").strip() or None
+
+            norm_gpu, gpu_suf_drv = extract_trailing_driver_suffix(raw_gpu)
+            norm_cpu, cpu_suf_drv = extract_trailing_driver_suffix(raw_cpu)
+            extracted_drv = raw_drv or gpu_suf_drv or cpu_suf_drv
+
+            row["_norm_cpu"] = norm_cpu or raw_cpu
+            row["_norm_gpu"] = norm_gpu or raw_gpu
+            row["_extracted_drv"] = extracted_drv
+            row["_needs_clean"] = (
+                raw_drv is not None
+                or row["_norm_cpu"] != raw_cpu
+                or row["_norm_gpu"] != raw_gpu
+            )
+
+            # Hardware + tuning identity key (never merges distinct tuning_notes, RAM, ref clock, idle/TDP)
+            g_key = (
+                row["_norm_cpu"].lower(),
+                row["_norm_gpu"].lower(),
+                str(row.get("ram") or "").strip().lower(),
+                str(row.get("tuning_notes") or "").strip().lower(),
+                round(float(row["gpu_ref_clock_mhz"]), 3) if row.get("gpu_ref_clock_mhz") is not None else None,
+                round(float(row["gpu_idle_power_w"]), 3) if row.get("gpu_idle_power_w") is not None else None,
+                round(float(row["gpu_tdp_w"]), 3) if row.get("gpu_tdp_w") is not None else None,
+            )
+            groups[g_key].append(row)
+
+        for grp in groups.values():
+            canon = grp[0]
+            canon_id = int(canon["id"])
+
+            # Preserve driver versions on all referencing test cases BEFORE repointing/clearing
+            for row in grp:
+                rid = int(row["id"])
+                drv = row["_extracted_drv"]
+                if drv:
+                    cur_tc = conn.execute(
+                        """
+                        UPDATE test_case
+                        SET gpu_driver_version = ?
+                        WHERE system_profile_id = ?
+                          AND (gpu_driver_version IS NULL OR TRIM(gpu_driver_version) = '');
+                        """,
+                        (drv, rid),
+                    )
+                    if cur_tc.rowcount and cur_tc.rowcount > 0:
+                        summary["cases_driver_backfilled"] += int(cur_tc.rowcount)
+                        mutated = True
+
+            # Clean canonical profile (strip trailing numeric driver suffix and clear legacy gpu_driver)
+            if canon["_needs_clean"]:
+                conn.execute(
+                    """
+                    UPDATE system_profile
+                    SET cpu = ?, gpu = ?, gpu_driver = NULL
+                    WHERE id = ?;
+                    """,
+                    (canon["_norm_cpu"], canon["_norm_gpu"], canon_id),
+                )
+                summary["profiles_cleaned"] += 1
+                mutated = True
+
+            # Repoint and remove duplicate hardware-identical rows
+            for dup in grp[1:]:
+                dup_id = int(dup["id"])
+                conn.execute(
+                    "UPDATE test_case SET system_profile_id = ? WHERE system_profile_id = ?;",
+                    (canon_id, dup_id),
+                )
+                conn.execute("DELETE FROM system_profile WHERE id = ?;", (dup_id,))
+                summary["profiles_deduplicated"] += 1
+                mutated = True
+
+        fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_issues:
+            raise RuntimeError(f"Foreign key check failed during system_profile migration: {fk_issues[:3]}")
+
+    if mutated:
+        bump_db_mutation_version(db_path)
+    return summary
+
+
+def ensure_application_scene_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently create `application_scene`, add nullable `test_case.scene_id`, and `project.block_queue_by_scene`."""
+    changed = False
+    tables = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        )
+    }
+    if "application" not in tables or "test_case" not in tables:
+        return False
+
+    if "application_scene" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS application_scene (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+                name           TEXT NOT NULL,
+                load_profile   TEXT,
+                route_notes    TEXT,
+                created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(application_id, name)
+            );
+            """
+        )
+        changed = True
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_application_scene_app ON application_scene(application_id);")
+
+    tc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(test_case);")}
+    if "scene_id" not in tc_cols:
+        conn.execute(
+            "ALTER TABLE test_case ADD COLUMN scene_id INTEGER REFERENCES application_scene(id) ON DELETE SET NULL;"
+        )
+        changed = True
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_scene ON test_case(scene_id);")
+
+    proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
+    if proj_cols and "block_queue_by_scene" not in proj_cols:
+        conn.execute("ALTER TABLE project ADD COLUMN block_queue_by_scene INTEGER NOT NULL DEFAULT 1;")
+        changed = True
+
+    return changed
+
+
 def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing v2 SQLite database."""
     with get_connection(db_path) as conn:
         ensure_project_published_column(conn)
+        ensure_project_primary_domain_column(conn)
         ensure_project_target_ci_column(conn)
         ensure_capframex_v192_schema(conn)
         ensure_system_profile_gpu_ref_columns(conn)
@@ -1414,12 +1748,16 @@ def migrate_db(db_path: Path = DB_PATH) -> dict[str, Any]:
         ensure_protocol_and_session_schema(conn)
         ensure_sc_telemetry_schema(conn)
         ensure_frametime_series_schema(conn)
+        ensure_run_environment_schema(conn)
         ensure_pipeline_upscaling_schema(conn)
+        ensure_application_scene_schema(conn)
     ensure_pipeline_tech_config_mode_schema(db_path)
     res = migrate_application_presets(db_path)
     ensure_test_case_status_schema(db_path)
     ensure_app_settings_model_schema(db_path)
+    ensure_system_profile_and_case_env_schema(db_path)
     with get_connection(db_path) as conn:
+        ensure_application_scene_schema(conn)
         ensure_performance_indexes(conn)
     return res
 
