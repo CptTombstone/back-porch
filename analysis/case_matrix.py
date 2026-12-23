@@ -8,6 +8,7 @@ import re
 import sqlite3
 from typing import Any
 
+from analysis.environment import format_system_profile_label
 from analysis.invariants import (
     fg_factor_label,
     format_extra_param_token,
@@ -1133,8 +1134,16 @@ def _load_displays(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[
 
 def _load_systems(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
     return [(None, "None")] + [
-        (int(s["id"]), f"{s['gpu']} / {s['cpu']} ({s['gpu_driver']})")
+        (int(s["id"]), format_system_profile_label(s) or f"Profile #{s['id']}")
         for s in (ref_data.get("system_profiles") or [])
+    ]
+
+
+def _load_gpu_drivers(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    return [(None, "Auto (Observed)")] + [
+        (str(v), str(v))
+        for v in (ref_data.get("gpu_driver_versions") or [])
+        if str(v).strip()
     ]
 
 
@@ -1264,8 +1273,9 @@ CASE_FIELD_REGISTRY: tuple[CaseFieldSpec, ...] = (
         label="Input Stimulus",
         kind="enum",
         default_mode="const",
-        options_loader=lambda _rd, _p=None: [(s, s) for s in INPUT_STIMULI],
-        formatter=lambda v, _rd: str(v),
+        nullable=True,
+        options_loader=lambda _rd, _p=None: [(None, "None")] + [(s, s) for s in INPUT_STIMULI],
+        formatter=lambda v, _rd: "—" if v in (None, "") else str(v),
     ),
     CaseFieldSpec(
         key="input_action",
@@ -1282,7 +1292,21 @@ CASE_FIELD_REGISTRY: tuple[CaseFieldSpec, ...] = (
         default_mode="const",
         nullable=True,
         options_loader=_load_systems,
-        formatter=lambda v, rd: _format_entity(v, (rd or {}).get("system_profiles") or [], lambda s: f"{s['gpu']} / {s['cpu']}", none_txt="None"),
+        formatter=lambda v, rd: _format_entity(
+            v,
+            (rd or {}).get("system_profiles") or [],
+            lambda s: format_system_profile_label(s) or f"Profile #{s['id']}",
+            none_txt="None",
+        ),
+    ),
+    CaseFieldSpec(
+        key="gpu_driver_version",
+        label="GPU Driver Version",
+        kind="text",
+        default_mode="const",
+        nullable=True,
+        options_loader=_load_gpu_drivers,
+        formatter=lambda v, _rd: "Auto" if v in (None, "") else str(v),
     ),
     CaseFieldSpec(
         key="operating_system_id",
@@ -1348,6 +1372,14 @@ def _extract_case_field_value(tc: dict[str, Any], key: str) -> Any:
         v = tc.get("input_action")
         s = str(v).strip() if v is not None else ""
         return s or None
+    if key == "input_stimulus":
+        v = tc.get("input_stimulus")
+        s = str(v).strip().upper() if v not in (None, "") else ""
+        return s or None
+    if key == "gpu_driver_version":
+        v = tc.get("gpu_driver_version")
+        s = str(v).strip() if v is not None else ""
+        return s or None
     if key in (
         "application_id",
         "application_version_id",
@@ -1377,8 +1409,15 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
     os_id = int(os_raw) if os_raw not in (None, "") else None
     sys_raw = row.get("system_profile_id")
     sys_id = int(sys_raw) if sys_raw not in (None, "") else None
+    drv_raw = row.get("gpu_driver_version")
+    drv_norm = (str(drv_raw).strip() or None) if drv_raw is not None else None
     periph_raw = row.get("peripheral_id")
     periph_id = int(periph_raw) if periph_raw not in (None, "") else None
+    stim_raw = row.get("input_stimulus")
+    if "input_stimulus" in row:
+        stim_norm = (str(stim_raw).strip().upper() or None) if stim_raw not in (None, "") else None
+    else:
+        stim_norm = "CLICK"
     action_raw = row.get("input_action")
     action_norm = (str(action_raw).strip() or None) if action_raw is not None else None
     tech_sorted = tuple(sorted(normalize_tech_stack(row.get("tech_config_ids"))))
@@ -1390,6 +1429,7 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
         overrides_str,
         os_id,
         sys_id,
+        drv_norm,
         int(row["display_id"]),
         periph_id,
         round(float(row["tested_refresh_rate_hz"]), 4),
@@ -1400,7 +1440,7 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
         bool(row.get("tested_vrr_condition", True)),
         cap,
         cap_prov,
-        str(row.get("input_stimulus") or "CLICK"),
+        stim_norm,
         action_norm,
         tech_sorted,
     )
@@ -1761,9 +1801,19 @@ def generate_matrix_permutations(
                 merged.get("tested_resolution_h"),
             )
 
-        stim = str(merged.get("input_stimulus") or "CLICK")
+        if "input_stimulus" in merged:
+            raw_stim = merged.get("input_stimulus")
+            stim = (str(raw_stim).strip().upper() or None) if raw_stim not in (None, "") else None
+        else:
+            stim = "CLICK"
         raw_action = merged.get("input_action")
-        action_val = (str(raw_action).strip() or None) if raw_action not in (None, "") else DEFAULT_ACTION_BY_STIMULUS.get(stim)
+        if raw_action not in (None, ""):
+            action_val = str(raw_action).strip() or None
+        else:
+            action_val = DEFAULT_ACTION_BY_STIMULUS.get(stim) if stim else None
+
+        drv_raw = merged.get("gpu_driver_version")
+        drv_val = (str(drv_raw).strip() or None) if drv_raw not in (None, "") else None
 
         tech_ids = list(normalize_tech_stack(merged.get("tech_config_ids")))
         disp_raw = merged.get("display_id")
@@ -1781,6 +1831,7 @@ def generate_matrix_permutations(
             "display_id": int(disp_raw),
             "operating_system_id": int(merged["operating_system_id"]) if merged.get("operating_system_id") not in (None, "") else None,
             "system_profile_id": int(merged["system_profile_id"]) if merged.get("system_profile_id") not in (None, "") else None,
+            "gpu_driver_version": drv_val,
             "peripheral_id": int(merged["peripheral_id"]) if merged.get("peripheral_id") not in (None, "") else None,
             "tested_resolution_w": res_w,
             "tested_resolution_h": res_h,
@@ -2009,17 +2060,25 @@ def create_planned_cases(
         cap_val, cap_prov = normalize_cap_pair(row.get("tested_framerate_cap"), row.get("tested_framerate_cap_provider"))
         res_w, res_h = normalize_resolution(row.get("tested_resolution_w"), row.get("tested_resolution_h"))
 
+        raw_stim = row.get("input_stimulus")
+        if "input_stimulus" in row:
+            stim_db = (str(raw_stim).strip().upper() or None) if raw_stim not in (None, "") else None
+        else:
+            stim_db = "CLICK"
+        drv_raw = row.get("gpu_driver_version")
+        drv_db = (str(drv_raw).strip() or None) if drv_raw not in (None, "") else None
+
         cur = conn.execute(
             """
             INSERT INTO test_case (
                 project_id, application_id, application_version_id, application_preset_id,
                 setting_overrides_json,
-                operating_system_id, system_profile_id, display_id, peripheral_id,
+                operating_system_id, system_profile_id, gpu_driver_version, display_id, peripheral_id,
                 tested_resolution_w, tested_resolution_h, tested_refresh_rate_hz,
                 tested_v_sync_condition, tested_v_sync_provider, tested_vrr_condition,
                 tested_framerate_cap, tested_framerate_cap_provider,
                 input_stimulus, input_action, tech_stack_key, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 pid_int,
@@ -2029,6 +2088,7 @@ def create_planned_cases(
                 overrides_str,
                 row.get("operating_system_id"),
                 row.get("system_profile_id"),
+                drv_db,
                 int(row["display_id"]),
                 row.get("peripheral_id"),
                 res_w,
@@ -2039,7 +2099,7 @@ def create_planned_cases(
                 1 if bool(row.get("tested_vrr_condition", True)) else 0,
                 cap_val,
                 cap_prov,
-                str(row.get("input_stimulus") or "CLICK"),
+                stim_db,
                 (str(row.get("input_action")).strip() or None) if row.get("input_action") is not None else None,
                 stack_key,
                 str(row.get("status") or "PLANNED"),

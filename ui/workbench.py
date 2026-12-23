@@ -8,6 +8,7 @@ from typing import Any, Callable
 from nicegui import run, ui
 
 from analysis.case_matrix import CASE_STATUS_LABELS, COMPLETED_STATUSES
+from analysis.environment import format_run_environment_tooltip
 from analysis.invariants import (
     analyze_case_invariants,
     denoiser_stages_for_case,
@@ -24,12 +25,14 @@ from analysis.settings import (
 from analysis.metrics import (
     DEFAULT_CI_TARGET_MODE,
     DEFAULT_CI_TARGET_PCT,
+    DEFAULT_PROJECT_DOMAIN,
     PRECISION_TIERS,
     classify_delta,
     format_metric_delta,
     format_metric_value,
     get_metric_spec,
     normalize_ci_target_mode,
+    normalize_project_domain,
     resolve_workbench_metric_id,
 )
 from analysis.pareto import extract_effective_fps
@@ -104,7 +107,13 @@ class WorkbenchHandles:
 _MAX_INLINE_SAMPLES = 250
 
 
-def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[str, Any]:
+def ensure_wb_state(
+    ui_state: dict[str, Any],
+    project_id: int | None,
+    *,
+    primary_domain: str | None = None,
+) -> dict[str, Any]:
+    default_metric = normalize_project_domain(primary_domain or DEFAULT_PROJECT_DOMAIN)
     wb = ui_state.setdefault(
         "wb",
         {
@@ -118,9 +127,9 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
             "seen_case_ids": set(),
             "group_chart_mode": "range",
             "case_chart_mode": "timeline",
-            "case_display_metric": "latency",  # "latency" | "framerate" | "frametime" | "efficiency"
-            "case_fps_source": "display",      # "display" | "present"
-            "case_eff_metric": "energy",       # "energy" | "power"
+            "case_display_metric": default_metric,  # "latency" | "framerate" | "frametime" | "efficiency"
+            "case_fps_source": "display",           # "display" | "present"
+            "case_eff_metric": "energy",            # "energy" | "power"
             "run_chart_mode": "scatter",
             "protocol_drawer_open": False,
             "sel": {"level": 1, "group_key": None, "case_id": None, "run_id": None},
@@ -133,10 +142,11 @@ def ensure_wb_state(ui_state: dict[str, Any], project_id: int | None) -> dict[st
         wb["collapsed_groups"] = set()
         wb["collapsed_cases"] = set()
         wb["seen_case_ids"] = set()
+        wb["case_display_metric"] = default_metric
         wb["protocol_drawer_open"] = False
         wb["sel"] = {"level": 1, "group_key": None, "case_id": None, "run_id": None}
     wb.setdefault("seen_case_ids", set())
-    wb.setdefault("case_display_metric", "latency")
+    wb.setdefault("case_display_metric", default_metric)
     wb.setdefault("case_fps_source", "display")
     wb.setdefault("case_eff_metric", "energy")
     wb.setdefault("run_chart_mode", "scatter")
@@ -169,6 +179,28 @@ _PATTERN_BADGE_SPEC = {
 _PATTERN_FACET_LABEL = {
     code: spec[2] for code, spec in _PATTERN_BADGE_SPEC.items() if code != "insufficient_data"
 }
+
+
+def _render_env_case_confounds_banner(env_confounds: dict[str, Any] | None) -> None:
+    """Render automatic Case-level observed host environment confound warnings (Mixed GPU Drivers, OS Drift, Refresh Mismatch)."""
+    if not isinstance(env_confounds, dict) or not env_confounds.get("has_warnings"):
+        return
+    warnings = list(env_confounds.get("warnings") or ())
+    if not warnings:
+        return
+    with ui.column().classes("w-full px-3 py-2 ll-border-b ll-callout-warn gap-1"):
+        with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
+            ui.icon("warning_amber", size="14px").classes("ll-text-warning shrink-0")
+            ui.label("Environment Confound").classes(
+                "text-[0.6875rem] font-semibold uppercase tracking-wide ll-text-warning shrink-0"
+            )
+            for w in warnings:
+                ui.label(str(w.get("badge") or "Confound")).classes(
+                    "ll-badge ll-badge-warn ll-num text-[0.66rem]"
+                ).tooltip(str(w.get("detail") or ""))
+        for w in warnings:
+            if w.get("detail"):
+                ui.label(str(w["detail"])).classes("text-[0.6875rem] ll-text-muted leading-snug")
 
 
 def _render_pattern_badge(pat: dict[str, Any] | None) -> None:
@@ -671,7 +703,7 @@ def render_workbench(
 ) -> WorkbenchHandles:
     """Render Tab 2: Master-Detail Workbench (355px Hierarchical Outliner + 3-Level ECharts Detail Pane)."""
     pid_int = int(proj["id"])
-    wb = ensure_wb_state(ui_state, pid_int)
+    wb = ensure_wb_state(ui_state, pid_int, primary_domain=proj.get("primary_domain"))
     init_ref_data = services.get_reference_data()
     init_cases, init_omnibus = services.list_test_cases_with_stats(pid_int)
     init_queue = services.get_or_init_project_queue(pid_int)
@@ -976,13 +1008,21 @@ def render_workbench(
                     ui.button(
                         "+ Case",
                         on_click=lambda: open_case_dialog(
-                            pid_int, wb_data["ref_data"], on_saved=on_case_saved, template_case=ui_state.get("last_template")
+                            pid_int,
+                            wb_data["ref_data"],
+                            on_saved=on_case_saved,
+                            template_case=ui_state.get("last_template"),
+                            primary_domain=wb_data["proj"].get("primary_domain"),
                         ),
                     ).props("dense no-caps").classes("ll-btn-primary text-[0.6875rem] px-2 shrink-0")
                     ui.button(
                         "+ Plan Matrix",
                         color=None,
-                        on_click=lambda: open_matrix_planner_dialog(pid_int, on_created=on_data_changed),
+                        on_click=lambda: open_matrix_planner_dialog(
+                            pid_int,
+                            on_created=on_data_changed,
+                            primary_domain=wb_data["proj"].get("primary_domain"),
+                        ),
                     ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0").tooltip(
                         "Plan an experiment matrix of test case permutations"
                     )
@@ -1216,6 +1256,7 @@ def render_workbench(
                                                                 on_created=on_data_changed,
                                                                 seed_cases=get_c(),
                                                                 seed_title=xgl,
+                                                                primary_domain=wb_data["proj"].get("primary_domain"),
                                                             )
                                                         ):
                                                             with ui.row().classes("items-center gap-2 text-xs"):
@@ -1377,7 +1418,11 @@ def render_workbench(
                                                                                         ui.label("Add to Compare & Open")
                                                                             with ui.menu_item(
                                                                                 on_click=lambda cur=tc: open_case_dialog(
-                                                                                    pid_int, wb_data["ref_data"], on_saved=on_case_saved, editing_case=cur
+                                                                                    pid_int,
+                                                                                    wb_data["ref_data"],
+                                                                                    on_saved=on_case_saved,
+                                                                                    editing_case=cur,
+                                                                                    primary_domain=wb_data["proj"].get("primary_domain"),
                                                                                 )
                                                                             ):
                                                                                 with ui.row().classes("items-center gap-2 text-xs"):
@@ -1706,7 +1751,12 @@ def render_workbench(
                         ui.button(
                             "Add Test Case",
                             icon="add",
-                            on_click=lambda: open_case_dialog(pid_int, wb_data["ref_data"], on_saved=on_case_saved),
+                            on_click=lambda: open_case_dialog(
+                                pid_int,
+                                wb_data["ref_data"],
+                                on_saved=on_case_saved,
+                                primary_domain=wb_data["proj"].get("primary_domain"),
+                            ),
                         ).props("dense no-caps").classes("ll-btn-primary text-xs px-3.5")
                     return
 
@@ -2815,6 +2865,7 @@ def render_workbench(
                                     ui.label(str(suff["guidance"])).classes("text-[0.72rem] ll-text")
 
                         render_sc_case_confounds_banner(cur_data.get("sc_confounds"))
+                        _render_env_case_confounds_banner(cur_data.get("env_confounds"))
 
                         with ui.element("div").classes("ll-col-scroll"):
                             if matching_sources:
@@ -2976,6 +3027,18 @@ def render_workbench(
                                                 )
                                             if r.get("sc_telemetry"):
                                                 render_sc_run_badges(r["sc_telemetry"], compact=True)
+                                            r_env = r.get("run_environment")
+                                            if isinstance(r_env, dict):
+                                                env_tip = format_run_environment_tooltip(r_env)
+                                                env_bits: list[str] = []
+                                                if r_env.get("gpu_driver_version"):
+                                                    env_bits.append(f"Drv {r_env['gpu_driver_version']}")
+                                                if r_env.get("display_refresh_hz"):
+                                                    env_bits.append(f"{float(r_env['display_refresh_hz']):g}Hz")
+                                                if env_bits:
+                                                    ui.label(" · ".join(env_bits)).classes(
+                                                        "ll-badge ll-badge-neutral ll-num shrink-0 text-[0.625rem]"
+                                                    ).tooltip(env_tip)
                                         if is_fps_view:
                                             f_st = r.get("framerate_stats") or {}
                                             r_avg_fps = f_st.get("avg_fps")
@@ -3227,6 +3290,32 @@ def render_workbench(
                                     ui.label("Attach PresentMon or CapFrameX captures to view hardware & frame-time telemetry.").classes(
                                         "text-xs ll-text-subtle p-3"
                                     )
+
+                            env_cf = cur_data.get("env_confounds")
+                            if isinstance(env_cf, dict) and int(env_cf.get("observed_run_count") or 0) > 0:
+                                env_rows: list[tuple[str, str]] = []
+                                if env_cf.get("unique_gpu_drivers"):
+                                    env_rows.append(("Observed GPU Driver", " / ".join(env_cf["unique_gpu_drivers"][:3])))
+                                if env_cf.get("dominant_gpu_name"):
+                                    env_rows.append(("Observed GPU", str(env_cf["dominant_gpu_name"])))
+                                if env_cf.get("dominant_os_version"):
+                                    env_rows.append(("Observed OS", str(env_cf["dominant_os_version"])))
+                                d_parts: list[str] = []
+                                if env_cf.get("dominant_display_resolution"):
+                                    d_parts.append(str(env_cf["dominant_display_resolution"]))
+                                if env_cf.get("dominant_display_refresh_hz"):
+                                    d_parts.append(f"{float(env_cf['dominant_display_refresh_hz']):g} Hz")
+                                if d_parts:
+                                    env_rows.append(("Observed Display", " @ ".join(d_parts)))
+                                if env_rows:
+                                    with ui.column().classes("w-full px-3 py-2 ll-border-t gap-1"):
+                                        ui.label(
+                                            f"Observed Host Environment ({env_cf['observed_run_count']} run{'s' if env_cf['observed_run_count'] != 1 else ''})"
+                                        ).classes("ll-facet-label")
+                                        for ek, ev in env_rows:
+                                            with ui.row().classes("w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap"):
+                                                ui.label(ek).classes("ll-text-muted shrink-0")
+                                                ui.label(ev).classes("ll-num ll-text truncate text-right")
 
             l2_lower_split()
             safe_l2_pattern = guard_refreshable(l2_header_pattern)

@@ -517,7 +517,7 @@ body {
 }
 .ll-wizard-stepper > .q-stepper__content,
 .ll-wizard-stepper .q-stepper__content > .q-panel,
-.ll-wizard-stepper .q-stepper__step,
+.ll-wizard-stepper .q-stepper__step:has(.q-stepper__step-content),
 .ll-wizard-stepper .q-stepper__step-content,
 .ll-wizard-stepper .q-stepper__step-inner {
     flex: 1 1 auto !important;
@@ -525,6 +525,10 @@ body {
     flex-direction: column !important;
     width: 100% !important;
     min-height: 0 !important;
+}
+.ll-wizard-stepper .q-stepper__step:not(:has(.q-stepper__step-content)) {
+    display: none !important;
+    flex: 0 0 0 !important;
 }
 .ll-wizard-stepper > .q-stepper__content,
 .ll-wizard-stepper .q-stepper__content > .q-panel {

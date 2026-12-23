@@ -56,6 +56,83 @@ FLOOR_CI_FPS: float = 1.0
 FLOOR_CI_POWER_W: float = 5.0
 FLOOR_CI_EFFICIENCY_MJ: float = 20.0
 
+# Standard project-level Primary Benchmark Domains
+ProjectDomain = Literal["framerate", "frametime", "latency", "efficiency"]
+DEFAULT_PROJECT_DOMAIN: ProjectDomain = "latency"
+
+PROJECT_DOMAINS: dict[ProjectDomain, dict[str, Any]] = {
+    "framerate": {
+        "key": "framerate",
+        "label": "Framerate",
+        "short_label": "FPS",
+        "icon": "speed",
+        "sample_target_label": "Min Valid Frames / Run",
+        "default_sample_target": 100,
+        "recommended_capture_source": "PRESENTMON_BRIDGE",
+        "requires_latency_inputs": False,
+        "hint": "Defaults Workbench to Avg FPS / 1% Lows, suggests PresentMon Bridge, and hides latency-only input fields.",
+    },
+    "frametime": {
+        "key": "frametime",
+        "label": "Frametime",
+        "short_label": "Frametime",
+        "icon": "timeline",
+        "sample_target_label": "Min Valid Frames / Run",
+        "default_sample_target": 100,
+        "recommended_capture_source": "PRESENTMON_BRIDGE",
+        "requires_latency_inputs": False,
+        "hint": "Defaults Workbench to Frametime pacing (ms), suggests PresentMon Bridge, and hides latency-only input fields.",
+    },
+    "latency": {
+        "key": "latency",
+        "label": "Latency",
+        "short_label": "Latency",
+        "icon": "timer",
+        "sample_target_label": "Min Valid Shots / Run",
+        "default_sample_target": 30,
+        "recommended_capture_source": "OSLTT_COMPANION",
+        "requires_latency_inputs": True,
+        "hint": "Defaults Workbench to Hardware/Software Latency (ms), suggests OSLTT + Companion, and exposes Input Stimulus / Peripheral fields.",
+    },
+    "efficiency": {
+        "key": "efficiency",
+        "label": "Efficiency",
+        "short_label": "Efficiency",
+        "icon": "bolt",
+        "sample_target_label": "Min Valid Frames / Run",
+        "default_sample_target": 100,
+        "recommended_capture_source": "PRESENTMON_BRIDGE",
+        "requires_latency_inputs": False,
+        "hint": "Defaults Workbench to Energy per Frame (mJ/frame) & GPU Power (W), suggests PresentMon Bridge, and hides latency-only input fields.",
+    },
+}
+
+PROJECT_DOMAIN_ORDER: tuple[ProjectDomain, ...] = (
+    "framerate",
+    "frametime",
+    "latency",
+    "efficiency",
+)
+
+
+def normalize_project_domain(raw: Any) -> ProjectDomain:
+    """Normalize any project primary_domain string safely to one of the 4 canonical domains."""
+    val = str(raw or "").strip().lower()
+    if val in PROJECT_DOMAINS:
+        return val  # type: ignore[return-value]
+    return DEFAULT_PROJECT_DOMAIN
+
+
+def project_domain_meta(raw: Any) -> dict[str, Any]:
+    """Return metadata dict for a project's primary_domain."""
+    return PROJECT_DOMAINS[normalize_project_domain(raw)]
+
+
+def default_capture_source_for_domain(raw: Any) -> str:
+    """Map a project's primary_domain to its recommended default Live Capture source."""
+    return str(project_domain_meta(raw)["recommended_capture_source"])
+
+
 # Standard project-level relative CI precision tiers
 CITargetMode = Literal["relative", "absolute"]
 DEFAULT_CI_TARGET_MODE: CITargetMode = "relative"

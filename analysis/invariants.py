@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
+from analysis.environment import format_system_profile_label
 from analysis.settings import (
     diff_case_settings,
     format_model_preset,
@@ -87,7 +88,9 @@ def is_lsfg_tech(tech: str | None) -> bool:
 def stimulus_label(stimulus: str | None, action: str | None = None) -> str:
     if action and str(action).strip():
         return str(action).strip()
-    return _STIMULUS_LABELS.get(str(stimulus or "CLICK").upper(), str(stimulus or "Click"))
+    if stimulus is None or not str(stimulus).strip():
+        return ""
+    return _STIMULUS_LABELS.get(str(stimulus).strip().upper(), str(stimulus).strip())
 
 
 def fg_factor_label(
@@ -536,6 +539,8 @@ def analyze_case_invariants(
             "tech_invariants": {},
             "common_stimulus": None,
             "common_stimulus_code": None,
+            "common_gpu_driver": None,
+            "gpu_driver_varies": False,
             "common_app_version": None,
             "app_version_varies": False,
             "common_upscaling": None,
@@ -594,7 +599,11 @@ def analyze_case_invariants(
 
     def _sys(tc: dict[str, Any]) -> str | None:
         s = sys_by_id.get(tc.get("system_profile_id"))
-        return f"{s['gpu']} / {s['cpu']}" if s else None
+        return format_system_profile_label(s) or None if s else None
+
+    def _gpu_drv(tc: dict[str, Any]) -> str | None:
+        v = str(tc.get("gpu_driver_version") or "").strip()
+        return v or None
 
     def _os(tc: dict[str, Any]) -> str | None:
         o = os_by_id.get(tc.get("operating_system_id"))
@@ -634,8 +643,9 @@ def analyze_case_invariants(
         ("upscaling", "Upscaling", _upscaling_summary),
         ("denoiser", "Denoiser", _denoiser_summary),
         ("lat_tech", "Lat-Tech", lambda tc: tc.get("tested_latency_reduction_tech") or "None"),
-        ("input_stimulus", "Input", lambda tc: stimulus_label(tc.get("input_stimulus"), tc.get("input_action"))),
+        ("input_stimulus", "Input", lambda tc: stimulus_label(tc.get("input_stimulus"), tc.get("input_action")) or None),
         ("sys_profile", "System", _sys),
+        ("gpu_driver", "Driver", _gpu_drv),
         ("os", "OS", _os),
     ]
     project_common_set, project_labels = collect_common_props(cases, proj_specs)
@@ -737,20 +747,24 @@ def analyze_case_invariants(
             if fmt_tok:
                 app_settings_formatted.append(fmt_tok)
 
-    # Input stimulus invariant (exact (code, label) match)
+    # Input stimulus invariant (exact (code, label) match; omitted cleanly when NULL/empty)
     stim_pairs = [
         (
-            str(tc.get("input_stimulus") or "CLICK").upper(),
-            stimulus_label(tc.get("input_stimulus"), tc.get("input_action")),
+            str(tc.get("input_stimulus")).strip().upper() if tc.get("input_stimulus") not in (None, "") else None,
+            stimulus_label(tc.get("input_stimulus"), tc.get("input_action")) or None,
         )
         for tc in cases
     ]
-    if len(set(stim_pairs)) == 1:
+    if all(p[1] for p in stim_pairs) and len(set(stim_pairs)) == 1:
         common_stim_code: str | None = stim_pairs[0][0]
         common_stim_lbl: str | None = stim_pairs[0][1]
     else:
         common_stim_code = None
         common_stim_lbl = None
+
+    drv_vals = [_gpu_drv(tc) for tc in cases]
+    common_gpu_driver = drv_vals[0] if (all(drv_vals) and len(set(drv_vals)) == 1) else None
+    gpu_driver_varies = len({v or "" for v in drv_vals}) > 1
 
     # Per-technology invariants across all active stages (FG + Warp + Latency)
     stages_by_tech: dict[str, list[dict[str, Any]]] = {}
@@ -962,6 +976,8 @@ def analyze_case_invariants(
         header_bits.append(f"Cap: {cap_val}")
     if common_stim_lbl:
         header_bits.append(f"Input: {common_stim_lbl}")
+    if common_gpu_driver:
+        header_bits.append(f"Driver: {common_gpu_driver}")
 
     core_constants: list[str] = []
     if app_val:
@@ -987,6 +1003,8 @@ def analyze_case_invariants(
         core_constants.append(f"Input: {common_stim_lbl}")
     if sys_val:
         core_constants.append(f"System: {sys_val}")
+    if common_gpu_driver:
+        core_constants.append(f"Driver: {common_gpu_driver}")
     if os_val:
         core_constants.append(f"OS: {os_val}")
 
@@ -999,6 +1017,8 @@ def analyze_case_invariants(
         "tech_invariants": tech_invariants,
         "common_stimulus": common_stim_lbl,
         "common_stimulus_code": common_stim_code,
+        "common_gpu_driver": common_gpu_driver,
+        "gpu_driver_varies": gpu_driver_varies,
         "common_app_version": common_app_version,
         "app_version_varies": app_version_varies,
         "common_upscaling": common_upscaling,

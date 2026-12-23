@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS project (
     id                            INTEGER PRIMARY KEY AUTOINCREMENT,
     name                          TEXT NOT NULL,
     description                   TEXT,
+    primary_domain                TEXT NOT NULL DEFAULT 'latency' CHECK (
+        primary_domain IN ('framerate', 'frametime', 'latency', 'efficiency')
+    ),
     target_runs_per_case          INTEGER NOT NULL DEFAULT 3 CHECK (target_runs_per_case >= 1),
     min_valid_shots_per_run       INTEGER NOT NULL DEFAULT 30 CHECK (min_valid_shots_per_run >= 1),
     target_ci_moe_ms              REAL NOT NULL DEFAULT 2.0 CHECK (target_ci_moe_ms > 0),
@@ -36,7 +39,9 @@ CREATE TABLE IF NOT EXISTS system_profile (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     cpu               TEXT NOT NULL,
     gpu               TEXT NOT NULL,
-    gpu_driver        TEXT NOT NULL,
+    ram               TEXT,
+    tuning_notes      TEXT,
+    gpu_driver        TEXT,  -- Deprecated legacy column (nullable for backward safety; driver belongs on test_case / sat_run_environment)
     gpu_ref_clock_mhz REAL CHECK (gpu_ref_clock_mhz IS NULL OR gpu_ref_clock_mhz > 0),
     gpu_idle_power_w  REAL CHECK (gpu_idle_power_w IS NULL OR gpu_idle_power_w >= 0),
     gpu_tdp_w         REAL CHECK (gpu_tdp_w IS NULL OR gpu_tdp_w > 0)
@@ -163,6 +168,7 @@ CREATE TABLE IF NOT EXISTS test_case (
     setting_overrides_json        TEXT NOT NULL DEFAULT '{}',
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
+    gpu_driver_version            TEXT,  -- Optional pinned GPU driver version for intentional driver A/B sweeps
     display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
     peripheral_id                 INTEGER REFERENCES peripheral(id) ON DELETE RESTRICT,
     tested_resolution_w           INTEGER CHECK (tested_resolution_w IS NULL OR tested_resolution_w > 0),
@@ -179,8 +185,8 @@ CREATE TABLE IF NOT EXISTS test_case (
     tested_framerate_cap_provider TEXT CHECK (
         tested_framerate_cap_provider IS NULL OR tested_framerate_cap_provider IN ('APP', 'DRIVER', 'RTSS', 'SPECIALK')
     ),
-    input_stimulus                TEXT NOT NULL DEFAULT 'CLICK' CHECK (
-        input_stimulus IN ('CLICK', 'MOUSE_MOVE', 'HOLD_CLICK', 'KEY_PRESS', 'GAMEPAD', 'AUDIO')
+    input_stimulus                TEXT CHECK (
+        input_stimulus IS NULL OR input_stimulus IN ('CLICK', 'MOUSE_MOVE', 'HOLD_CLICK', 'KEY_PRESS', 'GAMEPAD', 'AUDIO')
     ),
     input_action                  TEXT,  -- Optional exact trigger label, e.g. 'Left Click', '(L) Small Move'
     tech_stack_key                TEXT NOT NULL DEFAULT '',  -- Canonical ordered config IDs e.g. '12>45' for fast identity match
@@ -487,6 +493,20 @@ CREATE TABLE IF NOT EXISTS sat_sc_telemetry_series (
     encoding    TEXT NOT NULL DEFAULT 'json_zlib',
     tick_count  INTEGER NOT NULL,
     series_blob BLOB NOT NULL
+);
+
+-- 4E. Observed Runtime Host Environment Satellite (Fail-Soft Auto-Snapshot on Live Captures)
+CREATE TABLE IF NOT EXISTS sat_run_environment (
+    capture_id         INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    gpu_name           TEXT,
+    gpu_driver_version TEXT,
+    cpu_name           TEXT,
+    os_version         TEXT,
+    display_name       TEXT,
+    display_resolution TEXT,
+    display_refresh_hz REAL,
+    capture_source     TEXT,
+    captured_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 

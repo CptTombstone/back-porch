@@ -14,6 +14,7 @@ from capture.presentmon_bridge import (
     is_lossless_scaling_process,
 )
 from capture.watcher import (
+    CAPTURE_SOURCE_DESCRIPTIONS,
     CAPTURE_SOURCE_OPTIONS,
     CaptureManager,
     CaptureSettings,
@@ -63,6 +64,7 @@ def resolve_capture_header_status(
     bridge_snap: Any = None,
     ac_snap: Any = None,
     standalone_snap: Any = None,
+    capture_source: str | None = None,
 ) -> tuple[str, str]:
     """Resolve (dot_color, label_text) for the global Live Capture header button."""
     fallback = HEADER_STATUS_DOT_COLORS.get("idle", "rgba(255,255,255,0.45)")
@@ -71,6 +73,7 @@ def resolve_capture_header_status(
     ac_running = bool(getattr(ac_snap, "running", False)) if ac_snap is not None else False
     st_active = bool(getattr(standalone_snap, "active", False)) if standalone_snap is not None else False
     st_phase = str(getattr(standalone_snap, "phase", "") or "") if standalone_snap is not None else ""
+    osltt_is_primary = str(capture_source or "OSLTT_COMPANION") == "OSLTT_COMPANION"
     if state == "RUNNING":
         shots = getattr(snap, "shots", ()) or ()
         target = getattr(snap, "target_shots", 0)
@@ -81,7 +84,7 @@ def resolve_capture_header_status(
         ac_state = str(getattr(ac_snap, "state", "") or "")
         dot = HEADER_STATUS_DOT_COLORS.get("ok" if ac_state == "TRIGGERING_OSLTT" else "armed", fallback)
         return dot, f"Auto {min(ac_runs + 1, ac_max)}/{ac_max}"
-    if getattr(snap, "last_error", None) or b_state == "ERROR":
+    if b_state == "ERROR" or (getattr(snap, "last_error", None) and (osltt_is_primary or getattr(snap, "connected", False))):
         return HEADER_STATUS_DOT_COLORS.get("error", fallback), "Capture Error"
     if st_active and st_phase == "COUNTDOWN":
         rem = float(getattr(standalone_snap, "countdown_remaining_s", 0.0) or 0.0)
@@ -589,7 +592,7 @@ def _render_hw_controls_section(
                 deck_state["run_note"] = ""
                 # When PresentMon Bridge backend is active and not already running, arm it in lock-on standby
                 # (locks onto fullscreen swapchain & beeps, but waits for OSLTT Shot #1 before recording CSV rows).
-                if manager.settings.capture_source == "PRESENTMON_BRIDGE":
+                if manager.settings.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION"):
                     target_proc = (deck_state.get("bridge_process") or "").strip()
                     req_fs = bool(deck_state.get("bridge_require_fullscreen"))
                     manager.configure_bridge_target(target_proc, require_fullscreen=req_fs)
@@ -817,6 +820,7 @@ def create_capture_drawer(
             bridge_snap=b_snap,
             ac_snap=ac_snap,
             standalone_snap=st_snap,
+            capture_source=manager.settings.capture_source,
         )
 
         btn_cls = "ll-btn-header-active" if drawer_open else "ll-btn-header"
@@ -890,7 +894,7 @@ def create_capture_drawer(
                                 else f"CAPTURING — {n_valid} / {snap.target_shots}"
                             ).classes("font-semibold ll-text-positive ll-num")
                     if snap.state == "ARMED":
-                        if manager.settings.capture_source == "PRESENTMON_BRIDGE":
+                        if manager.settings.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION"):
                             b_proc = (deck_state.get("bridge_process") or b_snap.process_name or "target").strip()
                             ui.label(f"Bridge ({b_proc}) records from Shot #1 → Finish").classes(
                                 "text-[0.6875rem] ll-text-muted ll-num"
@@ -905,7 +909,9 @@ def create_capture_drawer(
                             + (f" · {snap.failed_shots} missed" if snap.failed_shots else "")
                         ).classes("ll-num text-[0.6875rem] ll-text")
                     ui.linear_progress(value=frac, show_value=False).props("color=positive").classes("w-full")
-            elif snap.last_error:
+            elif snap.last_error and (
+                snap.connected or manager.settings.capture_source == "OSLTT_COMPANION"
+            ):
                 with ui.row().classes("w-full items-start gap-2 ll-callout ll-callout-err text-xs"):
                     ui.icon("error_outline", size="15px").classes("ll-text-danger shrink-0 mt-0.5")
                     ui.label(f"OSLTT Error: {snap.last_error}").classes("ll-text-danger break-words")
@@ -947,8 +953,9 @@ def create_capture_drawer(
                         ui.label(state_lbl).classes(
                             f"font-semibold ll-num {'ll-text-positive' if is_ready_or_rec else 'll-text-warning'}"
                         )
-                        if b_snap.lock_fps:
-                            ui.label(f"{b_snap.lock_fps:.0f} FPS").classes("ll-num text-[0.6875rem] ll-text-muted")
+                    if b_snap.lock_fps:
+                        ft_ms = 1000.0 / float(b_snap.lock_fps) if float(b_snap.lock_fps) > 0 else 0.0
+                        ui.label(f"{b_snap.lock_fps:.0f} FPS · {ft_ms:.1f} ms").classes("ll-num text-[0.6875rem] ll-text-muted")
                     meta_bits: list[str] = []
                     if b_snap.pid:
                         meta_bits.append(f"PID {b_snap.pid}")
@@ -1062,14 +1069,27 @@ def create_capture_drawer(
         s = manager.settings
 
         # Drawer Header
+        cur_source = s.capture_source if s.capture_source in CAPTURE_SOURCE_OPTIONS else "PRESENTMON_BRIDGE"
+        b_snap_hdr = manager.bridge.snapshot()
         with ui.row().classes("w-full items-center justify-between px-3 py-2 ll-border-b shrink-0"):
             with ui.row().classes("items-center gap-2"):
                 ui.label("Live Capture").classes("text-[0.8125rem] font-semibold ll-text")
-                if snap.connected:
+                if cur_source == "PRESENTMON_BRIDGE":
+                    if b_snap_hdr.state in ("LOCKED", "RECORDING"):
+                        ui.label(b_snap_hdr.state).classes("ll-badge ll-badge-ok ll-num")
+                    elif b_snap_hdr.state in ("STARTING", "WAITING_PROCESS", "WAITING_FRAMES"):
+                        ui.label("WAITING").classes("ll-badge ll-badge-warn ll-num")
+                    else:
+                        ui.label("BRIDGE").classes("ll-badge ll-badge-info ll-num")
+                elif cur_source == "WATCH_FOLDERS":
+                    ui.label("WATCHING" if watching else "STANDBY").classes(
+                        f"ll-badge ll-num {'ll-badge-ok' if watching else 'll-badge-neutral'}"
+                    )
+                elif snap.connected:
                     badge_cls = "ll-badge-warn" if snap.state in ("ARMED", "RUNNING") else "ll-badge-ok"
                     ui.label(snap.state).classes(f"ll-badge ll-num {badge_cls}")
                 else:
-                    ui.label("OFFLINE").classes("ll-badge ll-badge-neutral ll-num")
+                    ui.label("STANDBY").classes("ll-badge ll-badge-neutral ll-num")
 
             with ui.row().classes("items-center gap-0.5"):
                 ui.button(
@@ -1078,7 +1098,7 @@ def create_capture_drawer(
                         manager, lambda: (_refresh_all_capture(), on_workspace_refresh())
                     ),
                 ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip(
-                    "Configure Watch Folders, Hotkey, Bridge & Sampling Precision"
+                    "Configure Watch Folders, Hotkey, Bridge & Star Citizen Telemetry"
                 )
                 ui.button(
                     icon="close",
@@ -1105,7 +1125,8 @@ def create_capture_drawer(
                                 "flat dense no-caps"
                             ).classes("ll-btn-ghost text-[0.6875rem] px-1.5")
                     ui.label(f"{armed_tc['tested_app']} · {fg_title(armed_tc)}").classes("text-xs font-medium ll-text")
-                    ui.label(f"Stimulus: {stim_txt}").classes("text-[0.6875rem] ll-text-muted")
+                    if stim_txt:
+                        ui.label(f"Stimulus: {stim_txt}").classes("text-[0.6875rem] ll-text-muted")
             else:
                 with ui.column().classes("w-full ll-callout gap-0.5"):
                     ui.label("No Test Case Armed").classes("text-xs font-medium ll-text-muted")
@@ -1116,59 +1137,22 @@ def create_capture_drawer(
             # 2. Live Progress Strip
             live_progress_strip()
 
-            # 3. OSLTT 2.0 Serial Controller (collapsible; auto-collapsed when disconnected & Bridge hotkey active)
-            cur_source = s.capture_source if s.capture_source in CAPTURE_SOURCE_OPTIONS else "WATCH_FOLDERS"
-            default_osltt_open = snap.connected or not (
-                cur_source == "PRESENTMON_BRIDGE" and bool(s.bridge_hotkey_enabled)
-            )
-            osltt_open = (
-                default_osltt_open
-                if deck_state.get("osltt_expanded") is None
-                else bool(deck_state["osltt_expanded"])
-            )
-
-            def _toggle_osltt_section() -> None:
-                deck_state["osltt_expanded"] = not osltt_open
-                _refresh_all_capture(force_body=True)
-
-            with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
-                with ui.row().classes(
-                    "w-full items-center justify-between gap-1 cursor-pointer select-none"
-                ).on("click", _toggle_osltt_section):
-                    with ui.row().classes("items-center gap-1"):
-                        ui.icon("expand_more" if osltt_open else "chevron_right", size="16px").classes("ll-text-muted")
-                        ui.label("OSLTT 2.0 Hardware Serial").classes("ll-section-label")
-                    if snap.connected:
-                        ui.label(snap.port or "CONNECTED").classes("ll-badge ll-badge-ok ll-num text-[0.625rem]")
-                    else:
-                        ui.label("OFFLINE · Optional").classes("ll-badge ll-badge-neutral text-[0.625rem]")
-
-                if osltt_open:
-                    if not HAS_PYSERIAL:
-                        with ui.row().classes("w-full items-start gap-2 ll-callout ll-callout-warn text-xs"):
-                            ui.icon("warning_amber", size="15px").classes("ll-text-warning shrink-0 mt-0.5")
-                            ui.label(
-                                "pyserial is not installed. Run `pip install pyserial` and restart Latency Lab."
-                            ).classes("ll-text")
-                    else:
-                        _render_hw_connection_section(manager, deck_state, snap, _refresh_all_capture)
-                        _render_hw_controls_section(
-                            manager, deck_state, snap, armed_tc, _refresh_all_capture
-                        )
-
-            # 4. Telemetry Capture Source (PresentMon Bridge vs Watch Folders)
+            # 3. Top-Level Modular Capture Source Selector (3 Equal Peers)
             b_snap = manager.bridge.snapshot()
             b_avail = manager.bridge_availability()
 
             def _set_capture_source(new_src: str) -> None:
                 if manager.settings.capture_source == new_src:
                     return
+                ui_state["manual_capture_source_override"] = new_src
+                # Reset manual collapse state so OSLTT opens cleanly in OSLTT_COMPANION and collapses in Bridge mode
+                deck_state["osltt_expanded"] = None
                 manager.patch_settings(capture_source=new_src)
-                _refresh_all_capture()
+                _refresh_all_capture(force_body=True)
 
             with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
                 with ui.row().classes("w-full items-center justify-between"):
-                    ui.label("Telemetry Capture Source").classes("ll-section-label")
+                    ui.label("Capture Source").classes("ll-section-label")
                     ui.button(
                         "Configure",
                         on_click=lambda: open_watcher_settings_dialog(
@@ -1176,38 +1160,106 @@ def create_capture_drawer(
                         ),
                     ).props("flat dense no-caps").classes("ll-btn-ghost text-[0.6875rem] px-1.5")
 
-                with ui.row().classes("w-full gap-1 flex-nowrap"):
-                    for src_key, src_lbl in (
-                        ("PRESENTMON_BRIDGE", "PresentMon Bridge"),
-                        ("WATCH_FOLDERS", "Watch Folders"),
-                    ):
+                with ui.column().classes("w-full gap-1"):
+                    for src_key in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION", "WATCH_FOLDERS"):
+                        src_title, src_icon, src_desc = CAPTURE_SOURCE_DESCRIPTIONS[src_key]
                         active = cur_source == src_key
-                        ui.button(
-                            src_lbl,
-                            color=None,
-                            on_click=lambda k=src_key: _set_capture_source(k),
-                        ).props("dense no-caps").classes(
-                            ("ll-btn-primary" if active else "ll-btn-secondary") + " text-[0.72rem] flex-1"
+                        row_cls = (
+                            "w-full items-center gap-2 px-2.5 py-1.5 cursor-pointer select-none flex-nowrap "
+                            + ("ll-panel" if active else "ll-surface-inset ll-border")
                         )
+                        row_style = (
+                            "border-radius: 2px; border-left: 3px solid var(--ll-accent);"
+                            if active
+                            else "border-radius: 2px; opacity: 0.85;"
+                        )
+                        with ui.row().classes(row_cls).style(row_style).on(
+                            "click", lambda _e, k=src_key: _set_capture_source(k)
+                        ):
+                            ui.icon(src_icon, size="16px").classes(
+                                "ll-text-accent shrink-0" if active else "ll-text-muted shrink-0"
+                            )
+                            with ui.column().classes("min-w-0 flex-1 gap-0"):
+                                ui.label(src_title).classes(
+                                    "text-xs font-semibold " + ("ll-text" if active else "ll-text-muted")
+                                )
+                                ui.label(src_desc).classes("text-[0.65rem] ll-text-subtle leading-tight truncate")
+                            if active:
+                                ui.label("Active").classes("ll-badge ll-badge-info text-[0.6rem] shrink-0")
 
-                if cur_source == "PRESENTMON_BRIDGE":
-                    # Bridge availability + quick inspect
-                    async def _run_quick_inspect() -> None:
-                        client = current_client()
-                        try:
-                            info = await run.io_bound(inspect_bridge, s.presentmon_bridge_path)
-                            deck_state["bridge_inspect_text"] = (
-                                f"PM v{info.get('api_version', '?')} · {info.get('gpu', 'Unknown GPU')}"
+            def _render_osltt_module(*, force_open: bool = False) -> None:
+                default_osltt_open = force_open or (cur_source == "OSLTT_COMPANION")
+                osltt_open = (
+                    default_osltt_open
+                    if deck_state.get("osltt_expanded") is None
+                    else bool(deck_state["osltt_expanded"])
+                )
+
+                def _toggle_osltt_section() -> None:
+                    deck_state["osltt_expanded"] = not osltt_open
+                    _refresh_all_capture(force_body=True)
+
+                with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
+                    with ui.row().classes(
+                        "w-full items-center justify-between gap-1 cursor-pointer select-none"
+                    ).on("click", _toggle_osltt_section):
+                        with ui.row().classes("items-center gap-1"):
+                            ui.icon("expand_more" if osltt_open else "chevron_right", size="16px").classes("ll-text-muted")
+                            ui.label(
+                                "OSLTT 2.0 Hardware Serial"
+                                if cur_source == "OSLTT_COMPANION"
+                                else "OSLTT Hardware"
+                            ).classes("ll-section-label")
+                        if snap.connected:
+                            ui.label(snap.port or "CONNECTED").classes("ll-badge ll-badge-ok ll-num text-[0.625rem]")
+                        elif cur_source == "OSLTT_COMPANION":
+                            ui.label("Standby").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+                        else:
+                            ui.label("Optional · Collapsed" if not osltt_open else "Optional").classes(
+                                "ll-badge ll-badge-neutral text-[0.625rem]"
                             )
-                            safe_notify(
-                                f"PresentMon Service OK ({deck_state['bridge_inspect_text']})",
-                                client=client,
-                                type="positive",
+
+                    if osltt_open:
+                        if not HAS_PYSERIAL:
+                            with ui.row().classes("w-full items-start gap-2 ll-callout ll-callout-warn text-xs"):
+                                ui.icon("warning_amber", size="15px").classes("ll-text-warning shrink-0 mt-0.5")
+                                ui.label(
+                                    "pyserial is not installed. Run `pip install pyserial` and restart Latency Lab."
+                                ).classes("ll-text")
+                        else:
+                            _render_hw_connection_section(manager, deck_state, snap, _refresh_all_capture)
+                            _render_hw_controls_section(
+                                manager, deck_state, snap, armed_tc, _refresh_all_capture
                             )
-                        except Exception as exc:
-                            deck_state["bridge_inspect_text"] = f"Inspect error: {exc}"
-                            safe_notify(str(exc), client=client, type="negative")
-                        _refresh_all_capture()
+
+            def _render_bridge_module(*, companion_mode: bool = False) -> None:
+                async def _run_quick_inspect() -> None:
+                    client = current_client()
+                    try:
+                        info = await run.io_bound(inspect_bridge, s.presentmon_bridge_path)
+                        deck_state["bridge_inspect_text"] = (
+                            f"PM v{info.get('api_version', '?')} · {info.get('gpu', 'Unknown GPU')}"
+                        )
+                        safe_notify(
+                            f"PresentMon Service OK ({deck_state['bridge_inspect_text']})",
+                            client=client,
+                            type="positive",
+                        )
+                    except Exception as exc:
+                        deck_state["bridge_inspect_text"] = f"Inspect error: {exc}"
+                        safe_notify(str(exc), client=client, type="negative")
+                    _refresh_all_capture()
+
+                with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
+                    with ui.row().classes("w-full items-center justify-between gap-1"):
+                        ui.label(
+                            "Companion PresentMon Pairing (Optional)"
+                            if companion_mode
+                            else "PresentMon Bridge Controls"
+                        ).classes("ll-section-label")
+                        if not companion_mode:
+                            eff_combo_badge = s.effective_bridge_hotkey_combo()
+                            ui.label(eff_combo_badge).classes("ll-badge ll-badge-info ll-num text-[0.625rem]")
 
                     with ui.row().classes("w-full items-center justify-between gap-1 text-[0.6875rem]"):
                         with ui.row().classes("items-center gap-1.5 min-w-0 flex-1"):
@@ -1233,6 +1285,7 @@ def create_capture_drawer(
 
                     # Target process input + quick-fill presets
                     b_active = manager.bridge.is_active()
+
                     def _on_proc_change(e: Any) -> None:
                         val = (e.value or "").strip()
                         deck_state["bridge_process"] = val
@@ -1247,16 +1300,18 @@ def create_capture_drawer(
                     proc_in = ui.input(
                         "Target Process (.exe)",
                         value=deck_state.get("bridge_process") or "",
-                        placeholder="e.g. LosslessScaling.exe",
+                        placeholder="e.g. Cyberpunk2077.exe or StarCitizen.exe",
                         on_change=_on_proc_change,
                     ).props("dense outlined").classes("w-full ll-num")
                     if b_active:
                         proc_in.disable()
 
-                    preset_exes: list[str] = ["LosslessScaling.exe"]
+                    preset_exes: list[str] = []
                     case_exe = str((armed_tc or {}).get("app_executable") or "").strip()
-                    if case_exe and case_exe.lower() != "losslessscaling.exe":
+                    if case_exe:
                         preset_exes.append(case_exe)
+                    if not any(e.lower() == "losslessscaling.exe" for e in preset_exes):
+                        preset_exes.append("LosslessScaling.exe")
 
                     def _apply_preset(exe_name: str) -> None:
                         deck_state["bridge_process"] = exe_name
@@ -1270,7 +1325,7 @@ def create_capture_drawer(
                         _refresh_all_capture()
 
                     with ui.row().classes("w-full items-center gap-1 flex-wrap"):
-                        ui.label("Preset:").classes("text-[0.6875rem] ll-text-subtle")
+                        ui.label("Target:").classes("text-[0.6875rem] ll-text-subtle")
                         for p_exe in preset_exes:
                             is_cur = (deck_state.get("bridge_process") or "").strip().lower() == p_exe.lower()
                             btn = ui.button(
@@ -1333,42 +1388,43 @@ def create_capture_drawer(
                         if b_active:
                             dur_in.disable()
 
-                    # Hotkey Trigger Status Row (Global Listener for Standalone PresentMon Bridge)
-                    hk_st = manager.bridge_hotkey_status()
-                    eff_combo = s.effective_bridge_hotkey_combo()
+                    if not companion_mode:
+                        # Hotkey Trigger Status Row (Global Listener for Standalone PresentMon Bridge)
+                        hk_st = manager.bridge_hotkey_status()
+                        eff_combo = s.effective_bridge_hotkey_combo()
 
-                    def _toggle_bridge_hk(e: Any) -> None:
-                        manager.patch_settings(bridge_hotkey_enabled=bool(e.value))
-                        _refresh_all_capture(force_body=True)
+                        def _toggle_bridge_hk(e: Any) -> None:
+                            manager.patch_settings(bridge_hotkey_enabled=bool(e.value))
+                            _refresh_all_capture(force_body=True)
 
-                    with ui.row().classes("w-full items-center justify-between gap-1.5 flex-wrap"):
-                        ui.checkbox(
-                            f"Hotkey Trigger ({eff_combo})",
-                            value=bool(s.bridge_hotkey_enabled),
-                            on_change=_toggle_bridge_hk,
-                        ).props("dense").classes("text-xs ll-text ll-num").tooltip(
-                            "Press this global hotkey in-game to start/stop a standalone PresentMon Bridge capture (no OSLTT needed)"
-                        )
-                        if not s.bridge_hotkey_enabled:
-                            ui.label("Off").classes("ll-badge ll-badge-neutral text-[0.625rem]")
-                        elif hk_st.paused:
-                            ui.label("Paused").classes("ll-badge ll-badge-neutral text-[0.625rem]").tooltip(
-                                hk_st.status_detail
+                        with ui.row().classes("w-full items-center justify-between gap-1.5 flex-wrap"):
+                            ui.checkbox(
+                                f"Hotkey Trigger ({eff_combo})",
+                                value=bool(s.bridge_hotkey_enabled),
+                                on_change=_toggle_bridge_hk,
+                            ).props("dense").classes("text-xs ll-text ll-num").tooltip(
+                                "Press this global hotkey in-game to start/stop a standalone PresentMon Bridge capture (no OSLTT needed)"
                             )
-                        elif hk_st.backend_mode == "register_hotkey":
-                            ui.label("● Listening").classes("ll-badge ll-badge-ok text-[0.625rem]").tooltip(
-                                hk_st.status_detail
-                            )
-                        elif hk_st.backend_mode == "raw_input_fallback":
-                            ui.label("● Listening (Raw Input)").classes("ll-badge ll-badge-info text-[0.625rem]").tooltip(
-                                hk_st.status_detail
-                            )
-                        elif hk_st.backend_mode == "error":
-                            ui.label("Hotkey Error").classes("ll-badge ll-badge-danger text-[0.625rem]").tooltip(
-                                hk_st.status_detail
-                            )
-                        else:
-                            ui.label("Inactive").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+                            if not s.bridge_hotkey_enabled:
+                                ui.label("Off").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+                            elif hk_st.paused:
+                                ui.label("Paused").classes("ll-badge ll-badge-neutral text-[0.625rem]").tooltip(
+                                    hk_st.status_detail
+                                )
+                            elif hk_st.backend_mode == "register_hotkey":
+                                ui.label("● Listening").classes("ll-badge ll-badge-ok text-[0.625rem]").tooltip(
+                                    hk_st.status_detail
+                                )
+                            elif hk_st.backend_mode == "raw_input_fallback":
+                                ui.label("● Listening (Raw Input)").classes("ll-badge ll-badge-info text-[0.625rem]").tooltip(
+                                    hk_st.status_detail
+                                )
+                            elif hk_st.backend_mode == "error":
+                                ui.label("Hotkey Error").classes("ll-badge ll-badge-danger text-[0.625rem]").tooltip(
+                                    hk_st.status_detail
+                                )
+                            else:
+                                ui.label("Inactive").classes("ll-badge ll-badge-neutral text-[0.625rem]")
 
                     bridge_action_bar()
 
@@ -1376,18 +1432,21 @@ def create_capture_drawer(
                         ui.label(f"Last stop: {b_snap.stop_reason} ({b_snap.frames:,} frames)").classes(
                             "ll-num text-[0.6875rem] ll-text-muted"
                         )
-                else:
-                    def toggle_watcher() -> None:
-                        if manager.is_watching():
-                            manager.stop_watching()
-                        else:
-                            ok, msg = manager.start_watching()
-                            if not ok:
-                                ui.notify(msg, type="warning")
-                                open_watcher_settings_dialog(manager, _refresh_all_capture)
-                                return
-                        _refresh_all_capture()
 
+            def _render_watch_folders_module() -> None:
+                def toggle_watcher() -> None:
+                    if manager.is_watching():
+                        manager.stop_watching()
+                    else:
+                        ok, msg = manager.start_watching()
+                        if not ok:
+                            ui.notify(msg, type="warning")
+                            open_watcher_settings_dialog(manager, _refresh_all_capture)
+                            return
+                    _refresh_all_capture()
+
+                with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
+                    ui.label("Watch Folders Controls").classes("ll-section-label")
                     with ui.button(on_click=toggle_watcher, color=None).props("dense no-caps").classes(
                         "ll-btn-secondary text-xs w-full justify-between px-2.5"
                     ):
@@ -1417,120 +1476,132 @@ def create_capture_drawer(
                         ui.label(f"Companion Hotkey: {hk_txt}").classes("ll-num")
                         ui.label(f"Auto-Pair Window: {s.pair_window_s}s").classes("ll-num")
 
-            # 4B. Auto-Converge Capture Loop (Assisted Mode)
+            # 4. Active Source Module First, Optional Secondary Modules Cleanly Below
+            if cur_source == "PRESENTMON_BRIDGE":
+                _render_bridge_module(companion_mode=False)
+                _render_osltt_module(force_open=False)
+            elif cur_source == "OSLTT_COMPANION":
+                _render_osltt_module(force_open=True)
+                _render_bridge_module(companion_mode=True)
+            else:
+                _render_watch_folders_module()
+                _render_osltt_module(force_open=False)
+
+            # 4B. Auto-Converge Capture Loop (shown when OSLTT mode is active or OSLTT is connected/running)
             ac_snap = manager.auto_converge.snapshot()
             ac_running = bool(ac_snap.running)
+            if cur_source == "OSLTT_COMPANION" or snap.connected or ac_running:
+                def _persist_ac_settings(**overrides: Any) -> None:
+                    manager.patch_settings(**overrides)
 
-            def _persist_ac_settings(**overrides: Any) -> None:
-                manager.patch_settings(**overrides)
+                with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
+                    armed_ci_target = manager.effective_target_precision_ms(armed_tc)
+                    with ui.row().classes("w-full items-center justify-between gap-1"):
+                        ui.label("Auto-Converge Loop").classes("ll-section-label")
+                        ui.label(f"Target ±{armed_ci_target:g} ms · Assisted").classes(
+                            "text-[0.6875rem] ll-num ll-text-subtle"
+                        )
 
-            with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
-                armed_ci_target = manager.effective_target_precision_ms(armed_tc)
-                with ui.row().classes("w-full items-center justify-between gap-1"):
-                    ui.label("Auto-Converge Loop").classes("ll-section-label")
-                    ui.label(f"Target ±{armed_ci_target:g} ms · Assisted").classes(
-                        "text-[0.6875rem] ll-num ll-text-subtle"
-                    )
+                    with ui.grid(columns=2).classes("w-full gap-2"):
+                        ac_max_in = ui.number(
+                            "Max Runs",
+                            value=int(s.auto_converge_max_runs),
+                            min=3,
+                            max=50,
+                            step=1,
+                            on_change=lambda e: _persist_ac_settings(
+                                auto_converge_max_runs=max(3, min(50, int(e.value or 10)))
+                            ),
+                        ).props("dense outlined").classes("ll-num")
+                        ac_cd_in = ui.number(
+                            "Cooldown (s)",
+                            value=float(s.auto_converge_cooldown_s),
+                            min=0.0,
+                            max=30.0,
+                            step=0.5,
+                            on_change=lambda e: _persist_ac_settings(
+                                auto_converge_cooldown_s=max(0.0, min(30.0, float(e.value if e.value not in (None, "") else 2.0)))
+                            ),
+                        ).props("dense outlined").classes("ll-num")
 
-                with ui.grid(columns=2).classes("w-full gap-2"):
-                    ac_max_in = ui.number(
-                        "Max Runs",
-                        value=int(s.auto_converge_max_runs),
-                        min=3,
-                        max=50,
-                        step=1,
-                        on_change=lambda e: _persist_ac_settings(
-                            auto_converge_max_runs=max(3, min(50, int(e.value or 10)))
-                        ),
-                    ).props("dense outlined").classes("ll-num")
-                    ac_cd_in = ui.number(
-                        "Cooldown (s)",
-                        value=float(s.auto_converge_cooldown_s),
-                        min=0.0,
-                        max=30.0,
-                        step=0.5,
-                        on_change=lambda e: _persist_ac_settings(
-                            auto_converge_cooldown_s=max(0.0, min(30.0, float(e.value if e.value not in (None, "") else 2.0)))
-                        ),
-                    ).props("dense outlined").classes("ll-num")
+                    with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
+                        ac_ls_chk = ui.checkbox(
+                            "Reset LS Hotkey",
+                            value=bool(deck_state.get("ac_reset_ls")),
+                            on_change=lambda e: deck_state.__setitem__("ac_reset_ls", bool(e.value)),
+                        ).props("dense").classes("text-xs ll-text shrink-0").tooltip(
+                            "Toggle Lossless Scaling off/on between runs so WGC resets its capture-phase lock"
+                        )
 
-                with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
-                    ac_ls_chk = ui.checkbox(
-                        "Reset LS Hotkey",
-                        value=bool(deck_state.get("ac_reset_ls")),
-                        on_change=lambda e: deck_state.__setitem__("ac_reset_ls", bool(e.value)),
-                    ).props("dense").classes("text-xs ll-text shrink-0").tooltip(
-                        "Toggle Lossless Scaling off/on between runs so WGC resets its capture-phase lock"
-                    )
-                    def _persist_ac_hotkey(e: Any) -> None:
-                        cand = str(e.value or "").strip()
-                        if not cand:
-                            return
-                        try:
-                            parse_hotkey(cand)
-                        except ValueError:
-                            return
-                        _persist_ac_settings(auto_converge_ls_hotkey=cand)
-
-                    ac_hk_in = ui.input(
-                        "LS Hotkey",
-                        value=str(s.auto_converge_ls_hotkey or "Ctrl+Alt+S"),
-                        placeholder="Ctrl+Alt+S",
-                        on_change=_persist_ac_hotkey,
-                    ).props("dense outlined").classes("flex-1 min-w-0 ll-num")
-
-                if ac_running:
-                    for ctrl in (ac_max_in, ac_cd_in, ac_ls_chk, ac_hk_in):
-                        ctrl.disable()
-
-                    def _do_stop_ac() -> None:
-                        manager.stop_auto_converge(wait=False)
-                        ui.notify("Stopping Auto-Converge loop (ingested runs preserved)...", type="info")
-                        _refresh_all_capture()
-
-                    ui.button("Stop Loop", icon="stop_circle", on_click=_do_stop_ac).props(
-                        "dense no-caps"
-                    ).classes("ll-btn-danger text-xs w-full")
-                else:
-                    def _do_start_ac() -> None:
-                        if manager.armed_case_id is None:
-                            ui.notify("Arm a Test Case in Workbench first.", type="warning")
-                            return
-                        if not snap.connected:
-                            ui.notify("Connect your OSLTT device first.", type="warning")
-                            return
-                        hk_val = (str(ac_hk_in.value or "").strip() or "Ctrl+Alt+S")
-                        if deck_state.get("ac_reset_ls"):
-                            try:
-                                parse_hotkey(hk_val)
-                            except ValueError as exc:
-                                ui.notify(f"Invalid LS Hotkey: {exc}", type="warning")
+                        def _persist_ac_hotkey(e: Any) -> None:
+                            cand = str(e.value or "").strip()
+                            if not cand:
                                 return
-                        cfg = _build_osltt_config(deck_state)
-                        label_prefix = build_osltt_label(armed_tc) if armed_tc else ""
-                        try:
-                            manager.start_auto_converge(
-                                osltt_config=cfg,
-                                case_id=manager.armed_case_id,
-                                label_prefix=label_prefix,
-                                max_runs=max(3, int(ac_max_in.value or s.auto_converge_max_runs)),
-                                reset_ls_between_runs=bool(deck_state.get("ac_reset_ls")),
-                                ls_hotkey=hk_val,
-                                cooldown_s=max(0.0, float(ac_cd_in.value if ac_cd_in.value not in (None, "") else s.auto_converge_cooldown_s)),
-                                bridge_process=(deck_state.get("bridge_process") or "").strip(),
-                                bridge_require_fullscreen=bool(deck_state.get("bridge_require_fullscreen")),
-                            )
-                        except Exception as exc:
-                            ui.notify(f"Could not start Auto-Converge: {exc}", type="negative")
-                        _refresh_all_capture()
+                            try:
+                                parse_hotkey(cand)
+                            except ValueError:
+                                return
+                            _persist_ac_settings(auto_converge_ls_hotkey=cand)
 
-                    start_ac_btn = ui.button(
-                        "Start Auto-Converge",
-                        icon="autorenew",
-                        on_click=_do_start_ac,
-                    ).props("dense no-caps").classes("ll-btn-primary text-xs w-full")
-                    if manager.armed_case_id is None or not snap.connected:
-                        start_ac_btn.disable()
+                        ac_hk_in = ui.input(
+                            "LS Hotkey",
+                            value=str(s.auto_converge_ls_hotkey or "Ctrl+Alt+S"),
+                            placeholder="Ctrl+Alt+S",
+                            on_change=_persist_ac_hotkey,
+                        ).props("dense outlined").classes("flex-1 min-w-0 ll-num")
+
+                    if ac_running:
+                        for ctrl in (ac_max_in, ac_cd_in, ac_ls_chk, ac_hk_in):
+                            ctrl.disable()
+
+                        def _do_stop_ac() -> None:
+                            manager.stop_auto_converge(wait=False)
+                            ui.notify("Stopping Auto-Converge loop (ingested runs preserved)...", type="info")
+                            _refresh_all_capture()
+
+                        ui.button("Stop Loop", icon="stop_circle", on_click=_do_stop_ac).props(
+                            "dense no-caps"
+                        ).classes("ll-btn-danger text-xs w-full")
+                    else:
+                        def _do_start_ac() -> None:
+                            if manager.armed_case_id is None:
+                                ui.notify("Arm a Test Case in Workbench first.", type="warning")
+                                return
+                            if not snap.connected:
+                                ui.notify("Connect your OSLTT device first.", type="warning")
+                                return
+                            hk_val = (str(ac_hk_in.value or "").strip() or "Ctrl+Alt+S")
+                            if deck_state.get("ac_reset_ls"):
+                                try:
+                                    parse_hotkey(hk_val)
+                                except ValueError as exc:
+                                    ui.notify(f"Invalid LS Hotkey: {exc}", type="warning")
+                                    return
+                            cfg = _build_osltt_config(deck_state)
+                            label_prefix = build_osltt_label(armed_tc) if armed_tc else ""
+                            try:
+                                manager.start_auto_converge(
+                                    osltt_config=cfg,
+                                    case_id=manager.armed_case_id,
+                                    label_prefix=label_prefix,
+                                    max_runs=max(3, int(ac_max_in.value or s.auto_converge_max_runs)),
+                                    reset_ls_between_runs=bool(deck_state.get("ac_reset_ls")),
+                                    ls_hotkey=hk_val,
+                                    cooldown_s=max(0.0, float(ac_cd_in.value if ac_cd_in.value not in (None, "") else s.auto_converge_cooldown_s)),
+                                    bridge_process=(deck_state.get("bridge_process") or "").strip(),
+                                    bridge_require_fullscreen=bool(deck_state.get("bridge_require_fullscreen")),
+                                )
+                            except Exception as exc:
+                                ui.notify(f"Could not start Auto-Converge: {exc}", type="negative")
+                            _refresh_all_capture()
+
+                        start_ac_btn = ui.button(
+                            "Start Auto-Converge",
+                            icon="autorenew",
+                            on_click=_do_start_ac,
+                        ).props("dense no-caps").classes("ll-btn-primary text-xs w-full")
+                        if manager.armed_case_id is None or not snap.connected:
+                            start_ac_btn.disable()
 
             # 5. Recent Ingest Log (scoped refreshable so log updates don't rebuild drawer inputs)
             activity_log_section()

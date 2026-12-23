@@ -28,6 +28,7 @@ from analysis.case_matrix import (
     normalize_resolution,
     summarize_group_fields,
 )
+from analysis.environment import format_system_profile_label
 from analysis.invariants import format_app_setting_entry
 from analysis.settings import (
     INSTRUCTION_SUGGESTIONS,
@@ -917,7 +918,7 @@ def open_bulk_edit_group_dialog(
                 allow_mixed=(initial_summary["display_id"] is MIXED_SENTINEL),
             )
             sys_opts = _select_opts(
-                [(int(s["id"]), f"{s['gpu']} / {s['cpu']} ({s['gpu_driver']})") for s in (rd.get("system_profiles") or [])],
+                [(int(s["id"]), format_system_profile_label(s) or f"Profile #{s['id']}") for s in (rd.get("system_profiles") or [])],
                 allow_mixed=(initial_summary["system_profile_id"] is MIXED_SENTINEL),
                 allow_none=True,
             )

@@ -111,7 +111,12 @@ def main_page() -> None:
         state["project_id"] = int(pid)
         state["last_template"] = None
         state["studio_focus_case_ids"] = None
+        state["manual_capture_source_override"] = None
         active_wb_handles["handles"] = None
+        proj_obj = next((p for p in (state["projects"] or []) if int(p["id"]) == int(pid)), None)
+        if proj_obj is not None:
+            capture_mgr.apply_project_domain_source(proj_obj.get("primary_domain"))
+            capture_ui.refresh_deck()
         if open_workbench:
             state["active_tab"] = "workbench"
             _safe_nav_tabs()
@@ -416,45 +421,16 @@ def main_page() -> None:
 
             with ui.row().classes("w-full items-center justify-between flex-nowrap gap-2"):
                 with ui.row().classes("items-center gap-1.5 flex-nowrap min-w-0 overflow-hidden"):
-                    if snap.connected:
-                        osltt_dot = (
-                            "var(--ll-warning)" if snap.state in ("ARMED", "RUNNING") else "var(--ll-positive)"
-                        )
-                        state_txt = (
-                            f"Capturing {len(snap.shots)}/{snap.target_shots}"
-                            if snap.state == "RUNNING"
-                            else "Armed"
-                            if snap.state == "ARMED"
-                            else "Ready"
-                        )
-                        osltt_txt = f"OSLTT: {snap.port} ({state_txt})"
-                    else:
-                        osltt_dot = "var(--ll-text-subtle)"
-                        osltt_txt = "OSLTT: Offline"
-
-                    with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
-                        "ll-status-btn"
-                    ).tooltip("Toggle Live Capture Drawer"):
-                        with ui.row().classes("items-center gap-1.5 flex-nowrap"):
-                            ui.element("span").classes("ll-dot").style(f"background-color: {osltt_dot};")
-                            ui.label(osltt_txt).classes("ll-num whitespace-nowrap")
-
-                    ui.element("span").classes("ll-status-sep")
-
                     active_srcs = [
                         lbl
                         for lbl, path_val in (("OSLTT", s.osltt_dir), ("PM", s.presentmon_dir), ("CFX", s.capframex_dir))
                         if (path_val or "").strip()
                     ]
-                    if watching:
-                        w_dot = "var(--ll-positive)"
-                        w_txt = f"Watchers: {' + '.join(active_srcs) or 'Active'} ({capture_mgr.watcher_backend})"
-                    else:
-                        w_dot = "var(--ll-text-subtle)"
-                        w_txt = "Watchers: Off"
-
                     b_snap = capture_mgr.bridge.snapshot()
-                    if s.capture_source == "PRESENTMON_BRIDGE" or b_snap.state not in ("IDLE", "ERROR"):
+                    cur_src = s.capture_source or "PRESENTMON_BRIDGE"
+
+                    # Primary source status pill (PresentMon Bridge or Watch Folders)
+                    if cur_src in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION") or b_snap.state not in ("IDLE", "ERROR"):
                         if b_snap.state == "RECORDING":
                             w_dot = "var(--ll-positive)"
                             w_txt = f"PM Bridge: Recording ({b_snap.frames}f)"
@@ -468,15 +444,53 @@ def main_page() -> None:
                             w_dot = "var(--ll-danger)"
                             w_txt = "PM Bridge: Error"
                         else:
-                            w_dot = "var(--ll-text-subtle)"
+                            w_dot = "var(--ll-positive)" if cur_src == "PRESENTMON_BRIDGE" else "var(--ll-text-subtle)"
                             w_txt = "PM Bridge: Ready"
+                    elif watching:
+                        w_dot = "var(--ll-positive)"
+                        w_txt = f"Watchers: {' + '.join(active_srcs) or 'Active'} ({capture_mgr.watcher_backend})"
+                    else:
+                        w_dot = "var(--ll-text-subtle)"
+                        w_txt = "Watchers: Standby"
 
                     with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
                         "ll-status-btn"
-                    ).tooltip("Configure / Toggle Watch Folders"):
+                    ).tooltip("Toggle Live Capture Drawer"):
                         with ui.row().classes("items-center gap-1.5 flex-nowrap"):
                             ui.element("span").classes("ll-dot").style(f"background-color: {w_dot};")
                             ui.label(w_txt).classes("whitespace-nowrap")
+
+                    # Calm optional OSLTT status pill (prominent when connected or in OSLTT_COMPANION; muted Standby otherwise)
+                    if snap.connected or cur_src == "OSLTT_COMPANION":
+                        ui.element("span").classes("ll-status-sep")
+                        if snap.connected:
+                            osltt_dot = (
+                                "var(--ll-warning)" if snap.state in ("ARMED", "RUNNING") else "var(--ll-positive)"
+                            )
+                            state_txt = (
+                                f"Capturing {len(snap.shots)}/{snap.target_shots}"
+                                if snap.state == "RUNNING"
+                                else "Armed"
+                                if snap.state == "ARMED"
+                                else "Ready"
+                            )
+                            osltt_txt = f"OSLTT: {snap.port} ({state_txt})"
+                        else:
+                            osltt_dot = "var(--ll-text-subtle)"
+                            osltt_txt = "OSLTT · Standby"
+
+                        with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
+                            "ll-status-btn"
+                        ).tooltip("OSLTT Hardware Serial (optional)"):
+                            with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                                ui.element("span").classes("ll-dot").style(f"background-color: {osltt_dot};")
+                                ui.label(osltt_txt).classes("ll-num whitespace-nowrap ll-text-muted")
+                    else:
+                        ui.element("span").classes("ll-status-sep")
+                        with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
+                            "ll-status-btn"
+                        ).tooltip("OSLTT Hardware Serial (optional — click to open Live Capture)"):
+                            ui.label("OSLTT · Standby").classes("ll-text-subtle whitespace-nowrap")
 
                     if armed_tc:
                         ui.element("span").classes("ll-status-sep")

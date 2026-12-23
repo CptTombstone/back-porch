@@ -118,13 +118,14 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
     "system": RefTabSpec(
         collection_key="system_profiles",
         table_name="system_profile",
-        form_title="System Profile",
+        form_title="System Profile (Hardware & Tuning)",
         entity_label="System Profile",
         grid_cols=3,
         fields=(
-            FieldSpec("cpu", "CPU *", required=True),
-            FieldSpec("gpu", "GPU *", required=True),
-            FieldSpec("gpu_driver", "GPU Driver *", required=True),
+            FieldSpec("cpu", "CPU *", required=True, placeholder="e.g. Ryzen 7 9800X3D"),
+            FieldSpec("gpu", "GPU *", required=True, placeholder="e.g. RTX 5090"),
+            FieldSpec("ram", "RAM (optional)", placeholder="e.g. 64GB DDR5-6000 CL30"),
+            FieldSpec("tuning_notes", "Tuning / Notes (optional)", placeholder="e.g. Stock / Undervolt 0.890V / PBO -20"),
             FieldSpec("gpu_ref_clock_mhz", "GPU Ref Clock (MHz)", kind="number", positive=True, min_val=1, step=10, placeholder="e.g. 2950", num_type=float),
             FieldSpec("gpu_idle_power_w", "GPU Idle Power (W)", kind="number", min_val=0, step=1, placeholder="e.g. 40", num_type=float),
             FieldSpec("gpu_tdp_w", "GPU TDP (W)", kind="number", positive=True, min_val=1, step=5, placeholder="e.g. 575", num_type=float),
@@ -133,7 +134,7 @@ _GENERIC_TAB_SPECS: dict[str, RefTabSpec] = {
         columns=(
             ("CPU", "flex-1", lambda s: s["cpu"], "ll-text"),
             ("GPU", "flex-1", lambda s: s["gpu"], "font-medium ll-text"),
-            ("Driver", "w-28", lambda s: s["gpu_driver"], "ll-num ll-text-muted"),
+            ("RAM / Tuning", "flex-1", lambda s: " · ".join(p for p in (s.get("ram"), s.get("tuning_notes")) if p) or "Stock", "ll-text-muted truncate"),
             ("Ref Clock", "w-24", lambda s: f"{s['gpu_ref_clock_mhz']:g} MHz" if s.get("gpu_ref_clock_mhz") is not None else "—", "ll-num ll-text-muted"),
             ("Idle / TDP", "w-28", lambda s: (
                 f"{s['gpu_idle_power_w']:g}W / {s['gpu_tdp_w']:g}W"

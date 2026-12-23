@@ -8,10 +8,15 @@ from nicegui import run, ui
 from analysis.metrics import (
     DEFAULT_CI_TARGET_MODE,
     DEFAULT_CI_TARGET_PCT,
+    DEFAULT_PROJECT_DOMAIN,
     PRECISION_TIERS,
+    PROJECT_DOMAIN_ORDER,
+    PROJECT_DOMAINS,
     format_project_precision_summary,
     normalize_ci_target_mode,
+    normalize_project_domain,
     precision_tier_for_config,
+    project_domain_meta,
 )
 from analysis.settings import COMMON_SETTING_TEMPLATES
 import publish_release as release_exporter
@@ -153,16 +158,71 @@ def format_compact_sample_count(count: int | None) -> str:
     return f"{n / 1_000_000.0:.2f}M"
 
 
+def _render_primary_domain_selector(
+    *,
+    init_domain: str = DEFAULT_PROJECT_DOMAIN,
+    on_change: Callable[[str], None] | None = None,
+) -> Callable[[], str]:
+    """Render crisp 4-domain Primary Domain selector with contextual 1-line helper hint."""
+    state: dict[str, str] = {"domain": normalize_project_domain(init_domain)}
+
+    with ui.column().classes("w-full gap-1.5"):
+        ui.label("Primary Benchmark Domain").classes("ll-section-label")
+
+        @ui.refreshable
+        def _pills() -> None:
+            cur = state["domain"]
+            with ui.row().classes("w-full gap-1.5 flex-nowrap"):
+                for dom_key in PROJECT_DOMAIN_ORDER:
+                    meta = PROJECT_DOMAINS[dom_key]
+                    is_on = cur == dom_key
+
+                    def _pick(k: str = dom_key) -> None:
+                        if state["domain"] == k:
+                            return
+                        state["domain"] = k
+                        _pills.refresh()
+                        if on_change is not None:
+                            on_change(k)
+
+                    ui.button(
+                        str(meta["label"]),
+                        icon=str(meta["icon"]),
+                        color=None,
+                        on_click=_pick,
+                    ).props("dense no-caps").classes(
+                        ("ll-btn-primary" if is_on else "ll-btn-secondary") + " text-xs flex-1"
+                    )
+            ui.label(str(PROJECT_DOMAINS[cur]["hint"])).classes("text-[0.6875rem] ll-text-subtle leading-snug")
+
+        _pills()
+
+    return lambda: state["domain"]
+
+
 def open_edit_project_dialog(
     editing_proj: dict[str, Any],
     *,
     on_saved: Callable[[], None],
 ) -> None:
-    """Open the Edit Project modal with target runs, min shots, and unified Precision Target."""
-    with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-md p-5 gap-3"):
+    """Open the Edit Project modal with Primary Domain, target runs, min samples, and Precision Target."""
+    init_dom = normalize_project_domain(editing_proj.get("primary_domain"))
+    init_dom_meta = project_domain_meta(init_dom)
+
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-lg p-5 gap-3"):
         with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
             ui.label(f"Edit Project #{editing_proj['id']}").classes("text-base font-semibold ll-text")
             ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+
+        shots_holder: dict[str, Any] = {"ctrl": None}
+
+        def _on_dom_change(new_dom: str) -> None:
+            ctrl = shots_holder.get("ctrl")
+            if ctrl is not None:
+                ctrl.props(f'label="{project_domain_meta(new_dom)["sample_target_label"]}"')
+                ctrl.update()
+
+        read_domain = _render_primary_domain_selector(init_domain=init_dom, on_change=_on_dom_change)
 
         name_in = ui.input("Name *", value=editing_proj.get("name") or "").props("dense outlined").classes("w-full")
         desc_in = ui.textarea("Description", value=editing_proj.get("description") or "").props(
@@ -175,10 +235,11 @@ def open_edit_project_dialog(
                 min=1,
             ).props("dense outlined").classes("flex-1 ll-num")
             shots_in = ui.number(
-                "Min Valid Shots / Run",
+                str(init_dom_meta["sample_target_label"]),
                 value=int(editing_proj.get("min_valid_shots_per_run") or 30),
                 min=1,
             ).props("dense outlined").classes("flex-1 ll-num")
+            shots_holder["ctrl"] = shots_in
 
         read_precision = _render_precision_target_selector(
             init_mode=str(editing_proj.get("ci_target_mode") or DEFAULT_CI_TARGET_MODE),
@@ -194,11 +255,13 @@ def open_edit_project_dialog(
             t_runs = max(1, int(runs_in.value or 3))
             m_shots = max(1, int(shots_in.value or 30))
             ci_mode, ci_pct, ci_abs = read_precision()
+            prim_dom = read_domain()
             try:
                 services.update_project(
                     int(editing_proj["id"]),
                     name=name_val,
                     description=desc_in.value,
+                    primary_domain=prim_dom,
                     target_runs_per_case=t_runs,
                     min_valid_shots_per_run=m_shots,
                     target_ci_moe_ms=ci_abs,
@@ -271,23 +334,41 @@ def open_new_project_wizard(
             # =================================================================
             with ui.step("Project Details & Targets", icon="tune"):
                 with ui.column().classes("w-full py-2 gap-3"):
-                    ui.label("Configure project metadata and statistical precision targets.").classes(
-                        "text-xs ll-text-muted"
+                    wiz_shots_holder: dict[str, Any] = {"ctrl": None, "user_edited": False}
+
+                    def _on_wiz_dom_change(new_dom: str) -> None:
+                        ctrl = wiz_shots_holder.get("ctrl")
+                        dmeta = project_domain_meta(new_dom)
+                        if ctrl is not None:
+                            ctrl.props(f'label="{dmeta["sample_target_label"]}"')
+                            if not wiz_shots_holder["user_edited"]:
+                                ctrl.value = int(dmeta["default_sample_target"])
+                            ctrl.update()
+
+                    read_wiz_domain = _render_primary_domain_selector(
+                        init_domain="framerate",
+                        on_change=_on_wiz_dom_change,
                     )
+
                     name_in = ui.input(
-                        "Name *", placeholder="e.g. Lossless Scaling 3.3.0 Release"
+                        "Name *", placeholder="e.g. Cyberpunk 2077 DLSS-SR Scaling"
                     ).props("dense outlined").classes("w-full")
                     desc_in = ui.textarea(
                         "Description",
-                        placeholder="Hardware rig, driver version, or test matrix notes (optional)",
-                    ).props("dense outlined rows=3").classes("w-full")
+                        placeholder="Hardware rig, test notes, or experiment hypothesis (optional)",
+                    ).props("dense outlined rows=2").classes("w-full")
                     with ui.row().classes("w-full gap-3 flex-nowrap"):
                         runs_in = ui.number(
                             "Target Runs / Case", value=3, min=1
                         ).props("dense outlined").classes("flex-1 ll-num")
+                        init_wmeta = project_domain_meta("framerate")
                         shots_in = ui.number(
-                            "Min Valid Shots / Run", value=30, min=1
+                            str(init_wmeta["sample_target_label"]),
+                            value=int(init_wmeta["default_sample_target"]),
+                            min=1,
+                            on_change=lambda _e: wiz_shots_holder.__setitem__("user_edited", True),
                         ).props("dense outlined").classes("flex-1 ll-num")
+                        wiz_shots_holder["ctrl"] = shots_in
 
                     read_precision = _render_precision_target_selector(
                         init_mode=DEFAULT_CI_TARGET_MODE,
@@ -304,6 +385,7 @@ def open_new_project_wizard(
                         return {
                             "name": name_val,
                             "description": desc_in.value,
+                            "primary_domain": read_wiz_domain(),
                             "target_runs_per_case": max(1, int(runs_in.value or 3)),
                             "min_valid_shots_per_run": max(1, int(shots_in.value or 30)),
                             "target_ci_moe_ms": ci_abs,
@@ -669,6 +751,7 @@ def open_new_project_wizard(
                             ms = build_matrix_planner_state(
                                 fresh_rd,
                                 project_id=wiz["created_project_id"],
+                                primary_domain=read_wiz_domain(),
                             )
                             ms["modes"]["application_id"] = "const"
                             ms["const_vals"]["application_id"] = int(wiz["selected_app_id"])
@@ -1033,13 +1116,19 @@ def render_projects_tab(
                         ).props("dense").tooltip("Include in cumulative GitHub Release ZIP (is_published)")
 
                     # Name, Description & Targets subtitle
+                    p_dom_meta = project_domain_meta(p.get("primary_domain"))
                     with ui.column().classes("flex-1 min-w-[14rem] gap-0.5"):
-                        ui.label(p["name"]).classes("text-[0.845rem] font-semibold ll-text truncate")
+                        with ui.row().classes("items-center gap-1.5 flex-nowrap min-w-0"):
+                            ui.label(p["name"]).classes("text-[0.845rem] font-semibold ll-text truncate")
+                            ui.label(str(p_dom_meta["short_label"])).classes(
+                                "ll-badge ll-badge-info text-[0.625rem] shrink-0"
+                            ).tooltip(f"Primary Domain: {p_dom_meta['label']}")
                         desc_bits: list[str] = []
                         if p.get("description"):
                             desc_bits.append(str(p["description"]))
+                        unit_word = "shots" if p_dom_meta["requires_latency_inputs"] else "frames"
                         desc_bits.append(
-                            f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} samples/run · CI {ci_summary_lbl}"
+                            f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} {unit_word}/run · CI {ci_summary_lbl}"
                         )
                         ui.label(" · ".join(desc_bits)).classes("text-xs ll-text-muted truncate")
 
