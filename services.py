@@ -85,7 +85,7 @@ from analysis.waveform import (
     parse_waveform_flags,
 )
 from capture.process_identity import CaptureProcessSnapshot, format_start_time_local
-from db import get_connection, get_db_cache_token
+from db import get_connection, get_db_cache_token, get_env_bool
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv, parse_osltt_raw_csv
 from parsers.presentmon import parse_presentmon_csv
@@ -642,11 +642,11 @@ _LAST_PROFILE: dict[str, dict[str, Any]] = {}
 
 
 def _profiling_enabled() -> bool:
-    return os.environ.get("LATENCY_LAB_PROFILE", "").strip().lower() in ("1", "true", "yes")
+    return get_env_bool("PROFILE", default=False)
 
 
 def log_slow_operation(stage: str, elapsed_ms: float, *, threshold_ms: float = 50.0, detail: str = "") -> None:
-    """When LATENCY_LAB_PROFILE=1, warn if a SQL/stats/UI operation exceeds threshold_ms."""
+    """When BACK_PORCH_PROFILE=1 (or legacy LATENCY_LAB_PROFILE=1), warn if an operation exceeds threshold_ms."""
     if _profiling_enabled() and elapsed_ms >= threshold_ms:
         suffix = f" ({detail})" if detail else ""
         _PROFILE_LOGGER.warning("[slow:%s] %.1f ms (threshold %.0f ms)%s", stage, elapsed_ms, threshold_ms, suffix)
@@ -5474,7 +5474,7 @@ def import_osltt_direct(
     trigger_mode: str | None = None,
     sensor_type: str | None = None,
     mouse_action: str | None = None,
-    osltt_version: str | None = "LatencyLab-Direct",
+    osltt_version: str | None = "BackPorch-Direct",
     firmware_version: str | None = None,
     board_name: str | None = None,
     run_id: int | None = None,

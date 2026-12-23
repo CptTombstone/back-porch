@@ -149,7 +149,7 @@ def open_watcher_settings_dialog(
             cfx_in = ui.input(
                 "CapFrameX Captures Folder (watches *.json)",
                 value=s.capframex_dir,
-                placeholder=r"e.g. D:\Documents\CapFrameX\Captures\LatencyLab",
+                placeholder=r"e.g. D:\Documents\CapFrameX\Captures\BackPorch",
             ).props("dense outlined").classes("w-full ll-num")
             backup_in = ui.input(
                 "Tier 2 Direct OSLTT CSV Backup Folder (saved using Test Case label)",
@@ -1224,7 +1224,7 @@ def create_capture_drawer(
                             with ui.row().classes("w-full items-start gap-2 ll-callout ll-callout-warn text-xs"):
                                 ui.icon("warning_amber", size="15px").classes("ll-text-warning shrink-0 mt-0.5")
                                 ui.label(
-                                    "pyserial is not installed. Run `pip install pyserial` and restart Latency Lab."
+                                    "pyserial is not installed. Run `pip install pyserial` and restart Back Porch."
                                 ).classes("ll-text")
                         else:
                             _render_hw_connection_section(manager, deck_state, snap, _refresh_all_capture)

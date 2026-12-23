@@ -1314,7 +1314,7 @@ def render_chart_studio_workspace(
                         target_runs_per_case,
                         omnibus,
                     )
-                    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", proj["name"]).strip("_") or "latency_chart"
+                    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", proj["name"]).strip("_") or "chart"
                     if cfg_snap.chart_type == "waterfall":
                         suffix = f"waterfall_{cfg_snap.waterfall_layout}"
                     elif cfg_snap.chart_type == "scaling":
@@ -1325,7 +1325,7 @@ def render_chart_studio_workspace(
                         suffix = f"pareto_{cfg_snap.pareto_x_metric}_vs_{cfg_snap.pareto_y_metric}"
                     else:
                         suffix = cfg_snap.chart_type
-                    ui.download(payload, filename=f"{safe_name}_{suffix}.{fmt}")
+                    ui.download(payload, filename=f"back_porch_{safe_name}_{suffix}.{fmt}")
 
                 with ui.row().classes("w-full gap-1.5 flex-nowrap"):
                     ui.button(

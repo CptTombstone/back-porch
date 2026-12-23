@@ -3,7 +3,7 @@
   <rect x="0" y="0" width="2258" height="1840" fill="#0B1120"/>
   <rect x="0" y="0" width="2258" height="74" fill="#111A2E"/>
   <line x1="0" y1="74" x2="2258" y2="74" stroke="#1E293B" stroke-width="1.5"/>
-  <text x="64" y="34" fill="#F8FAFC" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="bold">Latency Lab v2 — Database Entity-Relationship Diagram</text>
+  <text x="64" y="34" fill="#F8FAFC" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="bold">Back Porch v3.0 — Database Entity-Relationship Diagram</text>
   <text x="64" y="56" fill="#94A3B8" font-family="Segoe UI, Arial, sans-serif" font-size="13">Data Vault Architecture · 29 Tables (11 Reference Dimensions · 4 Design/Execution · 2 Capture Hub · 12 Grain-Adjusted Satellites) · 4 Curated Views</text>
   <text x="64" y="100" fill="#94A3B8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="bold" letter-spacing="0.8">1. REFERENCE DIMENSIONS</text>
   <text x="524" y="100" fill="#94A3B8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="bold" letter-spacing="0.8">2. EXPERIMENTAL DESIGN &amp; EXECUTION</text>

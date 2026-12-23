@@ -1,56 +1,42 @@
-# Latency Lab
+# Back Porch (v3.0)
 
-A local laboratory desktop-style web application for organizing, capturing, analyzing, and comparing end-to-end system input latency measurements from **OSLTT** alongside pipeline latency, frame-pacing, and hardware telemetry from **PresentMon 2.6** and **CapFrameX**.
+*Formerly **Latency Lab*** — a local desktop-style PC game benchmarking workbench for organizing, capturing, analyzing, and comparing **Framerate**, **Frametime**, **Efficiency**, and **HW/SW Latency** across **PresentMon Bridge**, **OSLTT 2.0**, **PresentMon**, and **CapFrameX**.
+
+Repository: <https://github.com/CptTombstone/back-porch>
 
 ## Features
 
-### 4-Tab Desktop Shell & Theme System
+### 5-Tab Desktop Shell & Theme System
 
-* **CapFrameX-Inspired Dark & Light Modes**: Flat, high-density desktop layout with tabbed workspaces (`1. Projects`, `2. Workbench`, `3. Chart Studio`, `4. Library & DB`), active project switcher, instant Dark/Light toggle, a persistent bottom status bar (`OSLTT`, `Watchers`, `Armed` target, `SQLite WAL` sample count), and a global slide-out **Live Capture** right drawer accessible from any tab.
-* **Projects Portfolio & Release Publishing (`1. Projects`)**: Create and edit projects, track run completion with progress bars and Data Health outlier badges, mark projects for publication (`is_published`), and export sanitized public release archives (**Publish Release ZIP** via `publish_release.py`).
-* **Hardware, Apps & Tech Library (`4. Library & DB`)**: Dedicated inline manager for normalized **Applications** (`title`, `executable`, `version`) and their linked **Settings Presets** (`name`, canonicalized `settings_json`), plus Displays, System Profiles, Operating Systems, Peripherals, and composable **Pipeline Tech Configs**.
+* **CapFrameX-Inspired Dark & Light Modes**: Flat, high-density desktop layout (`Comfortable` and `Compact` densities) with five dedicated tabs (`1. Projects`, `2. Workbench`, `3. Compare`, `4. Chart Studio`, `5. Library & DB`), active project switcher, instant Dark/Light toggle, persistent bottom status bar (`PM Bridge` / `Watchers`, optional `OSLTT`, `Armed` target, `SQLite WAL` sample count), and a global slide-out **Live Capture** right drawer accessible from any tab.
+* **Projects Portfolio, 3-Step Wizard & Release Publishing (`1. Projects`)**: Launch new studies through a guided **3-Step Project Wizard** (Study Metadata & Domain -> Scope & App Compatibility -> **Plan Experiment Matrix**), track run completion with progress bars and Data Health / CI convergence badges, mark projects for publication (`is_published`), and export sanitized public release archives (**Publish Release ZIP** via `publish_release.py`).
+* **Interactive Cross-Case & Cross-Run Compare (`3. Compare`)**: Pin test cases or individual runs from any project into a persistent compare tray to inspect side-by-side **Bars**, **Scaling / L-Shape Curves**, **Variances**, **Distributions**, and **OSLTT Waveforms**, with high-DPI PNG export.
+* **Hardware, Apps & Tech Library (`5. Library & DB`)**: Dedicated inline manager for normalized **Applications**, **Application Versions**, **Scenes / Test Routes**, **Tracked Settings**, **Settings Presets**, and **App Tech Compatibility**, alongside Displays, System Profiles, Operating Systems, Peripherals, and composable **Pipeline Tech Configs**.
 
-### Experimental Design & Data Model (v2)
+### Multi-Domain Benchmarking & Statistical Precision
 
-* **Composable Pipeline Tech Stack**: Stack multiple ordered pipeline technologies per test case (e.g., `Reflex` + `DLSS-FG` + `Reflex 2 Frame Warp (Mod)`, `DLSS-MFG`, `Smooth Motion`, `FSR-FG`, `AFMF`, `XeFG`, `LSFG`) with per-stage parameters (`QT`, `WGC`/`DXGI`, Flow Scale, Quality Preset, App/Model versions).
-* **Input Stimulus Tracking**: Track exact input stimuli (`Click`, `Hold Click`, `Mouse Move`, `Key Press`, `Gamepad`, `Audio`) and OSLTT `Mouse Action` labels so software latency metrics (`MsClickToPhotonLatency` vs. `MsAllInputToPhotonLatency` / `MsPCLatency`) and hardware triggers stay aligned.
-* **Zero-Copy Capture Sharing**: Built on a normalized Hub-and-Satellite SQLite WAL schema (`hub_capture` + `lnk_run_capture`). Matching runs from other projects can be linked with zero data duplication, and orphan captures are cleaned up automatically on delete.
+* **Unified Metric Registry (`analysis/metrics.py`)**: First-class support for **Framerate** (`Avg FPS`, `1% Low FPS`, `0.1% Low FPS`), **Frametime** (`Avg`, `P99`, `P99.9`, `|Animation Error|`), **Efficiency** (`GPU Power W`, `mJ/frame`), and **Latency** (strictly separating **OSLTT Hardware E2E** from **PresentMon / CapFrameX Software PC Latency**).
+* **Mathematically Sound Estimators**: Computes Average FPS via harmonic mean (`1000 / mean(frametime_ms)`), derives `1%` / `0.1%` Low FPS from `P99` / `P99.9` frametimes, and computes Energy per Frame (`avg_gpu_power_w * avg_frametime_ms` in `mJ/frame`).
+* **Relative & Tiered CI Precision Targets**: Tracks run-to-run 95% CI Margin of Error in the active metric's native unit (supporting relative `%` targets such as `±2.5%` and tiered/absolute thresholds) alongside Kruskal-Wallis omnibus tests, Holm-Bonferroni pairwise Mann-Whitney U tests, two-tier IQR + `3σ` MAD outlier detection, and deterministic waveform pattern classification (`analysis/patterns.py`).
 
-### Master-Detail Workbench (`2. Workbench`)
+### Experimental Design & Data Vault Architecture
 
-* **Hierarchical Outliner & Atomic Facets**: Recessed left tree (`Group -> Test Case -> Run`) with `Group by` selector, live search, collapsible atomic **Facets** (`Technology / Feature`, `Version`, `Capture / Mode`, `Queue Target`, `Pattern`, `Status`), flat color-coded pipeline tech tags, and quick `Arm` actions.
-* **Context-Sensitive Apache ECharts Analytics**:
-  * **Level 1 — Condition Group**: Horizontal latency comparison bars with `±1 SD` error bars, auto-scaled bounds, subset Kruskal-Wallis omnibus test, sortable comparison table, and one-click **Send to Chart Studio**.
-  * **Level 2 — Test Case**: Switch between **Run-to-Run Boxplot + Jittered Scatter** and **Shots Over Time** (all included runs with dotted run boundaries and pooled Median / `±1 SD` band), Run-to-Run Consistency & pairwise Holm-Bonferroni Mann-Whitney U table, and Pooled Pipeline / Telemetry breakdown.
-  * **Level 3 — Individual Run**: Shot-by-shot scatter with Median, `±1 SD` band, and IQR outlier fence lines—click any dot or checkbox to toggle `is_excluded` in SQLite—plus per-sample outlier reason tooltips, `Exclude All Outliers`, `Discard & Re-arm`, and Derived Overhead / Hardware Telemetry.
+* **Normalized Application Model**: Separates stable **Application** identity (`title`, `executable_name`) from **Versions** (`application_version`), reusable **Scenes / Routes** (`application_scene`), optional per-game **Tracked Settings** (`application_setting_def`), named baseline **Presets** (`application_presets`), and **App Tech Compatibility** — while dynamic test variables (`resolution`, `refresh_rate`, `vsync`, `fps_cap`, `gpu_driver_version`, pipeline stages, and sparse `setting_overrides_json`) live strictly on `test_case`.
+* **Modular Composable Pipeline Stages**: Stack ordered pipeline technologies across **Reconstruction / Upscaling** (`DLSS-SR`, `DLSS-RR`, `FSR`, `XeSS`, `TSR`, `Native`), **Frame Generation** (`DLSS-FG`, `DLSS-MFG`, `FSR-FG`, `AFMF`, `XeFG`, `Smooth Motion`, `LSFG`), and **Latency Reduction / Reprojection** (`Reflex`, `Reflex 2 Frame Warp`, `Anti-Lag 2`) with model versions, preset letters (`A`–`M`), and architecture/quantization variants (`CNN`, `TRN`, `TRNv2`, `INT8`, etc.).
+* **Data Vault SQLite (`back_porch.db`)**: Built on a normalized Hub-and-Satellite SQLite WAL schema (`hub_capture` + `lnk_run_capture` + grain-adjusted satellites) enabling zero-copy capture sharing across projects and automatic orphan cleanup. Defaults to **`back_porch.db`** on fresh installs with **non-destructive, automatic fallback** to any existing **`latency_lab.db`** (never auto-renaming or creating a competing empty database).
 
-### Live Capture Drawer (Tier 1 & Tier 2)
+### Modular Live Capture Sources & Host Environment Snapshotting
 
-* **Tier 1 — Smart Folder Watcher & Auto-Pairing**: Arm any test case and let Latency Lab watch your **OSLTT**, **PresentMon**, and **CapFrameX** folders (`watchdog` OS events with a built-in polling fallback). Uses Windows exclusive file-lock checks so files are only ingested after the writer closes them, and automatically pairs captures arriving within a configurable time window onto the same `test_run`.
-* **Tier 2 — Direct OSLTT Serial Controller**: Connect directly to OSLTT 2.0 hardware (Seeed XIAO M0 / Adafruit Feather M0) over USB serial (`pyserial`), sync shot count, interval, trigger mode, and `Mouse Action` straight from the armed test case, stream shots live with an exact NumPy port of OSLTT's edge-detection processor, and optionally export test-case-named `*-PROCESSED-OSLTT.csv` backups.
-* **Single-Button Companion Hotkey**: Automatically sends a configurable global Windows hotkey (default: `Shift+PageDown` via Win32 `SendInput`) on OSLTT Shot #1 to start **PresentMon 2.6** or **CapFrameX**—supporting both **Start Only (Timed)** and **Toggle (Start on Shot #1, Stop on Finish)** modes.
+* **PresentMon Bridge (First-Class Managed SDK)**: Launches and coordinates a local PresentMon SDK bridge with global Win32 hotkey support (`RegisterHotKey` + Raw Input fallback), timed or manual toggle capture, audio cues, live FPS/frametime telemetry, and optional **Auto-Converge** multi-run sampling.
+* **OSLTT 2.0 Hardware Serial (Optional)**: Connects directly to OSLTT 2.0 hardware (Seeed XIAO M0 / Adafruit Feather M0) over USB serial (`pyserial`), syncs shot count, interval, trigger mode, and `Mouse Action` from the armed test case, streams shots + raw optical waveforms with an exact NumPy port of OSLTT's edge-detection processor, and pairs companion PresentMon captures automatically.
+* **Watch Folders (Passive Auto-Ingest)**: Watches **PresentMon**, **CapFrameX**, and **OSLTT** export folders (`watchdog` OS events with a built-in polling fallback) using Windows exclusive file-lock checks and configurable auto-pairing windows.
+* **Automatic Host Environment Snapshotting (`sat_run_environment`)**: Captures observed runtime metadata (`gpu_driver_version`, `os_build`, `display_refresh_hz`, `display_resolution`) on live runs without blocking arming, enabling automatic cross-run confound detection separate from planned `system_profile` hardware identity.
 
-### Multi-Source Telemetry, Statistics & Waveform Diagnostics
+### Master-Detail Workbench (`2. Workbench`) & Chart Studio (`4. Chart Studio`)
 
-* **OSLTT, PresentMon 2.6 & CapFrameX**:
-  * **OSLTT**: Hardware end-to-end latency (`Click`, `Processing`, `Display`, `Total`) via CSV import or Direct Serial.
-  * **PresentMon 2.6**: Frame pacing (`PresentMode`, `Generated Frame %`, `|Animation Error|`, `PSO Compile Count`), GPU/CPU telemetry (including `VRAM Used`), and per-frame latency (`MsPCLatency`, `MsClickToPhotonLatency`, `MsAllInputToPhotonLatency`, `InstrumentedLatency`, `MsRenderPresentLatency`, `MsUntilDisplayed`).
-  * **CapFrameX**: LibreHardwareMonitor hardware sensors, frame pacing, and per-frame `PcLatency`.
-* **Statistical Analysis & Guardrails**:
-  * Per-run and combined Geomean, Mean, Median, StdDev, and P95 metrics.
-  * Project-level, group-level, and run-to-run Kruskal-Wallis omnibus tests and Holm-Bonferroni adjusted pairwise Mann-Whitney U tests.
-  * Shared IQR + `3σ` MAD outlier detection (with explainable per-sample tooltips), DWM composition checks, shader PSO compile flags, FPS cap/GPU-bound checks, run-variance diagnostics, and derived Peripheral + Display Overhead / Frame Warp Savings.
-* **Deterministic Waveform Pattern Classifier (`analysis/patterns.py`)**:
-  * Classifies each run's ordered latency sequence individually (preventing false wrap triggers across run boundaries) into **Phase Drift** (`sawtooth_drift` with wrap amplitude & beat period), **Bimodal / Phase-Locked** (`bimodal` via Sarle's Bimodality Coefficient), **Spikes / Stutter** (`spikes`), **Regime Shift** (`regime_shift`), or **Stable** (`stable`).
-  * Aggregated per test case and surfaced via Workbench header badges, metric tooltips, and the `Pattern` facet filter.
-
-### Chart Studio (`3. Chart Studio` — 300 DPI PNG Export)
-
-* **Publication-Ready Matplotlib Renderers** (in Dark & Light export themes):
-  * **Horizontal Bars**, **Vertical Bars** (with dual-axis telemetry overlays including GPU Power, GPU Load/Busy, VRAM, and FPS), and **Range Plots**.
-  * **Pipeline Waterfall**: Decomposes paired OSLTT + PresentMon runs into `HID Input → OS / Input → Game CPU → Render Queue + GPU → Composite / Flip Wait → Display → End-to-End Total` in either **Stepped Waterfall (1 Case)** or **Stacked Breakdown (Compare Cases)** layouts.
-  * **Reprojection / Frame Warp Awareness**: Automatically visualizes latency reductions below unwarped PresentMon PC Latency as hatched **Frame Warp Savings** pullback bars when a `REPROJECTION_WARP` technology is active.
-  * **Stage & Facet Filtering**: Filter by Latency Stage (`Auto`, `Hardware E2E`, `Software PC Latency`), Application, Input Stimulus, and Pipeline Tech facets, with per-case custom labels and colors.
+* **Hierarchical Outliner & Atomic Facets**: Recessed left tree (`Group -> Test Case -> Run`) with `Group by` selector, live search, collapsible atomic facets, deterministic version-keyed color shifts, and one-click `Arm` / `Send to Compare` / `Send to Chart Studio`.
+* **Context-Sensitive Apache ECharts Analytics**: Level 1 (Condition Group comparison bars + omnibus test), Level 2 (Run-to-Run Boxplot/Scatter, Shots/Frametime Over Time, Waveforms, Run Consistency & Pooled Pipeline Breakdown), and Level 3 (Per-shot/frame inspection, click-to-exclude outliers, waveform inspector, and telemetry).
+* **Publication-Ready Chart Studio (300 DPI PNG & SVG)**: Supports **Horizontal Bars**, **Vertical Bars** (with dual-axis telemetry overlays), **Range Plots**, **Scaling / Scaling Bands**, **Pareto Frontier**, and **Pipeline Waterfall** (with Frame Warp Savings visualization), using shared invariant-collapsing compound subtitle pills in both Dark and Light export themes.
 
 ## Requirements
 
@@ -62,10 +48,15 @@ A local laboratory desktop-style web application for organizing, capturing, anal
 
 ### Quick Install (Windows)
 
-1. Double-click **`install.bat`** (or run `.\install.ps1` in PowerShell). This verifies Python 3.11+, creates `.venv`, installs `requirements.txt`, verifies all package imports, and initializes or migrates `latency_lab.db`.
-   * **Fetch latest public dataset:** Run `.\install.ps1 -FetchLatestDb` (or answer `y` when prompted on a fresh install) to automatically download the latest release dataset ZIP from GitHub Releases, extract `latency_lab.db`, and run automatic schema migration (e.g., upgrading `dataset-v0.1.0` snapshots to the normalized `application_presets` schema). Add `-Force` to overwrite an existing local `latency_lab.db` (the previous DB is always backed up to `latency_lab.db.bak` first).
+```bash
+git clone https://github.com/CptTombstone/back-porch.git
+cd back-porch
+```
+
+1. Double-click **`install.bat`** (or run `.\install.ps1` in PowerShell). This verifies Python 3.11+, creates `.venv`, installs `requirements.txt`, verifies package imports, and initializes `back_porch.db` (or automatically migrates an existing `latency_lab.db`).
+   * **Fetch latest public dataset:** Run `.\install.ps1 -FetchLatestDb` (or answer `y` when prompted on a fresh install) to download the latest release dataset ZIP from GitHub Releases, extract the database, and run automatic schema migration. Add `-Force` to overwrite an existing local DB (the previous DB is always backed up to `.bak` first).
    * *(To perform a clean rebuild of `.venv` later, run `.\install.ps1 -RecreateVenv`.)*
-2. Double-click **`run.bat`** to start Latency Lab (it will run `install.bat` automatically if `.venv` does not exist yet).
+2. Double-click **`run.bat`** to start Back Porch (it will run `install.bat` automatically if `.venv` does not exist yet).
 3. Open `http://localhost:8080` in your browser.
 
 ### Manual Setup (Windows / macOS / Linux)
@@ -92,59 +83,43 @@ A local laboratory desktop-style web application for organizing, capturing, anal
    python main.py
    ```
 
-4. Open `http://localhost:8080` in your browser. A fresh v2 SQLite database is initialized automatically on first launch.
+4. Open `http://localhost:8080` in your browser. A fresh `back_porch.db` SQLite database is initialized automatically on first launch (or an existing `latency_lab.db` in the project directory is opened seamlessly via automatic legacy fallback).
+
+### Environment Variables
+
+All `BACK_PORCH_*` variables automatically fall back to their legacy `LATENCY_LAB_*` counterparts if unset:
+
+| Variable | Legacy Alias | Purpose |
+| :--- | :--- | :--- |
+| `BACK_PORCH_DB` | `LATENCY_LAB_DB` | Explicit path to the SQLite database file (overrides auto-detection). |
+| `BACK_PORCH_RELOAD` | `LATENCY_LAB_RELOAD` | Set to `1` to opt into NiceGUI auto-reload during UI development (off by default to protect active COM/Bridge sessions). |
+| `BACK_PORCH_PROFILE` | `LATENCY_LAB_PROFILE` | Set to `1` to log slow SQL, stats, and UI refresh warnings. |
 
 ### Running Tests
 
 ```bash
-python -m unittest discover -s tests -v
+pytest -v
 ```
-
-## Single-Button Live Capture Workflow (OSLTT + PresentMon 2.6)
-
-1. Close the official OSLTT desktop app so the COM port is free.
-2. Click **Live Capture** in the top-right header to open the slide-out drawer, then click **Configure** under *Watch Folders & Hotkey* to set your watch folders (PresentMon / CapFrameX / OSLTT), optional Direct CSV backup folder, and companion hotkey (`Shift+PageDown`).
-   * Match your **Trigger Mode** to PresentMon: use **Toggle** with PresentMon's capture duration *disabled*, or **Start Only** with a fixed capture duration *enabled*.
-3. In **2. Workbench**, click **Arm** on any test case (this opens the Live Capture drawer and arms the case), click **Auto-Connect** under *OSLTT 2.0 Hardware Serial*, and click **Sync & Arm OSLTT**.
-4. Switch into your game and press the physical button on the OSLTT board. Shot #1 triggers `Shift+PageDown`, OSLTT Direct saves the hardware run on `AUTO FINISHED`, and the Folder Watcher automatically pairs the PresentMon CSV onto that same run.
 
 ## Project Structure
 
 ```text
-latency-lab/
+back-porch/
 ├── install.bat              # Windows one-click setup wrapper
 ├── install.ps1              # PowerShell venv, dependency, and DB initializer
 ├── run.bat                  # Windows one-click launcher
 ├── requirements.txt         # Pinned Python dependencies
-├── main.py                  # NiceGUI entry point, 4-tab shell, Projects tab, status bar & event loop
-├── db.py                    # SQLite v2 WAL schema initialization and connection management
-├── schema.sql               # v2 Hub-and-Satellite schema, curated views, and seed technologies
-├── services.py              # Data access, multi-source ingestion, and pipeline breakdown math
-├── stats.py                 # Summary stats, shared MAD/IQR outlier detection, KW/MWU tests & diagnostics
-├── publish_release.py       # Public release ZIP exporter (sanitized SQLite + CSV/JSON datasets)
-├── analysis/
-│   └── patterns.py          # Deterministic time-series waveform pattern classifier (per-run & case-level)
-├── capture/
-│   ├── hotkey.py            # Win32 SendInput global hotkey sender (Shift+PageDown, etc.)
-│   └── watcher.py           # Tier 1 Folder Watcher, file-lock checks, and auto-pairing manager
-├── drivers/
-│   ├── osltt_processor.py   # NumPy port of OSLTT 2.0 ProcessData.cs edge detection & CSV export
-│   └── osltt_serial.py      # Tier 2 pyserial OSLTT hardware controller
-├── parsers/
-│   ├── capframex.py         # CapFrameX JSON telemetry, frame-time, and PcLatency parser
-│   ├── osltt.py             # OSLTT processed CSV parser
-│   └── presentmon.py        # PresentMon 2.6 CSV parser (HW telemetry, frame times, sparse latency)
-├── tests/
-│   ├── test_patterns.py     # Unit tests for synthetic waveform pattern classification & aggregation
-│   └── test_refactor_invariants.py  # Regression tests for stats, facets, ECharts helpers & Matplotlib export
-└── ui/
-    ├── capture_deck.py      # Slide-out Live Capture right drawer (Armed target, Watchers, OSLTT serial)
-    ├── case_dialog.py       # Create/edit test case modal with composable Pipeline Tech Stack
-    ├── chart_renderers.py   # Matplotlib 300-DPI renderers (Bars, Range, Pipeline Waterfall + Frame Warp)
-    ├── chart_studio.py      # Inline Chart Studio workspace (Tab 3) & PNG export
-    ├── echart_helpers.py    # Shared ECharts palette, tooltip, axis, y-bounds & ±1 SD overlay builders
-    ├── helpers.py           # Shared formatting, pipeline tech tags, facet tokens, uploaders & OSLTT labels
-    ├── refs_dialog.py       # Inline Library & DB workspace (Tab 4: Apps, Hardware, Pipeline Tech)
-    ├── theme.py             # Dark & Light CSS tokens, CapFrameX-style flat desktop styling & chart palettes
-    └── workbench.py         # Master-Detail Workbench (Tab 2: Outliner, Facets, Level 1-3 ECharts views)
+├── main.py                  # NiceGUI entry point, 5-tab shell, status bar & event loop
+├── db.py                    # SQLite WAL schema init, migrations, resolve_db_path() & env helpers
+├── schema.sql               # Data Vault Hub-and-Satellite schema, curated views & seed tech
+├── services.py              # Data access, multi-source ingestion, caching & pipeline math
+├── stats.py                 # Summary stats, MAD/IQR outliers, KW/MWU tests & diagnostics
+├── publish_release.py       # Public release ZIP exporter (sanitized SQLite + CSVs + raw captures)
+├── analysis/                # Shared domain math: metrics, invariants, settings, pareto, patterns, compare, waveform, environment
+├── capture/                 # PresentMon Bridge, Folder Watcher, Auto-Converge, Global Hotkey & Host Env Snapshot
+├── drivers/                 # OSLTT 2.0 serial controller + edge-detection processor & Star Citizen telemetry
+├── parsers/                 # PresentMon, CapFrameX, and OSLTT file parsers
+├── scripts/                 # ER diagram generator (render_er_diagram.py) & proto helper
+├── tests/                   # Pytest regression & compatibility test suite
+└── ui/                      # Projects Wizard, Workbench, Compare, Chart Studio, Library & Live Capture Drawer
 ```

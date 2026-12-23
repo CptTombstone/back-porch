@@ -228,7 +228,7 @@ class PresentMonBridgeController:
         self._popen_factory = popen_factory or subprocess.Popen
         self._beep_fn = beep_fn
         self._async_audio = async_audio
-        self._staging_dir = staging_dir or (Path(tempfile.gettempdir()) / "latency_lab_bridge")
+        self._staging_dir = staging_dir or (Path(tempfile.gettempdir()) / "back_porch_bridge")
 
         self._lock = threading.Lock()
         self._stdin_lock = threading.Lock()
