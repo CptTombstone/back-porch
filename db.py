@@ -98,18 +98,38 @@ def ensure_project_published_column(conn: sqlite3.Connection) -> None:
 
 
 def ensure_project_target_ci_column(conn: sqlite3.Connection) -> bool:
-    """Idempotently add `target_ci_moe_ms` (default 2.0) to `project` and backfill NULL/invalid rows."""
+    """Idempotently add project CI precision columns (`target_ci_moe_ms`, `ci_target_mode`, `ci_target_pct`)."""
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
     if not cols:
         return False
     changed = False
     if "target_ci_moe_ms" not in cols:
         conn.execute("ALTER TABLE project ADD COLUMN target_ci_moe_ms REAL NOT NULL DEFAULT 2.0;")
+        cols.add("target_ci_moe_ms")
         changed = True
+    if "ci_target_mode" not in cols:
+        conn.execute("ALTER TABLE project ADD COLUMN ci_target_mode TEXT NOT NULL DEFAULT 'relative';")
+        cols.add("ci_target_mode")
+        changed = True
+    if "ci_target_pct" not in cols:
+        conn.execute("ALTER TABLE project ADD COLUMN ci_target_pct REAL NOT NULL DEFAULT 2.5;")
+        cols.add("ci_target_pct")
+        changed = True
+
     cur = conn.execute(
         "UPDATE project SET target_ci_moe_ms = 2.0 WHERE target_ci_moe_ms IS NULL OR target_ci_moe_ms <= 0;"
     )
     if cur.rowcount and cur.rowcount > 0:
+        changed = True
+    cur_m = conn.execute(
+        "UPDATE project SET ci_target_mode = 'relative' WHERE ci_target_mode IS NULL OR ci_target_mode NOT IN ('relative', 'absolute');"
+    )
+    if cur_m.rowcount and cur_m.rowcount > 0:
+        changed = True
+    cur_p = conn.execute(
+        "UPDATE project SET ci_target_pct = 2.5 WHERE ci_target_pct IS NULL OR ci_target_pct <= 0;"
+    )
+    if cur_p.rowcount and cur_p.rowcount > 0:
         changed = True
     return changed
 

@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS project (
     target_runs_per_case          INTEGER NOT NULL DEFAULT 3 CHECK (target_runs_per_case >= 1),
     min_valid_shots_per_run       INTEGER NOT NULL DEFAULT 30 CHECK (min_valid_shots_per_run >= 1),
     target_ci_moe_ms              REAL NOT NULL DEFAULT 2.0 CHECK (target_ci_moe_ms > 0),
+    ci_target_mode                TEXT NOT NULL DEFAULT 'relative' CHECK (ci_target_mode IN ('relative', 'absolute')),
+    ci_target_pct                 REAL NOT NULL DEFAULT 2.5 CHECK (ci_target_pct > 0),
     ts_created                    TEXT NOT NULL,
     ts_last_modified              TEXT NOT NULL,
     is_published                  INTEGER NOT NULL DEFAULT 0 CHECK (is_published IN (0, 1)),

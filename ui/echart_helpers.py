@@ -6,8 +6,9 @@ from typing import Any
 
 import numpy as np
 
+from analysis.metrics import classify_delta, compute_energy_per_frame_mj, get_metric_spec
 from analysis.pareto import compute_pareto_frontier
-from stats import HARD_MIN_LATENCY_MS, classify_run_pooled_anomalies, detect_total_latency_outliers
+from stats import HARD_MIN_LATENCY_MS, classify_run_pooled_anomalies, compute_series_ci95, detect_total_latency_outliers
 from ui.colors import VARIANCE_BUCKET_COLORS, contrast_vendor_color, waveform_trace_palette
 from ui.helpers import short_run_label
 from ui.theme import DEFAULT_UI_DENSITY, FONT_SANS, chart_font_sizes, get_chart_palette
@@ -1541,6 +1542,615 @@ def build_case_framerate_boxplot_option(
     return option, run_ids_by_idx
 
 
+def build_case_frametime_timeline_option(
+    runs_with_fps: list[tuple[int, dict[str, Any], list[dict[str, Any]]]],
+    agg_fps: dict[str, Any],
+    pal: dict[str, Any],
+    *,
+    source_label: str = "Display",
+) -> dict[str, Any]:
+    """Build an ECharts multi-run Frametime (ms) Over Time option for Workbench Level 2."""
+    total_pts = sum(len(samples) for _, _, samples in runs_with_fps)
+    step = max(1, total_pts // 1800)
+
+    line_pts: list[list[float] | None] = []
+    scatter_pts: list[dict[str, Any]] = []
+    boundary_marks: list[dict[str, Any]] = []
+    all_y_vals: list[float] = []
+    cursor = 0
+    base_clr = pal["accent"]
+    fs = _fonts(pal)
+
+    for run_pos, (orig_idx, r, samples) in enumerate(runs_with_fps):
+        rid = int(r["id"])
+        run_lbl = f"Run {orig_idx + 1}"
+        if run_pos > 0:
+            line_pts.append(None)
+            boundary_marks.append(
+                {
+                    "xAxis": cursor - 0.5,
+                    "lineStyle": {"type": "dotted", "color": pal["spine"], "width": 1.5},
+                    "label": {
+                        "position": "insideEndTop",
+                        "formatter": run_lbl,
+                        "color": pal["text_muted"],
+                        "fontFamily": SANS_FONT,
+                        "fontSize": fs["mark_label"],
+                    },
+                }
+            )
+        else:
+            boundary_marks.append(
+                {
+                    "xAxis": 0,
+                    "lineStyle": {"color": "transparent", "width": 0},
+                    "label": {
+                        "position": "insideEndTop",
+                        "formatter": run_lbl,
+                        "color": pal["text_muted"],
+                        "fontFamily": SANS_FONT,
+                        "fontSize": fs["mark_label"],
+                    },
+                }
+            )
+
+        for idx, pt in enumerate(samples):
+            if step > 1 and (idx % step != 0):
+                continue
+            ft_ms = round(float(pt.get("frametime_ms") or (1000.0 / max(float(pt.get("fps") or 1.0), 0.1))), 3)
+            fps_v = round(float(pt.get("fps") or (1000.0 / max(ft_ms, 0.01))), 1)
+            ts_s = round(float(pt.get("timestamp_s") or 0.0), 2)
+            line_pts.append([cursor, ft_ms])
+            all_y_vals.append(ft_ms)
+            scatter_pts.append(
+                {
+                    "value": [cursor, ft_ms],
+                    "runId": rid,
+                    "runLabel": run_lbl,
+                    "sampleIndex": int(pt.get("sample_index") or idx + 1),
+                    "timestampS": ts_s,
+                    "fpsVal": fps_v,
+                    "itemStyle": {"color": base_clr},
+                }
+            )
+            cursor += 1
+
+    horiz_marks: list[dict[str, Any]] = []
+    ref_y_vals: list[float] = []
+    avg_ft = agg_fps.get("avg_ft_ms")
+    p99_ft = agg_fps.get("p99_ft_ms")
+    if avg_ft is not None:
+        ref_y_vals.append(float(avg_ft))
+        horiz_marks.append(
+            {
+                "yAxis": round(float(avg_ft), 3),
+                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.4},
+                "label": {
+                    "formatter": f"Mean {float(avg_ft):.2f} ms",
+                    "position": "insideEndTop",
+                    "color": base_clr,
+                    "fontFamily": MONO_FONT,
+                    "fontSize": fs["mark_label"],
+                },
+            }
+        )
+    if p99_ft is not None:
+        ref_y_vals.append(float(p99_ft))
+        horiz_marks.append(
+            {
+                "yAxis": round(float(p99_ft), 3),
+                "lineStyle": {"type": "dotted", "color": pal["warning"], "width": 1.2},
+                "label": {
+                    "formatter": f"P99 {float(p99_ft):.2f} ms",
+                    "position": "insideEndTop",
+                    "color": pal["warning"],
+                    "fontFamily": MONO_FONT,
+                    "fontSize": fs["mark_label"],
+                },
+            }
+        )
+
+    y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.14)
+    y_min = max(0.0, y_min)
+
+    tl_tooltip_js = (
+        "function(p) {"
+        "  const d = p.data || {};"
+        "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
+        f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\">'"
+        "    + '<b>' + (d.runLabel || '') + ' · ' + Number(d.timestampS || 0).toFixed(2) + 's (F' + (d.sampleIndex || '') + ')</b><br/>'"
+        "    + Number(val).toFixed(2) + ' ms (' + Number(d.fpsVal || 0).toFixed(1) + ' FPS)'"
+        "    + '<br/><span style=\"color:" + pal["text_muted"] + "\">Click dot to inspect run</span></div>';"
+        "}"
+    )
+
+    return {
+        "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
+        "animationDuration": 160,
+        "grid": {"left": 58, "right": 24, "top": 24, "bottom": 30},
+        "tooltip": echart_tooltip(pal, formatter_js=tl_tooltip_js),
+        "xAxis": echart_value_axis(
+            pal,
+            name="Sequential Frame # (all runs)",
+            min_val=-0.5,
+            max_val=max(1.0, cursor - 0.5),
+            show_grid=False,
+            show_axis_line=True,
+            name_location="middle",
+            name_gap=20,
+            name_font_size=fs["axis_name"],
+        ),
+        "yAxis": echart_value_axis(
+            pal,
+            name=f"{source_label} Frametime (ms)",
+            min_val=y_min,
+            max_val=y_max,
+            show_grid=True,
+        ),
+        "series": [
+            {
+                "name": "Frametime",
+                "type": "line",
+                "data": line_pts,
+                "connectNulls": False,
+                "showSymbol": False,
+                "lineStyle": {"color": base_clr, "width": 1.4, "opacity": 0.72},
+                "markLine": {"silent": True, "symbol": "none", "data": [*horiz_marks, *boundary_marks]},
+            },
+            {
+                "name": "Frames",
+                "type": "scatter",
+                "symbolSize": 5 if total_pts <= 350 else 3.5,
+                "itemStyle": {"color": base_clr},
+                "data": scatter_pts,
+                "z": 6,
+            },
+        ],
+    }
+
+
+def build_case_frametime_boxplot_option(
+    runs_with_fps: list[tuple[int, dict[str, Any], list[dict[str, Any]]]],
+    pal: dict[str, Any],
+    *,
+    source_label: str = "Display",
+) -> tuple[dict[str, Any], list[int]]:
+    """Build an ECharts run-to-run Frametime (ms) Boxplot + jittered scatter option for Workbench Level 2."""
+    categories: list[str] = []
+    box_data: list[list[float]] = []
+    scatter_data: list[dict[str, Any]] = []
+    run_ids_by_idx: list[int] = []
+    base_color = pal["accent"]
+
+    for pos, (orig_idx, r, samples) in enumerate(runs_with_fps):
+        vals = [
+            float(p.get("frametime_ms") or (1000.0 / max(float(p["fps"]), 0.1)))
+            for p in samples
+            if p.get("frametime_ms") is not None or p.get("fps") is not None
+        ]
+        if not vals:
+            avg_ft_fb = (r.get("framerate_stats") or {}).get("avg_ft_ms")
+            if avg_ft_fb is not None:
+                vals = [float(avg_ft_fb)]
+        if not vals:
+            continue
+        rid = int(r["id"])
+        run_ids_by_idx.append(rid)
+        categories.append(short_run_label(r, orig_idx))
+        arr = np.asarray(vals, dtype=float)
+        arr = arr[np.isfinite(arr) & (arr > 0.0)]
+        q_vals = np.percentile(arr, [0, 25, 50, 75, 100])
+        box_data.append([round(float(v), 3) for v in q_vals])
+
+        step = max(1, len(vals) // 160)
+        for s_i, v in enumerate(vals):
+            if step > 1 and (s_i % step != 0):
+                continue
+            jitter = (((pos + 1) * 37 + (s_i + 1) * 53) % 100) / 100.0 - 0.5
+            scatter_data.append(
+                {
+                    "value": [round(pos + jitter * 0.22 - 0.25, 3), round(float(v), 3)],
+                    "runId": rid,
+                    "itemStyle": {"color": base_color},
+                }
+            )
+
+    option: dict[str, Any] = {
+        "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
+        "animationDuration": 180,
+        "grid": {"left": 56, "right": 20, "top": 18, "bottom": 28},
+        "tooltip": echart_tooltip(pal),
+        "xAxis": [
+            echart_category_axis(pal, categories),
+            {
+                "type": "value",
+                "min": -0.5,
+                "max": max(0.5, len(categories) - 0.5),
+                "show": False,
+            },
+        ],
+        "yAxis": echart_value_axis(pal, name=f"{source_label} Frametime (ms)", scale=True, show_grid=True),
+        "series": [
+            {
+                "name": "Run Frametime Distribution",
+                "type": "boxplot",
+                "boxWidth": [20, 44],
+                "data": box_data,
+                "itemStyle": {
+                    "color": pal.get("box_sw_bg", "rgba(33, 150, 243, 0.22)"),
+                    "borderColor": base_color,
+                    "borderWidth": 1.5,
+                },
+            },
+            {
+                "name": "Frames",
+                "type": "scatter",
+                "xAxisIndex": 1,
+                "symbolSize": 5,
+                "data": scatter_data,
+            },
+        ],
+    }
+    return option, run_ids_by_idx
+
+
+def build_efficiency_runs_chart(
+    runs: list[dict[str, Any]],
+    pal: dict[str, Any] | None = None,
+    *,
+    dark_mode: bool = True,
+    density: str = DEFAULT_UI_DENSITY,
+    focus_metric: str = "pm_energy_per_frame_mj",
+    sufficiency: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build a dedicated run-level dual-axis Efficiency chart (Energy/Frame bars + GPU Power line).
+
+    Returns ``None`` when no run contains valid GPU power or Energy-per-Frame telemetry so callers
+    render a clean empty-state card rather than falling back to latency.
+    """
+    palette = pal if isinstance(pal, dict) else get_chart_palette(dark=dark_mode, density=density)
+    fs = _fonts(palette)
+
+    rows: list[dict[str, Any]] = []
+    for idx, r in enumerate(runs or ()):
+        hw = r.get("hw_telemetry") if isinstance(r.get("hw_telemetry"), dict) else {}
+        wm = r.get("gpu_work_metrics") if isinstance(r.get("gpu_work_metrics"), dict) else {}
+        fst = r.get("framerate_stats") if isinstance(r.get("framerate_stats"), dict) else {}
+        ft = r.get("frame_time") if isinstance(r.get("frame_time"), dict) else {}
+
+        raw_pwr = hw.get("avg_gpu_power_w")
+        pwr_w = float(raw_pwr) if (raw_pwr is not None and math.isfinite(float(raw_pwr)) and float(raw_pwr) > 0.0) else None
+
+        raw_fps = fst.get("avg_fps")
+        avg_fps = float(raw_fps) if (raw_fps is not None and math.isfinite(float(raw_fps)) and float(raw_fps) > 0.0) else None
+        if avg_fps is None:
+            ms_fb = ft.get("avg_ms_between_display_change") or ft.get("avg_ms_between_presents")
+            if ms_fb is not None and float(ms_fb) > 0.0:
+                avg_fps = 1000.0 / float(ms_fb)
+
+        raw_mj = wm.get("mj_per_frame")
+        mj_f = float(raw_mj) if (raw_mj is not None and math.isfinite(float(raw_mj)) and float(raw_mj) > 0.0) else None
+        if mj_f is None and pwr_w is not None and avg_fps is not None and avg_fps > 0.0:
+            mj_f = compute_energy_per_frame_mj(pwr_w, 1000.0 / avg_fps)
+
+        if mj_f is None and pwr_w is None:
+            continue
+
+        raw_clk = r.get("gpu_clock_mhz") if r.get("gpu_clock_mhz") is not None else hw.get("avg_gpu_clock_mhz")
+        clk_mhz = float(raw_clk) if (raw_clk is not None and math.isfinite(float(raw_clk)) and float(raw_clk) > 0.0) else None
+        raw_temp = hw.get("avg_gpu_temp_c")
+        temp_c = float(raw_temp) if (raw_temp is not None and math.isfinite(float(raw_temp)) and float(raw_temp) > 0.0) else None
+
+        rows.append(
+            {
+                "run_id": int(r.get("id") or (idx + 1)),
+                "label": f"Run {idx + 1}",
+                "mj": mj_f,
+                "pwr": pwr_w,
+                "fps": avg_fps,
+                "clock_mhz": clk_mhz,
+                "temp_c": temp_c,
+            }
+        )
+
+    if not rows:
+        return None
+
+    categories = [row["label"] for row in rows]
+    valid_mj = [float(row["mj"]) for row in rows if row["mj"] is not None]
+    valid_pwr = [float(row["pwr"]) for row in rows if row["pwr"] is not None]
+    has_mj = bool(valid_mj)
+    has_pwr = bool(valid_pwr)
+
+    first_mj = next((float(row["mj"]) for row in rows if row["mj"] is not None), None)
+    first_pwr = next((float(row["pwr"]) for row in rows if row["pwr"] is not None), None)
+
+    energy_spec = get_metric_spec("pm_energy_per_frame_mj")
+    power_spec = get_metric_spec("pm_gpu_power_w")
+
+    energy_clr = palette["accent"]
+    power_clr = palette.get("overlay", palette["warning"])
+    pos_clr = palette["positive"]
+    neg_clr = palette["danger"]
+    mut_clr = palette["text_muted"]
+    ci_fill = palette.get("box_sw_bg", "rgba(33, 150, 243, 0.14)")
+
+    mj_mean = float(np.mean(valid_mj)) if has_mj else None
+    pwr_mean = float(np.mean(valid_pwr)) if has_pwr else None
+
+    mj_ci_hw: float | None = None
+    if has_mj:
+        if (
+            isinstance(sufficiency, dict)
+            and sufficiency.get("metric_id") == "pm_energy_per_frame_mj"
+            and sufficiency.get("ci_half_width") is not None
+        ):
+            mj_ci_hw = float(sufficiency["ci_half_width"])
+        else:
+            mj_ci_hw = compute_series_ci95(valid_mj)
+
+    pwr_ci_hw: float | None = None
+    if has_pwr:
+        if (
+            isinstance(sufficiency, dict)
+            and sufficiency.get("metric_id") == "pm_gpu_power_w"
+            and sufficiency.get("ci_half_width") is not None
+        ):
+            pwr_ci_hw = float(sufficiency["ci_half_width"])
+        else:
+            pwr_ci_hw = compute_series_ci95(valid_pwr)
+
+    energy_bars: list[dict[str, Any]] = []
+    power_pts: list[dict[str, Any]] = []
+    for pos, row in enumerate(rows):
+        mj_v = row["mj"]
+        pwr_v = row["pwr"]
+
+        d_mj = (float(mj_v) - first_mj) if (pos > 0 and mj_v is not None and first_mj is not None) else None
+        pol_mj = classify_delta("pm_energy_per_frame_mj", d_mj, tolerance=5.0) if d_mj is not None else "neutral"
+        d_pwr = (float(pwr_v) - first_pwr) if (pos > 0 and pwr_v is not None and first_pwr is not None) else None
+        pol_pwr = classify_delta("pm_gpu_power_w", d_pwr, tolerance=2.0) if d_pwr is not None else "neutral"
+
+        meta_common = {
+            "runId": row["run_id"],
+            "runLabel": row["label"],
+            "mj": round(float(mj_v), 1) if mj_v is not None else None,
+            "pwr": round(float(pwr_v), 1) if pwr_v is not None else None,
+            "fps": round(float(row["fps"]), 1) if row["fps"] is not None else None,
+            "clockMhz": round(float(row["clock_mhz"])) if row["clock_mhz"] is not None else None,
+            "tempC": round(float(row["temp_c"]), 1) if row["temp_c"] is not None else None,
+            "deltaMj": round(float(d_mj), 1) if d_mj is not None else None,
+            "polMj": pol_mj,
+            "deltaPwr": round(float(d_pwr), 1) if d_pwr is not None else None,
+            "polPwr": pol_pwr,
+        }
+        energy_bars.append(
+            {
+                **meta_common,
+                "value": round(float(mj_v), 1) if mj_v is not None else None,
+                "itemStyle": {
+                    "color": energy_clr,
+                    "opacity": 0.88 if focus_metric != "pm_gpu_power_w" else 0.45,
+                    "borderRadius": [2, 2, 0, 0],
+                },
+            }
+        )
+        power_pts.append(
+            {
+                **meta_common,
+                "value": round(float(pwr_v), 1) if pwr_v is not None else None,
+            }
+        )
+
+    # Compute tidy axis bounds including pooled mean ± 95% CI overlays
+    mj_extra: list[float] = []
+    if mj_mean is not None:
+        mj_extra.append(mj_mean)
+        if mj_ci_hw is not None and mj_ci_hw > 0.0:
+            mj_extra.extend([max(0.0, mj_mean - mj_ci_hw), mj_mean + mj_ci_hw])
+    mj_lo, mj_hi = compute_y_bounds(valid_mj or [100.0], extra_vals=mj_extra, pad_lo=0.14, pad_hi=0.18)
+    mj_lo = float(max(0, int(math.floor(mj_lo))))
+    mj_hi = float(int(math.ceil(mj_hi)))
+
+    pwr_extra: list[float] = []
+    if pwr_mean is not None:
+        pwr_extra.append(pwr_mean)
+        if pwr_ci_hw is not None and pwr_ci_hw > 0.0:
+            pwr_extra.extend([max(0.0, pwr_mean - pwr_ci_hw), pwr_mean + pwr_ci_hw])
+    pwr_lo, pwr_hi = compute_y_bounds(valid_pwr or [100.0], extra_vals=pwr_extra, pad_lo=0.14, pad_hi=0.18)
+    pwr_lo = float(max(0, int(math.floor(pwr_lo))))
+    pwr_hi = float(int(math.ceil(pwr_hi)))
+
+    mj_mark_lines: list[dict[str, Any]] = []
+    mj_mark_areas: list[list[dict[str, Any]]] = []
+    if has_mj and mj_mean is not None:
+        mj_mark_lines.append(
+            {
+                "yAxis": round(mj_mean, 1),
+                "lineStyle": {"type": "dashed", "color": energy_clr, "width": 1.5},
+                "label": {
+                    "formatter": f"Mean {mj_mean:.0f} mJ/f",
+                    "position": "insideEndTop",
+                    "color": energy_clr,
+                    "fontFamily": MONO_FONT,
+                    "fontSize": fs["mark_label"],
+                },
+            }
+        )
+        if mj_ci_hw is not None and mj_ci_hw > 0.0:
+            lo_c = round(max(0.0, mj_mean - mj_ci_hw), 1)
+            hi_c = round(mj_mean + mj_ci_hw, 1)
+            mj_mark_areas.append(
+                [
+                    {"yAxis": lo_c, "itemStyle": {"color": ci_fill}},
+                    {"yAxis": hi_c},
+                ]
+            )
+
+    pwr_mark_lines: list[dict[str, Any]] = []
+    pwr_mark_areas: list[list[dict[str, Any]]] = []
+    if has_pwr and pwr_mean is not None and (focus_metric == "pm_gpu_power_w" or not has_mj):
+        pwr_mark_lines.append(
+            {
+                "yAxis": round(pwr_mean, 1),
+                "lineStyle": {"type": "dashed", "color": power_clr, "width": 1.5},
+                "label": {
+                    "formatter": f"Mean {pwr_mean:.0f} W",
+                    "position": "insideStartTop",
+                    "color": power_clr,
+                    "fontFamily": MONO_FONT,
+                    "fontSize": fs["mark_label"],
+                },
+            }
+        )
+        if pwr_ci_hw is not None and pwr_ci_hw > 0.0:
+            lo_p = round(max(0.0, pwr_mean - pwr_ci_hw), 1)
+            hi_p = round(pwr_mean + pwr_ci_hw, 1)
+            pwr_mark_areas.append(
+                [
+                    {"yAxis": lo_p, "itemStyle": {"color": "rgba(245, 166, 35, 0.14)"}},
+                    {"yAxis": hi_p},
+                ]
+            )
+
+    tooltip_js = (
+        "function(params) {"
+        "  const arr = Array.isArray(params) ? params : [params];"
+        "  if (!arr.length) return '';"
+        "  const d = (arr[0] && arr[0].data) || {};"
+        f"  const posC = '{pos_clr}'; const negC = '{neg_clr}'; const mutC = '{mut_clr}';"
+        "  const pClr = (pol) => pol === 'improved' ? posC : (pol === 'regressed' ? negC : mutC);"
+        f"  let h = '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px;line-height:1.5\">';"
+        "  h += '<b>' + (d.runLabel || arr[0].axisValue || '') + '</b><br/>';"
+        "  if (d.mj !== null && d.mj !== undefined) {"
+        "    let dmTxt = '';"
+        "    if (d.deltaMj !== null && d.deltaMj !== undefined) {"
+        "      const s = d.deltaMj >= 0 ? '+' : '';"
+        "      dmTxt = ' <span style=\"color:' + pClr(d.polMj) + '\">(' + s + Number(d.deltaMj).toFixed(0) + ' vs R1)</span>';"
+        "    }"
+        "    h += 'Energy/Frame: <b>' + Number(d.mj).toFixed(0) + ' mJ/frame</b>' + dmTxt + '<br/>';"
+        "  }"
+        "  if (d.pwr !== null && d.pwr !== undefined) {"
+        "    let dpTxt = '';"
+        "    if (d.deltaPwr !== null && d.deltaPwr !== undefined) {"
+        "      const s = d.deltaPwr >= 0 ? '+' : '';"
+        "      dpTxt = ' <span style=\"color:' + pClr(d.polPwr) + '\">(' + s + Number(d.deltaPwr).toFixed(0) + ' W vs R1)</span>';"
+        "    }"
+        "    h += 'GPU Power: <b>' + Number(d.pwr).toFixed(0) + ' W</b>' + dpTxt + '<br/>';"
+        "  }"
+        "  if (d.fps !== null && d.fps !== undefined) {"
+        "    h += 'Avg FPS: <b>' + Number(d.fps).toFixed(1) + ' FPS</b><br/>';"
+        "  }"
+        "  const hwBits = [];"
+        "  if (d.clockMhz !== null && d.clockMhz !== undefined) hwBits.push(d.clockMhz + ' MHz');"
+        "  if (d.tempC !== null && d.tempC !== undefined) hwBits.push(Number(d.tempC).toFixed(0) + '°C');"
+        "  if (hwBits.length) {"
+        f"    h += '<span style=\"color:{mut_clr}\">GPU: ' + hwBits.join(' · ') + '</span><br/>';"
+        "  }"
+        f"  h += '<span style=\"color:{mut_clr}\">Click run to inspect samples</span></div>';"
+        "  return h;"
+        "}"
+    )
+
+    series: list[dict[str, Any]] = []
+    if has_mj:
+        energy_series: dict[str, Any] = {
+            "name": f"{energy_spec.label} ({energy_spec.unit})",
+            "type": "bar",
+            "yAxisIndex": 0,
+            "barMaxWidth": 42,
+            "data": energy_bars,
+            "label": {
+                "show": len(rows) <= 12,
+                "position": "top",
+                ":formatter": "function(p) { return (p.value !== null && p.value !== undefined) ? (Math.round(Number(p.value)) + ' mJ') : ''; }",
+                "color": palette["text_muted"],
+                "fontFamily": MONO_FONT,
+                "fontSize": max(10, fs["data_label"] - 1),
+            },
+            "z": 3,
+        }
+        if mj_mark_lines:
+            energy_series["markLine"] = {"silent": True, "symbol": "none", "data": mj_mark_lines}
+        if mj_mark_areas:
+            energy_series["markArea"] = {"silent": True, "data": mj_mark_areas}
+        series.append(energy_series)
+
+    if has_pwr:
+        power_series: dict[str, Any] = {
+            "name": f"{power_spec.label} ({power_spec.unit})",
+            "type": "line",
+            "yAxisIndex": 1 if has_mj else 0,
+            "data": power_pts,
+            "smooth": False,
+            "symbol": "circle",
+            "symbolSize": 8,
+            "lineStyle": {"color": power_clr, "width": 2.4},
+            "itemStyle": {"color": power_clr, "borderColor": palette["surface"], "borderWidth": 1.5},
+            "z": 6,
+        }
+        if pwr_mark_lines:
+            power_series["markLine"] = {"silent": True, "symbol": "none", "data": pwr_mark_lines}
+        if pwr_mark_areas:
+            power_series["markArea"] = {"silent": True, "data": pwr_mark_areas}
+        series.append(power_series)
+
+    y_axes: list[dict[str, Any]] = []
+    if has_mj:
+        mj_axis = echart_value_axis(
+            palette,
+            name=f"{energy_spec.label} ({energy_spec.unit})",
+            min_val=mj_lo,
+            max_val=mj_hi,
+            show_grid=True,
+            show_axis_line=True,
+            name_gap=10,
+        )
+        mj_axis["nameTextStyle"]["align"] = "left"
+        y_axes.append(mj_axis)
+    if has_pwr:
+        pwr_axis = echart_value_axis(
+            palette,
+            name=f"{power_spec.label} ({power_spec.unit})",
+            min_val=pwr_lo,
+            max_val=pwr_hi,
+            show_grid=not has_mj,
+            show_axis_line=True,
+            name_gap=10,
+        )
+        if has_mj:
+            pwr_axis["position"] = "right"
+            pwr_axis["axisLabel"]["color"] = power_clr
+            pwr_axis["nameTextStyle"]["color"] = power_clr
+            pwr_axis["nameTextStyle"]["align"] = "right"
+        else:
+            pwr_axis["nameTextStyle"]["align"] = "left"
+        y_axes.append(pwr_axis)
+
+    return {
+        "backgroundColor": palette["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
+        "animationDuration": 180,
+        "grid": {"left": 68, "right": 66 if (has_mj and has_pwr) else 24, "top": 52, "bottom": 30},
+        "legend": {
+            "top": 4,
+            "left": "center",
+            "textStyle": {"color": palette["text_muted"], "fontFamily": SANS_FONT, "fontSize": fs["legend"]},
+        },
+        "tooltip": echart_tooltip(
+            palette,
+            trigger="axis",
+            formatter_js=tooltip_js,
+            axis_pointer={"type": "shadow"},
+        ),
+        "xAxis": echart_category_axis(palette, categories, mono=True),
+        "yAxis": y_axes if len(y_axes) > 1 else y_axes[0],
+        "series": series,
+    }
+
+
 def build_run_framerate_scatter_option(
     fps_samples: list[dict[str, Any]],
     fps_stats: dict[str, Any],
@@ -2251,8 +2861,9 @@ def build_compare_bars_option(
     rev = list(reversed(bars))
     unit = str(bar_data.get("unit") or "ms")
     higher = bool(bar_data.get("higher_is_better"))
-    suffix_hint = " — higher is better" if higher else " — lower is better"
-    axis_title = f"{bar_data.get('metric_label') or 'Metric'}{suffix_hint}"
+    dir_hint = str(bar_data.get("direction_hint") or ("higher is better" if higher else "lower is better"))
+    axis_title = f"{bar_data.get('metric_label') or 'Metric'} — {dir_hint}"
+    fmt_dec = int(bar_data["decimals"]) if bar_data.get("decimals") is not None else (1 if unit == "FPS" else 2)
 
     y_labels: list[str] = []
     series_bars: list[dict[str, Any]] = []
@@ -2268,11 +2879,14 @@ def build_compare_bars_option(
         max_val = max(max_val, ci_hi, val)
         series_bars.append(
             {
-                "value": round(val, 2),
+                "value": round(val, fmt_dec if fmt_dec > 0 else 1),
                 "labelText": str(b["label"]),
                 "nSamples": int(b.get("n_samples") or 0),
                 "nRuns": int(b.get("n_runs") or 0),
                 "ciHalf": b.get("ci_half"),
+                "delta": b.get("delta"),
+                "deltaPct": b.get("delta_pct"),
+                "polarity": str(b.get("polarity") or "neutral"),
                 "itemStyle": {"color": clr, "borderRadius": [0, 2, 2, 0]},
             }
         )
@@ -2280,21 +2894,32 @@ def build_compare_bars_option(
             err_rows.append([idx, round(ci_lo, 2), round(ci_hi, 2)])
 
     x_max = _round_group_x_max(max_val * 1.12)
-    fmt_dec = 1 if unit == "FPS" else 2
+    pos_clr = pal["positive"]
+    neg_clr = pal["danger"]
+    mut_clr = pal["text_muted"]
+    ci_dec = 1 if fmt_dec == 0 else fmt_dec
     tooltip_js = (
         "function(params) {"
         "  const p = Array.isArray(params) ? params[0] : params;"
         "  const d = (p && p.data) || {};"
         "  if (d.value === undefined) return '';"
         f"  const u = '{unit}';"
-        f"  const ci = (d.ciHalf !== null && d.ciHalf !== undefined) ? (' (±' + Number(d.ciHalf).toFixed(2) + ' ' + u + ' 95% CI)') : '';"
+        f"  const ci = (d.ciHalf !== null && d.ciHalf !== undefined) ? (' (±' + Number(d.ciHalf).toFixed({ci_dec}) + ' ' + u + ' 95% CI)') : '';"
+        "  let deltaLine = '';"
+        "  if (d.delta !== null && d.delta !== undefined && Math.abs(Number(d.delta)) > 1e-6) {"
+        "    const dm = Number(d.delta);"
+        "    const dp = Number(d.deltaPct || 0);"
+        f"    const dClr = d.polarity === 'improved' ? '{pos_clr}' : (d.polarity === 'regressed' ? '{neg_clr}' : '{mut_clr}');"
+        f"    deltaLine = '<br/>Δ Ref: <b style=\"color:' + dClr + '\">' + (dm >= 0 ? '+' : '') + dm.toFixed({fmt_dec}) + ' ' + u + ' (' + (dp >= 0 ? '+' : '') + dp.toFixed(1) + '%)</b>';"
+        "  }"
         f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px;line-height:1.45\">'"
         f"    + '<b>' + (d.labelText || p.name) + '</b><br/>'"
-        f"    + 'Value: <b>' + Number(d.value).toFixed({fmt_dec}) + ' ' + u + '</b>' + ci + '<br/>'"
+        f"    + 'Value: <b>' + Number(d.value).toFixed({fmt_dec}) + ' ' + u + '</b>' + ci + deltaLine + '<br/>'"
         "    + 'Samples: ' + Number(d.nSamples || 0).toLocaleString() + ' · Runs: ' + (d.nRuns || 0) + '</div>';"
         "}"
     )
 
+    label_fmt_js = f"function(p) {{ return Number(p.value).toFixed({fmt_dec}) + ' {unit}'; }}"
     series: list[dict[str, Any]] = [
         {
             "name": str(bar_data.get("metric_label") or "Value"),
@@ -2305,7 +2930,7 @@ def build_compare_bars_option(
                 "show": bool(show_labels),
                 "position": "right",
                 "distance": 8,
-                "formatter": f"{{c}} {unit}",
+                ":formatter": label_fmt_js,
                 "color": pal["text"],
                 "fontFamily": MONO_FONT,
                 "fontWeight": 600,
@@ -2507,6 +3132,9 @@ def build_compare_lshape_option(
         )
 
     y_lo, y_hi = compute_y_bounds(all_y, pad_lo=0.08, pad_hi=0.12)
+    pos_clr = pal["positive"]
+    neg_clr = pal["danger"]
+    mut_clr = pal["text_muted"]
     render_one_js = (
         "function(p) {"
         "  if (!p) return '';"
@@ -2514,10 +3142,11 @@ def build_compare_lshape_option(
         "  const val = Number(d.value !== undefined ? d.value : p.value).toFixed(2);"
         "  const dp = Number(d.deltaPct || 0);"
         "  const dm = Number(d.deltaMs || 0);"
-        "  const deltaTxt = Math.abs(dm) > 0.005 ? (' (' + (dm >= 0 ? '+' : '') + dm.toFixed(2) + ' ms / ' + (dp >= 0 ? '+' : '') + dp.toFixed(1) + '%)') : ' (ref)';"
+        f"  const dClr = dm < -0.005 ? '{pos_clr}' : (dm > 0.005 ? '{neg_clr}' : '{mut_clr}');"
+        "  const deltaTxt = Math.abs(dm) > 0.005 ? (' <span style=\"color:' + dClr + '\">(' + (dm >= 0 ? '+' : '') + dm.toFixed(2) + ' ms / ' + (dp >= 0 ? '+' : '') + dp.toFixed(1) + '%)</span>') : ' <span style=\"opacity:0.7\">(ref)</span>';"
         f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px;line-height:1.45\">'"
         "    + p.marker + ' <b>' + p.seriesName + '</b><br/>'"
-        f"    + '<span style=\"color:{pal['text_muted']}\">' + p.axisValue + '</span>: <b>' + val + ' ms</b><span style=\"opacity:0.75\">' + deltaTxt + '</span></div>';"
+        f"    + '<span style=\"color:{pal['text_muted']}\">' + p.axisValue + '</span>: <b>' + val + ' ms</b>' + deltaTxt + '</div>';"
         "}"
     )
 

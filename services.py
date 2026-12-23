@@ -30,6 +30,14 @@ from analysis.frametime_series import (
     decode_float32_series,
     encode_float32_series,
 )
+from analysis.metrics import (
+    DEFAULT_CI_TARGET_MODE,
+    DEFAULT_CI_TARGET_PCT,
+    compute_metric_from_frametimes,
+    get_metric_spec,
+    normalize_ci_target_mode,
+    resolve_workbench_metric_id,
+)
 from analysis.pareto import extract_effective_fps
 from analysis.patterns import PatternResult, aggregate_case_patterns, classify_run_pattern
 from analysis.protocol import (
@@ -1774,10 +1782,19 @@ def list_projects() -> list[dict[str, Any]]:
                         case_run_samples[(pid_i, cid_i, m_key)][rid_i].extend(vals)
 
     proj_target_ci: dict[int, float] = {}
+    proj_target_mode: dict[int, str] = {}
+    proj_target_pct: dict[int, float] = {}
     for r in rows:
         pid_i = int(r["id"])
-        raw_ci = r["target_ci_moe_ms"] if "target_ci_moe_ms" in r.keys() else None
+        keys = set(r.keys())
+        raw_ci = r["target_ci_moe_ms"] if "target_ci_moe_ms" in keys else None
+        raw_mode = r["ci_target_mode"] if "ci_target_mode" in keys else None
+        raw_pct = r["ci_target_pct"] if "ci_target_pct" in keys else None
         proj_target_ci[pid_i] = max(0.1, float(raw_ci)) if raw_ci is not None and float(raw_ci) > 0 else DEFAULT_TARGET_MOE_MS
+        proj_target_mode[pid_i] = normalize_ci_target_mode(raw_mode)
+        proj_target_pct[pid_i] = (
+            max(0.1, float(raw_pct)) if raw_pct is not None and float(raw_pct) > 0 else DEFAULT_CI_TARGET_PCT
+        )
 
     # Pick the same primary metric per (project_id, test_case_id) as the Workbench and evaluate pooled fences + CI convergence
     metrics_by_case: dict[tuple[int, int], dict[str, dict[int, list[float]]]] = defaultdict(dict)
@@ -1797,9 +1814,13 @@ def list_projects() -> list[dict[str, Any]]:
             )
             if case_status.get((pid, cid), "PLANNED") not in EXCLUDED_FROM_PUBLISH_STATUSES:
                 valid_runs_samples = [rvals for rvals in run_map.values() if len(rvals) >= 2]
+                prim_spec = get_metric_spec(resolve_workbench_metric_id("latency", case_primary_metric=prim))
                 suff = analyze_sampling_sufficiency(
                     valid_runs_samples,
-                    target_moe_ms=proj_target_ci.get(pid, DEFAULT_TARGET_MOE_MS),
+                    metric_spec=prim_spec,
+                    ci_target_mode=proj_target_mode.get(pid, DEFAULT_CI_TARGET_MODE),
+                    ci_target_pct=proj_target_pct.get(pid, DEFAULT_CI_TARGET_PCT),
+                    ci_target_abs=proj_target_ci.get(pid, DEFAULT_TARGET_MOE_MS),
                 )
                 if suff.get("status") == "converged":
                     converged_by_proj[pid] += 1
@@ -1811,6 +1832,8 @@ def list_projects() -> list[dict[str, Any]]:
         ci_total_c = int(item.get("publishable_case_count") or 0)
         conv_c = int(converged_by_proj.get(pid_i, 0))
         item["target_ci_moe_ms"] = proj_target_ci.get(pid_i, DEFAULT_TARGET_MOE_MS)
+        item["ci_target_mode"] = proj_target_mode.get(pid_i, DEFAULT_CI_TARGET_MODE)
+        item["ci_target_pct"] = proj_target_pct.get(pid_i, DEFAULT_CI_TARGET_PCT)
         item["outlier_count"] = outliers_by_proj.get(pid_i, 0)
         item["osltt_sample_count"] = int(osltt_samples_by_proj.get(pid_i, 0))
         item["presentmon_sample_count"] = int(pm_samples_by_proj.get(pid_i, 0))
@@ -1832,6 +1855,8 @@ def create_project(
     target_runs_per_case: int = 3,
     min_valid_shots_per_run: int = 30,
     target_ci_moe_ms: float = DEFAULT_TARGET_MOE_MS,
+    ci_target_mode: str = DEFAULT_CI_TARGET_MODE,
+    ci_target_pct: float = DEFAULT_CI_TARGET_PCT,
 ) -> int:
     now = _now_iso()
     fields = {
@@ -1840,6 +1865,8 @@ def create_project(
         "target_runs_per_case": max(1, int(target_runs_per_case)),
         "min_valid_shots_per_run": max(1, int(min_valid_shots_per_run)),
         "target_ci_moe_ms": max(0.1, float(target_ci_moe_ms)),
+        "ci_target_mode": normalize_ci_target_mode(ci_target_mode),
+        "ci_target_pct": max(0.1, min(50.0, float(ci_target_pct))),
         "ts_created": now,
         "ts_last_modified": now,
     }
@@ -1856,6 +1883,8 @@ def create_project_with_matrix(
     target_runs_per_case: int = 3,
     min_valid_shots_per_run: int = 30,
     target_ci_moe_ms: float = DEFAULT_TARGET_MOE_MS,
+    ci_target_mode: str = DEFAULT_CI_TARGET_MODE,
+    ci_target_pct: float = DEFAULT_CI_TARGET_PCT,
     planned_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Atomically create a project and all selected initial matrix test cases in a single SQLite transaction."""
@@ -1869,6 +1898,8 @@ def create_project_with_matrix(
         "target_runs_per_case": max(1, int(target_runs_per_case)),
         "min_valid_shots_per_run": max(1, int(min_valid_shots_per_run)),
         "target_ci_moe_ms": max(0.1, float(target_ci_moe_ms)),
+        "ci_target_mode": normalize_ci_target_mode(ci_target_mode),
+        "ci_target_pct": max(0.1, min(50.0, float(ci_target_pct))),
         "ts_created": now,
         "ts_last_modified": now,
     }
@@ -1896,6 +1927,8 @@ def update_project(
     target_runs_per_case: int = 3,
     min_valid_shots_per_run: int = 30,
     target_ci_moe_ms: float | None = None,
+    ci_target_mode: str | None = None,
+    ci_target_pct: float | None = None,
 ) -> None:
     fields: dict[str, Any] = {
         "name": name.strip(),
@@ -1906,9 +1939,48 @@ def update_project(
     }
     if target_ci_moe_ms is not None:
         fields["target_ci_moe_ms"] = max(0.1, float(target_ci_moe_ms))
+    if ci_target_mode is not None:
+        fields["ci_target_mode"] = normalize_ci_target_mode(ci_target_mode)
+    elif target_ci_moe_ms is not None and ci_target_pct is None:
+        # Preserve backward compatibility for legacy callers updating only target_ci_moe_ms
+        fields["ci_target_mode"] = "absolute"
+    if ci_target_pct is not None:
+        fields["ci_target_pct"] = max(0.1, min(50.0, float(ci_target_pct)))
     with get_connection() as conn:
         _upsert_row(conn, "project", fields, item_id=int(project_id))
     _mark_services_mutation(affected_project_ids=[int(project_id)])
+
+
+def update_project_precision_target(
+    project_id: int,
+    *,
+    ci_target_mode: str,
+    ci_target_pct: float | None = None,
+    target_ci_moe_ms: float | None = None,
+) -> dict[str, Any]:
+    """Update only a project's CI precision target configuration (used by Workbench banner quick-switch)."""
+    pid = int(project_id)
+    norm_mode = normalize_ci_target_mode(ci_target_mode)
+    fields: dict[str, Any] = {
+        "ci_target_mode": norm_mode,
+        "ts_last_modified": _now_iso(),
+    }
+    if ci_target_pct is not None:
+        fields["ci_target_pct"] = max(0.1, min(50.0, float(ci_target_pct)))
+    if target_ci_moe_ms is not None:
+        fields["target_ci_moe_ms"] = max(0.05, float(target_ci_moe_ms))
+    with get_connection() as conn:
+        _upsert_row(conn, "project", fields, item_id=pid)
+        row = conn.execute(
+            "SELECT ci_target_mode, ci_target_pct, target_ci_moe_ms FROM project WHERE id = ?;",
+            (pid,),
+        ).fetchone()
+    _mark_services_mutation(affected_project_ids=[pid])
+    return {
+        "ci_target_mode": normalize_ci_target_mode(row["ci_target_mode"]) if row else norm_mode,
+        "ci_target_pct": float(row["ci_target_pct"]) if (row and row["ci_target_pct"]) else DEFAULT_CI_TARGET_PCT,
+        "target_ci_moe_ms": float(row["target_ci_moe_ms"]) if (row and row["target_ci_moe_ms"]) else DEFAULT_TARGET_MOE_MS,
+    }
 
 
 def set_project_published(project_id: int, is_published: bool) -> None:
@@ -3232,12 +3304,39 @@ def _load_sw_measurements_for_runs(
     return out
 
 
-def _compute_fps_stats(fps_vals: Sequence[float], *, summary_avg_fps: float | None = None) -> dict[str, Any]:
-    arr = np.asarray([float(v) for v in fps_vals if v is not None and np.isfinite(float(v)) and float(v) > 0.0], dtype=float)
-    if arr.size == 0:
+def _compute_fps_stats(
+    fps_vals: Sequence[float],
+    *,
+    summary_avg_fps: float | None = None,
+    frametimes_ms: np.ndarray | Sequence[float] | None = None,
+) -> dict[str, Any]:
+    ft_arr = (
+        np.asarray(frametimes_ms, dtype=np.float64)
+        if frametimes_ms is not None
+        else np.empty(0, dtype=np.float64)
+    )
+    ft_arr = ft_arr[np.isfinite(ft_arr) & (ft_arr > 0.0)]
+
+    arr = np.asarray(
+        [float(v) for v in fps_vals if v is not None and np.isfinite(float(v)) and float(v) > 0.0],
+        dtype=np.float64,
+    )
+    if ft_arr.size == 0 and arr.size > 0:
+        ft_arr = 1000.0 / arr
+    elif arr.size == 0 and ft_arr.size > 0:
+        arr = np.clip(1000.0 / ft_arr, 0.1, 2000.0)
+
+    if arr.size == 0 and ft_arr.size == 0:
         return {
             "count": 0,
             "avg_fps": round(float(summary_avg_fps), 2) if (summary_avg_fps and summary_avg_fps > 0.0) else None,
+            "p1_low_fps": None,
+            "p01_low_fps": None,
+            "avg_ft_ms": round(1000.0 / float(summary_avg_fps), 3) if (summary_avg_fps and summary_avg_fps > 0.0) else None,
+            "median_ft_ms": None,
+            "stddev_ft_ms": None,
+            "p99_ft_ms": None,
+            "p999_ft_ms": None,
             "mean": None,
             "median": None,
             "stddev": None,
@@ -3246,12 +3345,35 @@ def _compute_fps_stats(fps_vals: Sequence[float], *, summary_avg_fps: float | No
             "p95": None,
             "max": None,
         }
-    mean_v = float(np.mean(arr))
-    avg_fps = float(summary_avg_fps) if (summary_avg_fps is not None and summary_avg_fps > 0.0) else mean_v
+
+    # Always compute Avg FPS via true harmonic mean (1000 / mean(ft_ms)), never arithmetic mean of per-frame FPS
+    harm_fps = compute_metric_from_frametimes(ft_arr, "pm_fps_display") if ft_arr.size > 0 else float("nan")
+    if summary_avg_fps is not None and float(summary_avg_fps) > 0.0:
+        avg_fps = float(summary_avg_fps)
+    elif np.isfinite(harm_fps):
+        avg_fps = float(harm_fps)
+    else:
+        avg_fps = float(np.mean(arr))
+
+    p1_low = compute_metric_from_frametimes(ft_arr, "pm_fps_1pct_low_display") if ft_arr.size > 0 else float("nan")
+    p01_low = compute_metric_from_frametimes(ft_arr, "pm_fps_01pct_low_display") if ft_arr.size > 0 else float("nan")
+    avg_ft = float(np.mean(ft_arr)) if ft_arr.size > 0 else (1000.0 / avg_fps if avg_fps > 0 else None)
+    med_ft = float(np.median(ft_arr)) if ft_arr.size > 0 else None
+    sd_ft = float(np.std(ft_arr, ddof=1)) if ft_arr.size >= 2 else (0.0 if ft_arr.size == 1 else None)
+    p99_ft = float(np.percentile(ft_arr, 99.0)) if ft_arr.size > 0 else None
+    p999_ft = float(np.percentile(ft_arr, 99.9)) if ft_arr.size > 0 else None
+
     return {
         "count": int(arr.size),
         "avg_fps": round(avg_fps, 2),
-        "mean": round(mean_v, 2),
+        "p1_low_fps": round(float(p1_low), 2) if np.isfinite(p1_low) else None,
+        "p01_low_fps": round(float(p01_low), 2) if np.isfinite(p01_low) else None,
+        "avg_ft_ms": round(avg_ft, 3) if avg_ft is not None else None,
+        "median_ft_ms": round(med_ft, 3) if med_ft is not None else None,
+        "stddev_ft_ms": round(sd_ft, 3) if sd_ft is not None else None,
+        "p99_ft_ms": round(p99_ft, 3) if p99_ft is not None else None,
+        "p999_ft_ms": round(p999_ft, 3) if p999_ft is not None else None,
+        "mean": round(avg_fps, 2),
         "median": round(float(np.median(arr)), 2),
         "stddev": round(float(np.std(arr, ddof=1)), 2) if arr.size >= 2 else 0.0,
         "min": round(float(np.min(arr)), 2),
@@ -3304,7 +3426,7 @@ def _load_framerate_series_for_runs(
     *,
     framerate_source: str = "display",
     min_window_s: float = 0.05,
-) -> tuple[dict[int, list[dict[str, Any]]], dict[int, dict[str, Any]], set[str]]:
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, dict[str, Any]], set[str], dict[int, np.ndarray]]:
     """Load true per-frame FPS series from ``sat_frametime_series`` (preferred) or fall back to
     50 ms anti-aliased ``Δframe_idx / Δtime_in_seconds`` from ``sat_pm_latency`` for legacy captures.
 
@@ -3313,7 +3435,7 @@ def _load_framerate_series_for_runs(
     src_mode = "present" if str(framerate_source or "").strip().lower() == "present" else "display"
     uniq_runs = sorted({int(r) for r in run_ids if r is not None})
     if not uniq_runs:
-        return {}, {}, set()
+        return {}, {}, set(), {}
 
     # 1. Preferred path: full per-frame compressed BLOBs from sat_frametime_series (PM > CFX priority)
     series_by_run: dict[int, dict[str, Any]] = {}
@@ -3366,6 +3488,7 @@ def _load_framerate_series_for_runs(
 
     samples_by_run: dict[int, list[dict[str, Any]]] = {}
     stats_by_run: dict[int, dict[str, Any]] = {}
+    ft_arrays_by_run: dict[int, np.ndarray] = {}
     for rid in uniq_runs:
         ft = ft_by_run.get(rid)
         ms_ref = None
@@ -3394,9 +3517,16 @@ def _load_framerate_series_for_runs(
             if chosen_ms.size > 0:
                 valid_ms = chosen_ms[np.isfinite(chosen_ms) & (chosen_ms > 0.0) & (chosen_ms < 10_000.0)]
                 all_fps = np.clip(1000.0 / valid_ms, 0.1, 2000.0) if valid_ms.size > 0 else np.empty(0, dtype=np.float64)
-                exact_avg_fps = (1000.0 / float(np.mean(valid_ms))) if valid_ms.size > 0 else summary_avg_fps
+                exact_avg_fps = compute_metric_from_frametimes(valid_ms, "pm_fps_display") if valid_ms.size > 0 else summary_avg_fps
+                if exact_avg_fps is not None and not np.isfinite(exact_avg_fps):
+                    exact_avg_fps = summary_avg_fps
                 samples_by_run[rid] = build_per_frame_fps_samples(valid_ms, max_points=2000)
-                st = _compute_fps_stats(all_fps.tolist(), summary_avg_fps=summary_avg_fps or exact_avg_fps)
+                ft_arrays_by_run[rid] = valid_ms
+                st = _compute_fps_stats(
+                    all_fps.tolist(),
+                    summary_avg_fps=exact_avg_fps or summary_avg_fps,
+                    frametimes_ms=valid_ms,
+                )
                 st["is_full_frame"] = True
                 st["source"] = used_src
                 stats_by_run[rid] = st
@@ -3429,20 +3559,37 @@ def _load_framerate_series_for_runs(
                         )
                 idx = j
         samples_by_run[rid] = derived
-        if derived or summary_avg_fps is not None:
+        if derived:
+            derived_ft = np.asarray([float(p["frametime_ms"]) for p in derived], dtype=np.float64)
+            ft_arrays_by_run[rid] = derived_ft
             st = _compute_fps_stats(
                 [p["fps"] for p in derived],
                 summary_avg_fps=summary_avg_fps,
+                frametimes_ms=derived_ft,
             )
             st["is_full_frame"] = False
             st["source"] = src_mode
             stats_by_run[rid] = st
+        elif summary_avg_fps is not None and ms_ref is not None and float(ms_ref) > 0.0:
+            ft_arrays_by_run[rid] = np.asarray([float(ms_ref)], dtype=np.float64)
+            st = _compute_fps_stats([], summary_avg_fps=summary_avg_fps)
+            p99_col = "p99_ms_between_presents" if src_mode == "present" else "p99_ms_between_display_change"
+            p99_fb = ft.get(p99_col) if ft else None
+            if p99_fb is None and ft:
+                p99_fb = ft.get("p99_ms_between_display_change") or ft.get("p99_ms_between_presents")
+            if p99_fb is not None and float(p99_fb) > 0.0:
+                st["p99_ft_ms"] = round(float(p99_fb), 3)
+                st["p1_low_fps"] = round(1000.0 / float(p99_fb), 2)
+            st["is_full_frame"] = False
+            st["source"] = src_mode
+            stats_by_run[rid] = st
         else:
+            ft_arrays_by_run[rid] = np.empty(0, dtype=np.float64)
             st = _compute_fps_stats([])
             st["is_full_frame"] = False
             st["source"] = src_mode
             stats_by_run[rid] = st
-    return samples_by_run, stats_by_run, avail_sources
+    return samples_by_run, stats_by_run, avail_sources, ft_arrays_by_run
 
 
 def list_test_runs(
@@ -3450,6 +3597,11 @@ def list_test_runs(
     *,
     target_moe_ms: float | None = None,
     framerate_source: str = "display",
+    active_metric_id: str | None = None,
+    ci_target: float | None = None,
+    ci_target_mode: str | None = None,
+    ci_target_pct: float | None = None,
+    ci_target_abs: float | None = None,
 ) -> dict[str, Any]:
     t_start = time.perf_counter()
     with get_connection() as conn:
@@ -3457,6 +3609,8 @@ def list_test_runs(
             """
             SELECT tc.*,
                    p.target_ci_moe_ms AS project_target_ci_moe_ms,
+                   p.ci_target_mode AS project_ci_target_mode,
+                   p.ci_target_pct AS project_ci_target_pct,
                    a.title AS app_title,
                    a.executable_name AS app_executable,
                    ap.name AS app_preset_name,
@@ -3474,15 +3628,20 @@ def list_test_runs(
             (test_case_id,),
         ).fetchone()
         tc_dict = dict(tc_row) if tc_row else None
-        if target_moe_ms is None:
-            raw_proj_ci = tc_dict.get("project_target_ci_moe_ms") if tc_dict else None
-            resolved_target_moe_ms = (
-                max(0.1, float(raw_proj_ci))
-                if raw_proj_ci is not None and float(raw_proj_ci) > 0
-                else DEFAULT_TARGET_MOE_MS
-            )
-        else:
-            resolved_target_moe_ms = max(0.1, float(target_moe_ms))
+        raw_proj_ci = tc_dict.get("project_target_ci_moe_ms") if tc_dict else None
+        proj_abs = (
+            max(0.1, float(raw_proj_ci))
+            if raw_proj_ci is not None and float(raw_proj_ci) > 0
+            else DEFAULT_TARGET_MOE_MS
+        )
+        proj_mode = normalize_ci_target_mode(tc_dict.get("project_ci_target_mode") if tc_dict else None)
+        raw_proj_pct = tc_dict.get("project_ci_target_pct") if tc_dict else None
+        proj_pct = (
+            max(0.1, float(raw_proj_pct))
+            if raw_proj_pct is not None and float(raw_proj_pct) > 0
+            else DEFAULT_CI_TARGET_PCT
+        )
+        resolved_target_moe_ms = max(0.1, float(target_moe_ms)) if target_moe_ms is not None else proj_abs
         fb_max_clock: float | None = None
         fb_max_power: float | None = None
         if tc_dict:
@@ -3634,7 +3793,7 @@ def list_test_runs(
 
         # Direct indexed HW telemetry & Frame Time fetch (no vw_run_hw_telemetry_coalesced / vw_run_frame_time scan)
         hw_by_run, _hw_src_by_run, ft_by_run, pm_ft_by_run = _load_hw_and_ft_for_runs(conn, run_ids)
-        fps_samples_by_run, fps_stats_by_run, fps_sources_avail = _load_framerate_series_for_runs(
+        fps_samples_by_run, fps_stats_by_run, fps_sources_avail, ft_arrays_by_run = _load_framerate_series_for_runs(
             conn, run_ids, ft_by_run, framerate_source=framerate_source
         )
         sc_meta_by_run = _load_sc_meta_for_runs(conn, run_ids)
@@ -3885,25 +4044,54 @@ def list_test_runs(
 
     agg_stats = compute_latency_stats(all_valid_totals)
     fps_source_runs = agg_runs or runs
+    fps_ft_chunks = [
+        ft_arrays_by_run[int(r["id"])]
+        for r in fps_source_runs
+        if ft_arrays_by_run.get(int(r["id"]), np.empty(0)).size > 0
+    ]
+    if not fps_ft_chunks:
+        fps_source_runs = runs
+        fps_ft_chunks = [
+            ft_arrays_by_run[int(r["id"])]
+            for r in fps_source_runs
+            if ft_arrays_by_run.get(int(r["id"]), np.empty(0)).size > 0
+        ]
     all_fps_vals = [
         float(p["fps"])
         for r in fps_source_runs
         for p in (r.get("framerate_samples") or ())
         if p.get("fps") is not None
     ]
-    run_avg_fps_vals = [
-        float(r["framerate_stats"]["avg_fps"])
-        for r in fps_source_runs
-        if (r.get("framerate_stats") or {}).get("avg_fps") is not None
-    ]
-    pooled_avg_fps = (sum(run_avg_fps_vals) / len(run_avg_fps_vals)) if run_avg_fps_vals else None
-    agg_fps_stats = _compute_fps_stats(all_fps_vals, summary_avg_fps=pooled_avg_fps)
+    pooled_ft_all = np.concatenate(fps_ft_chunks) if fps_ft_chunks else np.empty(0, dtype=np.float64)
+    if pooled_ft_all.size > 0:
+        pooled_avg_fps: float | None = compute_metric_from_frametimes(pooled_ft_all, "pm_fps_display")
+        if not np.isfinite(pooled_avg_fps):
+            pooled_avg_fps = None
+    else:
+        run_avg_ft_vals = [
+            1000.0 / float(r["framerate_stats"]["avg_fps"])
+            for r in fps_source_runs
+            if (r.get("framerate_stats") or {}).get("avg_fps") not in (None, 0)
+            and float(r["framerate_stats"]["avg_fps"]) > 0.0
+        ]
+        pooled_avg_fps = (1000.0 / float(np.mean(run_avg_ft_vals))) if run_avg_ft_vals else None
+    agg_fps_stats = _compute_fps_stats(
+        all_fps_vals,
+        summary_avg_fps=pooled_avg_fps,
+        frametimes_ms=pooled_ft_all if pooled_ft_all.size > 0 else None,
+    )
     any_full_frame = any(bool((r.get("framerate_stats") or {}).get("is_full_frame")) for r in fps_source_runs)
     if any_full_frame:
         agg_fps_stats["count"] = sum(int((r.get("framerate_stats") or {}).get("count") or 0) for r in fps_source_runs)
     agg_fps_stats["is_full_frame"] = any_full_frame
     agg_fps_stats["source"] = "present" if str(framerate_source or "").strip().lower() == "present" else "display"
-    has_framerate_data = bool(all_fps_vals or run_avg_fps_vals)
+    has_framerate_data = bool(all_fps_vals or pooled_avg_fps is not None)
+    has_efficiency_data = any(
+        isinstance(r.get("hw_telemetry"), dict)
+        and r["hw_telemetry"].get("avg_gpu_power_w") is not None
+        and float(r["hw_telemetry"]["avg_gpu_power_w"]) > 0.0
+        for r in runs
+    )
     pooled_pipeline_decomposition: dict[str, Any] | None = None
     if case_is_hw and agg_stats.get("median") is not None:
         pc_meds = [
@@ -3925,6 +4113,89 @@ def list_test_runs(
                 "paired_run_count": len(pc_meds),
             }
 
+    # Resolve active MetricSpec & project-level precision config for Run-to-Run Consistency
+    resolved_metric_id = (
+        active_metric_id
+        if active_metric_id
+        else resolve_workbench_metric_id("latency", case_primary_metric=case_primary_metric)
+    )
+    active_spec = get_metric_spec(resolved_metric_id)
+    if ci_target_mode is not None:
+        eff_mode = normalize_ci_target_mode(ci_target_mode)
+        eff_pct = float(ci_target_pct) if ci_target_pct is not None else proj_pct
+        eff_abs = float(ci_target_abs) if ci_target_abs is not None else (
+            float(ci_target) if ci_target is not None else resolved_target_moe_ms
+        )
+    elif ci_target is not None or target_moe_ms is not None:
+        # Explicit numeric override (e.g. Auto-Converge or direct unit tests) uses absolute mode
+        eff_mode = "absolute"
+        eff_pct = proj_pct
+        eff_abs = float(ci_target) if (ci_target is not None and float(ci_target) > 0) else resolved_target_moe_ms
+    else:
+        eff_mode = proj_mode
+        eff_pct = proj_pct
+        eff_abs = proj_abs
+
+    if active_spec.domain in ("latency_hw", "latency_sw"):
+        run_consistency = compute_run_consistency(
+            agg_runs,
+            case_pattern=case_pattern_dict,
+            target_moe_ms=eff_abs,
+            metric_spec=active_spec,
+            ci_target_mode=eff_mode,
+            ci_target_pct=eff_pct,
+            ci_target_abs=eff_abs,
+        )
+    elif active_spec.domain in ("framerate", "frametime"):
+        ft_run_series = [
+            (r, ft_arrays_by_run[int(r["id"])])
+            for r in fps_source_runs
+            if ft_arrays_by_run.get(int(r["id"]), np.empty(0)).size >= 1
+        ]
+        run_consistency = compute_run_consistency(
+            fps_source_runs,
+            case_pattern=None,
+            metric_spec=active_spec,
+            ci_target_mode=eff_mode,
+            ci_target_pct=eff_pct,
+            ci_target_abs=eff_abs,
+            run_series=ft_run_series,
+        )
+    elif active_spec.domain == "efficiency":
+        eff_series: list[tuple[dict[str, Any], list[float]]] = []
+        for r in (agg_runs or runs):
+            if active_spec.id == "pm_energy_per_frame_mj":
+                v = (r.get("gpu_work_metrics") or {}).get("mj_per_frame")
+            else:
+                v = (r.get("hw_telemetry") or {}).get("avg_gpu_power_w")
+            if v is not None and float(v) > 0.0:
+                eff_series.append((r, [float(v)]))
+        run_consistency = compute_run_consistency(
+            agg_runs or runs,
+            case_pattern=None,
+            metric_spec=active_spec,
+            ci_target_mode=eff_mode,
+            ci_target_pct=eff_pct,
+            ci_target_abs=eff_abs,
+            run_series=eff_series,
+        )
+    else:
+        pacing_series: list[tuple[dict[str, Any], list[float]]] = []
+        for r in (agg_runs or runs):
+            ft_d = r.get("frame_time") or {}
+            v = ft_d.get("avg_abs_animation_error_ms")
+            if v is not None and float(v) >= 0.0:
+                pacing_series.append((r, [float(v)]))
+        run_consistency = compute_run_consistency(
+            agg_runs or runs,
+            case_pattern=None,
+            metric_spec=active_spec,
+            ci_target_mode=eff_mode,
+            ci_target_pct=eff_pct,
+            ci_target_abs=eff_abs,
+            run_series=pacing_series,
+        )
+
     log_slow_operation(
         "list_test_runs",
         (time.perf_counter() - t_start) * 1000.0,
@@ -3933,10 +4204,17 @@ def list_test_runs(
     return {
         "runs": runs,
         "case_primary_metric": case_primary_metric,
+        "active_metric_id": active_spec.id,
+        "project_precision": {
+            "ci_target_mode": proj_mode,
+            "ci_target_pct": proj_pct,
+            "target_ci_moe_ms": proj_abs,
+        },
         "excluded_sw_run_count": excluded_sw_runs,
         "aggregate_stats": agg_stats,
         "aggregate_framerate_stats": agg_fps_stats,
         "has_framerate_data": has_framerate_data,
+        "has_efficiency_data": has_efficiency_data,
         "framerate_source": agg_fps_stats["source"],
         "framerate_sources_available": sorted(fps_sources_avail),
         "pooled_fences": pooled_fences_summary,
@@ -3944,11 +4222,7 @@ def list_test_runs(
         "pooled_frame_time": pooled_frame_time,
         "pooled_gpu_work": pooled_gpu_work,
         "pooled_pipeline_decomposition": pooled_pipeline_decomposition,
-        "run_consistency": compute_run_consistency(
-            agg_runs,
-            case_pattern=case_pattern_dict,
-            target_moe_ms=resolved_target_moe_ms,
-        ),
+        "run_consistency": run_consistency,
         "case_pattern": case_pattern_dict,
         "matching_sources": matching_sources,
         "session_warnings": session_warnings,
@@ -5216,6 +5490,8 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
                    p.target_runs_per_case,
                    p.min_valid_shots_per_run,
                    p.target_ci_moe_ms AS project_target_ci_moe_ms,
+                   p.ci_target_mode AS project_ci_target_mode,
+                   p.ci_target_pct AS project_ci_target_pct,
                    p.require_restart_between_cases,
                    p.target_game_exe
             FROM test_case tc

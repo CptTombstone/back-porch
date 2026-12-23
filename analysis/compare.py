@@ -15,24 +15,35 @@ from analysis.frametime_series import (
     cumulative_seconds,
     decode_float32_series,
 )
+from analysis.metrics import (
+    classify_delta,
+    compute_energy_per_frame_mj,
+    compute_metric_from_frametimes,
+    get_metric_spec,
+)
 from analysis.waveform import decode_waveform, downsample_trace_minmax, normalize_waveform, parse_waveform_flags
 from db import get_connection, get_db_cache_token
 import services
-from stats import compute_cluster_ci95, compute_latency_stats, compute_pooled_ci95
+from stats import compute_cluster_ci95, compute_latency_stats, compute_pooled_ci95, compute_series_ci95
 
 
-# --- Domain, Metric & Bucket Specifications (Single Source of Truth) ---
+# --- Domain, Metric & Bucket Specifications (Backed by analysis/metrics.py METRIC_REGISTRY) ---
 
 COMPARE_DOMAINS: dict[str, str] = {
     "OSLTT": "OSLTT Hardware E2E",
     "PRESENTMON": "PresentMon / Frame Pacing",
 }
 
+OSLTT_METRIC_ID_MAP: dict[str, str] = {
+    "centroid": "osltt_centroid_ms",
+    "stock": "osltt_stock_ms",
+    "t50": "osltt_t50_ms",
+    "t90": "osltt_t90_ms",
+}
+
 OSLTT_COMPARE_METRICS: dict[str, str] = {
-    "centroid": "Effective / Centroid (ms)",
-    "stock": "Stock · First Change (ms)",
-    "t50": "50% Rise · t50 (ms)",
-    "t90": "90% Complete · t90 (ms)",
+    k: f"{get_metric_spec(mid).label} ({get_metric_spec(mid).unit})"
+    for k, mid in OSLTT_METRIC_ID_MAP.items()
 }
 
 OSLTT_BAR_AGGS: dict[str, str] = {
@@ -43,24 +54,52 @@ OSLTT_BAR_AGGS: dict[str, str] = {
     "p99": "P99",
 }
 
+PM_LINE_METRIC_ID_MAP: dict[str, str] = {
+    "display_time": "pm_frametime_display_ms",
+    "frametime": "pm_frametime_present_ms",
+    "pc_latency": "pm_pc_latency_ms",
+    "until_displayed": "pm_until_displayed_ms",
+    "render_present": "pm_pc_latency_ms",
+}
+
 PM_LINE_METRICS: dict[str, str] = {
-    "display_time": "Display Time (ms)",
-    "frametime": "Frametime · Presents (ms)",
-    "pc_latency": "PC Latency (ms)",
-    "until_displayed": "Until Displayed (ms)",
+    "display_time": f"{get_metric_spec('pm_frametime_display_ms').label} ({get_metric_spec('pm_frametime_display_ms').unit})",
+    "frametime": f"{get_metric_spec('pm_frametime_present_ms').label} ({get_metric_spec('pm_frametime_present_ms').unit})",
+    "pc_latency": f"{get_metric_spec('pm_pc_latency_ms').label} ({get_metric_spec('pm_pc_latency_ms').unit})",
+    "until_displayed": f"{get_metric_spec('pm_until_displayed_ms').label} ({get_metric_spec('pm_until_displayed_ms').unit})",
     "render_present": "Render Present (ms)",
 }
 
+
+def _pm_bar_entry(metric_id: str, label_override: str | None = None) -> dict[str, Any]:
+    spec = get_metric_spec(metric_id)
+    lbl = label_override or (
+        f"{spec.label} ({spec.unit})"
+        if spec.unit and f"({spec.unit})" not in spec.label and spec.unit not in spec.label.split()
+        else spec.label
+    )
+    return {
+        "metric_id": spec.id,
+        "label": lbl,
+        "unit": spec.unit,
+        "higher_is_better": spec.higher_is_better,
+        "direction_hint": spec.direction_hint,
+        "decimals": spec.decimals,
+    }
+
+
 PM_BAR_METRICS: dict[str, dict[str, Any]] = {
-    "avg_fps": {"label": "Avg FPS", "unit": "FPS", "higher_is_better": True},
-    "p1_low_fps": {"label": "1% Low FPS", "unit": "FPS", "higher_is_better": True},
-    "p01_low_fps": {"label": "0.1% Low FPS", "unit": "FPS", "higher_is_better": True},
-    "avg_display_time": {"label": "Avg Display Time (ms)", "unit": "ms", "higher_is_better": False},
-    "avg_frametime": {"label": "Avg Frametime (ms)", "unit": "ms", "higher_is_better": False},
-    "p95_frametime": {"label": "P95 Frametime (ms)", "unit": "ms", "higher_is_better": False},
-    "p99_frametime": {"label": "P99 Frametime (ms)", "unit": "ms", "higher_is_better": False},
-    "avg_pc_latency": {"label": "Avg PC Latency (ms)", "unit": "ms", "higher_is_better": False},
-    "avg_gpu_busy": {"label": "GPU Busy (ms)", "unit": "ms", "higher_is_better": False},
+    "avg_fps": _pm_bar_entry("pm_fps_display", "Avg FPS"),
+    "p1_low_fps": _pm_bar_entry("pm_fps_1pct_low_display", "1% Low FPS"),
+    "p01_low_fps": _pm_bar_entry("pm_fps_01pct_low_display", "0.1% Low FPS"),
+    "avg_display_time": _pm_bar_entry("pm_frametime_display_ms", "Avg Display Time (ms)"),
+    "avg_frametime": _pm_bar_entry("pm_frametime_present_ms", "Avg Frametime (ms)"),
+    "p95_frametime": _pm_bar_entry("pm_frametime_display_ms", "P95 Frametime (ms)"),
+    "p99_frametime": _pm_bar_entry("pm_frametime_display_ms", "P99 Frametime (ms)"),
+    "avg_pc_latency": _pm_bar_entry("pm_pc_latency_ms", "Avg PC Latency (ms)"),
+    "avg_gpu_busy": _pm_bar_entry("pm_gpu_busy_ms", "GPU Busy (ms)"),
+    "gpu_power_w": _pm_bar_entry("pm_gpu_power_w", "GPU Power (W)"),
+    "energy_per_frame_mj": _pm_bar_entry("pm_energy_per_frame_mj", "Energy per Frame (mJ/frame)"),
 }
 
 VARIANCE_PRESETS: dict[str, tuple[float, ...]] = {
@@ -648,6 +687,33 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
         ):
             cfx_ft_by_run[int(r["test_run_id"])] = dict(r)
 
+        # 1-row-per-capture HW telemetry summaries for GPU Power & Energy/Frame (lazy, Compare-only)
+        hw_by_run: dict[int, dict[str, Any]] = {}
+        for r in conn.execute(
+            f"""
+            SELECT lrc.test_run_id, s.avg_gpu_power_w, s.avg_gpu_load_pct, s.avg_gpu_clock_mhz
+            FROM lnk_run_capture lrc
+            JOIN sat_pm_hw_telemetry s ON s.capture_id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph});
+            """,
+            run_ids,
+        ):
+            hw_by_run[int(r["test_run_id"])] = dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT lrc.test_run_id, s.avg_gpu_power_w,
+                   s.avg_gpu_core_load_pct AS avg_gpu_load_pct,
+                   s.avg_gpu_core_clock_mhz AS avg_gpu_clock_mhz
+            FROM lnk_run_capture lrc
+            JOIN sat_cfx_hw_telemetry s ON s.capture_id = lrc.capture_id
+            WHERE lrc.test_run_id IN ({ph});
+            """,
+            run_ids,
+        ):
+            rid_h = int(r["test_run_id"])
+            if rid_h not in hw_by_run or hw_by_run[rid_h].get("avg_gpu_power_w") is None:
+                hw_by_run[rid_h] = dict(r)
+
         # Full per-frame compressed frametime & display-time series (prefers PresentMon over CapFrameX)
         ft_series_by_run: dict[int, dict[str, Any]] = {}
         for r in conn.execute(
@@ -708,17 +774,19 @@ def _load_item_pm_series(conn: sqlite3.Connection, item: CompareItem) -> dict[st
         for r in runs:
             rid = int(r["id"])
             ft_row = ft_by_run.get(rid) or cfx_ft_by_run.get(rid)
+            hw_row = hw_by_run.get(rid)
             ft_s_rec = ft_series_by_run.get(rid)
             pm_rows = pm_rows_by_run.get(rid, [])
             cfx_rows = cfx_rows_by_run.get(rid, [])
 
-            if not pm_rows and not cfx_rows and not ft_row and not ft_s_rec:
+            if not pm_rows and not cfx_rows and not ft_row and not ft_s_rec and not hw_row:
                 continue
 
             entry: dict[str, Any] = {
                 "run_id": rid,
                 "title": r["title"],
                 "ft_summary": ft_row,
+                "hw_summary": hw_row,
                 "duration_s": 0.0,
                 "series": {},
             }
@@ -864,6 +932,7 @@ def compute_compare_bars(
     metric: str = "centroid",
     *,
     agg: str = "geomean",
+    sort_best_first: bool = False,
 ) -> dict[str, Any]:
     """Compute bar chart summary values + 95% CIs across any mix of Cases and Runs."""
     norm_items = [it for it in normalize_compare_items(items) if it.visible]
@@ -874,9 +943,13 @@ def compute_compare_bars(
         if dom == "OSLTT":
             m_key = metric if metric in OSLTT_COMPARE_METRICS else "centroid"
             agg_key = agg if agg in OSLTT_BAR_AGGS else "geomean"
-            metric_label = f"{OSLTT_COMPARE_METRICS[m_key].replace(' (ms)', '')} · {OSLTT_BAR_AGGS[agg_key]}"
-            unit = "ms"
-            higher_is_better = False
+            m_spec = get_metric_spec(OSLTT_METRIC_ID_MAP[m_key])
+            metric_id = m_spec.id
+            metric_label = f"{m_spec.label} · {OSLTT_BAR_AGGS[agg_key]}"
+            unit = m_spec.unit
+            higher_is_better = m_spec.higher_is_better
+            direction_hint = m_spec.direction_hint
+            decimals = m_spec.decimals
 
             for it in norm_items:
                 meta, run_pairs = _extract_metric_runs(conn, it, "OSLTT", m_key)
@@ -946,16 +1019,21 @@ def compute_compare_bars(
                 )
         else:
             m_key = metric if metric in PM_BAR_METRICS else "avg_fps"
-            spec = PM_BAR_METRICS[m_key]
-            metric_label = str(spec["label"])
-            unit = str(spec["unit"])
-            higher_is_better = bool(spec["higher_is_better"])
+            spec_d = PM_BAR_METRICS[m_key]
+            m_spec = get_metric_spec(str(spec_d["metric_id"]))
+            metric_id = m_spec.id
+            metric_label = str(spec_d["label"])
+            unit = m_spec.unit
+            higher_is_better = m_spec.higher_is_better
+            direction_hint = m_spec.direction_hint
+            decimals = m_spec.decimals
 
             for it in norm_items:
                 loaded = _load_item_pm_series(conn, it)
                 meta = loaded["meta"]
                 runs = loaded["runs"]
                 ft_rows = [r["ft_summary"] for r in runs if isinstance(r.get("ft_summary"), dict)]
+                hw_rows = [r["hw_summary"] for r in runs if isinstance(r.get("hw_summary"), dict)]
 
                 disp_arrs = [
                     r["series"]["display_time"][1]
@@ -982,23 +1060,26 @@ def compute_compare_bars(
                     return float(np.mean(vals)) if vals else None
 
                 val: float | None = None
+                ci_low = ci_high = ci_half = None
                 n_samples = int(pace_all.size)
                 if m_key == "avg_fps":
                     ms_v = _ft_mean("avg_ms_between_display_change") or _ft_mean("avg_ms_between_presents")
-                    if ms_v is None and pace_all.size > 0:
-                        ms_v = float(np.mean(pace_all))
-                    val = (1000.0 / ms_v) if (ms_v is not None and ms_v > 0.0) else None
+                    if ms_v is not None and ms_v > 0.0:
+                        val = 1000.0 / ms_v
+                    elif pace_all.size > 0:
+                        v_harm = compute_metric_from_frametimes(pace_all, "pm_fps_display")
+                        val = float(v_harm) if math.isfinite(v_harm) else None
                 elif m_key == "p1_low_fps":
                     if pace_all.size > 0:
-                        p99 = float(np.percentile(pace_all, 99.0))
-                        val = (1000.0 / p99) if p99 > 0.0 else None
+                        v_p1 = compute_metric_from_frametimes(pace_all, "pm_fps_1pct_low_display")
+                        val = float(v_p1) if math.isfinite(v_p1) else None
                     else:
                         p99_ft = _ft_mean("p99_ms_between_display_change") or _ft_mean("p99_ms_between_presents")
                         val = (1000.0 / p99_ft) if (p99_ft is not None and p99_ft > 0.0) else None
                 elif m_key == "p01_low_fps":
                     if pace_all.size > 0:
-                        p999 = float(np.percentile(pace_all, 99.9))
-                        val = (1000.0 / p999) if p999 > 0.0 else None
+                        v_p01 = compute_metric_from_frametimes(pace_all, "pm_fps_01pct_low_display")
+                        val = float(v_p01) if math.isfinite(v_p01) else None
                 elif m_key == "avg_display_time":
                     val = _ft_mean("avg_ms_between_display_change") or (
                         float(np.mean(disp_all)) if disp_all.size > 0 else None
@@ -1022,6 +1103,45 @@ def compute_compare_bars(
                     n_samples = int(pc_all.size)
                 elif m_key == "avg_gpu_busy":
                     val = _ft_mean("avg_ms_gpu_busy") or _ft_mean("avg_gpu_active_ms")
+                elif m_key == "gpu_power_w":
+                    p_vals = [
+                        float(h["avg_gpu_power_w"])
+                        for h in hw_rows
+                        if h.get("avg_gpu_power_w") is not None and float(h["avg_gpu_power_w"]) > 0.0
+                    ]
+                    if p_vals:
+                        val = float(np.mean(p_vals))
+                        n_samples = len(p_vals)
+                        moe_p = compute_series_ci95(p_vals)
+                        if moe_p is not None:
+                            ci_half = float(moe_p)
+                            ci_low = max(0.0, val - ci_half)
+                            ci_high = val + ci_half
+                elif m_key == "energy_per_frame_mj":
+                    mj_vals: list[float] = []
+                    for r in runs:
+                        hw_r = r.get("hw_summary") or {}
+                        ft_r = r.get("ft_summary") or {}
+                        pw_r = hw_r.get("avg_gpu_power_w")
+                        ft_ms_r = (
+                            ft_r.get("avg_ms_between_display_change")
+                            or ft_r.get("avg_ms_between_presents")
+                        )
+                        if ft_ms_r is None:
+                            pair_r = r["series"].get("display_time") or r["series"].get("frametime")
+                            if pair_r is not None and pair_r[1].size > 0:
+                                ft_ms_r = float(np.mean(pair_r[1]))
+                        mj_r = compute_energy_per_frame_mj(pw_r, ft_ms_r)
+                        if mj_r is not None:
+                            mj_vals.append(mj_r)
+                    if mj_vals:
+                        val = float(np.mean(mj_vals))
+                        n_samples = len(mj_vals)
+                        moe_e = compute_series_ci95(mj_vals)
+                        if moe_e is not None:
+                            ci_half = float(moe_e)
+                            ci_low = max(0.0, val - ci_half)
+                            ci_high = val + ci_half
 
                 bars.append(
                     {
@@ -1030,22 +1150,44 @@ def compute_compare_bars(
                         "label": it.label or meta["default_label"],
                         "color": it.color,
                         "value": round(val, 2) if val is not None else None,
-                        "ci_low": None,
-                        "ci_high": None,
-                        "ci_half": None,
+                        "ci_low": round(ci_low, 2) if ci_low is not None else None,
+                        "ci_high": round(ci_high, 2) if ci_high is not None else None,
+                        "ci_half": round(ci_half, 2) if ci_half is not None else None,
                         "n_samples": n_samples,
                         "n_runs": len(runs),
-                        "missing_reason": None if val is not None else f"No PresentMon {spec['label']} data",
+                        "missing_reason": None if val is not None else f"No PresentMon {spec_d['label']} data",
                     }
                 )
+
+    if sort_best_first:
+        valid_b = [b for b in bars if b.get("value") is not None]
+        missing_b = [b for b in bars if b.get("value") is None]
+        valid_b.sort(key=lambda b: float(b["value"]), reverse=bool(higher_is_better))
+        bars = valid_b + missing_b
+
+    # Annotate deltas vs. the first valid reference bar with polarity from MetricSpec
+    ref_val = next((float(b["value"]) for b in bars if b.get("value") is not None), None)
+    for b in bars:
+        if b.get("value") is None or ref_val is None:
+            b["delta"] = None
+            b["delta_pct"] = None
+            b["polarity"] = "neutral"
+        else:
+            dv = float(b["value"]) - ref_val
+            b["delta"] = round(dv, 3)
+            b["delta_pct"] = round((dv / abs(ref_val)) * 100.0, 2) if abs(ref_val) > 1e-12 else 0.0
+            b["polarity"] = classify_delta(metric_id, dv, tolerance=1e-6)
 
     return {
         "domain": dom,
         "metric": metric,
+        "metric_id": metric_id,
         "agg": agg,
         "metric_label": metric_label,
         "unit": unit,
         "higher_is_better": higher_is_better,
+        "direction_hint": direction_hint,
+        "decimals": decimals,
         "bars": bars,
     }
 
