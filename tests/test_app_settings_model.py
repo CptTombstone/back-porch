@@ -34,9 +34,15 @@ from analysis.settings import (
 )
 import db
 import services
+from ui.app_compat_picker import group_in_game_technologies
 from ui.chart_renderers import ChartConfig, build_grouped_subtitle_pills, case_label_lines
 from ui.colors import resolve_tech_pill_colors
-from ui.matrix_planner import build_matrix_planner_state, compute_matrix_plan, make_vary_axis
+from ui.matrix_planner import (
+    build_matrix_planner_state,
+    compute_matrix_plan,
+    make_vary_axis,
+    visible_tech_configs_for_state,
+)
 
 
 def _build_pre_version_split_db(db_path: Path) -> None:
@@ -984,6 +990,370 @@ class TestAppSettingsModel(unittest.TestCase):
             for c in cases_b
         ]
         self.assertEqual(labels_b, ["DLAA (100%)", "Quality (67%)", "Performance (50%)"])
+
+    def test_short_name_consolidation_idempotency_and_fk_integrity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="llab_short_names_") as td:
+            db_path = Path(td) / "short_names.db"
+            db.init_db(db_path)
+
+            # Revert seeded names to legacy verbose names and attach real configs + test_case links
+            with db.get_connection(db_path) as conn:
+                conn.execute("UPDATE pipeline_technology SET name = 'DLSS Super Resolution' WHERE name = 'DLSS-SR';")
+                conn.execute("UPDATE pipeline_technology SET name = 'DLSS Ray Reconstruction' WHERE name = 'DLSS-RR';")
+                sr_id = conn.execute("SELECT id FROM pipeline_technology WHERE name = 'DLSS Super Resolution';").fetchone()["id"]
+                rr_id = conn.execute("SELECT id FROM pipeline_technology WHERE name = 'DLSS Ray Reconstruction';").fetchone()["id"]
+
+                cur_cfg_sr = conn.execute(
+                    """
+                    INSERT INTO pipeline_tech_config
+                        (technology_id, model_version, scaling_mode, render_scale_pct, model_preset, model_variant, mode)
+                    VALUES (?, '310.9.16.0', 'Quality', 67.0, 'Preset K', 'Transformer', 'ON');
+                    """,
+                    (sr_id,),
+                )
+                cfg_sr_id = int(cur_cfg_sr.lastrowid)
+                cur_cfg_rr = conn.execute(
+                    """
+                    INSERT INTO pipeline_tech_config
+                        (technology_id, model_version, scaling_mode, render_scale_pct, model_preset, model_variant, mode)
+                    VALUES (?, '310.9.16.0', 'Quality', 67.0, 'Preset F', 'Transformer', 'ON');
+                    """,
+                    (rr_id,),
+                )
+                cfg_rr_id = int(cur_cfg_rr.lastrowid)
+
+                pid = int(
+                    conn.execute(
+                        "INSERT INTO project (name, ts_created, ts_last_modified) VALUES ('Short Name Migration', datetime('now'), datetime('now'));"
+                    ).lastrowid
+                )
+                aid = int(conn.execute("INSERT INTO application (title, executable_name) VALUES ('Cyberpunk 2077', 'Cyberpunk2077.exe');").lastrowid)
+                did = int(
+                    conn.execute(
+                        "INSERT INTO display (model, display_panel_type, max_refresh_rate, max_resolution_w, max_resolution_h, vrr_type) VALUES ('LG OLED', 'OLED', 240, 3840, 2160, 'G-sync-compatible/Freesync');"
+                    ).lastrowid
+                )
+                tc1 = int(
+                    conn.execute(
+                        "INSERT INTO test_case (project_id, application_id, display_id, tested_refresh_rate_hz, tested_v_sync_condition, tested_vrr_condition) VALUES (?, ?, ?, 240, 'OFF', 1);",
+                        (pid, aid, did),
+                    ).lastrowid
+                )
+                tc2 = int(
+                    conn.execute(
+                        "INSERT INTO test_case (project_id, application_id, display_id, tested_refresh_rate_hz, tested_v_sync_condition, tested_vrr_condition) VALUES (?, ?, ?, 240, 'OFF', 1);",
+                        (pid, aid, did),
+                    ).lastrowid
+                )
+                conn.execute(
+                    "INSERT INTO lnk_case_tech_config (test_case_id, tech_config_id, pipeline_order) VALUES (?, ?, 1);",
+                    (tc1, cfg_sr_id),
+                )
+                conn.execute(
+                    "INSERT INTO lnk_case_tech_config (test_case_id, tech_config_id, pipeline_order) VALUES (?, ?, 1);",
+                    (tc2, cfg_rr_id),
+                )
+                conn.execute(
+                    "INSERT INTO lnk_app_supported_tech (application_id, technology_id) VALUES (?, ?);",
+                    (aid, sr_id),
+                )
+                conn.commit()
+
+            # First migration pass consolidates verbose names without breaking any FK
+            db.init_db(db_path)
+            with db.get_connection(db_path) as conn:
+                self.assertEqual(conn.execute("PRAGMA foreign_key_check;").fetchall(), [])
+                names = {r["name"] for r in conn.execute("SELECT name FROM pipeline_technology;").fetchall()}
+                self.assertIn("DLSS-SR", names)
+                self.assertIn("DLSS-RR", names)
+                self.assertIn("DLSS-FG", names)
+                self.assertNotIn("DLSS Super Resolution", names)
+                self.assertNotIn("DLSS Ray Reconstruction", names)
+
+                linked = {
+                    (int(r["test_case_id"]), r["name"])
+                    for r in conn.execute(
+                        """
+                        SELECT l.test_case_id, t.name
+                        FROM lnk_case_tech_config l
+                        JOIN pipeline_tech_config c ON c.id = l.tech_config_id
+                        JOIN pipeline_technology t ON t.id = c.technology_id;
+                        """
+                    ).fetchall()
+                }
+                self.assertEqual(linked, {(tc1, "DLSS-SR"), (tc2, "DLSS-RR")})
+
+            # Second pass must be strictly idempotent (no-op and zero FK errors)
+            db.init_db(db_path)
+            with db.get_connection(db_path) as conn:
+                self.assertEqual(conn.execute("PRAGMA foreign_key_check;").fetchall(), [])
+                self.assertFalse(db.ensure_pipeline_upscaling_schema(conn))
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM lnk_case_tech_config;").fetchone()[0],
+                    2,
+                )
+
+    def test_app_tech_compatibility_tristate_and_matrix_filtering(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="llab_app_compat_") as td:
+            db_path = Path(td) / "compat.db"
+            db.init_db(db_path)
+
+            with patch.object(services, "get_connection", side_effect=lambda: db.get_connection(db_path)):
+                ref0 = services.get_reference_data()
+                techs_by_name = {t["name"]: t for t in ref0["pipeline_technologies"]}
+
+                # Verify shared picker grouping includes only IN_GAME techs across 3 rows
+                grouped = group_in_game_technologies(ref0["pipeline_technologies"])
+                group_titles = [g[0] for g in grouped]
+                self.assertIn("Reconstruction / Upscaling", group_titles)
+                self.assertIn("Frame Generation (In-Game)", group_titles)
+                self.assertIn("Latency Reduction (In-Game)", group_titles)
+                all_grouped_names = {t["name"] for _, _, ts in grouped for t in ts}
+                self.assertIn("DLSS-SR", all_grouped_names)
+                self.assertIn("DLSS-RR", all_grouped_names)
+                self.assertIn("DLSS-FG", all_grouped_names)
+                self.assertIn("Reflex", all_grouped_names)
+                self.assertNotIn("LSFG", all_grouped_names)
+
+                # Seed representative configs across IN_GAME + EXTERNAL_APP
+                cfg_sr = services.save_tech_config(
+                    {
+                        "technology_id": int(techs_by_name["DLSS-SR"]["id"]),
+                        "model_version": "310.9.16.0",
+                        "scaling_mode": "Quality",
+                        "render_scale_pct": 67.0,
+                        "mode": "ON",
+                    }
+                )
+                cfg_rr = services.save_tech_config(
+                    {
+                        "technology_id": int(techs_by_name["DLSS-RR"]["id"]),
+                        "model_version": "310.9.16.0",
+                        "scaling_mode": "Quality",
+                        "render_scale_pct": 67.0,
+                        "mode": "ON",
+                    }
+                )
+                cfg_fg = services.save_tech_config(
+                    {
+                        "technology_id": int(techs_by_name["DLSS-FG"]["id"]),
+                        "model_version": "310.9.16.0",
+                        "model_preset": "Preset B",
+                        "mode": "FIXED",
+                        "multiplier": 2.0,
+                    }
+                )
+                cfg_reflex = services.save_tech_config(
+                    {
+                        "technology_id": int(techs_by_name["Reflex"]["id"]),
+                        "mode": "ON",
+                    }
+                )
+                cfg_lsfg = services.save_tech_config(
+                    {
+                        "technology_id": int(techs_by_name["LSFG"]["id"]),
+                        "app_version": "3.1",
+                        "mode": "FIXED",
+                        "multiplier": 2.0,
+                    }
+                )
+
+                # Create 3 apps covering all 3 compatibility states
+                app_unconf = services.save_application({"title": "Unconfigured Game", "executable_name": "unconf.exe"})
+                app_empty = services.save_application({"title": "Aperture Grille BtW", "executable_name": "ag_btw.exe"})
+                app_sel = services.save_application({"title": "Selective Shooter", "executable_name": "shooter.exe"})
+
+                # State 1: Unconfigured (tech_compat_configured = 0) -> everything compatible
+                c_unconf = services.get_app_tech_compatibility(app_unconf)
+                self.assertFalse(c_unconf["configured"])
+                for name in ("DLSS-SR", "DLSS-RR", "DLSS-FG", "Reflex", "LSFG"):
+                    self.assertTrue(services.is_tech_compatible_for_app(techs_by_name[name], c_unconf))
+
+                # State 2: Configured empty (tech_compat_configured = 1, 0 rows) -> IN_GAME hidden, EXTERNAL_APP visible
+                c_empty = services.set_app_tech_compatibility(app_empty, [], configured=True)
+                self.assertTrue(c_empty["configured"])
+                self.assertEqual(c_empty["supported_tech_ids"], set())
+                for name in ("DLSS-SR", "DLSS-RR", "DLSS-FG", "Reflex"):
+                    self.assertFalse(services.is_tech_compatible_for_app(techs_by_name[name], c_empty))
+                self.assertTrue(services.is_tech_compatible_for_app(techs_by_name["LSFG"], c_empty))
+
+                # State 3: Configured selective (DLSS-SR + Reflex only)
+                c_sel = services.set_app_tech_compatibility(
+                    app_sel,
+                    [int(techs_by_name["DLSS-SR"]["id"]), int(techs_by_name["Reflex"]["id"])],
+                    configured=True,
+                )
+                self.assertTrue(c_sel["configured"])
+                self.assertTrue(services.is_tech_compatible_for_app(techs_by_name["DLSS-SR"], c_sel))
+                self.assertTrue(services.is_tech_compatible_for_app(techs_by_name["Reflex"], c_sel))
+                self.assertTrue(services.is_tech_compatible_for_app(techs_by_name["LSFG"], c_sel))
+                self.assertFalse(services.is_tech_compatible_for_app(techs_by_name["DLSS-RR"], c_sel))
+                self.assertFalse(services.is_tech_compatible_for_app(techs_by_name["DLSS-FG"], c_sel))
+
+                # Verify matrix planner tree filtering + Show unsupported (N) toggle
+                ref = services.get_reference_data()
+                m_state = build_matrix_planner_state(ref, project_id=None)
+                m_state["modes"]["application_id"] = "const"
+
+                # Unconfigured app -> all 5 configs visible, 0 unsupported
+                m_state["const_vals"]["application_id"] = app_unconf
+                vis_unconf, hid_unconf = visible_tech_configs_for_state(m_state)
+                self.assertEqual(len(vis_unconf), 5)
+                self.assertEqual(hid_unconf, 0)
+
+                # Configured empty app -> only LSFG visible, 4 unsupported hidden
+                m_state["const_vals"]["application_id"] = app_empty
+                vis_empty, hid_empty = visible_tech_configs_for_state(m_state)
+                self.assertEqual({int(c["id"]) for c in vis_empty}, {cfg_lsfg})
+                self.assertEqual(hid_empty, 4)
+
+                # Configured selective app -> DLSS-SR, Reflex, LSFG visible; DLSS-RR & DLSS-FG hidden (2 unsupported)
+                m_state["const_vals"]["application_id"] = app_sel
+                vis_sel, hid_sel = visible_tech_configs_for_state(m_state)
+                self.assertEqual({int(c["id"]) for c in vis_sel}, {cfg_sr, cfg_reflex, cfg_lsfg})
+                self.assertEqual(hid_sel, 2)
+
+                # Toggling Show unsupported reveals all 5 configs while preserving unsupported count & DB state
+                m_state["show_unsupported_techs"] = True
+                vis_all, hid_all = visible_tech_configs_for_state(m_state)
+                self.assertEqual(len(vis_all), 5)
+                self.assertEqual(hid_all, 2)
+                self.assertEqual(
+                    services.get_app_tech_compatibility(app_sel)["supported_tech_ids"],
+                    {int(techs_by_name["DLSS-SR"]["id"]), int(techs_by_name["Reflex"]["id"])},
+                )
+
+                # Resetting (Show All) restores configured=False and clears linked rows
+                c_reset = services.set_app_tech_compatibility(app_sel, [], configured=False)
+                self.assertFalse(c_reset["configured"])
+                self.assertEqual(c_reset["supported_tech_ids"], set())
+                self.assertTrue(services.is_tech_compatible_for_app(techs_by_name["DLSS-FG"], c_reset))
+
+    def test_multi_game_wizard_persistence_flow(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="llab_multigame_wiz_") as td:
+            db_path = Path(td) / "multigame.db"
+            db.init_db(db_path)
+
+            with patch.object(services, "get_connection", side_effect=lambda: db.get_connection(db_path)):
+                disp_id = services.save_display(
+                    {
+                        "model": "LG OLED 240",
+                        "display_panel_type": "OLED",
+                        "max_refresh_rate": 240,
+                        "max_resolution_w": 3840,
+                        "max_resolution_h": 2160,
+                        "vrr_type": "G-sync-compatible/Freesync",
+                    }
+                )
+                ref0 = services.get_reference_data()
+                t_map = {t["name"]: int(t["id"]) for t in ref0["pipeline_technologies"]}
+
+                # Game A: Cyberpunk 2077 v2.5.1 + RT Overdrive preset + DLSS-SR (Quality vs Performance)
+                app_a = services.save_application({"title": "Cyberpunk 2077", "executable_name": "Cyberpunk2077.exe"})
+                ver_a = services.save_application_version({"application_id": app_a, "version_label": "2.5.1"})
+                services.bulk_add_common_setting_defs(app_a, ["textures"])
+                preset_a = services.save_application_preset(
+                    {"application_id": app_a, "name": "RT Overdrive", "settings_json": {"textures": "Ultra"}}
+                )
+                services.set_app_tech_compatibility(app_a, [t_map["DLSS-SR"], t_map["Reflex"]], configured=True)
+                cfg_sr_q = services.save_tech_config(
+                    {
+                        "technology_id": t_map["DLSS-SR"],
+                        "model_version": "310.9.16.0",
+                        "scaling_mode": "Quality",
+                        "render_scale_pct": 67.0,
+                        "mode": "ON",
+                    }
+                )
+                cfg_sr_p = services.save_tech_config(
+                    {
+                        "technology_id": t_map["DLSS-SR"],
+                        "model_version": "310.9.16.0",
+                        "scaling_mode": "Performance",
+                        "render_scale_pct": 50.0,
+                        "mode": "ON",
+                    }
+                )
+
+                # Game B: Aperture Grille BtW v1.0 (no in-game techs) + LSFG X2
+                app_b = services.save_application({"title": "Aperture Grille BtW", "executable_name": "ag_btw.exe"})
+                ver_b = services.save_application_version({"application_id": app_b, "version_label": "1.0"})
+                services.set_app_tech_compatibility(app_b, [], configured=True)
+                cfg_lsfg = services.save_tech_config(
+                    {
+                        "technology_id": t_map["LSFG"],
+                        "app_version": "3.1",
+                        "mode": "FIXED",
+                        "multiplier": 2.0,
+                    }
+                )
+
+                ref = services.get_reference_data()
+
+                # Step 3 pass #1 (Game A): Save & Add Another Game creates project once + commits Game A cases
+                m_a = build_matrix_planner_state(ref, project_id=None)
+                m_a["const_vals"]["application_id"] = app_a
+                m_a["const_vals"]["application_version_id"] = ver_a
+                m_a["const_vals"]["application_preset_id"] = preset_a
+                m_a["const_vals"]["display_id"] = disp_id
+                m_a["vary_axes"] = [make_vary_axis(0, config_ids=[cfg_sr_q, cfg_sr_p], include_none=False)]
+                plan_a = compute_matrix_plan(m_a)
+                self.assertEqual(len(plan_a["selected_rows"]), 2)
+
+                created_proj = services.create_project_with_matrix(
+                    name="Multi-Game Study",
+                    description="Cyberpunk + Aperture Grille",
+                    target_runs_per_case=5,
+                    min_valid_shots_per_run=50,
+                    ci_target_mode="relative",
+                    ci_target_pct=2.5,
+                    planned_rows=plan_a["selected_rows"],
+                )
+                pid = int(created_proj["project_id"])
+                self.assertEqual(created_proj["created_count"], 2)
+
+                # Step 3 pass #2 (Game B): Finish & Add N Cases appends to SAME project_id without duplicate project
+                m_b = build_matrix_planner_state(ref, project_id=pid)
+                m_b["const_vals"]["application_id"] = app_b
+                m_b["const_vals"]["application_version_id"] = ver_b
+                m_b["const_vals"]["application_preset_id"] = None
+                m_b["const_vals"]["display_id"] = disp_id
+                m_b["vary_axes"] = [make_vary_axis(0, config_ids=[cfg_lsfg], include_none=True)]
+                plan_b = compute_matrix_plan(m_b)
+                self.assertEqual(len(plan_b["selected_rows"]), 2)
+
+                res_b = services.create_planned_cases_batch(pid, plan_b["selected_rows"])
+                self.assertEqual(res_b["created_count"], 2)
+                self.assertEqual(res_b["skipped_existing"], 0)
+
+                # Exactly 1 project exists, with 4 cleanly isolated cases (2 Game A + 2 Game B)
+                projects = services.list_projects()
+                self.assertEqual(len(projects), 1)
+                self.assertEqual(int(projects[0]["id"]), pid)
+
+                cases_loaded, _ = services.list_test_cases_with_stats(pid)
+                self.assertEqual(len(cases_loaded), 4)
+                cases_a = [c for c in cases_loaded if int(c["application_id"]) == app_a]
+                cases_b = [c for c in cases_loaded if int(c["application_id"]) == app_b]
+                self.assertEqual(len(cases_a), 2)
+                self.assertEqual(len(cases_b), 2)
+                for c in cases_a:
+                    self.assertEqual(int(c["application_version_id"]), ver_a)
+                    self.assertEqual(int(c["application_preset_id"]), preset_a)
+                    self.assertEqual(c["upscaling_technology"], "DLSS-SR")
+                for c in cases_b:
+                    self.assertEqual(int(c["application_version_id"]), ver_b)
+                    self.assertIsNone(c["application_preset_id"])
+                    self.assertIsNone(c["upscaling_technology"])
+                self.assertEqual(
+                    sorted(len(c["tech_config_ids"]) for c in cases_b),
+                    [0, 1],
+                )
+
+                # Re-submitting Game A's batch on the same project detects duplicates cleanly
+                dup_a = services.create_planned_cases_batch(pid, plan_a["selected_rows"])
+                self.assertEqual(dup_a["created_count"], 0)
+                self.assertEqual(dup_a["skipped_existing"], 2)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ from analysis.settings import (
     suggest_model_variant_for_preset,
 )
 import services
+from ui.app_compat_picker import render_app_tech_compat_picker
 from ui.colors import VENDOR_COLORS, vendor_family_for_tech
 from ui.helpers import (
     confirm_dialog,
@@ -1435,12 +1436,24 @@ def _render_applications_tab(
                                 ).classes("ll-btn-ghost")
 
             # -----------------------------------------------------------------
-            # SECTION B: Tracked Settings ("Settings We Care About")
+            # SECTION A2: Supported In-Game Technologies (Compatibility Profile)
+            # -----------------------------------------------------------------
+            compat_map = services.build_app_compat_map(ref_data)
+            render_app_tech_compat_picker(
+                int(sel_app_id),
+                ref_data.get("pipeline_technologies") or [],
+                initial_compat=compat_map.get(int(sel_app_id)),
+                title="B. Supported In-Game Technologies",
+                on_changed=lambda _c: on_changed(),
+            )
+
+            # -----------------------------------------------------------------
+            # SECTION C: Tracked Settings ("Settings We Care About")
             # -----------------------------------------------------------------
             with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     with ui.column().classes("gap-0"):
-                        ui.label(f'B. Tracked Settings ("Settings We Care About") · {len(app_defs)}').classes("ll-section-label")
+                        ui.label(f'C. Tracked Settings ("Settings We Care About") · {len(app_defs)}').classes("ll-section-label")
                         ui.label("Define knobs once with exact quality order (Low → Medium → High → Ultra) for presets, overrides, and Plan Matrix sweeps.").classes(
                             "text-[0.6875rem] ll-text-subtle"
                         )
@@ -1720,11 +1733,11 @@ def _render_applications_tab(
                                     ).props("flat round dense size=xs").classes("ll-btn-danger-ghost").tooltip("Delete setting")
 
             # -----------------------------------------------------------------
-            # SECTION C: Presets (Form-Driven, Zero JSON Required)
+            # SECTION D: Presets (Form-Driven, Zero JSON Required)
             # -----------------------------------------------------------------
             with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                    ui.label(f"C. Presets ({len(app_presets)})").classes("ll-section-label")
+                    ui.label(f"D. Presets ({len(app_presets)})").classes("ll-section-label")
                     ui.button(
                         "+ New Preset",
                         icon="add",

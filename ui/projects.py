@@ -13,9 +13,15 @@ from analysis.metrics import (
     normalize_ci_target_mode,
     precision_tier_for_config,
 )
+from analysis.settings import COMMON_SETTING_TEMPLATES
 import publish_release as release_exporter
 import services
 from stats import DEFAULT_TARGET_MOE_MS
+from ui.app_compat_picker import render_app_tech_compat_picker
+from ui.case_matrix_dialogs import (
+    open_inline_new_preset_dialog,
+    open_inline_new_version_dialog,
+)
 from ui.matrix_planner import (
     build_matrix_planner_state,
     open_matrix_planner_dialog,
@@ -217,13 +223,30 @@ def open_new_project_wizard(
     *,
     on_created: Callable[[int], None],
 ) -> None:
-    """Open the 2-step New Project wizard (Details & Targets -> Optional Experiment Matrix Planner)."""
-    ref_data = services.get_reference_data()
-    has_matrix_refs = bool(ref_data.get("applications") and ref_data.get("displays"))
-    m_state = build_matrix_planner_state(ref_data, project_id=None) if has_matrix_refs else None
+    """Open the 3-step New Project Wizard:
+      Step 1: Project Details & Targets
+      Step 2: Application & Compatibility (with inline New App, Versions, Presets, and Common Knobs)
+      Step 3: Plan Conditions (scoped Plan Matrix with compatibility filtering & Multi-Game loop)
+    """
+    init_ref = services.get_reference_data()
+    init_apps = init_ref.get("applications") or []
+    init_app_id = int(init_apps[0]["id"]) if init_apps else None
+
+    wiz: dict[str, Any] = {
+        "ref_data": init_ref,
+        "created_project_id": None,
+        "total_saved_cases": 0,
+        "saved_games": [],  # list[tuple[str, int]]
+        "selected_app_id": init_app_id,
+        "selected_version_id": None,
+        "selected_preset_id": None,
+        "show_new_app_form": not bool(init_apps),
+        "m_state": None,
+    }
 
     _step1_style = "width: min(92vw, 44rem); max-width: 96vw; height: auto;"
-    _step2_style = "width: 96vw; max-width: 112rem; height: 90vh;"
+    _step2_style = "width: min(94vw, 56rem); max-width: 96vw; max-height: 90vh;"
+    _step3_style = "width: 96vw; max-width: 112rem; height: 90vh;"
 
     with ui.dialog() as dlg, ui.card().classes("ll-dialog p-4 gap-2 column no-wrap overflow-hidden").style(
         _step1_style
@@ -232,12 +255,20 @@ def open_new_project_wizard(
             with ui.row().classes("items-center gap-2"):
                 ui.icon("create_new_folder", size="18px").classes("ll-text-accent")
                 ui.label("New Project Wizard").classes("text-base font-semibold ll-text")
-            ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+            ui.button(
+                icon="close",
+                on_click=lambda: (
+                    dlg.close(),
+                    on_created(int(wiz["created_project_id"])) if wiz["created_project_id"] is not None else None,
+                ),
+            ).props("flat round dense size=sm").classes("ll-btn-ghost")
 
         with ui.stepper().props("flat keep-alive header-nav=false").classes(
             "ll-wizard-stepper flex-1 min-h-0"
         ) as stepper:
-            # --- STEP 1: Project Details & Targets ---
+            # =================================================================
+            # STEP 1: Project Details & Targets
+            # =================================================================
             with ui.step("Project Details & Targets", icon="tune"):
                 with ui.column().classes("w-full py-2 gap-3"):
                     ui.label("Configure project metadata and statistical precision targets.").classes(
@@ -280,14 +311,45 @@ def open_new_project_wizard(
                             "ci_target_pct": ci_pct,
                         }
 
-                    def _create_empty() -> None:
+                    def _persist_project_if_needed(
+                        planned_rows: list[dict[str, Any]] | None = None,
+                    ) -> tuple[int, int, int] | None:
+                        """Create the project once (or append cases to an already-created project in this wizard)."""
                         meta = _read_step1()
                         if not meta:
-                            return
+                            return None
+                        rows_list = list(planned_rows or [])
+                        if wiz["created_project_id"] is None:
+                            if rows_list:
+                                res = services.create_project_with_matrix(**meta, planned_rows=rows_list)
+                                pid = int(res["project_id"])
+                                wiz["created_project_id"] = pid
+                                return pid, int(res["created_count"]), int(res["skipped_existing"])
+                            pid = int(services.create_project(**meta))
+                            wiz["created_project_id"] = pid
+                            return pid, 0, 0
+
+                        pid = int(wiz["created_project_id"])
+                        services.update_project(pid, **meta)
+                        if rows_list:
+                            res = services.create_planned_cases_batch(pid, rows_list)
+                            return pid, int(res["created_count"]), int(res["skipped_existing"])
+                        return pid, 0, 0
+
+                    def _create_empty_or_finish() -> None:
                         try:
-                            pid = services.create_project(**meta)
+                            out = _persist_project_if_needed([])
+                            if out is None:
+                                return
+                            pid, _, _ = out
                             dlg.close()
-                            ui.notify(f'Created project "{meta["name"]}"', type="positive")
+                            if wiz["total_saved_cases"] > 0:
+                                ui.notify(
+                                    f'Project saved with {wiz["total_saved_cases"]} planned case(s)',
+                                    type="positive",
+                                )
+                            else:
+                                ui.notify(f'Created project "{(name_in.value or "").strip()}"', type="positive")
                             on_created(pid)
                         except Exception as exc:
                             ui.notify(f"Failed creating project: {exc}", type="negative")
@@ -295,7 +357,9 @@ def open_new_project_wizard(
                     def _go_step2() -> None:
                         if not _read_step1():
                             return
-                        dlg_card.style(replace=_step2_style if has_matrix_refs else _step1_style)
+                        wiz["ref_data"] = services.get_reference_data()
+                        step2_body.refresh()
+                        dlg_card.style(replace=_step2_style)
                         stepper.next()
 
                     def _go_step1() -> None:
@@ -308,83 +372,480 @@ def open_new_project_wizard(
                         )
                         with ui.row().classes("items-center gap-2"):
                             ui.button(
-                                "Create Empty Project",
-                                icon="add",
+                                "+ Create Empty Project",
                                 color=None,
-                                on_click=_create_empty,
+                                on_click=_create_empty_or_finish,
                             ).props("dense no-caps").classes("ll-btn-secondary px-3")
                             ui.button(
-                                "Next: Plan Test Matrix",
+                                "Next: Select Application",
                                 icon="arrow_forward",
                                 on_click=_go_step2,
                             ).props("dense no-caps").classes("ll-btn-primary px-3.5")
 
-            # --- STEP 2: Plan Initial Test Matrix (Optional) ---
-            with ui.step("Plan Initial Test Matrix (Optional)", icon="grid_on"):
-                if not has_matrix_refs or m_state is None:
-                    with ui.column().classes("w-full py-4 gap-3"):
-                        with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-warn text-xs"):
-                            ui.icon("warning_amber", size="16px").classes("ll-text-warning shrink-0")
-                            ui.label(
-                                "Add at least one Application and Display in '4. Library & DB' before planning a test matrix."
-                            ).classes("ll-text")
-                        with ui.row().classes("w-full justify-between items-center pt-2 ll-divider-t"):
+            # =================================================================
+            # STEP 2: Application & Compatibility
+            # =================================================================
+            with ui.step("Application & Compatibility", icon="apps"):
+                @ui.refreshable
+                def step2_body() -> None:
+                    rd = wiz["ref_data"]
+                    apps = rd.get("applications") or []
+                    app_by_id = {int(a["id"]): a for a in apps}
+                    cur_aid = wiz.get("selected_app_id")
+                    if cur_aid is not None and int(cur_aid) not in app_by_id:
+                        cur_aid = int(apps[0]["id"]) if apps else None
+                        wiz["selected_app_id"] = cur_aid
+                    elif cur_aid is None and apps and not wiz.get("show_new_app_form"):
+                        cur_aid = int(apps[0]["id"])
+                        wiz["selected_app_id"] = cur_aid
+
+                    has_displays = bool(rd.get("displays"))
+
+                    with ui.column().classes("w-full flex-1 min-h-0 overflow-y-auto pr-1 py-1 gap-3"):
+                        # Running multi-game confirmation strip
+                        if wiz["saved_games"]:
+                            summary_bits = ", ".join(f"{g} ({cnt})" for g, cnt in wiz["saved_games"])
+                            with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-ok text-xs"):
+                                ui.icon("check_circle", size="15px").classes("ll-text-positive shrink-0")
+                                ui.label(
+                                    f"Project saved · {wiz['total_saved_cases']} planned case(s) committed: {summary_bits}"
+                                ).classes("ll-text font-medium")
+
+                        # Application Selector + Inline "+ Register New Application"
+                        with ui.column().classes("w-full ll-panel p-3 gap-2.5"):
+                            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                                ui.label("Target Application").classes("ll-section-label")
+                                ui.button(
+                                    "Cancel New App" if wiz["show_new_app_form"] else "+ Register New Application",
+                                    icon="close" if wiz["show_new_app_form"] else "add",
+                                    color=None,
+                                    on_click=lambda: (
+                                        wiz.__setitem__("show_new_app_form", not wiz["show_new_app_form"]),
+                                        step2_body.refresh(),
+                                    ),
+                                ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
+
+                            if wiz["show_new_app_form"]:
+                                with ui.column().classes("w-full ll-surface-inset ll-border p-2.5 gap-2").style(
+                                    "border-radius: 2px;"
+                                ):
+                                    ui.label("Register New Application").classes("text-xs font-semibold ll-text")
+                                    with ui.grid(columns=3).classes("w-full gap-2"):
+                                        na_title = ui.input(
+                                            "Title *", placeholder="e.g. Cyberpunk 2077"
+                                        ).props("dense outlined").classes("col-span-3")
+                                        na_exe = ui.input(
+                                            "Executable", placeholder="e.g. Cyberpunk2077.exe"
+                                        ).props("dense outlined").classes("col-span-2 ll-num")
+                                        na_ver = ui.input(
+                                            "Initial Version (optional)", placeholder="e.g. 2.5.1"
+                                        ).props("dense outlined").classes("ll-num")
+
+                                    def _register_app() -> None:
+                                        t_val = (na_title.value or "").strip()
+                                        if not t_val:
+                                            ui.notify("Application Title is required.", type="warning")
+                                            return
+                                        v_init = (na_ver.value or "").strip() or None
+                                        try:
+                                            new_aid = services.save_application(
+                                                {
+                                                    "title": t_val,
+                                                    "executable_name": (na_exe.value or "").strip() or None,
+                                                    "version": v_init,
+                                                }
+                                            )
+                                            fresh_rd = services.get_reference_data()
+                                            wiz["ref_data"] = fresh_rd
+                                            wiz["selected_app_id"] = int(new_aid)
+                                            wiz["selected_preset_id"] = None
+                                            init_v_row = next(
+                                                (
+                                                    av
+                                                    for av in (fresh_rd.get("application_versions") or [])
+                                                    if int(av["application_id"]) == int(new_aid)
+                                                    and v_init
+                                                    and str(av["version_label"]).strip() == v_init
+                                                ),
+                                                None,
+                                            )
+                                            wiz["selected_version_id"] = int(init_v_row["id"]) if init_v_row else None
+                                            wiz["show_new_app_form"] = False
+                                            ui.notify(f"Registered '{t_val}'", type="positive")
+                                            step2_body.refresh()
+                                        except Exception as exc:
+                                            ui.notify(f"Failed registering application: {exc}", type="negative")
+
+                                    with ui.row().classes("w-full justify-end gap-1.5"):
+                                        ui.button("Register & Select", color=None, on_click=_register_app).props(
+                                            "dense no-caps"
+                                        ).classes("ll-btn-primary text-xs px-3")
+                            elif apps:
+                                app_opts = {
+                                    int(a["id"]): (
+                                        f"{a['title']} ({a['executable_name']})"
+                                        if a.get("executable_name")
+                                        else str(a["title"])
+                                    )
+                                    for a in apps
+                                }
+
+                                def _on_app_pick(e: Any) -> None:
+                                    new_aid = int(e.value) if e.value is not None else None
+                                    if new_aid != wiz["selected_app_id"]:
+                                        wiz["selected_app_id"] = new_aid
+                                        wiz["selected_version_id"] = None
+                                        wiz["selected_preset_id"] = None
+                                        step2_body.refresh()
+
+                                ui.select(
+                                    app_opts,
+                                    value=cur_aid,
+                                    label="Select Existing Application",
+                                    with_input=True,
+                                    on_change=_on_app_pick,
+                                ).props("dense outlined").classes("w-full")
+                            else:
+                                ui.label("Register your first application above to configure compatibility and conditions.").classes(
+                                    "text-xs ll-text-subtle"
+                                )
+
+                        if cur_aid is not None and cur_aid in app_by_id:
+                            # Supported In-Game Technologies (Shared Compatibility Chip Picker)
+                            compat_map = services.build_app_compat_map(rd)
+                            render_app_tech_compat_picker(
+                                int(cur_aid),
+                                rd.get("pipeline_technologies") or [],
+                                initial_compat=compat_map.get(int(cur_aid)),
+                                title="Supported In-Game Technologies",
+                                on_changed=lambda _c: wiz.__setitem__("ref_data", services.get_reference_data()),
+                            )
+
+                            # Baseline Context: App Version + Settings Preset
+                            app_vers = [
+                                av
+                                for av in (rd.get("application_versions") or [])
+                                if int(av["application_id"]) == int(cur_aid)
+                            ]
+                            ver_opts: dict[Any, str] = {None: "None (Unspecified)"}
+                            for av in app_vers:
+                                ver_opts[int(av["id"])] = f"v{av['version_label']}"
+                            if wiz["selected_version_id"] not in ver_opts:
+                                wiz["selected_version_id"] = None
+
+                            app_presets = [
+                                pr
+                                for pr in (rd.get("application_presets") or [])
+                                if int(pr["application_id"]) == int(cur_aid)
+                            ]
+                            preset_opts: dict[Any, str] = {None: "None (No Preset)"}
+                            for pr in app_presets:
+                                preset_opts[int(pr["id"])] = str(pr["name"])
+                            if wiz["selected_preset_id"] not in preset_opts:
+                                wiz["selected_preset_id"] = None
+
+                            with ui.grid(columns=2).classes("w-full gap-3"):
+                                with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
+                                    with ui.row().classes("w-full items-center justify-between"):
+                                        ui.label("App Version").classes("text-xs font-semibold ll-text")
+
+                                        def _on_new_ver(new_vid: int, _aid: int) -> None:
+                                            wiz["ref_data"] = services.get_reference_data()
+                                            wiz["selected_version_id"] = int(new_vid)
+                                            step2_body.refresh()
+
+                                        ui.button(
+                                            "+ New",
+                                            color=None,
+                                            on_click=lambda: open_inline_new_version_dialog(
+                                                wiz["ref_data"],
+                                                default_app_id=int(cur_aid),
+                                                on_created=_on_new_ver,
+                                            ),
+                                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
+
+                                    ui.select(
+                                        ver_opts,
+                                        value=wiz["selected_version_id"],
+                                        on_change=lambda e: wiz.__setitem__("selected_version_id", e.value),
+                                    ).props("dense outlined").classes("w-full")
+
+                                with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
+                                    with ui.row().classes("w-full items-center justify-between"):
+                                        ui.label("Settings Preset").classes("text-xs font-semibold ll-text")
+
+                                        def _on_new_preset(new_pid: int, _aid: int) -> None:
+                                            wiz["ref_data"] = services.get_reference_data()
+                                            wiz["selected_preset_id"] = int(new_pid)
+                                            step2_body.refresh()
+
+                                        ui.button(
+                                            "+ New",
+                                            color=None,
+                                            on_click=lambda: open_inline_new_preset_dialog(
+                                                wiz["ref_data"],
+                                                default_app_id=int(cur_aid),
+                                                on_created=_on_new_preset,
+                                            ),
+                                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
+
+                                    ui.select(
+                                        preset_opts,
+                                        value=wiz["selected_preset_id"],
+                                        on_change=lambda e: wiz.__setitem__("selected_preset_id", e.value),
+                                    ).props("dense outlined").classes("w-full")
+
+                            # Tracked Settings Snapshot + "+ Add Common Knobs"
+                            _RECON_SKIP = {"upscaling", "upscaler", "ray_reconstruction"}
+                            app_defs = [
+                                sd
+                                for sd in (rd.get("application_setting_defs") or [])
+                                if int(sd["application_id"]) == int(cur_aid)
+                                and str(sd.get("setting_key") or "").strip().lower() not in _RECON_SKIP
+                            ]
+                            with ui.column().classes("w-full ll-panel p-2.5 gap-1.5"):
+                                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                                    ui.label(f"Tracked Settings ({len(app_defs)})").classes("ll-section-label")
+                                    with ui.button("+ Add Common Knobs", icon="auto_fix_high", color=None).props(
+                                        "dense no-caps"
+                                    ).classes("ll-btn-secondary text-xs px-2"):
+                                        with ui.menu().classes("p-3 gap-2").style("width: 22rem; max-width: 90vw;"):
+                                            ui.label("Add Common Graphics Knobs").classes("ll-section-label")
+                                            ex_low = {str(d["setting_key"]).lower() for d in app_defs}
+                                            sel_common: set[str] = set()
+                                            with ui.column().classes("w-full max-h-56 overflow-y-auto gap-1 pr-1"):
+                                                for tmpl in COMMON_SETTING_TEMPLATES:
+                                                    tk = str(tmpl["setting_key"])
+                                                    already = tk.lower() in ex_low
+                                                    chk = ui.checkbox(
+                                                        tmpl["display_label"],
+                                                        value=already,
+                                                        on_change=lambda e, k=tk: (
+                                                            sel_common.add(k) if e.value else sel_common.discard(k)
+                                                        ),
+                                                    ).props("dense").classes("text-xs")
+                                                    if already:
+                                                        chk.disable()
+
+                                            def _apply_wiz_knobs() -> None:
+                                                if not sel_common:
+                                                    ui.notify("Select at least one knob to add.", type="info")
+                                                    return
+                                                n_add = services.bulk_add_common_setting_defs(int(cur_aid), sorted(sel_common))
+                                                wiz["ref_data"] = services.get_reference_data()
+                                                ui.notify(f"Added {n_add} tracked setting(s)", type="positive")
+                                                step2_body.refresh()
+
+                                            ui.button("Add Selected Knobs", color=None, on_click=_apply_wiz_knobs).props(
+                                                "dense no-caps"
+                                            ).classes("ll-btn-primary text-xs px-3 w-full")
+
+                                if app_defs:
+                                    with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
+                                        for sd in app_defs:
+                                            ui.label(str(sd["display_label"])).classes("ll-tag ll-tag-neutral text-[0.6875rem]")
+                                else:
+                                    ui.label(
+                                        "No tracked settings yet. Click '+ Add Common Knobs' to add sweepable settings (Textures, Shadows, etc.)."
+                                    ).classes("text-[0.6875rem] ll-text-subtle")
+
+                        if not has_displays:
+                            with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-warn text-xs"):
+                                ui.icon("warning_amber", size="16px").classes("ll-text-warning shrink-0")
+                                ui.label(
+                                    "Add at least one Display in '5. Library & DB' before planning test conditions."
+                                ).classes("ll-text")
+
+                        # Step 2 Footer
+                        def _go_step3() -> None:
+                            if wiz.get("selected_app_id") is None:
+                                ui.notify("Select or register an Application first.", type="warning")
+                                return
+                            fresh_rd = services.get_reference_data()
+                            if not fresh_rd.get("displays"):
+                                ui.notify("Add at least one Display in Library & DB first.", type="warning")
+                                return
+                            wiz["ref_data"] = fresh_rd
+                            ms = build_matrix_planner_state(
+                                fresh_rd,
+                                project_id=wiz["created_project_id"],
+                            )
+                            ms["modes"]["application_id"] = "const"
+                            ms["const_vals"]["application_id"] = int(wiz["selected_app_id"])
+                            ms["var_vals"]["application_id"] = [int(wiz["selected_app_id"])]
+                            ms["modes"]["application_version_id"] = "const"
+                            ms["const_vals"]["application_version_id"] = wiz.get("selected_version_id")
+                            ms["var_vals"]["application_version_id"] = [wiz.get("selected_version_id")]
+                            ms["modes"]["application_preset_id"] = "const"
+                            ms["const_vals"]["application_preset_id"] = wiz.get("selected_preset_id")
+                            ms["var_vals"]["application_preset_id"] = [wiz.get("selected_preset_id")]
+                            ms["show_unsupported_techs"] = False
+                            wiz["m_state"] = ms
+                            step3_body.refresh()
+                            dlg_card.style(replace=_step3_style)
+                            stepper.next()
+
+                        with ui.row().classes("w-full justify-between items-center gap-2 pt-2 ll-divider-t shrink-0"):
                             ui.button("Back", icon="arrow_back", color=None, on_click=_go_step1).props(
                                 "flat dense no-caps"
                             ).classes("ll-btn-ghost px-3")
-                            ui.button(
-                                "Create Empty Project",
-                                icon="add",
-                                on_click=_create_empty,
-                            ).props("dense no-caps").classes("ll-btn-primary px-3.5")
-                else:
+                            with ui.row().classes("items-center gap-2"):
+                                empty_lbl = (
+                                    f"Finish ({wiz['total_saved_cases']} Cases Saved)"
+                                    if wiz["total_saved_cases"] > 0
+                                    else "+ Create Empty Project"
+                                )
+                                ui.button(
+                                    empty_lbl,
+                                    color=None,
+                                    on_click=_create_empty_or_finish,
+                                ).props("dense no-caps").classes("ll-btn-secondary px-3")
+                                next_btn = ui.button(
+                                    "Next: Plan Conditions",
+                                    icon="arrow_forward",
+                                    on_click=_go_step3,
+                                ).props("dense no-caps").classes("ll-btn-primary px-3.5")
+                                if cur_aid is None or not has_displays:
+                                    next_btn.disable()
+
+                step2_body()
+
+            # =================================================================
+            # STEP 3: Plan Conditions (Scoped to Step 2 Application + Multi-Game Loop)
+            # =================================================================
+            with ui.step("Plan Conditions", icon="grid_on"):
+                @ui.refreshable
+                def step3_body() -> None:
+                    ms = wiz.get("m_state")
+                    if ms is None:
+                        return
+                    rd = ms["ref_data"]
+                    aid = int(ms["const_vals"]["application_id"])
+                    vid = ms["const_vals"].get("application_version_id")
+                    pid_pr = ms["const_vals"].get("application_preset_id")
+                    app_row = next((a for a in (rd.get("applications") or []) if int(a["id"]) == aid), None)
+                    ver_row = (
+                        next((v for v in (rd.get("application_versions") or []) if int(v["id"]) == int(vid)), None)
+                        if vid is not None
+                        else None
+                    )
+                    pr_row = (
+                        next((p for p in (rd.get("application_presets") or []) if int(p["id"]) == int(pid_pr)), None)
+                        if pid_pr is not None
+                        else None
+                    )
+                    app_title = str((app_row or {}).get("title") or f"App #{aid}")
+                    ctx_bits = [app_title]
+                    if ver_row:
+                        ctx_bits.append(f"v{ver_row['version_label']}")
+                    if pr_row:
+                        ctx_bits.append(f"Preset: {pr_row['name']}")
+
+                    def _back_to_step2() -> None:
+                        wiz["ref_data"] = services.get_reference_data()
+                        step2_body.refresh()
+                        stepper.previous()
+                        dlg_card.style(replace=_step2_style)
+
                     with ui.column().classes("w-full flex-1 min-h-0 gap-2 column no-wrap overflow-hidden"):
-                        def _render_wizard_footer(selected_rows: list[dict[str, Any]]) -> None:
-                            def _create_with_matrix() -> None:
-                                meta = _read_step1()
-                                if not meta:
-                                    _go_step1()
-                                    return
+                        # Compact Scoped Workload Context Strip
+                        with ui.row().classes(
+                            "w-full items-center justify-between gap-2 px-3 py-1.5 ll-surface-inset ll-border shrink-0"
+                        ).style("border-radius: 2px;"):
+                            with ui.row().classes("items-center gap-2 min-w-0 flex-wrap"):
+                                ui.icon("sports_esports", size="15px").classes("ll-text-accent shrink-0")
+                                ui.label(" · ".join(ctx_bits)).classes("text-xs font-semibold ll-text")
+                            if wiz["total_saved_cases"] > 0:
+                                ui.label(f"{wiz['total_saved_cases']} case(s) already saved in project").classes(
+                                    "ll-badge ll-badge-ok ll-num shrink-0"
+                                )
+
+                        def _render_step3_footer(selected_rows: list[dict[str, Any]]) -> None:
+                            n_sel = len(selected_rows)
+                            already_created = wiz["created_project_id"] is not None
+
+                            def _save_and_add_another() -> None:
                                 try:
-                                    res = services.create_project_with_matrix(
-                                        **meta,
-                                        planned_rows=list(selected_rows),
+                                    out = _persist_project_if_needed(list(selected_rows))
+                                    if out is None:
+                                        return
+                                    _pid, n_added, n_skip = out
+                                    wiz["total_saved_cases"] += n_added
+                                    wiz["saved_games"].append((app_title, n_added))
+                                    skip_txt = f" ({n_skip} duplicate skipped)" if n_skip else ""
+                                    ui.notify(
+                                        f"Saved {n_added} case(s) for {app_title}{skip_txt} · Running total: {wiz['total_saved_cases']}",
+                                        type="positive",
                                     )
-                                    dlg.close()
-                                    n_c = int(res["created_count"])
-                                    msg = (
-                                        f'Created project "{meta["name"]}" with {n_c} planned case{"s" if n_c != 1 else ""}'
-                                        if n_c > 0
-                                        else f'Created empty project "{meta["name"]}"'
-                                    )
-                                    ui.notify(msg, type="positive")
-                                    on_created(int(res["project_id"]))
+                                    wiz["ref_data"] = services.get_reference_data()
+                                    wiz["selected_version_id"] = None
+                                    wiz["selected_preset_id"] = None
+                                    step2_body.refresh()
+                                    stepper.previous()
+                                    dlg_card.style(replace=_step2_style)
                                 except Exception as exc:
-                                    ui.notify(f"Failed creating project & matrix: {exc}", type="negative")
+                                    ui.notify(f"Failed saving cases: {exc}", type="negative")
+
+                            def _finish_wizard() -> None:
+                                try:
+                                    out = _persist_project_if_needed(list(selected_rows))
+                                    if out is None:
+                                        return
+                                    pid, n_added, _ = out
+                                    total_n = wiz["total_saved_cases"] + n_added
+                                    dlg.close()
+                                    p_name = (name_in.value or "").strip()
+                                    if total_n > 0:
+                                        msg = f'Project "{p_name}" ready with {total_n} planned case{"s" if total_n != 1 else ""}'
+                                    else:
+                                        msg = f'Created empty project "{p_name}"'
+                                    ui.notify(msg, type="positive")
+                                    on_created(pid)
+                                except Exception as exc:
+                                    ui.notify(f"Failed saving project & cases: {exc}", type="negative")
 
                             with ui.row().classes(
                                 "w-full justify-between items-center gap-2 pt-2 ll-divider-t shrink-0"
                             ):
-                                ui.button("Back", icon="arrow_back", color=None, on_click=_go_step1).props(
+                                ui.button("Back", icon="arrow_back", color=None, on_click=_back_to_step2).props(
                                     "flat dense no-caps"
                                 ).classes("ll-btn-ghost px-3")
-                                with ui.row().classes("items-center gap-2"):
-                                    ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes(
-                                        "ll-btn-ghost px-3"
-                                    )
-                                    n_sel = len(selected_rows)
-                                    btn_lbl = (
-                                        f"Create Project & {n_sel} Case{'s' if n_sel != 1 else ''}"
-                                        if n_sel > 0
-                                        else "Create Empty Project"
-                                    )
+
+                                with ui.row().classes("items-center gap-2 flex-wrap"):
+                                    add_more_btn = ui.button(
+                                        "Save & Add Another Game",
+                                        icon="library_add",
+                                        color=None,
+                                        on_click=_save_and_add_another,
+                                    ).props("dense no-caps").classes("ll-btn-secondary px-3")
+                                    if n_sel == 0:
+                                        add_more_btn.disable()
+
+                                    if already_created:
+                                        finish_lbl = (
+                                            f"Finish & Add {n_sel} Case{'s' if n_sel != 1 else ''}"
+                                            if n_sel > 0
+                                            else f"Finish ({wiz['total_saved_cases']} Cases Saved)"
+                                        )
+                                    else:
+                                        finish_lbl = (
+                                            f"Create Project & {n_sel} Case{'s' if n_sel != 1 else ''}"
+                                            if n_sel > 0
+                                            else "Create Empty Project"
+                                        )
                                     ui.button(
-                                        btn_lbl,
-                                        icon="add_task" if n_sel > 0 else "add",
-                                        on_click=_create_with_matrix,
+                                        finish_lbl,
+                                        icon="add_task" if n_sel > 0 else "check",
+                                        on_click=_finish_wizard,
                                     ).props("dense no-caps").classes("ll-btn-primary px-3.5")
 
-                        render_matrix_planner_workspace(m_state, render_footer=_render_wizard_footer)
+                        render_matrix_planner_workspace(
+                            ms,
+                            render_footer=_render_step3_footer,
+                            scoped_workload=True,
+                        )
+
+                step3_body()
 
     dlg.open()
 

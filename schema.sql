@@ -62,10 +62,11 @@ CREATE TABLE IF NOT EXISTS peripheral (
 );
 
 CREATE TABLE IF NOT EXISTS application (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    title           TEXT NOT NULL,
-    executable_name TEXT,
-    version         TEXT
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    title                  TEXT NOT NULL,
+    executable_name        TEXT,
+    version                TEXT,
+    tech_compat_configured INTEGER NOT NULL DEFAULT 0 CHECK (tech_compat_configured IN (0, 1))
 );
 
 CREATE INDEX IF NOT EXISTS idx_application_title ON application(LOWER(TRIM(title)));
@@ -143,6 +144,15 @@ CREATE TABLE IF NOT EXISTS pipeline_tech_config (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pipeline_tech_config_tech ON pipeline_tech_config(technology_id);
+
+CREATE TABLE IF NOT EXISTS lnk_app_supported_tech (
+    application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+    technology_id  INTEGER NOT NULL REFERENCES pipeline_technology(id) ON DELETE CASCADE,
+    PRIMARY KEY (application_id, technology_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_app ON lnk_app_supported_tech(application_id);
+CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_tech ON lnk_app_supported_tech(technology_id);
 
 CREATE TABLE IF NOT EXISTS test_case (
     id                            INTEGER PRIMARY KEY AUTOINCREMENT,

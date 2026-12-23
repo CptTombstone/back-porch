@@ -162,6 +162,8 @@ def _render_tech_tree_browser(
     on_facets_changed: Callable[[], None] | None = None,
     get_selected_ids: Callable[[], set[int]] | None = None,
     on_toggle_select: Callable[[int], None] | None = None,
+    get_unsupported_toggle: Callable[[], tuple[int, bool]] | None = None,
+    on_toggle_show_unsupported: Callable[[], None] | None = None,
 ) -> Callable[[], None]:
     """
     Reusable searchable collapsible tree browser for pipeline_tech_configs:
@@ -215,8 +217,11 @@ def _render_tech_tree_browser(
 
         grouped_facets = extract_scoped_facets(all_cfgs, scoped_ids if is_scoped else None)
         has_any_active = any(bool(vs) for vs in active_filters.values())
+        unsup_cnt, show_unsup = (
+            get_unsupported_toggle() if get_unsupported_toggle is not None else (0, False)
+        )
 
-        if not is_scoped and not grouped_facets:
+        if not is_scoped and not grouped_facets and unsup_cnt <= 0:
             return
 
         def _toggle_facet(fkey: str, fval: str) -> None:
@@ -265,8 +270,24 @@ def _render_tech_tree_browser(
                                 "flat dense no-caps"
                             ).classes("ll-btn-ghost text-[0.6875rem] px-1.5")
 
-            if grouped_facets:
+            if grouped_facets or unsup_cnt > 0:
                 with ui.row().classes("w-full items-center gap-x-2.5 gap-y-1 flex-wrap"):
+                    if unsup_cnt > 0 and on_toggle_show_unsupported is not None:
+                        pill_lbl = (
+                            f"Showing unsupported ({unsup_cnt})"
+                            if show_unsup
+                            else f"Show unsupported ({unsup_cnt})"
+                        )
+                        ui.button(
+                            pill_lbl,
+                            icon="visibility" if show_unsup else "visibility_off",
+                            color=None,
+                            on_click=on_toggle_show_unsupported,
+                        ).props("flat dense no-caps").classes(
+                            "ll-chip-on" if show_unsup else "ll-chip-off"
+                        ).tooltip(
+                            "Toggle visibility of IN_GAME tech configs outside this application's compatibility profile (does not modify saved compatibility)"
+                        )
                     for fk, fvals in grouped_facets.items():
                         with ui.row().classes("items-center gap-1 flex-wrap"):
                             ui.label(f"{facet_group_label(fk)}:").classes("ll-facet-label")

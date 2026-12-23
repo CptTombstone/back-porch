@@ -456,6 +456,8 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
         "CREATE INDEX IF NOT EXISTS idx_application_version_app ON application_version(application_id);",
         "CREATE INDEX IF NOT EXISTS idx_application_setting_def_app ON application_setting_def(application_id, sort_order);",
+        "CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_app ON lnk_app_supported_tech(application_id);",
+        "CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_tech ON lnk_app_supported_tech(technology_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);",
@@ -832,6 +834,17 @@ def ensure_pipeline_upscaling_schema(conn: sqlite3.Connection) -> bool:
                 "UPDATE pipeline_tech_config SET technology_id = ? WHERE technology_id = ?;",
                 (new_id, old_id),
             )
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lnk_app_supported_tech';"
+            ).fetchone():
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO lnk_app_supported_tech (application_id, technology_id)
+                    SELECT application_id, ? FROM lnk_app_supported_tech WHERE technology_id = ?;
+                    """,
+                    (new_id, old_id),
+                )
+                conn.execute("DELETE FROM lnk_app_supported_tech WHERE technology_id = ?;", (old_id,))
             conn.execute("DELETE FROM pipeline_technology WHERE id = ?;", (old_id,))
         else:
             conn.execute(
@@ -1054,6 +1067,25 @@ def ensure_app_settings_model_schema(db_path: Path = DB_PATH) -> dict[str, int]:
         if "application" not in tables or "test_case" not in tables:
             return summary
 
+        app_cols = {r["name"] for r in conn.execute("PRAGMA table_info(application);")}
+        if "tech_compat_configured" not in app_cols:
+            conn.execute(
+                "ALTER TABLE application ADD COLUMN tech_compat_configured INTEGER NOT NULL DEFAULT 0;"
+            )
+            mutated = True
+
+        if "lnk_app_supported_tech" not in tables and "pipeline_technology" in tables:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lnk_app_supported_tech (
+                    application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+                    technology_id  INTEGER NOT NULL REFERENCES pipeline_technology(id) ON DELETE CASCADE,
+                    PRIMARY KEY (application_id, technology_id)
+                );
+                """
+            )
+            mutated = True
+
         if "application_version" not in tables:
             conn.execute(
                 """
@@ -1224,6 +1256,18 @@ def ensure_app_settings_model_schema(db_path: Path = DB_PATH) -> dict[str, int]:
                             "UPDATE application_setting_def SET application_id = ? WHERE id = ?;",
                             (canon_id, int(dd["id"])),
                         )
+
+                # Merge any lnk_app_supported_tech rows onto canon_id before deleting dup app
+                if "lnk_app_supported_tech" in tables or conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lnk_app_supported_tech';"
+                ).fetchone():
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO lnk_app_supported_tech (application_id, technology_id)
+                        SELECT ?, technology_id FROM lnk_app_supported_tech WHERE application_id = ?;
+                        """,
+                        (canon_id, rid),
+                    )
 
                 # Repoint all test cases to canonical application_id
                 conn.execute(

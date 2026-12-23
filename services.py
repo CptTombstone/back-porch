@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 import hashlib
 import json
 import logging
@@ -1506,7 +1506,8 @@ def _load_project_latency_samples_fast(
 
 def get_reference_data() -> dict[str, list[dict[str, Any]]]:
     queries = {
-        "applications": "SELECT id, title, executable_name, version FROM application ORDER BY LOWER(title) ASC, id ASC;",
+        "applications": "SELECT id, title, executable_name, version, tech_compat_configured FROM application ORDER BY LOWER(title) ASC, id ASC;",
+        "app_supported_techs": "SELECT application_id, technology_id FROM lnk_app_supported_tech ORDER BY application_id ASC, technology_id ASC;",
         "application_versions": """
             SELECT av.id,
                    av.application_id,
@@ -1802,6 +1803,95 @@ def append_allowed_value_to_setting_def(setting_def_id: int, new_value: str) -> 
 
 def delete_application_setting_def(setting_def_id: int) -> None:
     delete_reference_item("application_setting_def", int(setting_def_id))
+
+
+def is_tech_compatible_for_app(
+    tech_row: dict[str, Any],
+    compat_info: dict[str, Any] | None,
+) -> bool:
+    """Return True if a technology (or tech config) is compatible with an application's profile.
+
+    - Non-IN_GAME technologies (EXTERNAL_APP, DRIVER, INJECTOR_MOD such as LSFG, AFMF, Smooth Motion)
+      are always compatible.
+    - Unconfigured applications (`configured=False`) show all IN_GAME technologies.
+    - Configured applications (`configured=True`) allow only technologies in `supported_tech_ids`.
+    """
+    layer = str(tech_row.get("integration_layer") or "").strip().upper()
+    if layer != "IN_GAME":
+        return True
+    if not compat_info or not bool(compat_info.get("configured")):
+        return True
+    raw_tid = tech_row.get("technology_id") if tech_row.get("technology_id") is not None else tech_row.get("id")
+    if raw_tid in (None, ""):
+        return True
+    supported = {int(x) for x in (compat_info.get("supported_tech_ids") or ())}
+    return int(raw_tid) in supported
+
+
+def build_app_compat_map(ref_data: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
+    """Build {application_id: {'configured': bool, 'supported_tech_ids': set[int]}} from reference data."""
+    rd = ref_data or {}
+    out: dict[int, dict[str, Any]] = {}
+    for app in rd.get("applications") or []:
+        aid = int(app["id"])
+        out[aid] = {
+            "configured": bool(app.get("tech_compat_configured")),
+            "supported_tech_ids": set(),
+        }
+    for row in rd.get("app_supported_techs") or []:
+        aid = int(row["application_id"])
+        tid = int(row["technology_id"])
+        entry = out.setdefault(aid, {"configured": False, "supported_tech_ids": set()})
+        entry["supported_tech_ids"].add(tid)
+    return out
+
+
+def get_app_tech_compatibility(application_id: int) -> dict[str, Any]:
+    """Return {'configured': bool, 'supported_tech_ids': set[int]} for an application."""
+    aid = int(application_id)
+    with get_connection() as conn:
+        app_row = conn.execute(
+            "SELECT tech_compat_configured FROM application WHERE id = ?;",
+            (aid,),
+        ).fetchone()
+        if not app_row:
+            return {"configured": False, "supported_tech_ids": set()}
+        configured = bool(app_row["tech_compat_configured"])
+        ids = {
+            int(r["technology_id"])
+            for r in conn.execute(
+                "SELECT technology_id FROM lnk_app_supported_tech WHERE application_id = ?;",
+                (aid,),
+            ).fetchall()
+        }
+    return {"configured": configured, "supported_tech_ids": ids}
+
+
+def set_app_tech_compatibility(
+    application_id: int,
+    technology_ids: Iterable[int],
+    configured: bool = True,
+) -> dict[str, Any]:
+    """Atomically save an application's IN_GAME technology compatibility profile."""
+    aid = int(application_id)
+    is_conf = bool(configured)
+    clean_ids = sorted({int(tid) for tid in (technology_ids or ())}) if is_conf else []
+    with get_connection() as conn:
+        exists = conn.execute("SELECT 1 FROM application WHERE id = ?;", (aid,)).fetchone()
+        if not exists:
+            raise ValueError(f"Application #{aid} does not exist.")
+        conn.execute(
+            "UPDATE application SET tech_compat_configured = ? WHERE id = ?;",
+            (1 if is_conf else 0, aid),
+        )
+        conn.execute("DELETE FROM lnk_app_supported_tech WHERE application_id = ?;", (aid,))
+        if clean_ids:
+            conn.executemany(
+                "INSERT OR IGNORE INTO lnk_app_supported_tech (application_id, technology_id) VALUES (?, ?);",
+                [(aid, tid) for tid in clean_ids],
+            )
+    _mark_services_mutation(ref_data_changed=True)
+    return {"configured": is_conf, "supported_tech_ids": set(clean_ids)}
 
 
 def save_application_preset(data: dict[str, Any], item_id: int | None = None) -> int:
