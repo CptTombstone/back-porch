@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import math
 import time
 from typing import Any, Callable
 
@@ -87,8 +88,13 @@ from ui.echart_helpers import (
     build_run_frametime_option,
     build_run_scatter_option,
     compute_l2_runs_layout,
+    default_y_scale_pref,
     echart_palette,
     echart_renderer_for_points,
+    format_y_scale_button_label,
+    is_default_y_scale,
+    normalize_y_scale_pref,
+    y_scale_presets_for_kind,
 )
 from ui.helpers import (
     build_osltt_label,
@@ -187,7 +193,7 @@ def ensure_wb_state(
 
 
 def _ensure_overlay_prefs(ui_state: dict[str, Any]) -> dict[str, Any]:
-    """Session-persistent overlay & framerate filter preferences across cases/runs."""
+    """Session-persistent overlay, framerate filter & per-mode Y-axis scale preferences across cases/runs."""
     prefs = ui_state.setdefault(
         "pipeline_overlay_prefs",
         {
@@ -197,6 +203,8 @@ def _ensure_overlay_prefs(ui_state: dict[str, Any]) -> dict[str, Any]:
             "overlay_smooth_ms": 500,
             "sync_mode": "auto",
             "manual_offset_s": 0.0,
+            "y_scale_frametime": default_y_scale_pref(),
+            "y_scale_framerate": default_y_scale_pref(),
         },
     )
     prefs.setdefault("selected_ids", [])
@@ -205,7 +213,27 @@ def _ensure_overlay_prefs(ui_state: dict[str, Any]) -> dict[str, Any]:
     prefs.setdefault("overlay_smooth_ms", 500)
     prefs.setdefault("sync_mode", "auto")
     prefs.setdefault("manual_offset_s", 0.0)
+    if not isinstance(prefs.get("y_scale_frametime"), dict):
+        prefs["y_scale_frametime"] = default_y_scale_pref()
+    if not isinstance(prefs.get("y_scale_framerate"), dict):
+        prefs["y_scale_framerate"] = default_y_scale_pref()
     return prefs
+
+
+def _y_scale_key_for_kind(kind: str) -> str:
+    return "y_scale_frametime" if str(kind).lower() == "frametime" else "y_scale_framerate"
+
+
+def _get_y_scale_pref(prefs: dict[str, Any], *, kind: str) -> dict[str, Any]:
+    key = _y_scale_key_for_kind(kind)
+    return normalize_y_scale_pref(prefs.get(key), kind=kind)
+
+
+def _set_y_scale_pref(prefs: dict[str, Any], new_val: dict[str, Any], *, kind: str) -> dict[str, Any]:
+    key = _y_scale_key_for_kind(kind)
+    norm = normalize_y_scale_pref(new_val, kind=kind)
+    prefs[key] = norm
+    return norm
 
 
 _BOTTLENECK_BADGE_CLS: dict[str, str] = {
@@ -897,6 +925,181 @@ def _render_overlays_menu_button(
                 sync_lbl = ui.label(default_sync_txt).classes("text-[0.65rem] ll-num ll-text-subtle leading-tight")
                 if sync_status_ref is not None:
                     sync_status_ref["label"] = sync_lbl
+
+
+_Y_SCALE_DYNAMIC_OPTIONS: tuple[tuple[str, str, str], ...] = (
+    ("auto", "Auto (Core)", "Anchor to main PresentMon distribution"),
+    ("fit_all", "Fit All (Incl. Overlays)", "Expand to fit active overlays"),
+    ("full_raw", "Full Fit (Raw)", "Include every raw spike"),
+)
+
+
+def _render_y_axis_menu_button(
+    prefs: dict[str, Any],
+    *,
+    kind: str,
+    on_changed: Callable[[], None],
+) -> None:
+    """Compact `Y: Auto ▾` toolbar popover for primary-pane Y-axis scaling on L2 & L3 timelines."""
+    is_ft = str(kind).lower() == "frametime"
+    unit_lbl = "ms" if is_ft else "FPS"
+    presets = y_scale_presets_for_kind(kind)
+
+    @ui.refreshable
+    def _y_axis_pill() -> None:
+        cur_pref = _get_y_scale_pref(prefs, kind=kind)
+        cur_mode = cur_pref["mode"]
+        is_def = is_default_y_scale(cur_pref, kind=kind)
+        btn_lbl = format_y_scale_button_label(cur_pref, kind=kind)
+        btn_cls = "ll-btn-secondary text-xs px-2.5 ll-num" if is_def else "ll-btn-primary text-xs px-2.5 ll-num"
+
+        def _commit(new_pref: dict[str, Any]) -> None:
+            _set_y_scale_pref(prefs, new_pref, kind=kind)
+            on_changed()
+            _y_axis_pill.refresh()
+
+        with ui.button(btn_lbl, icon="unfold_more", color=None).props(
+            "dense no-caps icon-right=arrow_drop_down"
+        ).classes(btn_cls).tooltip(
+            f"Primary {unit_lbl} Y-axis scaling (independent per Frametime / Framerate view; leaves HWiNFO strip auto-scaled)"
+        ):
+            with ui.menu().classes("p-3 gap-2").style("min-width: 18rem; max-width: 21.5rem;"):
+                ui.label(f"Y-Axis Scale ({unit_lbl})").classes("ll-section-label")
+
+                # 1. Dynamic Modes (instant apply on click)
+                with ui.column().classes("w-full gap-1"):
+                    for mode_key, mode_title, mode_desc in _Y_SCALE_DYNAMIC_OPTIONS:
+                        is_sel = cur_mode == mode_key
+                        row_cls = (
+                            "w-full items-start gap-2 px-2 py-1.5 rounded cursor-pointer flex-nowrap ll-border"
+                            if is_sel
+                            else "w-full items-start gap-2 px-2 py-1.5 rounded cursor-pointer flex-nowrap"
+                        )
+                        row_style = "background: rgba(59, 130, 246, 0.12);" if is_sel else ""
+                        with ui.row().classes(row_cls).style(row_style).on(
+                            "click",
+                            lambda _e, mk=mode_key: _commit(
+                                {"mode": mk, "min": None, "max": None, "preset": None}
+                            ),
+                        ):
+                            ui.icon(
+                                "radio_button_checked" if is_sel else "radio_button_unchecked",
+                                size="15px",
+                            ).classes("ll-text-info mt-0.5 shrink-0" if is_sel else "ll-text-subtle mt-0.5 shrink-0")
+                            with ui.column().classes("gap-0 min-w-0 leading-tight"):
+                                ui.label(mode_title).classes(
+                                    "text-xs font-semibold ll-text" if is_sel else "text-xs font-medium ll-text"
+                                )
+                                ui.label(mode_desc).classes("text-[0.65rem] ll-text-subtle")
+
+                ui.separator().classes("my-0.5")
+
+                # 2. Mode-Aware Fixed Presets (instant apply on click)
+                ui.label(f"Presets ({unit_lbl})").classes("ll-section-label")
+                with ui.element("div").classes("w-full grid grid-cols-3 gap-1.5"):
+                    for _lo, hi in presets:
+                        is_preset_sel = (
+                            cur_mode == "preset"
+                            and cur_pref.get("preset") is not None
+                            and abs(float(cur_pref["preset"]) - float(hi)) < 1e-6
+                        )
+                        chip_lbl = f"0–{int(hi)}"
+                        chip_cls = (
+                            "ll-btn-primary text-[0.6875rem] ll-num px-1.5"
+                            if is_preset_sel
+                            else "ll-btn-secondary text-[0.6875rem] ll-num px-1.5"
+                        )
+                        ui.button(
+                            chip_lbl,
+                            color=None,
+                            on_click=lambda h=float(hi): _commit(
+                                {"mode": "preset", "min": 0.0, "max": h, "preset": h}
+                            ),
+                        ).props("dense no-caps").classes(chip_cls)
+
+                ui.separator().classes("my-0.5")
+
+                # 3. Custom Range (Min / Max + Apply / Reset)
+                ui.label(f"Custom Range ({unit_lbl})").classes("ll-section-label")
+                init_min = cur_pref.get("min") if cur_mode == "custom" else None
+                init_max = cur_pref.get("max") if cur_mode == "custom" else None
+                err_lbl_ref: dict[str, Any] = {"el": None}
+
+                with ui.row().classes("w-full items-center gap-1.5 flex-nowrap"):
+                    min_inp = ui.number(
+                        label="Min",
+                        placeholder="Auto",
+                        value=init_min,
+                        min=0,
+                    ).props("dense outlined clearable").classes("flex-1 text-xs ll-num")
+                    max_inp = ui.number(
+                        label="Max",
+                        placeholder="Auto",
+                        value=init_max,
+                        min=0,
+                    ).props("dense outlined clearable").classes("flex-1 text-xs ll-num")
+
+                err_lbl = ui.label("").classes("text-[0.65rem] ll-text-warning leading-tight")
+                err_lbl.set_visibility(False)
+                err_lbl_ref["el"] = err_lbl
+
+                def _apply_custom() -> None:
+                    raw_lo = min_inp.value
+                    raw_hi = max_inp.value
+                    c_lo: float | None = None
+                    c_hi: float | None = None
+                    if raw_lo is not None and str(raw_lo).strip() != "":
+                        try:
+                            c_lo = float(raw_lo)
+                        except (TypeError, ValueError):
+                            c_lo = None
+                    if raw_hi is not None and str(raw_hi).strip() != "":
+                        try:
+                            c_hi = float(raw_hi)
+                        except (TypeError, ValueError):
+                            c_hi = None
+
+                    if c_lo is None and c_hi is None:
+                        _commit(default_y_scale_pref())
+                        return
+                    if c_lo is not None and (not math.isfinite(c_lo) or c_lo < 0.0):
+                        msg = "Min must be ≥ 0."
+                        err_lbl_ref["el"].set_text(msg)
+                        err_lbl_ref["el"].set_visibility(True)
+                        ui.notify(msg, type="warning")
+                        return
+                    if c_hi is not None and (not math.isfinite(c_hi) or c_hi <= 0.0):
+                        msg = "Max must be > 0."
+                        err_lbl_ref["el"].set_text(msg)
+                        err_lbl_ref["el"].set_visibility(True)
+                        ui.notify(msg, type="warning")
+                        return
+                    if c_lo is not None and c_hi is not None and c_lo >= c_hi:
+                        msg = "Min must be less than Max."
+                        err_lbl_ref["el"].set_text(msg)
+                        err_lbl_ref["el"].set_visibility(True)
+                        ui.notify(msg, type="warning")
+                        return
+
+                    err_lbl_ref["el"].set_visibility(False)
+                    _commit({"mode": "custom", "min": c_lo, "max": c_hi, "preset": None})
+
+                min_inp.on("keydown.enter", lambda _e: _apply_custom())
+                max_inp.on("keydown.enter", lambda _e: _apply_custom())
+
+                with ui.row().classes("w-full items-center justify-end gap-1.5 pt-0.5"):
+                    ui.button(
+                        "Reset",
+                        color=None,
+                        on_click=lambda: _commit(default_y_scale_pref()),
+                    ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2")
+                    ui.button(
+                        "Apply",
+                        color=None,
+                        on_click=_apply_custom,
+                    ).props("dense no-caps").classes("ll-btn-primary text-xs px-2.5")
+
+    _y_axis_pill()
 
 
 def sync_default_case_collapse(wb: dict[str, Any], cases: list[dict[str, Any]]) -> None:
@@ -3556,6 +3759,7 @@ def render_workbench(
 
                         overlay_prefs = _ensure_overlay_prefs(ui_state)
                         l2_sync_status_ref: dict[str, Any] = {"label": None}
+                        l2_y_scale_hook: dict[str, Callable[[], None] | None] = {"apply": None}
                         if display_metric in ("framerate", "frametime") and chart_mode == "timeline":
                             l2_cap_ids = [
                                 int(c["id"])
@@ -3570,6 +3774,15 @@ def render_workbench(
                                 is_fps_view=(display_metric == "framerate"),
                                 on_changed=_refresh_detail_safe,
                                 sync_status_ref=l2_sync_status_ref,
+                            )
+                            _render_y_axis_menu_button(
+                                overlay_prefs,
+                                kind=display_metric,
+                                on_changed=lambda: (
+                                    l2_y_scale_hook["apply"]()
+                                    if callable(l2_y_scale_hook.get("apply"))
+                                    else _refresh_detail_safe()
+                                ),
                             )
 
                         status_sync = {"flag": False}
@@ -3733,27 +3946,45 @@ def render_workbench(
                             l2_chart_state["strip_active"] = True
                             l2_upper_box.style("flex: 0 0 56%; min-height: 310px;")
 
-                        tl_opt = (
-                            build_case_frametime_timeline_option(
-                                runs_with_fps,
-                                data.get("aggregate_framerate_stats") or {},
-                                pal,
-                                source_label=fps_src_label,
-                                overlay_traces=l2_primary_specs,
-                                strip_traces=l2_strip_specs,
+                        l2_y_kind = "frametime" if is_ft_mode else "framerate"
+                        l2_chart_state["y_scale_ctx"] = {
+                            "runs_with_fps": runs_with_fps,
+                            "agg_stats": data.get("aggregate_framerate_stats") or {},
+                            "source_label": fps_src_label,
+                            "is_ft_mode": is_ft_mode,
+                            "primary_specs": l2_primary_specs,
+                            "strip_specs": l2_strip_specs,
+                        }
+
+                        def _build_l2_tl_opt(ctx: dict[str, Any]) -> dict[str, Any]:
+                            cur_ov = _ensure_overlay_prefs(ui_state)
+                            ft_flag = bool(ctx["is_ft_mode"])
+                            ys = _get_y_scale_pref(cur_ov, kind="frametime" if ft_flag else "framerate")
+                            return (
+                                build_case_frametime_timeline_option(
+                                    ctx["runs_with_fps"],
+                                    ctx["agg_stats"],
+                                    pal,
+                                    source_label=ctx["source_label"],
+                                    overlay_traces=ctx["primary_specs"],
+                                    strip_traces=ctx["strip_specs"],
+                                    y_scale=ys,
+                                )
+                                if ft_flag
+                                else build_case_framerate_timeline_option(
+                                    ctx["runs_with_fps"],
+                                    ctx["agg_stats"],
+                                    pal,
+                                    source_label=ctx["source_label"],
+                                    fps_window_ms=float(cur_ov.get("fps_window_ms", 1000)),
+                                    show_raw_trace=bool(cur_ov.get("show_raw_fps", False)),
+                                    overlay_traces=ctx["primary_specs"],
+                                    strip_traces=ctx["strip_specs"],
+                                    y_scale=ys,
+                                )
                             )
-                            if is_ft_mode
-                            else build_case_framerate_timeline_option(
-                                runs_with_fps,
-                                data.get("aggregate_framerate_stats") or {},
-                                pal,
-                                source_label=fps_src_label,
-                                fps_window_ms=float(ov_prefs.get("fps_window_ms", 1000)),
-                                show_raw_trace=bool(ov_prefs.get("show_raw_fps", False)),
-                                overlay_traces=l2_primary_specs,
-                                strip_traces=l2_strip_specs,
-                            )
-                        )
+
+                        tl_opt = _build_l2_tl_opt(l2_chart_state["y_scale_ctx"])
 
                         def on_fps_timeline_click(e: Any) -> None:
                             if isinstance(e.data, dict) and e.data.get("runId"):
@@ -3766,6 +3997,19 @@ def render_workbench(
                             on_point_click=on_fps_timeline_click,
                             renderer=l2_chart_state["renderer"],
                         ).classes("ll-echart-box")
+
+                        def _apply_l2_y_scale_in_place() -> None:
+                            ch_el = l2_chart_state.get("chart")
+                            ctx = l2_chart_state.get("y_scale_ctx")
+                            if ch_el is None or not isinstance(ctx, dict):
+                                _refresh_detail_safe()
+                                return
+                            new_tl_opt = _build_l2_tl_opt(ctx)
+                            ch_el.options.clear()
+                            ch_el.options.update(new_tl_opt)
+                            ch_el.update()
+
+                        l2_y_scale_hook["apply"] = _apply_l2_y_scale_in_place
                     else:
                         box_opt, run_ids_by_idx = (
                             build_case_frametime_boxplot_option(
@@ -4616,6 +4860,17 @@ def render_workbench(
                             fresh_primary_specs, fresh_strip_specs = partition_overlay_specs(fresh_ov_specs)
                             if bool(fresh_strip_specs) != bool(l2_chart_state.get("strip_active")):
                                 return False
+                            fresh_y_scale = _get_y_scale_pref(
+                                ov_prefs, kind="frametime" if is_ft_now else "framerate"
+                            )
+                            l2_chart_state["y_scale_ctx"] = {
+                                "runs_with_fps": fresh_rwf,
+                                "agg_stats": fresh_data.get("aggregate_framerate_stats") or {},
+                                "source_label": src_lbl_now,
+                                "is_ft_mode": is_ft_now,
+                                "primary_specs": fresh_primary_specs,
+                                "strip_specs": fresh_strip_specs,
+                            }
                             new_opt = (
                                 build_case_frametime_timeline_option(
                                     fresh_rwf,
@@ -4624,6 +4879,7 @@ def render_workbench(
                                     source_label=src_lbl_now,
                                     overlay_traces=fresh_primary_specs,
                                     strip_traces=fresh_strip_specs,
+                                    y_scale=fresh_y_scale,
                                 )
                                 if is_ft_now
                                 else build_case_framerate_timeline_option(
@@ -4635,6 +4891,7 @@ def render_workbench(
                                     show_raw_trace=bool(ov_prefs.get("show_raw_fps", False)),
                                     overlay_traces=fresh_primary_specs,
                                     strip_traces=fresh_strip_specs,
+                                    y_scale=fresh_y_scale,
                                 )
                             )
                         else:
@@ -4899,12 +5156,22 @@ def render_workbench(
                                     set_run_fps_source,
                                 )
                                 l3_avail_overlays = discover_available_overlays(l3_cap_ids)
+                                l3_y_scale_hook: dict[str, Callable[[], None] | None] = {"apply": None}
                                 _render_overlays_menu_button(
                                     l3_overlay_prefs,
                                     l3_avail_overlays,
                                     is_fps_view=(run_display_metric == "framerate"),
                                     on_changed=_refresh_detail_safe,
                                     sync_status_ref=l3_sync_status_ref,
+                                )
+                                _render_y_axis_menu_button(
+                                    l3_overlay_prefs,
+                                    kind=run_display_metric,
+                                    on_changed=lambda: (
+                                        l3_y_scale_hook["apply"]()
+                                        if callable(l3_y_scale_hook.get("apply"))
+                                        else _refresh_detail_safe()
+                                    ),
                                 )
 
                         run_chart_mode = wb.get("run_chart_mode", "scatter")
@@ -5012,34 +5279,49 @@ def render_workbench(
                     l3_primary_specs, l3_strip_specs = partition_overlay_specs(l3_ov_specs)
                     if l3_strip_specs:
                         l3_upper_box.style("flex: 0 0 56%; min-height: 310px;")
-                    if run_display_metric == "frametime":
-                        l3_chart_opt = build_run_frametime_option(
+
+                    def _build_l3_tl_opt() -> dict[str, Any]:
+                        cur_l3_ov = _ensure_overlay_prefs(ui_state)
+                        ys_l3 = _get_y_scale_pref(cur_l3_ov, kind=run_display_metric)
+                        if run_display_metric == "frametime":
+                            return build_run_frametime_option(
+                                r_fps_samples,
+                                r_fps_stats,
+                                pal,
+                                source_label=l3_fps_src_label,
+                                frametime_array=r.get("frametime_array"),
+                                frametime_elapsed_s=r.get("frametime_elapsed_s"),
+                                overlay_traces=l3_primary_specs,
+                                strip_traces=l3_strip_specs,
+                                y_scale=ys_l3,
+                            )
+                        return build_run_framerate_scatter_option(
                             r_fps_samples,
                             r_fps_stats,
                             pal,
                             source_label=l3_fps_src_label,
                             frametime_array=r.get("frametime_array"),
                             frametime_elapsed_s=r.get("frametime_elapsed_s"),
+                            fps_window_ms=float(cur_l3_ov.get("fps_window_ms", 1000)),
+                            show_raw_trace=bool(cur_l3_ov.get("show_raw_fps", False)),
                             overlay_traces=l3_primary_specs,
                             strip_traces=l3_strip_specs,
+                            y_scale=ys_l3,
                         )
-                    else:
-                        l3_chart_opt = build_run_framerate_scatter_option(
-                            r_fps_samples,
-                            r_fps_stats,
-                            pal,
-                            source_label=l3_fps_src_label,
-                            frametime_array=r.get("frametime_array"),
-                            frametime_elapsed_s=r.get("frametime_elapsed_s"),
-                            fps_window_ms=float(l3_overlay_prefs.get("fps_window_ms", 1000)),
-                            show_raw_trace=bool(l3_overlay_prefs.get("show_raw_fps", False)),
-                            overlay_traces=l3_primary_specs,
-                            strip_traces=l3_strip_specs,
-                        )
-                    ui.echart(
+
+                    l3_chart_opt = _build_l3_tl_opt()
+                    l3_chart_el = ui.echart(
                         l3_chart_opt,
                         renderer=echart_renderer_for_points(len(r_fps_samples)),
                     ).classes("ll-echart-box")
+
+                    def _apply_l3_y_scale_in_place() -> None:
+                        new_l3_opt = _build_l3_tl_opt()
+                        l3_chart_el.options.clear()
+                        l3_chart_el.options.update(new_l3_opt)
+                        l3_chart_el.update()
+
+                    l3_y_scale_hook["apply"] = _apply_l3_y_scale_in_place
                 elif r.get("has_osltt") and run_chart_mode == "waveforms":
                     l3_wf_handle = render_run_waveform_pane(
                         run_id,

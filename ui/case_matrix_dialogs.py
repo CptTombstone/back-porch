@@ -958,6 +958,25 @@ def build_bulk_edit_select_options(
     )
 
     if cur_app is MIXED_SENTINEL or cur_app is None:
+        version_opts: dict[Any, str] = {
+            _KEEP_TOKEN: "(Mixed — select an Application first)",
+            _NONE_TOKEN: "None (Clear Version)",
+        }
+    else:
+        app_versions = [
+            av for av in (rd.get("application_versions") or []) if int(av["application_id"]) == int(cur_app)
+        ]
+        version_opts = _bulk_select_opts(
+            [(int(av["id"]), f"v{av['version_label']}") for av in app_versions],
+            allow_mixed=(
+                initial_summary.get("application_version_id") is MIXED_SENTINEL
+                and cur_app == initial_summary.get("application_id")
+            ),
+            allow_none=True,
+            none_label="None (No Version)",
+        )
+
+    if cur_app is MIXED_SENTINEL or cur_app is None:
         preset_opts: dict[Any, str] = {
             _KEEP_TOKEN: "(Mixed — select an Application first)",
             _NONE_TOKEN: "None (Clear Preset)",
@@ -1053,6 +1072,7 @@ def build_bulk_edit_select_options(
 
     pairs: dict[str, dict[Any, str]] = {
         "application_id": app_opts,
+        "application_version_id": version_opts,
         "application_preset_id": preset_opts,
         "scene_id": scene_opts,
         "display_id": disp_opts,
@@ -1140,6 +1160,7 @@ def open_bulk_edit_group_dialog(
         def form_body() -> None:
             rd = state["ref_data"]
             ed = state["edited"]
+            ver_by_id = {int(v["id"]): v for v in (rd.get("application_versions") or [])}
             preset_by_id = {int(p["id"]): p for p in (rd.get("application_presets") or [])}
             scene_by_id = {int(sc["id"]): sc for sc in (rd.get("application_scenes") or [])}
             tech_by_id = {int(c["id"]): c for c in (rd.get("pipeline_tech_configs") or [])}
@@ -1148,6 +1169,7 @@ def open_bulk_edit_group_dialog(
             cur_app = ed["application_id"]
             sel_specs = build_bulk_edit_select_options(initial_summary, ed, rd)
             app_opts, app_sel_val = sel_specs["application_id"]
+            ver_opts, ver_sel_val = sel_specs["application_version_id"]
             preset_opts, p_sel_val = sel_specs["application_preset_id"]
             scene_opts, sc_sel_val = sel_specs["scene_id"]
             disp_opts, disp_sel_val = sel_specs["display_id"]
@@ -1165,11 +1187,19 @@ def open_bulk_edit_group_dialog(
                     def on_app_chg(e: Any) -> None:
                         new_app = _from_sel(e.value)
                         ed["application_id"] = new_app
-                        # Coupled reset: if app changed, ensure preset and scene stay relationally valid
+                        # Coupled reset: if app changed, ensure version, preset and scene stay relationally valid
                         if new_app is MIXED_SENTINEL:
+                            ed["application_version_id"] = MIXED_SENTINEL
                             ed["application_preset_id"] = MIXED_SENTINEL
                             ed["scene_id"] = MIXED_SENTINEL
                         else:
+                            cur_vid = ed.get("application_version_id")
+                            if cur_vid not in (None, MIXED_SENTINEL):
+                                vr = ver_by_id.get(int(cur_vid))
+                                if not vr or int(vr["application_id"]) != int(new_app):
+                                    ed["application_version_id"] = None
+                            elif new_app != initial_summary.get("application_id"):
+                                ed["application_version_id"] = None
                             cur_pid = ed.get("application_preset_id")
                             if cur_pid not in (None, MIXED_SENTINEL):
                                 pr = preset_by_id.get(int(cur_pid))
@@ -1193,6 +1223,39 @@ def open_bulk_edit_group_dialog(
                         label="Application",
                         on_change=on_app_chg,
                     ).props("dense outlined")
+
+                    # Application Version (coupled with Application)
+                    with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
+                        def on_ver_chg(e: Any) -> None:
+                            ed["application_version_id"] = _from_sel(e.value)
+                            patch_footer.refresh()
+
+                        ui.select(
+                            ver_opts,
+                            value=ver_sel_val,
+                            label="Application Version",
+                            on_change=on_ver_chg,
+                        ).props("dense outlined").classes("flex-1 min-w-0")
+
+                        def _new_ver_cb(new_vid: int, app_id_int: int) -> None:
+                            state["ref_data"] = services.get_reference_data()
+                            if ed["application_id"] is MIXED_SENTINEL or int(ed["application_id"]) != app_id_int:
+                                ed["application_id"] = app_id_int
+                            ed["application_version_id"] = new_vid
+                            form_body.refresh()
+                            patch_footer.refresh()
+
+                        ui.button(
+                            "+ New",
+                            color=None,
+                            on_click=lambda: open_inline_new_version_dialog(
+                                state["ref_data"],
+                                default_app_id=int(cur_app) if cur_app not in (None, MIXED_SENTINEL) else None,
+                                on_created=_new_ver_cb,
+                            ),
+                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0").tooltip(
+                            "Create a new Application Version in SQLite"
+                        )
 
                     with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
                         def on_preset_chg(e: Any) -> None:
@@ -1227,26 +1290,8 @@ def open_bulk_edit_group_dialog(
                             "Create a new Settings Preset in SQLite"
                         )
 
-                    # Read-only settings_json preview when a concrete preset is chosen
-                    if ed["application_preset_id"] not in (None, MIXED_SENTINEL):
-                        pr_obj = preset_by_id.get(int(ed["application_preset_id"]))
-                        if pr_obj:
-                            parsed = parse_extra(pr_obj.get("settings_json"))
-                            with ui.column().classes(
-                                "col-span-2 w-full ll-surface-inset ll-border px-2.5 py-1.5 gap-1"
-                            ).style("border-radius: 2px;"):
-                                ui.label(f"Preset Preview — {pr_obj['name']}").classes("ll-facet-label")
-                                if parsed:
-                                    with ui.row().classes("w-full gap-1 flex-wrap"):
-                                        for k, v in sorted(parsed.items()):
-                                            tok = format_app_setting_entry(str(k), v)
-                                            if tok:
-                                                ui.label(tok).classes("ll-tag ll-tag-neutral")
-                                else:
-                                    ui.label("No settings_json keys defined.").classes("text-[0.6875rem] ll-text-subtle")
-
                     # Benchmark Scene (coupled with Application)
-                    with ui.row().classes("col-span-2 w-full items-center gap-1 flex-nowrap"):
+                    with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
                         def on_scene_chg(e: Any) -> None:
                             ed["scene_id"] = _from_sel(e.value)
                             patch_footer.refresh()
@@ -1277,6 +1322,24 @@ def open_bulk_edit_group_dialog(
                         ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-2 shrink-0").tooltip(
                             "Create a new Benchmark Scene for this Application"
                         )
+
+                    # Read-only settings_json preview when a concrete preset is chosen
+                    if ed["application_preset_id"] not in (None, MIXED_SENTINEL):
+                        pr_obj = preset_by_id.get(int(ed["application_preset_id"]))
+                        if pr_obj:
+                            parsed = parse_extra(pr_obj.get("settings_json"))
+                            with ui.column().classes(
+                                "col-span-2 w-full ll-surface-inset ll-border px-2.5 py-1.5 gap-1"
+                            ).style("border-radius: 2px;"):
+                                ui.label(f"Preset Preview — {pr_obj['name']}").classes("ll-facet-label")
+                                if parsed:
+                                    with ui.row().classes("w-full gap-1 flex-wrap"):
+                                        for k, v in sorted(parsed.items()):
+                                            tok = format_app_setting_entry(str(k), v)
+                                            if tok:
+                                                ui.label(tok).classes("ll-tag ll-tag-neutral")
+                                else:
+                                    ui.label("No settings_json keys defined.").classes("text-[0.6875rem] ll-text-subtle")
 
                     ui.select(
                         disp_opts,

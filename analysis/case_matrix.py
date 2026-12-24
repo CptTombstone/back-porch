@@ -1617,6 +1617,35 @@ def build_bulk_patch(
                 if pr is None or int(pr["application_id"]) != int(init_app):
                     raise ValueError("Selected Settings Preset belongs to a different Application.")
 
+    # 1A. application_id <-> application_version_id
+    versions_by_id = (
+        {int(v["id"]): v for v in (ref_data.get("application_versions") or [])}
+        if ref_data is not None
+        else None
+    )
+    if "application_id" in normalized_changes:
+        new_app_id = normalized_changes["application_id"]
+        if "application_version_id" in normalized_changes:
+            vid = normalized_changes["application_version_id"]
+            if vid is not None and versions_by_id is not None:
+                ver = versions_by_id.get(int(vid))
+                if ver is None or int(ver["application_id"]) != int(new_app_id):
+                    raise ValueError("Selected Application Version does not belong to the chosen Application.")
+        else:
+            normalized_changes["application_version_id"] = None
+            if "application_version_id" not in changed_keys:
+                changed_keys.append("application_version_id")
+    elif "application_version_id" in normalized_changes:
+        vid = normalized_changes["application_version_id"]
+        if vid is not None:
+            init_app = initial_summary.get("application_id", MIXED_SENTINEL)
+            if init_app is MIXED_SENTINEL:
+                raise ValueError("Cannot assign an Application Version across cases with mixed Applications.")
+            if versions_by_id is not None:
+                ver = versions_by_id.get(int(vid))
+                if ver is None or int(ver["application_id"]) != int(init_app):
+                    raise ValueError("Selected Application Version belongs to a different Application.")
+
     # 1B. application_id <-> scene_id
     scenes_by_id = (
         {int(sc["id"]): sc for sc in (ref_data.get("application_scenes") or [])}

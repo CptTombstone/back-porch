@@ -1920,17 +1920,35 @@ def save_application(data: dict[str, Any], item_id: int | None = None) -> int:
 def save_application_version(data: dict[str, Any], item_id: int | None = None) -> int:
     if data.get("application_id") in (None, ""):
         raise ValueError("Application is required for a version.")
+    app_id = int(data["application_id"])
     v_label = str(data.get("version_label") or "").strip()
     if not v_label:
         raise ValueError("Version label is required.")
     fields = {
-        "application_id": int(data["application_id"]),
+        "application_id": app_id,
         "version_label": v_label,
         "release_notes": (data.get("release_notes") or "").strip() or None,
     }
+    touched_pids: set[int] = set()
     with get_connection() as conn:
+        dup_sql = (
+            "SELECT id FROM application_version WHERE application_id = ? AND LOWER(version_label) = LOWER(?)"
+            + (" AND id != ?" if item_id is not None else "")
+            + " LIMIT 1;"
+        )
+        dup_params: list[Any] = [app_id, v_label]
+        if item_id is not None:
+            dup_params.append(int(item_id))
+        if conn.execute(dup_sql, dup_params).fetchone() is not None:
+            raise ValueError(f"Version 'v{v_label}' already exists for this application.")
         saved_id = _upsert_row(conn, "application_version", fields, item_id)
-    _mark_services_mutation(ref_data_changed=True)
+        if item_id is not None:
+            ref_rows = conn.execute(
+                "SELECT DISTINCT project_id FROM test_case WHERE application_version_id = ?;",
+                (int(saved_id),),
+            ).fetchall()
+            touched_pids = {int(r["project_id"]) for r in ref_rows}
+    _mark_services_mutation(ref_data_changed=True, affected_project_ids=touched_pids or None)
     return saved_id
 
 
@@ -3094,7 +3112,11 @@ def delete_project(project_id: int) -> None:
         ]
         conn.execute("DELETE FROM project WHERE id = ?;", (project_id,))
         deleted_caps = _cleanup_orphan_captures(conn, cand_caps)
-    _mark_services_mutation(affected_project_ids=[int(project_id)], evicted_capture_ids=deleted_caps)
+    _mark_services_mutation(
+        affected_project_ids=[int(project_id)],
+        evicted_capture_ids=deleted_caps,
+        ref_data_changed=True,
+    )
 
 
 # --- Test Cases & Project Stats ---
@@ -3882,7 +3904,7 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
             )
         _sync_existing_queue_if_present(conn, fields["project_id"])
         _touch_project(conn, fields["project_id"])
-    _mark_services_mutation(affected_project_ids=[fields["project_id"]])
+    _mark_services_mutation(affected_project_ids=[fields["project_id"]], ref_data_changed=True)
     return saved_id
 
 
@@ -3948,7 +3970,7 @@ def apply_bulk_case_patch(case_ids: list[int] | tuple[int, ...], patch: dict[str
             for pid_t in touched_pids:
                 _sync_existing_queue_if_present(conn, pid_t)
     if updated > 0 and touched_pids:
-        _mark_services_mutation(affected_project_ids=touched_pids)
+        _mark_services_mutation(affected_project_ids=touched_pids, ref_data_changed=True)
     return updated
 
 
@@ -3965,7 +3987,7 @@ def create_planned_cases_batch(project_id: int, planned_rows: list[dict[str, Any
         if int(res.get("created_count", 0)) > 0:
             _sync_existing_queue_if_present(conn, int(project_id))
     if int(res.get("created_count", 0)) > 0:
-        _mark_services_mutation(affected_project_ids=[int(project_id)])
+        _mark_services_mutation(affected_project_ids=[int(project_id)], ref_data_changed=True)
     return res
 
 
@@ -4006,6 +4028,7 @@ def delete_test_case(test_case_id: int) -> None:
     _mark_services_mutation(
         affected_project_ids=[proj_id] if proj_id is not None else [],
         evicted_capture_ids=deleted_caps,
+        ref_data_changed=True,
     )
     log_slow_operation("delete_test_case", (time.perf_counter() - t0) * 1000.0, detail=f"case_id={test_case_id}")
 
@@ -6635,6 +6658,7 @@ def delete_test_run(run_id: int) -> None:
     _mark_services_mutation(
         affected_project_ids=[proj_id] if proj_id is not None else [],
         evicted_capture_ids=deleted_caps,
+        ref_data_changed=True,
     )
     log_slow_operation(
         "delete_test_run",

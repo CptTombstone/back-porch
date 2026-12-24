@@ -255,6 +255,365 @@ def compute_y_bounds(
     return round(max(0.0, y_lo - span * pad_lo), 1), round(y_hi + span * pad_hi, 1)
 
 
+Y_SCALE_MODES: tuple[str, ...] = ("auto", "fit_all", "full_raw", "preset", "custom")
+
+FRAMETIME_Y_PRESETS: tuple[tuple[float, float], ...] = (
+    (0.0, 10.0),
+    (0.0, 20.0),
+    (0.0, 33.0),
+    (0.0, 50.0),
+    (0.0, 100.0),
+)
+
+FRAMERATE_Y_PRESETS: tuple[tuple[float, float], ...] = (
+    (0.0, 60.0),
+    (0.0, 120.0),
+    (0.0, 165.0),
+    (0.0, 240.0),
+    (0.0, 360.0),
+    (0.0, 500.0),
+)
+
+
+def default_y_scale_pref() -> dict[str, Any]:
+    """Return a fresh default Y-axis scale preference dict (`Auto (Core)`)."""
+    return {"mode": "auto", "min": None, "max": None, "preset": None}
+
+
+def y_scale_presets_for_kind(kind: str) -> tuple[tuple[float, float], ...]:
+    """Return mode-aware fixed Y-axis presets for ``frametime`` (ms) or ``framerate`` (FPS)."""
+    return FRAMETIME_Y_PRESETS if str(kind).lower() == "frametime" else FRAMERATE_Y_PRESETS
+
+
+def _opt_finite_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def normalize_y_scale_pref(pref: dict[str, Any] | None, *, kind: str = "framerate") -> dict[str, Any]:
+    """Normalize and validate a Y-axis scale preference dictionary."""
+    if not isinstance(pref, dict):
+        return default_y_scale_pref()
+    mode = str(pref.get("mode") or "auto").strip().lower()
+    if mode not in Y_SCALE_MODES:
+        mode = "auto"
+
+    c_min = _opt_finite_float(pref.get("min"))
+    c_max = _opt_finite_float(pref.get("max"))
+    raw_preset = pref.get("preset")
+    preset_hi: float | None = None
+    if isinstance(raw_preset, (list, tuple)) and len(raw_preset) >= 2:
+        preset_hi = _opt_finite_float(raw_preset[1])
+    else:
+        preset_hi = _opt_finite_float(raw_preset)
+
+    if mode == "preset":
+        if preset_hi is None or preset_hi <= 0.0:
+            return default_y_scale_pref()
+        return {"mode": "preset", "min": 0.0, "max": float(preset_hi), "preset": float(preset_hi)}
+
+    if mode == "custom":
+        if c_min is not None and c_min < 0.0:
+            c_min = 0.0
+        if c_min is None and c_max is None:
+            return default_y_scale_pref()
+        if c_max is not None and c_max <= 0.0:
+            return default_y_scale_pref()
+        if c_min is not None and c_max is not None and c_min >= c_max:
+            return default_y_scale_pref()
+        return {"mode": "custom", "min": c_min, "max": c_max, "preset": None}
+
+    return {"mode": mode, "min": None, "max": None, "preset": None}
+
+
+def is_default_y_scale(pref: dict[str, Any] | None, *, kind: str = "framerate") -> bool:
+    """Return True when the normalized Y-axis scale is the default `auto` mode."""
+    return normalize_y_scale_pref(pref, kind=kind)["mode"] == "auto"
+
+
+def _fmt_bound_num(val: float) -> str:
+    fv = float(val)
+    if abs(fv - round(fv)) < 1e-6:
+        return str(int(round(fv)))
+    return f"{fv:.1f}".rstrip("0").rstrip(".")
+
+
+def format_y_scale_button_label(pref: dict[str, Any] | None, *, kind: str = "framerate") -> str:
+    """Return a compact toolbar pill label for the active Y-axis scale setting."""
+    norm = normalize_y_scale_pref(pref, kind=kind)
+    mode = norm["mode"]
+    unit_suffix = " ms" if str(kind).lower() == "frametime" else ""
+    if mode == "auto":
+        return "Y: Auto"
+    if mode == "fit_all":
+        return "Y: Fit All"
+    if mode == "full_raw":
+        return "Y: Full Fit"
+    if mode == "preset" and norm.get("preset") is not None:
+        return f"Y: 0–{_fmt_bound_num(float(norm['preset']))}{unit_suffix}"
+    if mode == "custom":
+        lo_s = _fmt_bound_num(float(norm["min"])) if norm.get("min") is not None else "Auto"
+        hi_s = _fmt_bound_num(float(norm["max"])) if norm.get("max") is not None else "Auto"
+        return f"Y: {lo_s}–{hi_s}{unit_suffix}"
+    return "Y: Auto"
+
+
+def _nice_step(span: float) -> float:
+    s = max(abs(float(span)), 1e-6) / 12.0
+    exp = math.floor(math.log10(s))
+    base = 10.0 ** exp
+    frac = s / base
+    if frac <= 1.0:
+        nice = 1.0
+    elif frac <= 2.0:
+        nice = 2.0
+    elif frac <= 5.0:
+        nice = 5.0
+    else:
+        nice = 10.0
+    return nice * base
+
+
+def _nice_ceil(val: float, step: float) -> float:
+    st = max(float(step), 1e-6)
+    return round(math.ceil((float(val) - 1e-9) / st) * st, 3)
+
+
+def _nice_floor(val: float, step: float) -> float:
+    st = max(float(step), 1e-6)
+    return round(math.floor((float(val) + 1e-9) / st) * st, 3)
+
+
+def _extract_finite_positive(values: Iterable[Any] | None) -> list[float]:
+    if values is None:
+        return []
+    if isinstance(values, np.ndarray):
+        arr = values.astype(np.float64, copy=False)
+        mask = np.isfinite(arr) & (arr > 0.0)
+        if not np.any(mask):
+            return []
+        return [float(x) for x in arr[mask].tolist()]
+    out: list[float] = []
+    for v in values:
+        if v is None:
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv > 0.0:
+            out.append(fv)
+    return out
+
+
+def _extract_primary_overlay_values(overlay_traces: list[dict[str, Any]] | None) -> list[float]:
+    out: list[float] = []
+    for ov in overlay_traces or ():
+        if str(ov.get("render_target") or "primary").lower() == "strip":
+            continue
+        for pt in ov.get("points") or ():
+            if pt is None or len(pt) < 2 or pt[1] is None:
+                continue
+            try:
+                fv = float(pt[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv) and fv > 0.0:
+                out.append(fv)
+    return out
+
+
+def _compute_core_frametime_auto_bounds(
+    primary_vals: list[float],
+    ref_vals: list[float],
+    *,
+    has_overlays: bool,
+) -> tuple[float, float]:
+    """Compute core/IQR-anchored Auto bounds for Frametime so isolated extreme stutter spikes don't crush baseline."""
+    if not primary_vals:
+        return (0.0, 33.3)
+    if len(primary_vals) >= 20:
+        arr = np.asarray(primary_vals, dtype=np.float64)
+        q1, q3, p99 = np.percentile(arr, [25.0, 75.0, 99.0])
+        iqr = max(0.5, float(q3 - q1))
+        core_cap = max(float(p99) * 1.35, float(q3) + 3.0 * iqr)
+        core_vals = arr[arr <= core_cap]
+        if core_vals.size >= max(5, int(arr.size * 0.8)):
+            filtered_refs = [rv for rv in ref_vals if rv <= core_cap]
+            y_lo, y_hi = compute_y_bounds(core_vals.tolist(), extra_vals=filtered_refs, pad_lo=0.12, pad_hi=0.14)
+            return (0.0 if has_overlays else max(0.0, y_lo)), y_hi
+    y_lo, y_hi = compute_y_bounds(primary_vals, extra_vals=ref_vals, pad_lo=0.12, pad_hi=0.14)
+    return (0.0 if has_overlays else max(0.0, y_lo)), y_hi
+
+
+def _compute_padded_enclosing_bounds(
+    vals: list[float],
+    *,
+    kind: str,
+    pad_frac: float = 0.09,
+    force_zero_floor: bool = False,
+) -> tuple[float, float]:
+    """Compute nice-tick enclosing bounds over all finite positive values."""
+    if not vals:
+        return (0.0, 33.3) if str(kind).lower() == "frametime" else (0.0, 120.0)
+    lo_raw = min(vals)
+    hi_raw = max(vals)
+    span = max(2.0 if str(kind).lower() == "frametime" else 10.0, hi_raw - lo_raw)
+    pad = max(0.5 if str(kind).lower() == "frametime" else 2.0, span * pad_frac)
+    step = _nice_step(hi_raw - (0.0 if force_zero_floor else lo_raw) + 2.0 * pad)
+    y_hi = _nice_ceil(hi_raw + pad, step)
+    if force_zero_floor or str(kind).lower() == "frametime":
+        y_lo = 0.0
+    else:
+        y_lo = max(0.0, _nice_floor(lo_raw - pad, step))
+        if y_lo < hi_raw * 0.12:
+            y_lo = 0.0
+    if y_hi <= y_lo:
+        y_hi = round(y_lo + max(1.0, step), 3)
+    return float(y_lo), float(y_hi)
+
+
+def resolve_primary_y_axis_bounds(
+    primary_vals: Iterable[float],
+    *,
+    kind: str,
+    y_scale: dict[str, Any] | None = None,
+    raw_primary_vals: Iterable[float] | None = None,
+    overlay_traces: list[dict[str, Any]] | None = None,
+    ref_vals: Iterable[float] = (),
+) -> tuple[float, float]:
+    """Resolve ``(y_min, y_max)`` strictly for ``yAxis[0]`` across all L2/L3 Frametime & Framerate timelines.
+
+    Supported modes in ``y_scale``:
+      - ``auto``: core baseline auto-scaling anchored to PresentMon's main distribution.
+      - ``fit_all``: enclose displayed primary trace + all active primary-pane overlays.
+      - ``full_raw``: enclose unfiltered raw primary samples + all active primary-pane overlays.
+      - ``preset``: fixed ``[0, N]`` range from mode-aware presets.
+      - ``custom``: user-supplied ``min`` and/or ``max`` (blank side resolved via ``fit_all``).
+    """
+    is_ft = str(kind).lower() == "frametime"
+    norm = normalize_y_scale_pref(y_scale, kind=kind)
+    mode = norm["mode"]
+
+    clean_primary = _extract_finite_positive(primary_vals)
+    clean_ref = _extract_finite_positive(ref_vals)
+    clean_ov = _extract_primary_overlay_values(overlay_traces)
+    has_primary_ov = bool(clean_ov)
+
+    def _auto_bounds() -> tuple[float, float]:
+        if is_ft:
+            return _compute_core_frametime_auto_bounds(
+                clean_primary, clean_ref, has_overlays=has_primary_ov
+            )
+        y_lo, y_hi = compute_y_bounds(clean_primary, extra_vals=clean_ref, pad_lo=0.12, pad_hi=0.16)
+        y_lo = max(0.0, y_lo)
+        if has_primary_ov and clean_primary:
+            y_hi = max(y_hi, float(math.ceil(max(clean_primary) * 1.25)))
+        return y_lo, y_hi
+
+    def _fit_all_bounds() -> tuple[float, float]:
+        combined = [*clean_primary, *clean_ov, *clean_ref]
+        return _compute_padded_enclosing_bounds(
+            combined,
+            kind=kind,
+            pad_frac=0.09,
+            force_zero_floor=is_ft,
+        )
+
+    if mode == "auto":
+        return _auto_bounds()
+
+    if mode == "fit_all":
+        return _fit_all_bounds()
+
+    if mode == "full_raw":
+        clean_raw = _extract_finite_positive(raw_primary_vals) if raw_primary_vals is not None else clean_primary
+        combined_raw = [*clean_raw, *clean_primary, *clean_ov]
+        return _compute_padded_enclosing_bounds(
+            combined_raw,
+            kind=kind,
+            pad_frac=0.08,
+            force_zero_floor=is_ft,
+        )
+
+    if mode == "preset":
+        hi = float(norm["preset"])
+        return 0.0, hi
+
+    if mode == "custom":
+        c_min = norm.get("min")
+        c_max = norm.get("max")
+        if c_min is not None and c_max is not None:
+            if float(c_min) < float(c_max):
+                return float(c_min), float(c_max)
+            return _auto_bounds()
+        fa_lo, fa_hi = _fit_all_bounds()
+        if c_min is not None and c_max is None:
+            lo = max(0.0, float(c_min))
+            hi = fa_hi if fa_hi > lo else _nice_ceil(lo + max(5.0, lo * 0.25), _nice_step(max(10.0, lo)))
+            return lo, hi
+        if c_max is not None and c_min is None:
+            hi = float(c_max)
+            if hi <= 0.0:
+                return _auto_bounds()
+            lo = fa_lo if fa_lo < hi else 0.0
+            return max(0.0, lo), hi
+
+    return _auto_bounds()
+
+
+def _filter_y_marklines(
+    mark_lines: list[dict[str, Any]],
+    y_min: float,
+    y_max: float,
+) -> list[dict[str, Any]]:
+    """Drop horizontal yAxis markLines that fall outside [y_min, y_max] so ECharts never clips or stretches."""
+    kept: list[dict[str, Any]] = []
+    for item in mark_lines:
+        if isinstance(item, dict) and "yAxis" in item and item["yAxis"] is not None:
+            try:
+                yv = float(item["yAxis"])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(yv) or yv < y_min or yv > y_max:
+                continue
+        kept.append(item)
+    return kept
+
+
+def _clamp_y_markareas(
+    mark_areas: list[list[dict[str, Any]]],
+    y_min: float,
+    y_max: float,
+) -> list[list[dict[str, Any]]]:
+    """Clamp horizontal yAxis markAreas into [y_min, y_max] and drop areas fully outside the visible band."""
+    kept: list[list[dict[str, Any]]] = []
+    for pair in mark_areas:
+        if len(pair) != 2 or "yAxis" not in pair[0] or "yAxis" not in pair[1]:
+            kept.append(pair)
+            continue
+        try:
+            lo = float(pair[0]["yAxis"])
+            hi = float(pair[1]["yAxis"])
+        except (TypeError, ValueError):
+            continue
+        c_lo = max(y_min, min(lo, hi))
+        c_hi = min(y_max, max(lo, hi))
+        if c_hi <= c_lo:
+            continue
+        p0 = dict(pair[0])
+        p1 = dict(pair[1])
+        p0["yAxis"] = round(c_lo, 3)
+        p1["yAxis"] = round(c_hi, 3)
+        kept.append([p0, p1])
+    return kept
+
+
 def build_sd_reference_overlays(
     pal: dict[str, Any],
     *,
@@ -1423,43 +1782,53 @@ def _axis_tooltip_js(
     x_kind: str = "frame",
     series_meta: dict[str, dict[str, Any]] | None = None,
 ) -> str:
-    """Build a crisp axis-triggered ECharts tooltip showing primary series + all active overlays & strip sensors."""
+    """Build a crisp axis-triggered ECharts tooltip showing primary series + all active overlays & strip sensors.
+
+    Deduplicates tied value-axis snap points (preventing duplicate rows like repeated `GPU Busy Ceiling`)
+    and samples sparse/multi-rate series (such as 1 Hz Star Citizen or HWiNFO overlays) directly at `xVal`.
+    """
     hdr_expr = (
         "Number(xVal || 0).toFixed(2) + 's'"
         if x_kind == "seconds"
         else "'Point #' + Math.round(Number(xVal || 0))"
     )
+    end_snap = 0.06 if x_kind == "seconds" else 2.0
     muted = pal["text_muted"]
     meta_json = json.dumps(series_meta or {}, ensure_ascii=False)
     return (
         "function(params) {"
-        "  const arr = Array.isArray(params) ? params : [params];"
-        "  if (!arr.length) return '';"
+        "  const rawArr = Array.isArray(params) ? params : [params];"
+        "  if (!rawArr.length) return '';"
         f"  const sMeta = {meta_json};"
         "  let d0 = null;"
-        "  for (const cand of arr) {"
+        "  for (const cand of rawArr) {"
         "    if (cand && cand.data && typeof cand.data === 'object' && !Array.isArray(cand.data) && cand.data.runLabel) {"
         "      d0 = cand.data; break;"
         "    }"
         "  }"
-        "  const p0 = arr[0];"
+        "  const p0 = rawArr[0];"
         "  const xVal = Array.isArray(p0.value) ? p0.value[0] : p0.axisValue;"
+        f"  const arr = (typeof window !== 'undefined' && window.__llBuildAxisTooltipItems) ? window.__llBuildAxisTooltipItems(rawArr, Number(xVal), {end_snap}) : rawArr;"
         "  let hdr = (d0 && d0.runLabel) ? (d0.runLabel + ' · ' + Number(d0.timestampS || 0).toFixed(2) + 's (F' + (d0.sampleIndex || '') + ')') : (" + hdr_expr + ");"
         f"  let html = '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\"><b>' + hdr + '</b>';"
+        "  const seen = Object.create(null);"
         "  for (const it of arr) {"
         "    if (!it || it.value == null) continue;"
+        "    const sName = String(it.seriesName || '');"
+        "    if (!sName || seen[sName]) continue;"
         "    const y = Array.isArray(it.value) ? it.value[1] : it.value;"
         "    if (y == null || !isFinite(Number(y))) continue;"
-        "    const meta = sMeta[it.seriesName];"
+        "    seen[sName] = true;"
+        "    const meta = sMeta[sName];"
         "    if (meta && meta.isFlag) {"
         "      const flagTxt = Number(y) >= 0.5 ? 'Yes' : 'No';"
-        "      html += '<br/>' + (it.marker || '') + ' ' + it.seriesName + ': <b>' + flagTxt + '</b>';"
+        "      html += '<br/>' + (it.marker || '') + ' ' + sName + ': <b>' + flagTxt + '</b>';"
         "      continue;"
         "    }"
-        "    const unit = meta ? String(meta.unit || '') : ((it.seriesName && (it.seriesName.indexOf('FPS') >= 0 || it.seriesName.indexOf('Ceiling') >= 0 || it.seriesName === 'Framerate' || it.seriesName === 'Raw FPS')) ? 'FPS' : '" + primary_unit + "');"
+        "    const unit = meta ? String(meta.unit || '') : ((sName.indexOf('FPS') >= 0 || sName.indexOf('Ceiling') >= 0 || sName === 'Framerate' || sName === 'Raw FPS') ? 'FPS' : '" + primary_unit + "');"
         "    const dec = (unit === 'FPS' || unit === 'MHz' || unit === 'RPM' || unit === 'MB') ? 1 : (unit === '°C' || unit === 'W' || unit === '%' ? 1 : 2);"
         "    const uSuffix = unit ? (' ' + unit) : '';"
-        "    html += '<br/>' + (it.marker || '') + ' ' + it.seriesName + ': <b>' + Number(y).toFixed(dec) + uSuffix + '</b>';"
+        "    html += '<br/>' + (it.marker || '') + ' ' + sName + ': <b>' + Number(y).toFixed(dec) + uSuffix + '</b>';"
         "  }"
         "  if (d0 && d0.runId) { html += '<br/><span style=\"color:" + muted + "\">Click point to inspect run</span>'; }"
         "  return html + '</div>';"
@@ -1706,6 +2075,7 @@ def build_case_framerate_timeline_option(
     show_raw_trace: bool = False,
     overlay_traces: list[dict[str, Any]] | None = None,
     strip_traces: list[dict[str, Any]] | None = None,
+    y_scale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts multi-run Framerate Over Time option for Workbench Level 2.
 
@@ -1720,6 +2090,7 @@ def build_case_framerate_timeline_option(
     raw_pts: list[list[float] | None] = []
     boundary_marks: list[dict[str, Any]] = []
     primary_y_vals: list[float] = []
+    raw_fps_segments: list[np.ndarray] = []
     base_clr = pal["positive"]
     fs = _fonts(pal)
 
@@ -1763,6 +2134,7 @@ def build_case_framerate_timeline_option(
             )
 
         raw_fps_full = np.clip(1000.0 / np.maximum(ft_ms, 0.05), 0.1, 2000.0)
+        raw_fps_segments.append(raw_fps_full)
         if use_smooth:
             sm_fps_full = compute_smoothed_fps(ts_s * 1000.0, ft_ms, window_ms=win_ms)
         else:
@@ -1819,13 +2191,18 @@ def build_case_framerate_timeline_option(
             ]
         )
 
-    y_min, y_max = compute_y_bounds(primary_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.16)
-    y_min = max(0.0, y_min)
     ov_series = _build_overlay_echart_series(overlay_traces)
-    if ov_series and primary_y_vals:
-        # Clamp Y-axis max to primary game FPS range so high-headroom stage ceilings never crush the curve
-        max_game_fps = max(primary_y_vals)
-        y_max = max(y_max, float(math.ceil(max_game_fps * 1.25)))
+    raw_fps_all = np.concatenate(raw_fps_segments) if raw_fps_segments else None
+    y_min, y_max = resolve_primary_y_axis_bounds(
+        primary_y_vals,
+        kind="framerate",
+        y_scale=y_scale,
+        raw_primary_vals=raw_fps_all,
+        overlay_traces=overlay_traces,
+        ref_vals=ref_y_vals,
+    )
+    visible_horiz_marks = _filter_y_marklines(horiz_marks, y_min, y_max)
+    visible_mark_areas = _clamp_y_markareas(mark_areas, y_min, y_max)
 
     primary_name = f"Smoothed FPS ({int(win_ms)} ms)" if use_smooth else "Raw FPS"
     primary_series: dict[str, Any] = {
@@ -1834,14 +2211,15 @@ def build_case_framerate_timeline_option(
         "data": smooth_pts,
         "connectNulls": False,
         "showSymbol": False,
+        "clip": True,
         "symbolSize": 5,
         "lineStyle": {"color": base_clr, "width": 2.0 if use_smooth else 1.4, "opacity": 0.96 if use_smooth else 0.78},
         "itemStyle": {"color": base_clr},
-        "markLine": {"silent": True, "symbol": "none", "data": [*horiz_marks, *boundary_marks]},
+        "markLine": {"silent": True, "symbol": "none", "data": [*visible_horiz_marks, *boundary_marks]},
         "z": 6,
     }
-    if mark_areas:
-        primary_series["markArea"] = {"silent": True, "data": mark_areas}
+    if visible_mark_areas:
+        primary_series["markArea"] = {"silent": True, "data": visible_mark_areas}
 
     series_list: list[dict[str, Any]] = []
     legend_names: list[str] = [primary_name]
@@ -1853,6 +2231,7 @@ def build_case_framerate_timeline_option(
                 "data": raw_pts,
                 "connectNulls": False,
                 "showSymbol": False,
+                "clip": True,
                 "silent": True,
                 "lineStyle": {"color": base_clr, "width": 1.0, "opacity": 0.22},
                 "itemStyle": {"color": base_clr},
@@ -2003,6 +2382,7 @@ def build_case_frametime_timeline_option(
     source_label: str = "Display",
     overlay_traces: list[dict[str, Any]] | None = None,
     strip_traces: list[dict[str, Any]] | None = None,
+    y_scale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts multi-run raw Frametime (ms) Over Time option for Workbench Level 2."""
     layout, cursor = compute_l2_runs_layout(runs_with_fps, max_total_points=1800)
@@ -2010,6 +2390,7 @@ def build_case_frametime_timeline_option(
     line_pts: list[dict[str, Any] | None] = []
     boundary_marks: list[dict[str, Any]] = []
     all_y_vals: list[float] = []
+    raw_ft_segments: list[np.ndarray] = []
     base_clr = pal["accent"]
     fs = _fonts(pal)
 
@@ -2020,6 +2401,7 @@ def build_case_frametime_timeline_option(
         idxs = seg["indices"]
         ts_s = seg["full_elapsed_s"]
         ft_ms = seg["full_ft_ms"]
+        raw_ft_segments.append(ft_ms)
 
         if run_pos > 0:
             line_pts.append(None)
@@ -2101,14 +2483,16 @@ def build_case_frametime_timeline_option(
         )
 
     ov_series = _build_overlay_echart_series(overlay_traces)
-    ov_y_vals: list[float] = []
-    for ov in (overlay_traces or ()):
-        for pt in (ov.get("points") or ()):
-            if pt is not None and len(pt) >= 2 and math.isfinite(float(pt[1])):
-                ov_y_vals.append(float(pt[1]))
-
-    y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=[*ref_y_vals, *ov_y_vals], pad_lo=0.12, pad_hi=0.14)
-    y_min = 0.0 if ov_series else max(0.0, y_min)
+    raw_ft_all = np.concatenate(raw_ft_segments) if raw_ft_segments else None
+    y_min, y_max = resolve_primary_y_axis_bounds(
+        all_y_vals,
+        kind="frametime",
+        y_scale=y_scale,
+        raw_primary_vals=raw_ft_all,
+        overlay_traces=overlay_traces,
+        ref_vals=ref_y_vals,
+    )
+    visible_horiz_marks = _filter_y_marklines(horiz_marks, y_min, y_max)
 
     series_list: list[dict[str, Any]] = [
         {
@@ -2117,10 +2501,11 @@ def build_case_frametime_timeline_option(
             "data": line_pts,
             "connectNulls": False,
             "showSymbol": False,
+            "clip": True,
             "symbolSize": 5,
             "lineStyle": {"color": base_clr, "width": 1.35, "opacity": 0.78 if ov_series else 0.85},
             "itemStyle": {"color": base_clr},
-            "markLine": {"silent": True, "symbol": "none", "data": [*horiz_marks, *boundary_marks]},
+            "markLine": {"silent": True, "symbol": "none", "data": [*visible_horiz_marks, *boundary_marks]},
             "z": 5,
         }
     ]
@@ -2629,6 +3014,7 @@ def build_run_framerate_scatter_option(
     show_raw_trace: bool = False,
     overlay_traces: list[dict[str, Any]] | None = None,
     strip_traces: list[dict[str, Any]] | None = None,
+    y_scale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts single-run Framerate Over Time chart for Workbench Level 3.
 
@@ -2696,11 +3082,16 @@ def build_run_framerate_scatter_option(
             }
         )
 
-    y_min, y_max = compute_y_bounds(primary_y_vals, extra_vals=ref_y, pad_lo=0.12, pad_hi=0.16)
-    y_min = max(0.0, y_min)
     ov_series = _build_overlay_echart_series(overlay_traces)
-    if ov_series and primary_y_vals:
-        y_max = max(y_max, float(math.ceil(max(primary_y_vals) * 1.25)))
+    y_min, y_max = resolve_primary_y_axis_bounds(
+        primary_y_vals,
+        kind="framerate",
+        y_scale=y_scale,
+        raw_primary_vals=raw_fps_full,
+        overlay_traces=overlay_traces,
+        ref_vals=ref_y,
+    )
+    visible_horiz_marks = _filter_y_marklines(horiz_marks, y_min, y_max)
 
     max_x = max(0.5, float(ts_s[-1])) if ts_s.size > 0 else 1.0
     primary_name = f"Smoothed FPS ({int(win_ms)} ms)" if use_smooth else "Raw FPS"
@@ -2714,6 +3105,7 @@ def build_run_framerate_scatter_option(
                 "type": "line",
                 "data": raw_pts,
                 "showSymbol": False,
+                "clip": True,
                 "silent": True,
                 "lineStyle": {"color": base_clr, "width": 1.0, "opacity": 0.22},
                 "itemStyle": {"color": base_clr},
@@ -2728,9 +3120,10 @@ def build_run_framerate_scatter_option(
             "type": "line",
             "data": smooth_pts,
             "showSymbol": False,
+            "clip": True,
             "lineStyle": {"color": base_clr, "width": 2.0 if use_smooth else 1.4, "opacity": 0.96 if use_smooth else 0.78},
             "itemStyle": {"color": base_clr},
-            "markLine": {"silent": True, "symbol": "none", "data": horiz_marks},
+            "markLine": {"silent": True, "symbol": "none", "data": visible_horiz_marks},
             "z": 6,
         }
     )
@@ -2801,6 +3194,7 @@ def build_run_frametime_option(
     frametime_elapsed_s: np.ndarray | None = None,
     overlay_traces: list[dict[str, Any]] | None = None,
     strip_traces: list[dict[str, Any]] | None = None,
+    y_scale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts single-run unfiltered Frametime (ms) chart for Workbench Level 3."""
     base_clr = pal["accent"]
@@ -2866,14 +3260,15 @@ def build_run_frametime_option(
         )
 
     ov_series = _build_overlay_echart_series(overlay_traces)
-    ov_y_vals = [
-        float(pt[1])
-        for ov in (overlay_traces or ())
-        for pt in (ov.get("points") or ())
-        if pt is not None and len(pt) >= 2 and math.isfinite(float(pt[1]))
-    ]
-    y_min, y_max = compute_y_bounds(y_vals, extra_vals=[*ref_y, *ov_y_vals], pad_lo=0.12, pad_hi=0.14)
-    y_min = 0.0 if ov_series else max(0.0, y_min)
+    y_min, y_max = resolve_primary_y_axis_bounds(
+        y_vals,
+        kind="frametime",
+        y_scale=y_scale,
+        raw_primary_vals=ft_ms,
+        overlay_traces=overlay_traces,
+        ref_vals=ref_y,
+    )
+    visible_horiz_marks = _filter_y_marklines(horiz_marks, y_min, y_max)
     max_x = max(0.5, float(ts_s[-1])) if ts_s.size > 0 else 1.0
 
     series_list: list[dict[str, Any]] = [
@@ -2882,9 +3277,10 @@ def build_run_frametime_option(
             "type": "line",
             "data": line_pts,
             "showSymbol": False,
+            "clip": True,
             "lineStyle": {"color": base_clr, "width": 1.35, "opacity": 0.78 if ov_series else 0.85},
             "itemStyle": {"color": base_clr},
-            "markLine": {"silent": True, "symbol": "none", "data": horiz_marks},
+            "markLine": {"silent": True, "symbol": "none", "data": visible_horiz_marks},
             "z": 5,
         }
     ]
