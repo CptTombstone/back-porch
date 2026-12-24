@@ -61,7 +61,56 @@ PIPELINE_OVERLAY_COLORS: dict[str, str] = {
     "sc.main_thread": "#FB7185",   # Coral / Rose
     "sc.render_thread": "#C084FC", # Orchid / Purple
     "sc.gpu": "#2DD4BF",           # Teal
+    "hwinfo.flag": "#EF4444",      # Red highlight for throttle flags
 }
+
+# Distinct color-blind-friendly palette for opt-in HWiNFO hardware telemetry strip series
+HWINFO_STRIP_COLORS: tuple[str, ...] = (
+    "#FB923C",  # Orange (Temps)
+    "#22D3EE",  # Cyan (Clocks / Power)
+    "#F472B6",  # Pink
+    "#4ADE80",  # Emerald
+    "#E879F9",  # Fuchsia
+    "#FACC15",  # Gold
+    "#60A5FA",  # Sky Blue
+    "#F87171",  # Coral Red
+)
+
+
+def hwinfo_strip_color(channel_key: str, *, is_flag: bool = False, index: int | None = None) -> str:
+    """Return a deterministic centralized color for an HWiNFO telemetry strip channel."""
+    if is_flag:
+        return PIPELINE_OVERLAY_COLORS["hwinfo.flag"]
+    if index is not None:
+        return HWINFO_STRIP_COLORS[int(index) % len(HWINFO_STRIP_COLORS)]
+    digest = hashlib.sha256(str(channel_key or "").encode("utf-8")).digest()
+    return HWINFO_STRIP_COLORS[digest[0] % len(HWINFO_STRIP_COLORS)]
+
+
+# WireView-style 12V-2x6 / 12VHPWR per-pin current severity palette (<8.0A cool, 8.0-9.1A warn, >=9.2A danger)
+PIN_CURRENT_COLORS: dict[bool, dict[str, str]] = {
+    True: {
+        "cool": "#22D3EE",    # Cyan
+        "warn": "#F59E0B",    # Amber
+        "danger": "#EF4444",  # Red
+        "limit": "#EF4444",   # 9.2 A limit line
+        "peak_tick": "#F8FAFC",
+        "track": "rgba(148, 163, 184, 0.14)",
+    },
+    False: {
+        "cool": "#0284C7",    # Ocean Blue
+        "warn": "#D97706",    # Amber
+        "danger": "#DC2626",  # Red
+        "limit": "#DC2626",   # 9.2 A limit line
+        "peak_tick": "#0F172A",
+        "track": "rgba(15, 23, 42, 0.08)",
+    },
+}
+
+
+def pin_current_palette(*, dark_mode: bool = True) -> dict[str, str]:
+    """Return centralized palette for the 12V-2x6 / 12VHPWR 6-pin current widget."""
+    return dict(PIN_CURRENT_COLORS[bool(dark_mode)])
 
 WAVEFORM_TRACE_COLORS: dict[bool, dict[str, Any]] = {
     True: {

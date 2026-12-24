@@ -135,7 +135,7 @@ SETTING_VALUE_TYPES: tuple[str, ...] = ("choice", "boolean", "number", "text")
 PIPELINE_STAGE_CATEGORIES: tuple[str, ...] = ("reconstruction", "frame_gen", "latency", "other")
 
 SCALING_MODE_OPTIONS: tuple[str, ...] = (
-    "DLAA / Native",
+    "Native",
     "Quality",
     "Balanced",
     "Performance",
@@ -144,9 +144,9 @@ SCALING_MODE_OPTIONS: tuple[str, ...] = (
 )
 
 SCALING_MODE_DEFAULT_PCT: dict[str, float] = {
+    "Native": 100.0,
     "DLAA / Native": 100.0,
     "DLAA": 100.0,
-    "Native": 100.0,
     "Ultra Quality": 77.0,
     "Quality": 67.0,
     "Balanced": 58.0,
@@ -155,9 +155,9 @@ SCALING_MODE_DEFAULT_PCT: dict[str, float] = {
 }
 
 _SCALING_MODE_BY_LOWER: dict[str, str] = {
-    "dlaa / native": "DLAA / Native",
-    "dlaa": "DLAA / Native",
-    "native": "DLAA / Native",
+    "native": "Native",
+    "dlaa / native": "Native",
+    "dlaa": "Native",
     "ultra quality": "Ultra Quality",
     "quality": "Quality",
     "balanced": "Balanced",
@@ -306,14 +306,15 @@ def format_render_scale_pct(val: Any) -> str | None:
 
 
 def format_scaling_clause(scaling_mode: str | None, render_scale_pct: Any) -> str | None:
-    """Format scaling mode + render scale % compactly (e.g. 'Quality (67%)', 'DLAA (100%)', '77%')."""
+    """Format scaling mode + render scale % compactly (e.g. 'Quality (67%)', 'Native (100%)', '77%')."""
     mode = str(scaling_mode or "").strip()
+    if mode.lower() == "dlaa / native":
+        mode = "Native"
     pct = format_render_scale_pct(render_scale_pct)
     if mode and mode.lower() == "custom":
         return f"Custom ({pct})" if pct else "Custom"
     if mode and pct:
-        short_mode = "DLAA" if mode.lower() == "dlaa / native" else mode
-        return f"{short_mode} ({pct})"
+        return f"{mode} ({pct})"
     if mode:
         return mode
     return pct

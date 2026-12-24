@@ -1349,6 +1349,124 @@ class TestBulkEditSelectOptions(unittest.TestCase):
         self.assertIn("input_stimulus", p_clear["fields"])
         self.assertIsNone(p_clear["fields"]["input_stimulus"])
 
+    def test_bulk_edit_application_version_rename_and_live_case_counts(self) -> None:
+        import os
+        import tempfile
+        import db
+        import services
+        from ui.case_matrix_dialogs import _KEEP_TOKEN, _NONE_TOKEN, build_bulk_edit_select_options
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "ver_bulk_test.db")
+            prev = os.environ.get("BACK_PORCH_DB")
+            os.environ["BACK_PORCH_DB"] = db_path
+            try:
+                db.init_db()
+                services.invalidate_summary_cache()
+
+                app_id = services.save_application({"title": "Star Citizen", "executable_name": "StarCitizen.exe"})
+                other_app_id = services.save_application({"title": "Other Game", "executable_name": "Other.exe"})
+                disp_id = services.save_display(
+                    {
+                        "model": "OLED 165",
+                        "display_panel_type": "OLED",
+                        "max_refresh_rate": 165.0,
+                        "max_resolution_w": 5120,
+                        "max_resolution_h": 2160,
+                        "vrr_type": "G-sync-compatible/Freesync",
+                    }
+                )
+                proj_id = services.create_project("SC Patch Test", "")
+                v_old = services.save_application_version({"application_id": app_id, "version_label": "Alpha 5.0"})
+                v_new = services.save_application_version({"application_id": app_id, "version_label": "5.0"})
+                v_other = services.save_application_version({"application_id": other_app_id, "version_label": "1.0"})
+
+                base_case = {
+                    "project_id": proj_id,
+                    "application_id": app_id,
+                    "application_version_id": v_old,
+                    "display_id": disp_id,
+                    "tested_resolution_w": 5120,
+                    "tested_resolution_h": 2160,
+                    "tested_refresh_rate_hz": 165.0,
+                    "tested_v_sync_condition": "OFF",
+                    "tested_vrr_condition": True,
+                    "input_stimulus": None,
+                    "status": "PLANNED",
+                }
+                c1 = services.save_test_case({**base_case, "tested_framerate_cap": 158.0, "tested_framerate_cap_provider": "DRIVER"})
+                c2 = services.save_test_case({**base_case, "tested_framerate_cap": 120.0, "tested_framerate_cap_provider": "DRIVER"})
+
+                # Warm _REF_DATA_CACHE and verify initial counts (2 on v_old, 0 on v_new)
+                ref0 = services.get_reference_data()
+                cnt0 = {int(v["id"]): int(v["case_count"]) for v in ref0["application_versions"]}
+                self.assertEqual(cnt0[v_old], 2)
+                self.assertEqual(cnt0[v_new], 0)
+
+                # 1. Edit single case to move from v_old -> v_new: get_reference_data() must reflect 1 & 1 immediately
+                services.save_test_case(
+                    {**base_case, "application_version_id": v_new, "tested_framerate_cap": 158.0, "tested_framerate_cap_provider": "DRIVER"},
+                    test_case_id=c1,
+                )
+                ref1 = services.get_reference_data()
+                cnt1 = {int(v["id"]): int(v["case_count"]) for v in ref1["application_versions"]}
+                self.assertEqual(cnt1[v_old], 1)
+                self.assertEqual(cnt1[v_new], 1)
+
+                # 2. Bulk edit select options show MIXED for application_version_id and only owning app's versions
+                cases_now, _ = services.list_test_cases_with_stats(proj_id)
+                summary = summarize_group_fields(cases_now)
+                self.assertIs(summary["application_version_id"], MIXED_SENTINEL)
+                specs = build_bulk_edit_select_options(summary, dict(summary), ref1)
+                ver_opts, ver_val = specs["application_version_id"]
+                self.assertEqual(ver_val, _KEEP_TOKEN)
+                self.assertIn(v_old, ver_opts)
+                self.assertIn(v_new, ver_opts)
+                self.assertNotIn(v_other, ver_opts)
+                self.assertIn(_NONE_TOKEN, ver_opts)
+
+                # Reject assigning another application's version
+                with self.assertRaises(ValueError):
+                    build_bulk_patch(summary, {**summary, "application_version_id": v_other}, ref_data=ref1)
+
+                # Bulk-move both cases to v_new and verify live counts (0 on v_old, 2 on v_new)
+                patch = build_bulk_patch(summary, {**summary, "application_version_id": v_new}, ref_data=ref1)
+                self.assertEqual(patch["fields"]["application_version_id"], v_new)
+                updated = services.apply_bulk_case_patch([c1, c2], patch)
+                self.assertEqual(updated, 2)
+
+                ref2 = services.get_reference_data()
+                cnt2 = {int(v["id"]): int(v["case_count"]) for v in ref2["application_versions"]}
+                self.assertEqual(cnt2[v_old], 0)
+                self.assertEqual(cnt2[v_new], 2)
+
+                # 3. Direct in-place rename updates both ref_data and cached test_case labels
+                # Duplicate label (case-insensitive) is rejected cleanly
+                with self.assertRaises(ValueError):
+                    services.save_application_version(
+                        {"application_id": app_id, "version_label": "alpha 5.0"}, item_id=v_new
+                    )
+                # Prime project cases cache before rename
+                cases_pre, _ = services.list_test_cases_with_stats(proj_id)
+                self.assertTrue(all(tc["app_version_label"] == "5.0" for tc in cases_pre))
+
+                services.save_application_version(
+                    {"application_id": app_id, "version_label": "5.0.1", "release_notes": "Hotfix"},
+                    item_id=v_new,
+                )
+                ref3 = services.get_reference_data()
+                v_row = next(v for v in ref3["application_versions"] if int(v["id"]) == v_new)
+                self.assertEqual(v_row["version_label"], "5.0.1")
+                self.assertEqual(v_row["release_notes"], "Hotfix")
+                cases_post, _ = services.list_test_cases_with_stats(proj_id)
+                self.assertTrue(all(tc["app_version_label"] == "5.0.1" for tc in cases_post))
+            finally:
+                services.invalidate_summary_cache()
+                if prev is None:
+                    os.environ.pop("BACK_PORCH_DB", None)
+                else:
+                    os.environ["BACK_PORCH_DB"] = prev
+
 
 if __name__ == "__main__":
     unittest.main()

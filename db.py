@@ -26,10 +26,14 @@ from series_store import (
     PM_FRAME_SERIES_DTYPE_HINTS,
     get_cfx_frame_count,
     get_compressed_storage_summary,
+    get_hwinfo_storage_stats,
     get_pm_frame_count,
     make_frame_sample_id,
     read_cfx_frame_series,
     read_cfx_frame_series_bulk,
+    read_hwinfo_series,
+    read_hwinfo_series_bulk,
+    read_hwinfo_summaries,
     read_pm_frame_series,
     read_pm_frame_series_bulk,
     split_frame_sample_id,
@@ -37,6 +41,7 @@ from series_store import (
     update_pm_frame_exclusions,
     write_cfx_frame_series,
     write_cfx_latency_rows,
+    write_hwinfo_series,
     write_pm_frame_series,
     write_pm_latency_rows,
 )
@@ -906,6 +911,31 @@ def ensure_sc_telemetry_schema(conn: sqlite3.Connection) -> bool:
     return changed
 
 
+def ensure_hwinfo_series_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently create compressed HWiNFO64 REST telemetry satellite (`sat_hwinfo_series`)."""
+    tables = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        )
+    }
+    if "hub_capture" not in tables or "sat_hwinfo_series" in tables:
+        return False
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sat_hwinfo_series (
+            capture_id     INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+            sample_count   INTEGER NOT NULL,
+            format_version INTEGER NOT NULL DEFAULT 1,
+            columns_json   TEXT NOT NULL,
+            summary_json   TEXT NOT NULL,
+            payload        BLOB NOT NULL
+        );
+        """
+    )
+    return True
+
+
 def ensure_frametime_series_schema(conn: sqlite3.Connection) -> bool:
     """Idempotently create compressed per-frame frametime series satellite (sat_frametime_series)."""
     tables = {
@@ -1145,6 +1175,10 @@ def ensure_pipeline_upscaling_schema(conn: sqlite3.Connection) -> bool:
                             new_mp = format_model_preset(raw_ep_mp)
                     extra.pop("model_preset", None)
                     extra_dirty = True
+
+                # Normalize legacy combined "DLAA / Native" label into generic "Native"
+                if new_sm and new_sm.lower() == "dlaa / native":
+                    new_sm = "Native"
 
                 # Populate default render_scale_pct if scaling_mode is known and render_scale_pct is blank
                 if new_sm and new_rs is None:
@@ -2195,6 +2229,7 @@ def migrate_db(db_path: Path | None = None) -> dict[str, Any]:
         ensure_osltt_waveform_schema(conn)
         ensure_protocol_and_session_schema(conn)
         ensure_sc_telemetry_schema(conn)
+        ensure_hwinfo_series_schema(conn)
         ensure_frametime_series_schema(conn)
         ensure_compressed_frame_series_schema(conn)
         ensure_run_environment_schema(conn)

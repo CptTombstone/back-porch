@@ -16,14 +16,19 @@ import numpy as np
 
 from analysis.frametime_series import cumulative_seconds, decode_float32_series
 from analysis.sc_telemetry import SC_SERIES_ENCODING, decode_sc_series
-from db import get_connection, read_pm_frame_series_bulk
+from db import (
+    get_connection,
+    read_hwinfo_series_bulk,
+    read_hwinfo_summaries,
+    read_pm_frame_series_bulk,
+)
 from pipeline_analysis import (
     align_telemetry_to_frames,
     align_telemetry_to_time,
     estimate_series_lag,
     smooth_frametime_series,
 )
-from ui.colors import PIPELINE_OVERLAY_COLORS
+from ui.colors import PIPELINE_OVERLAY_COLORS, hwinfo_strip_color
 
 
 SyncMode = Literal["auto", "default", "manual", "raw"]
@@ -103,7 +108,7 @@ class OverlaySyncReport:
 class OverlayChannel:
     id: str
     label: str
-    group: str  # e.g. "PresentMon Pipeline" | "Engine Telemetry"
+    group: str  # e.g. "PresentMon Pipeline" | "Engine Telemetry" | "Hardware Telemetry (HWiNFO)"
     unit: str = "ms"
     color: str = "#F59E0B"
     line_style: str = "solid"  # "solid" | "dashed"
@@ -111,6 +116,9 @@ class OverlayChannel:
     default_enabled: bool = False
     supports_time_sync: bool = False
     default_time_offset_s: float = 0.0
+    render_target: Literal["primary", "strip"] = "primary"
+    is_flag: bool = False
+    sensor_group: str = ""
 
 
 class OverlayProvider(Protocol):
@@ -629,11 +637,177 @@ def _load_pm_sync_references(
     return refs
 
 
+# --- Built-In Provider 3: HWiNFO64 REST Hardware Telemetry (`sat_hwinfo_series`) ---
+
+HWINFO_OVERLAY_GROUP = "Hardware Telemetry (HWiNFO)"
+HWINFO_CHANNEL_PREFIX = "hwinfo."
+MAX_STRIP_UNITS = 2
+
+
+def strip_channel_unit(ch: OverlayChannel | Mapping[str, Any]) -> str:
+    """Return canonical axis-bucketing unit token for a strip telemetry channel."""
+    is_flag = bool(ch.is_flag if isinstance(ch, OverlayChannel) else ch.get("is_flag", False))
+    raw_u = str(ch.unit if isinstance(ch, OverlayChannel) else ch.get("unit", "") or "").strip()
+    if is_flag or raw_u.lower() in ("yes/no", "flag"):
+        return "Flag"
+    return raw_u or "Value"
+
+
+def enforce_strip_unit_cap(
+    channels: Sequence[OverlayChannel],
+    selected_ids: Sequence[str],
+    *,
+    max_units: int = MAX_STRIP_UNITS,
+) -> tuple[list[str], list[str]]:
+    """Filter ``selected_ids`` so at most ``max_units`` distinct units are active on the strip.
+
+    Primary (`render_target == "primary"`) selections pass through unchanged.
+    Returns ``(filtered_selected_ids, active_strip_units_in_order)``.
+    """
+    ch_by_id = {ch.id: ch for ch in channels}
+    accepted: list[str] = []
+    active_units: list[str] = []
+    cap = max(1, int(max_units))
+
+    for cid in selected_ids:
+        ch = ch_by_id.get(cid)
+        if ch is None or ch.render_target != "strip":
+            if cid not in accepted:
+                accepted.append(cid)
+            continue
+        unit_tok = strip_channel_unit(ch)
+        if unit_tok in active_units:
+            if cid not in accepted:
+                accepted.append(cid)
+        elif len(active_units) < cap:
+            active_units.append(unit_tok)
+            if cid not in accepted:
+                accepted.append(cid)
+    return accepted, active_units
+
+
+def partition_overlay_specs(
+    specs: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split overlay trace specs into ``(primary_specs, strip_specs)``."""
+    primary: list[dict[str, Any]] = []
+    strip: list[dict[str, Any]] = []
+    for sp in specs:
+        if str(sp.get("render_target") or "primary") == "strip":
+            strip.append(sp)
+        else:
+            primary.append(sp)
+    return primary, strip
+
+
+class HWiNFOProvider:
+    """Exposes opt-in HWiNFO64 REST telemetry channels stored in `sat_hwinfo_series`."""
+
+    supports_time_sync: bool = False
+    default_time_offset_s: float = 0.0
+
+    def discover(self, conn: sqlite3.Connection, capture_ids: Sequence[int]) -> list[OverlayChannel]:
+        uniq = sorted({int(c) for c in capture_ids if c is not None})
+        if not uniq:
+            return []
+
+        summaries = read_hwinfo_summaries(conn, uniq)
+        if not summaries:
+            return []
+
+        seen_ids: set[str] = set()
+        channels: list[OverlayChannel] = []
+        non_flag_idx = 0
+        for cid in sorted(summaries.keys()):
+            sm = summaries[cid]
+            for item in sm.get("sensors") or ():
+                if not isinstance(item, Mapping):
+                    continue
+                sensor_id = str(item.get("id") or item.get("col") or "").strip()
+                if not sensor_id:
+                    continue
+                ch_id = f"{HWINFO_CHANNEL_PREFIX}{sensor_id}"
+                if ch_id in seen_ids:
+                    continue
+                seen_ids.add(ch_id)
+                is_flag = bool(item.get("is_flag", False))
+                unit = str(item.get("unit") or "").strip()
+                if unit.lower() == "yes/no":
+                    is_flag = True
+                label = str(item.get("label") or sensor_id).strip()
+                sensor_grp = str(item.get("group") or "").strip()
+                clr = hwinfo_strip_color(ch_id, is_flag=is_flag, index=None if is_flag else non_flag_idx)
+                if not is_flag:
+                    non_flag_idx += 1
+                channels.append(
+                    OverlayChannel(
+                        id=ch_id,
+                        label=label,
+                        group=HWINFO_OVERLAY_GROUP,
+                        unit=unit,
+                        color=clr,
+                        line_style="solid",
+                        is_high_frequency=False,
+                        default_enabled=False,
+                        supports_time_sync=False,
+                        default_time_offset_s=0.0,
+                        render_target="strip",
+                        is_flag=is_flag,
+                        sensor_group=sensor_grp,
+                    )
+                )
+        return channels
+
+    def load_traces(
+        self,
+        conn: sqlite3.Connection,
+        capture_ids: Sequence[int],
+        channel_ids: Sequence[str],
+    ) -> dict[tuple[int, str], tuple[np.ndarray, np.ndarray]]:
+        wanted_pairs: list[tuple[str, str]] = []
+        for cid in channel_ids:
+            if str(cid).startswith(HWINFO_CHANNEL_PREFIX):
+                sid = str(cid)[len(HWINFO_CHANNEL_PREFIX) :]
+                if sid:
+                    wanted_pairs.append((sid, str(cid)))
+        if not wanted_pairs:
+            return {}
+        uniq = sorted({int(c) for c in capture_ids if c is not None})
+        if not uniq:
+            return {}
+
+        req_cols = ["elapsed_s", *[sid for sid, _ in wanted_pairs]]
+        decoded = read_hwinfo_series_bulk(conn, uniq, columns=req_cols)
+        out: dict[tuple[int, str], tuple[np.ndarray, np.ndarray]] = {}
+
+        for cap_id, rec in decoded.items():
+            cols = rec.get("columns") or {}
+            el_raw = cols.get("elapsed_s")
+            if el_raw is None or el_raw.size == 0:
+                continue
+            el_f64 = el_raw.astype(np.float64, copy=False)
+            id_to_col = {
+                str(m.get("id") or m.get("col") or ""): str(m.get("col") or "")
+                for m in (rec.get("sensor_meta") or ())
+            }
+            for sid, ch_id in wanted_pairs:
+                col_key = id_to_col.get(sid, sid)
+                vals_raw = cols.get(col_key)
+                if vals_raw is None or vals_raw.size != el_f64.size:
+                    continue
+                vals_f64 = vals_raw.astype(np.float64, copy=False)
+                valid = np.isfinite(el_f64) & np.isfinite(vals_f64)
+                if np.any(valid):
+                    out[(cap_id, ch_id)] = (el_f64[valid], vals_f64[valid])
+        return out
+
+
 # --- Provider Registry ---
 
 _PROVIDERS: list[OverlayProvider] = [
     PresentMonOverlayProvider(),
     StarCitizenOverlayProvider(),
+    HWiNFOProvider(),
 ]
 
 
@@ -703,7 +877,9 @@ def load_overlay_traces(
         c: sqlite3.Connection,
     ) -> tuple[list[OverlayChannel], dict[str, dict[int, tuple[np.ndarray, np.ndarray]]], OverlaySyncReport]:
         available = discover_available_overlays(uniq, conn=c)
-        active_channels = [ch for ch in available if ch.id in sel_set]
+        capped_ids, _active_units = enforce_strip_unit_cap(available, [str(x) for x in selected_ids if x])
+        capped_set = set(capped_ids)
+        active_channels = [ch for ch in available if ch.id in capped_set]
         if not active_channels:
             return [], {}, OverlaySyncReport(mode=eff_mode)
         active_ids = [ch.id for ch in active_channels]
@@ -875,6 +1051,7 @@ def build_l2_overlay_series(
         per_cap = traces_by_channel.get(ch.id) or {}
         if not per_cap:
             continue
+        is_strip = ch.render_target == "strip"
         segments: list[dict[str, Any]] = []
         for r_lay in runs_layout:
             cap_ids = [int(c) for c in (r_lay.get("capture_ids") or ())]
@@ -889,7 +1066,7 @@ def build_l2_overlay_series(
             if t_arr is None or v_arr is None or t_arr.size == 0:
                 continue
             t_d, v_d = _decimate_trace_xy(t_arr, v_arr, max_points=max_points_per_run)
-            if is_fps:
+            if is_fps and not is_strip:
                 pos = np.isfinite(v_d) & (v_d > 0.05)
                 if not np.any(pos):
                     continue
@@ -912,12 +1089,15 @@ def build_l2_overlay_series(
         specs.append(
             {
                 "id": ch.id,
-                "label": f"{ch.label} Ceiling" if is_fps else ch.label,
+                "label": ch.label if is_strip else (f"{ch.label} Ceiling" if is_fps else ch.label),
                 "raw_label": ch.label,
-                "unit": "FPS" if is_fps else ch.unit,
+                "unit": ch.unit if is_strip else ("FPS" if is_fps else ch.unit),
                 "color": ch.color,
                 "line_style": ch.line_style,
                 "is_high_frequency": ch.is_high_frequency,
+                "render_target": ch.render_target,
+                "is_flag": ch.is_flag,
+                "sensor_group": ch.sensor_group,
                 "points": pts,
             }
         )
@@ -942,6 +1122,7 @@ def build_l3_overlay_series(
 
     for ch in channels:
         per_cap = traces_by_channel.get(ch.id) or {}
+        is_strip = ch.render_target == "strip"
         matched_cid: int | None = None
         t_arr: np.ndarray | None = None
         v_arr: np.ndarray | None = None
@@ -953,7 +1134,7 @@ def build_l3_overlay_series(
         if t_arr is None or v_arr is None or t_arr.size == 0:
             continue
         t_d, v_d = _decimate_trace_xy(t_arr, v_arr, max_points=max_points)
-        if is_fps:
+        if is_fps and not is_strip:
             pos = np.isfinite(v_d) & (v_d > 0.05)
             if not np.any(pos):
                 continue
@@ -966,12 +1147,15 @@ def build_l3_overlay_series(
         specs.append(
             {
                 "id": ch.id,
-                "label": f"{ch.label} Ceiling" if is_fps else ch.label,
+                "label": ch.label if is_strip else (f"{ch.label} Ceiling" if is_fps else ch.label),
                 "raw_label": ch.label,
-                "unit": "FPS" if is_fps else ch.unit,
+                "unit": ch.unit if is_strip else ("FPS" if is_fps else ch.unit),
                 "color": ch.color,
                 "line_style": ch.line_style,
                 "is_high_frequency": ch.is_high_frequency,
+                "render_target": ch.render_target,
+                "is_flag": ch.is_flag,
+                "sensor_group": ch.sensor_group,
                 "points": pts,
             }
         )

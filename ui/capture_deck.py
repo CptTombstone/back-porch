@@ -33,10 +33,12 @@ from drivers.osltt_serial import (
 )
 from drivers.sc_telemetry import DEFAULT_SC_ENDPOINT
 from analysis.sc_telemetry import leaf_location, short_shard_id
+from hwinfo_client import DEFAULT_HWINFO_BASE_URL, DEFAULT_HWINFO_POLL_MS, normalize_base_url
 import services
 from stats import compute_latency_stats
 from ui.colors import HEADER_STATUS_DOT_COLORS
 from ui.helpers import build_osltt_label, current_client, fg_title, fmt, safe_notify, stimulus_label
+from ui.hwinfo_picker import render_hwinfo_config_section
 from ui.refresh_coalescer import guard_refreshable
 
 
@@ -390,6 +392,14 @@ def open_watcher_settings_dialog(
 
                 sc_test_btn.on_click(_do_test_sc_conn)
 
+            with ui.column().classes("w-full pt-3 ll-divider-t gap-2"):
+                hw_ctrls = render_hwinfo_config_section(
+                    manager,
+                    on_changed=on_saved,
+                    inline_persist=False,
+                    compact=False,
+                )
+
         def _close_dlg() -> None:
             manager.resume_bridge_hotkey("settings_edit")
             dlg.close()
@@ -404,6 +414,13 @@ def open_watcher_settings_dialog(
                 except ValueError as exc:
                     ui.notify(str(exc), type="warning")
                     return
+
+            raw_hw_url = (hw_ctrls["url_in"].value or "").strip() or DEFAULT_HWINFO_BASE_URL
+            try:
+                norm_hw_url = normalize_base_url(raw_hw_url)
+            except ValueError as exc:
+                ui.notify(str(exc), type="warning")
+                return
 
             manager.resume_bridge_hotkey("settings_edit")
             manager.patch_settings(
@@ -429,6 +446,13 @@ def open_watcher_settings_dialog(
                 sc_telemetry_auto_star_citizen_only=bool(sc_auto_chk.value),
                 sc_telemetry_endpoint=(sc_ep_in.value or "").strip() or DEFAULT_SC_ENDPOINT,
                 sc_telemetry_passphrase=str(sc_pw_in.value or ""),
+                hwinfo_enabled=bool(hw_ctrls["enabled_chk"].value),
+                hwinfo_base_url=norm_hw_url,
+                hwinfo_poll_interval_ms=max(
+                    200,
+                    min(5000, int(hw_ctrls["poll_sel"].value or DEFAULT_HWINFO_POLL_MS)),
+                ),
+                hwinfo_verify_tls=bool(hw_ctrls["tls_chk"].value),
             )
             ui.notify("Capture & bridge settings saved", type="positive")
             dlg.close()
@@ -1602,6 +1626,46 @@ def create_capture_drawer(
                         ).props("dense no-caps").classes("ll-btn-primary text-xs w-full")
                         if manager.armed_case_id is None or not snap.connected:
                             start_ac_btn.disable()
+
+            # 4b. Optional HWiNFO64 REST API Hardware Telemetry (Collapsible)
+            hw_open = bool(deck_state.get("hwinfo_section_open", False))
+            hw_sel_cnt = len(s.hwinfo_selected_sensor_ids or ())
+            hw_st = manager.hwinfo.snapshot_status()
+            hw_health = manager.hwinfo.last_health()
+
+            def _toggle_hwinfo_section() -> None:
+                deck_state["hwinfo_section_open"] = not bool(deck_state.get("hwinfo_section_open", False))
+                _refresh_all_capture(force_body=True)
+
+            with ui.column().classes("w-full pt-2.5 ll-divider-t gap-2"):
+                with ui.row().classes(
+                    "w-full items-center justify-between gap-1 cursor-pointer select-none"
+                ).on("click", _toggle_hwinfo_section):
+                    with ui.row().classes("items-center gap-1"):
+                        ui.icon("expand_more" if hw_open else "chevron_right", size="16px").classes("ll-text-muted")
+                        ui.label("HWiNFO64 Telemetry").classes("ll-section-label")
+                    if not s.hwinfo_enabled:
+                        ui.label("Off").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+                    elif hw_st.get("recording"):
+                        ui.label(f"Polling ({hw_st.get('tick_count', 0)}t)").classes(
+                            "ll-badge ll-badge-ok ll-num text-[0.625rem]"
+                        )
+                    elif hw_health is not None and not hw_health.connected:
+                        ui.label("Offline").classes("ll-badge ll-badge-danger text-[0.625rem]")
+                    else:
+                        ui.label(f"Ready ({hw_sel_cnt} sensors)").classes(
+                            "ll-badge ll-badge-ok ll-num text-[0.625rem]"
+                            if hw_sel_cnt > 0
+                            else "ll-badge ll-badge-warn text-[0.625rem]"
+                        )
+
+                if hw_open:
+                    render_hwinfo_config_section(
+                        manager,
+                        on_changed=lambda: _refresh_all_capture(force_body=True),
+                        inline_persist=True,
+                        compact=True,
+                    )
 
             # 5. Recent Ingest Log (scoped refreshable so log updates don't rebuild drawer inputs)
             activity_log_section()

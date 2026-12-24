@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import deque
 import atexit
 import ctypes
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -48,6 +48,16 @@ from drivers.sc_telemetry import (
     SCTelemetryCaptureResult,
     StarCitizenTelemetryCollector,
     is_star_citizen_target,
+)
+from hwinfo_client import (
+    DEFAULT_HWINFO_BASE_URL,
+    DEFAULT_HWINFO_POLL_MS,
+    HWiNFOCaptureResult,
+    HWiNFOConnectionStatus,
+    HWiNFOTelemetryCollector,
+    ReadSnapshot,
+    SDBReading,
+    normalize_base_url,
 )
 import services
 
@@ -166,6 +176,11 @@ class CaptureSettings:
     sc_telemetry_auto_star_citizen_only: bool = True
     sc_telemetry_endpoint: str = DEFAULT_SC_ENDPOINT
     sc_telemetry_passphrase: str = ""
+    hwinfo_enabled: bool = False
+    hwinfo_base_url: str = DEFAULT_HWINFO_BASE_URL
+    hwinfo_poll_interval_ms: int = DEFAULT_HWINFO_POLL_MS
+    hwinfo_verify_tls: bool = False
+    hwinfo_selected_sensor_ids: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         raw_density = str(self.ui_density or "").strip().lower()
@@ -196,6 +211,18 @@ class CaptureSettings:
         ep = str(self.sc_telemetry_endpoint or "").strip()
         self.sc_telemetry_endpoint = ep or DEFAULT_SC_ENDPOINT
         self.sc_telemetry_passphrase = str(self.sc_telemetry_passphrase or "")
+        self.hwinfo_enabled = bool(self.hwinfo_enabled)
+        try:
+            self.hwinfo_base_url = normalize_base_url(self.hwinfo_base_url)
+        except ValueError:
+            self.hwinfo_base_url = DEFAULT_HWINFO_BASE_URL
+        try:
+            self.hwinfo_poll_interval_ms = max(200, min(5000, int(self.hwinfo_poll_interval_ms)))
+        except (TypeError, ValueError):
+            self.hwinfo_poll_interval_ms = DEFAULT_HWINFO_POLL_MS
+        self.hwinfo_verify_tls = bool(self.hwinfo_verify_tls)
+        raw_sel = self.hwinfo_selected_sensor_ids if isinstance(self.hwinfo_selected_sensor_ids, list) else []
+        self.hwinfo_selected_sensor_ids = list(dict.fromkeys(str(x) for x in raw_sel if str(x).strip()))
 
         # Keep legacy target_precision_ms and ci_target_latency_ms synchronized & clamped
         try:
@@ -406,6 +433,7 @@ class CaptureManager:
         serial_factory: Callable[..., Any] | None = None,
         hotkey_sender: HotkeySender | None = None,
         sc_collector: StarCitizenTelemetryCollector | None = None,
+        hwinfo_collector: HWiNFOTelemetryCollector | None = None,
         hotkey_listener: GlobalHotkeyListener | None = None,
         bridge_controller: PresentMonBridgeController | None = None,
         beep_fn: Callable[[int, int], Any] | None = None,
@@ -467,6 +495,7 @@ class CaptureManager:
             if getattr(self.bridge, "_on_recording_started", None) is None:
                 self.bridge._on_recording_started = self._handle_bridge_recording_started
         self.sc_telemetry = sc_collector or StarCitizenTelemetryCollector()
+        self.hwinfo = hwinfo_collector or HWiNFOTelemetryCollector()
         self.hotkey_listener = hotkey_listener or GlobalHotkeyListener(self.handle_bridge_hotkey_press)
         self.auto_converge = AutoConvergeController(
             evaluate_precision=self._evaluate_case_precision,
@@ -626,6 +655,10 @@ class CaptureManager:
             pass
         try:
             self.sc_telemetry.stop(timeout_s=1.0, discard=True)
+        except Exception:
+            pass
+        try:
+            self.hwinfo.stop(timeout_s=1.0, discard=True)
         except Exception:
             pass
 
@@ -859,6 +892,62 @@ class CaptureManager:
             self._log("WARNING", f"Star Citizen telemetry stop warning (capture unaffected): {exc}")
             return None
 
+    # --- HWiNFO64 REST API Telemetry (Read-Only Fail-Soft Background Poller) ---
+
+    def test_hwinfo_connection(
+        self,
+        base_url: str | None = None,
+        verify_tls: bool | None = None,
+        timeout_s: float = 1.0,
+    ) -> HWiNFOConnectionStatus:
+        url = (base_url if base_url is not None else self.settings.hwinfo_base_url).strip() or DEFAULT_HWINFO_BASE_URL
+        vtls = bool(self.settings.hwinfo_verify_tls if verify_tls is None else verify_tls)
+        return self.hwinfo.test_connection(base_url=url, verify_tls=vtls, timeout_s=timeout_s)
+
+    def fetch_hwinfo_sdb_and_read(
+        self,
+        base_url: str | None = None,
+        verify_tls: bool | None = None,
+        timeout_s: float = 1.5,
+    ) -> tuple[list[SDBReading], ReadSnapshot | None]:
+        url = (base_url if base_url is not None else self.settings.hwinfo_base_url).strip() or DEFAULT_HWINFO_BASE_URL
+        vtls = bool(self.settings.hwinfo_verify_tls if verify_tls is None else verify_tls)
+        return self.hwinfo.fetch_sdb_and_read(base_url=url, verify_tls=vtls, timeout_s=timeout_s)
+
+    def _start_hwinfo_if_applicable(self) -> None:
+        try:
+            if not self.settings.hwinfo_enabled:
+                return
+            if self.hwinfo.is_recording():
+                return
+            sel = list(self.settings.hwinfo_selected_sensor_ids or ())
+            if not sel:
+                self._log("INFO", "HWiNFO enabled with 0 selected sensors — configure sensors to capture.")
+                return
+            self.hwinfo.start(
+                base_url=self.settings.hwinfo_base_url,
+                selected_sensor_ids=sel,
+                poll_interval_ms=int(self.settings.hwinfo_poll_interval_ms or DEFAULT_HWINFO_POLL_MS),
+                verify_tls=bool(self.settings.hwinfo_verify_tls),
+                on_status=self._log,
+            )
+        except Exception as exc:
+            self._log("WARNING", f"HWiNFO telemetry start skipped: {exc}")
+
+    def _stop_hwinfo_safe(
+        self,
+        *,
+        discard: bool = False,
+        anchor_epoch_s: float | None = None,
+    ) -> HWiNFOCaptureResult | None:
+        try:
+            if not self.hwinfo.is_recording():
+                return None
+            return self.hwinfo.stop(timeout_s=1.5, discard=discard, anchor_epoch_s=anchor_epoch_s)
+        except Exception as exc:
+            self._log("WARNING", f"HWiNFO telemetry stop warning (capture unaffected): {exc}")
+            return None
+
     # --- Global Hotkey Listener & Standalone PresentMon Bridge Controller ---
 
     def _play_cue_safe(self, kind: str) -> None:
@@ -986,6 +1075,12 @@ class CaptureManager:
         if rec_mono is not None and self.sc_telemetry.is_recording():
             try:
                 self.sc_telemetry.rebase_t0(rec_mono)
+            except Exception:
+                pass
+        rec_epoch = self.bridge.recording_started_epoch_s
+        if rec_epoch is not None and self.hwinfo.is_recording():
+            try:
+                self.hwinfo.rebase_t0(rec_epoch)
             except Exception:
                 pass
         with self._standalone_lock:
@@ -1228,6 +1323,7 @@ class CaptureManager:
         proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=False)
         live_game_exe = proc_snap.game.exe if proc_snap.game is not None else None
         self._start_sc_telemetry_if_applicable(case_id, process_name=live_game_exe)
+        self._start_hwinfo_if_applicable()
         if self.settings.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION"):
             if self.bridge.is_active():
                 if self.bridge.begin_recording():
@@ -1258,6 +1354,7 @@ class CaptureManager:
     def _handle_osltt_burst_finished(self, case_id: int, reason: str) -> None:
         if reason in ("aborted", "run_empty"):
             self._stop_sc_telemetry_safe(discard=True)
+            self._stop_hwinfo_safe(discard=True)
             if self.bridge.is_active():
                 threading.Thread(
                     target=lambda: self.bridge.stop(ingest=False),
@@ -1331,6 +1428,7 @@ class CaptureManager:
         )
         if not wait_for_start:
             self._start_sc_telemetry_if_applicable(target_case, process_name=process_name)
+            self._start_hwinfo_if_applicable()
         return snap
 
     def stop_bridge(self, *, ingest: bool = True) -> BridgeSnapshot:
@@ -1351,11 +1449,14 @@ class CaptureManager:
 
         if discarded:
             self._stop_sc_telemetry_safe(discard=True)
+            self._stop_hwinfo_safe(discard=True)
             self._emit_ui("bridge_aborted", f"PresentMon Bridge stopped ({proc_name}, discarded)", level="info")
             return
 
         csv_path = result.get("output_csv")
         if frames <= 0 or not isinstance(csv_path, Path) or not csv_path.is_file():
+            self._stop_sc_telemetry_safe(discard=True)
+            self._stop_hwinfo_safe(discard=True)
             if had_error:
                 self._emit_ui(
                     "bridge_error",
@@ -1379,7 +1480,10 @@ class CaptureManager:
             proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=pm_pid, merge_cached=True)
             rec_mono_raw = result.get("recording_started_mono")
             anchor_mono = float(rec_mono_raw) if rec_mono_raw is not None else None
+            rec_epoch_raw = result.get("recording_started_epoch_s")
+            anchor_epoch = float(rec_epoch_raw) if rec_epoch_raw is not None else None
             sc_result = self._stop_sc_telemetry_safe(discard=False, anchor_mono=anchor_mono)
+            hwinfo_result = self._stop_hwinfo_safe(discard=False, anchor_epoch_s=anchor_epoch)
             run_env = capture_host_environment(capture_source="presentmon_bridge")
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "PRESENTMON")
@@ -1391,6 +1495,7 @@ class CaptureManager:
                     ingest_method="FOLDER_WATCH",
                     process_snapshot=proc_snap,
                     sc_telemetry=sc_result,
+                    hwinfo_telemetry=hwinfo_result,
                     run_environment=run_env,
                 )
                 self._record_run_activity(case_id, run_id, "PRESENTMON")
@@ -1457,9 +1562,11 @@ class CaptureManager:
         pair_run_id: int | None = None
         run_id: int | None = None
         b_snap_pre = self.bridge.snapshot()
-        b_pid = b_snap_pre.pid if (self.bridge.is_active() and b_snap_pre.case_id == case_id) else None
+        bridge_active_for_case = self.bridge.is_active() and b_snap_pre.case_id == case_id
+        b_pid = b_snap_pre.pid if bridge_active_for_case else None
         proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=True)
         sc_result = self._stop_sc_telemetry_safe(discard=False)
+        hwinfo_result = None if bridge_active_for_case else self._stop_hwinfo_safe(discard=False)
         run_env = capture_host_environment(capture_source="osltt_direct")
         try:
             with self._ingest_lock:
@@ -1481,6 +1588,7 @@ class CaptureManager:
                     run_id=pair_run_id,
                     process_snapshot=proc_snap,
                     sc_telemetry=sc_result,
+                    hwinfo_telemetry=hwinfo_result,
                     run_environment=run_env,
                 )
                 self._record_run_activity(case_id, run_id, "OSLTT")

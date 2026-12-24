@@ -242,6 +242,7 @@ class PresentMonBridgeController:
         self._warned_this_run = False
         self._recording_started_notified = False
         self._recording_started_mono: float | None = None
+        self._recording_started_epoch_s: float | None = None
 
     def _copy_snap_locked(self) -> BridgeSnapshot:
         return replace(
@@ -259,6 +260,12 @@ class PresentMonBridgeController:
         """Monotonic timestamp when PresentMon Bridge transitioned into RECORDING."""
         with self._lock:
             return self._recording_started_mono
+
+    @property
+    def recording_started_epoch_s(self) -> float | None:
+        """Wall-clock UTC epoch timestamp (seconds) when PresentMon Bridge entered RECORDING."""
+        with self._lock:
+            return self._recording_started_epoch_s
 
     def is_active(self) -> bool:
         with self._lock:
@@ -384,6 +391,7 @@ class PresentMonBridgeController:
             self._warned_this_run = False
             self._recording_started_notified = False
             self._recording_started_mono = None
+            self._recording_started_epoch_s = None
             self._snap = BridgeSnapshot(
                 state="STARTING",
                 case_id=int(case_id),
@@ -516,6 +524,7 @@ class PresentMonBridgeController:
                 if not self._snap.wait_for_start and not self._recording_started_notified:
                     self._recording_started_notified = True
                     self._recording_started_mono = time.monotonic()
+                    self._recording_started_epoch_s = time.time()
                     notify_rec_case_id = self._snap.case_id
                 emit_kind = "locked"
                 emit_extra.update(
@@ -533,6 +542,7 @@ class PresentMonBridgeController:
                 if not self._recording_started_notified:
                     self._recording_started_notified = True
                     self._recording_started_mono = time.monotonic()
+                    self._recording_started_epoch_s = time.time()
                     notify_rec_case_id = self._snap.case_id
                 emit_kind = "recording_started"
             elif ev == "recording":
@@ -540,6 +550,7 @@ class PresentMonBridgeController:
                 if not self._recording_started_notified:
                     self._recording_started_notified = True
                     self._recording_started_mono = time.monotonic()
+                    self._recording_started_epoch_s = time.time()
                     notify_rec_case_id = self._snap.case_id
                 self._snap.frames = int(obj.get("frames") or self._snap.frames)
                 for key in ("gpu_power_w", "gpu_load_pct", "gpu_temp_c", "gpu_clock_mhz", "vram_used_mb", "cpu_load_pct"):
@@ -684,6 +695,7 @@ class PresentMonBridgeController:
                 "frames": final_snap.frames,
                 "duration_s": elapsed_s,
                 "recording_started_mono": self._recording_started_mono,
+                "recording_started_epoch_s": self._recording_started_epoch_s,
                 "stop_reason": stop_reason,
                 "early_stop": early_stop,
                 "returncode": rc,

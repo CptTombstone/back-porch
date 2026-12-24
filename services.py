@@ -97,13 +97,16 @@ from db import (
     get_pm_frame_count,
     make_frame_sample_id,
     read_cfx_frame_series_bulk,
+    read_hwinfo_summaries,
     read_pm_frame_series_bulk,
     split_frame_sample_id,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
     write_cfx_latency_rows,
+    write_hwinfo_series,
     write_pm_latency_rows,
 )
+from hwinfo_watchlist import aggregate_hwinfo_summaries
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv, parse_osltt_raw_csv
 from parsers.presentmon import parse_presentmon_csv
@@ -1567,6 +1570,68 @@ def _persist_sc_telemetry_conn(
         return False
 
 
+def _persist_hwinfo_telemetry_conn(
+    conn: sqlite3.Connection,
+    capture_id: int,
+    hwinfo_telemetry: Any,
+) -> bool:
+    """Fail-soft, savepoint-isolated insert into ``sat_hwinfo_series`` via ``series_store``."""
+    if hwinfo_telemetry is None:
+        return False
+    try:
+        if isinstance(hwinfo_telemetry, dict):
+            columns = hwinfo_telemetry.get("columns")
+            sensor_meta = hwinfo_telemetry.get("sensor_meta")
+            summary = hwinfo_telemetry.get("summary")
+        else:
+            columns = getattr(hwinfo_telemetry, "columns", None)
+            sensor_meta = getattr(hwinfo_telemetry, "sensor_meta", None)
+            summary = getattr(hwinfo_telemetry, "summary", None)
+
+        if not isinstance(columns, dict) or not columns:
+            return False
+
+        conn.execute("SAVEPOINT hwinfo_telem_sp;")
+        try:
+            write_hwinfo_series(
+                conn,
+                int(capture_id),
+                columns,
+                sensor_meta=sensor_meta,
+                summary=summary,
+            )
+            conn.execute("RELEASE SAVEPOINT hwinfo_telem_sp;")
+            return True
+        except Exception as exc:
+            conn.execute("ROLLBACK TO SAVEPOINT hwinfo_telem_sp;")
+            conn.execute("RELEASE SAVEPOINT hwinfo_telem_sp;")
+            logging.getLogger(__name__).warning(
+                "Failed persisting HWiNFO telemetry for capture #%s (ignored): %s",
+                capture_id,
+                exc,
+            )
+            return False
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Invalid HWiNFO telemetry payload for capture #%s (ignored): %s",
+            capture_id,
+            exc,
+        )
+        return False
+
+
+def get_hwinfo_summaries_for_captures(capture_ids: Sequence[int]) -> dict[str, Any] | None:
+    """Return pooled HWiNFO summary stats for ``capture_ids`` using metadata-only SQL (no BLOB decode)."""
+    uniq = sorted({int(c) for c in capture_ids if c is not None})
+    if not uniq:
+        return None
+    with get_connection() as conn:
+        by_cap = read_hwinfo_summaries(conn, uniq)
+    if not by_cap:
+        return None
+    return aggregate_hwinfo_summaries([by_cap[cid] for cid in sorted(by_cap.keys())])
+
+
 def get_run_sc_telemetry_series(test_run_id: int) -> dict[str, Any] | None:
     """On-demand loader for one run's Star Citizen telemetry meta + decoded 1 Hz timeline.
 
@@ -1855,17 +1920,35 @@ def save_application(data: dict[str, Any], item_id: int | None = None) -> int:
 def save_application_version(data: dict[str, Any], item_id: int | None = None) -> int:
     if data.get("application_id") in (None, ""):
         raise ValueError("Application is required for a version.")
+    app_id = int(data["application_id"])
     v_label = str(data.get("version_label") or "").strip()
     if not v_label:
         raise ValueError("Version label is required.")
     fields = {
-        "application_id": int(data["application_id"]),
+        "application_id": app_id,
         "version_label": v_label,
         "release_notes": (data.get("release_notes") or "").strip() or None,
     }
+    touched_pids: set[int] = set()
     with get_connection() as conn:
+        dup_sql = (
+            "SELECT id FROM application_version WHERE application_id = ? AND LOWER(version_label) = LOWER(?)"
+            + (" AND id != ?" if item_id is not None else "")
+            + " LIMIT 1;"
+        )
+        dup_params: list[Any] = [app_id, v_label]
+        if item_id is not None:
+            dup_params.append(int(item_id))
+        if conn.execute(dup_sql, dup_params).fetchone() is not None:
+            raise ValueError(f"Version 'v{v_label}' already exists for this application.")
         saved_id = _upsert_row(conn, "application_version", fields, item_id)
-    _mark_services_mutation(ref_data_changed=True)
+        if item_id is not None:
+            ref_rows = conn.execute(
+                "SELECT DISTINCT project_id FROM test_case WHERE application_version_id = ?;",
+                (int(saved_id),),
+            ).fetchall()
+            touched_pids = {int(r["project_id"]) for r in ref_rows}
+    _mark_services_mutation(ref_data_changed=True, affected_project_ids=touched_pids or None)
     return saved_id
 
 
@@ -3029,7 +3112,11 @@ def delete_project(project_id: int) -> None:
         ]
         conn.execute("DELETE FROM project WHERE id = ?;", (project_id,))
         deleted_caps = _cleanup_orphan_captures(conn, cand_caps)
-    _mark_services_mutation(affected_project_ids=[int(project_id)], evicted_capture_ids=deleted_caps)
+    _mark_services_mutation(
+        affected_project_ids=[int(project_id)],
+        evicted_capture_ids=deleted_caps,
+        ref_data_changed=True,
+    )
 
 
 # --- Test Cases & Project Stats ---
@@ -3817,7 +3904,7 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
             )
         _sync_existing_queue_if_present(conn, fields["project_id"])
         _touch_project(conn, fields["project_id"])
-    _mark_services_mutation(affected_project_ids=[fields["project_id"]])
+    _mark_services_mutation(affected_project_ids=[fields["project_id"]], ref_data_changed=True)
     return saved_id
 
 
@@ -3883,7 +3970,7 @@ def apply_bulk_case_patch(case_ids: list[int] | tuple[int, ...], patch: dict[str
             for pid_t in touched_pids:
                 _sync_existing_queue_if_present(conn, pid_t)
     if updated > 0 and touched_pids:
-        _mark_services_mutation(affected_project_ids=touched_pids)
+        _mark_services_mutation(affected_project_ids=touched_pids, ref_data_changed=True)
     return updated
 
 
@@ -3900,7 +3987,7 @@ def create_planned_cases_batch(project_id: int, planned_rows: list[dict[str, Any
         if int(res.get("created_count", 0)) > 0:
             _sync_existing_queue_if_present(conn, int(project_id))
     if int(res.get("created_count", 0)) > 0:
-        _mark_services_mutation(affected_project_ids=[int(project_id)])
+        _mark_services_mutation(affected_project_ids=[int(project_id)], ref_data_changed=True)
     return res
 
 
@@ -3941,6 +4028,7 @@ def delete_test_case(test_case_id: int) -> None:
     _mark_services_mutation(
         affected_project_ids=[proj_id] if proj_id is not None else [],
         evicted_capture_ids=deleted_caps,
+        ref_data_changed=True,
     )
     log_slow_operation("delete_test_case", (time.perf_counter() - t0) * 1000.0, detail=f"case_id={test_case_id}")
 
@@ -5225,17 +5313,45 @@ def list_test_runs(
             vs = [float(m[key]) for m in sc_runs_meta if m.get(key) is not None and float(m[key]) > 0.0]
             return round(float(np.mean(vs)), 2) if vs else None
 
+        def _sc_min(key: str) -> float | None:
+            vs = [float(m[key]) for m in sc_runs_meta if m.get(key) is not None and float(m[key]) > 0.0]
+            return round(float(min(vs)), 2) if vs else None
+
+        def _sc_max(key: str) -> float | None:
+            vs = [float(m[key]) for m in sc_runs_meta if m.get(key) is not None and float(m[key]) > 0.0]
+            return round(float(max(vs)), 2) if vs else None
+
         sc_main = _sc_mean("sc_main_thread_ms_avg")
         sc_rnd = _sc_mean("sc_render_thread_ms_avg")
         sc_gpu = _sc_mean("sc_gpu_ms_avg")
         sc_ft = _sc_mean("sc_frame_time_ms_avg")
-        if any(v is not None for v in (sc_main, sc_rnd, sc_gpu)):
+        sc_sfps_avg = _sc_mean("server_fps_avg")
+        sc_sfps_min = _sc_min("server_fps_min")
+        sc_ping_avg = _sc_mean("ping_ms_avg")
+        sc_ping_max = _sc_max("ping_ms_max")
+        locs = [str(m["location_hierarchy"]).strip() for m in sc_runs_meta if str(m.get("location_hierarchy") or "").strip()]
+        uniq_locs = list(dict.fromkeys(locs))
+        shards = [
+            (str(m.get("shard_id") or "").strip(), str(m.get("shard_name") or "").strip())
+            for m in sc_runs_meta
+            if str(m.get("shard_id") or "").strip() or str(m.get("shard_name") or "").strip()
+        ]
+        uniq_shards = list(dict.fromkeys(shards))
+
+        if any(v is not None for v in (sc_main, sc_rnd, sc_gpu, sc_sfps_avg, sc_ping_avg)):
             pooled_engine_telemetry = {
                 "source": "Star Citizen",
                 "main_thread_ms": sc_main,
                 "render_thread_ms": sc_rnd,
                 "gpu_ms": sc_gpu,
                 "frame_time_ms": sc_ft,
+                "server_fps_avg": sc_sfps_avg,
+                "server_fps_min": sc_sfps_min,
+                "ping_ms_avg": sc_ping_avg,
+                "ping_ms_max": sc_ping_max,
+                "location_hierarchy": uniq_locs[0] if len(uniq_locs) == 1 else (f"{uniq_locs[0]} (+{len(uniq_locs) - 1})" if uniq_locs else None),
+                "shard_id": uniq_shards[0][0] if len(uniq_shards) == 1 else None,
+                "shard_name": uniq_shards[0][1] if len(uniq_shards) == 1 else (f"{len(uniq_shards)} shards" if uniq_shards else None),
                 "run_count": len(sc_runs_meta),
             }
 
@@ -5465,6 +5581,7 @@ def _persist_osltt_capture(
     run_id: int | None = None,
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
     sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
     run_environment: dict[str, Any] | None = None,
 ) -> int:
     if not measurements:
@@ -5602,6 +5719,8 @@ def _persist_osltt_capture(
 
         if sc_telemetry is not None:
             _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
+        if hwinfo_telemetry is not None:
+            _persist_hwinfo_telemetry_conn(conn, capture_id, hwinfo_telemetry)
         if run_environment is not None:
             _persist_run_environment_conn(conn, capture_id, run_environment)
 
@@ -5632,6 +5751,7 @@ def import_osltt_bytes(
     raw_waveform_bytes: bytes | None = None,
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
     sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
 ) -> int:
     parsed = parse_osltt_csv(raw_bytes, filename=filename)
     file_hash = parsed.get("file_hash") or hashlib.sha256(raw_bytes).hexdigest()
@@ -5659,6 +5779,7 @@ def import_osltt_bytes(
         run_id=run_id,
         process_snapshot=process_snapshot,
         sc_telemetry=sc_telemetry,
+        hwinfo_telemetry=hwinfo_telemetry,
     )
 
 
@@ -5680,6 +5801,7 @@ def import_osltt_direct(
     run_id: int | None = None,
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
     sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
     run_environment: dict[str, Any] | None = None,
 ) -> int:
     """Persist a Tier 2 direct-serial OSLTT capture into hub_capture, sat_osltt_*, and test_run."""
@@ -5703,6 +5825,7 @@ def import_osltt_direct(
         run_id=run_id,
         process_snapshot=process_snapshot,
         sc_telemetry=sc_telemetry,
+        hwinfo_telemetry=hwinfo_telemetry,
         run_environment=run_environment,
     )
 
@@ -6333,6 +6456,7 @@ def import_presentmon_bytes(
     ingest_method: str = "FILE_IMPORT",
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
     sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
     run_environment: dict[str, Any] | None = None,
 ) -> int:
     parsed = parse_presentmon_csv(raw_bytes, filename=filename)
@@ -6350,6 +6474,8 @@ def import_presentmon_bytes(
 
         if sc_telemetry is not None:
             _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
+        if hwinfo_telemetry is not None:
+            _persist_hwinfo_telemetry_conn(conn, capture_id, hwinfo_telemetry)
         if run_environment is not None:
             _persist_run_environment_conn(conn, capture_id, run_environment)
 
@@ -6532,6 +6658,7 @@ def delete_test_run(run_id: int) -> None:
     _mark_services_mutation(
         affected_project_ids=[proj_id] if proj_id is not None else [],
         evicted_capture_ids=deleted_caps,
+        ref_data_changed=True,
     )
     log_slow_operation(
         "delete_test_run",

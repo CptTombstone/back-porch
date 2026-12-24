@@ -27,9 +27,11 @@ from analysis.settings import (
     parse_json_dict,
     suggest_model_variant_for_preset,
 )
+from capture.watcher import get_capture_manager
 import services
 from ui.app_compat_picker import render_app_tech_compat_picker
 from ui.colors import VENDOR_COLORS, vendor_family_for_tech
+from ui.hwinfo_picker import render_hwinfo_config_section
 from ui.helpers import (
     confirm_dialog,
     current_client,
@@ -558,6 +560,8 @@ def _render_tech_tab(
         init_variant_val = str((item or {}).get("model_variant") or "").strip()
         init_instr_val = str((item or {}).get("instruction") or "").strip()
         init_scaling_val = str((item or {}).get("scaling_mode") or "").strip()
+        if init_scaling_val.lower() == "dlaa / native":
+            init_scaling_val = "Native"
         init_scale_pct = (item or {}).get("render_scale_pct")
 
         def _preset_opts_for_tech(t_obj: dict[str, Any], cur: str = "") -> list[str]:
@@ -1362,42 +1366,82 @@ def _render_applications_tab(
             # -----------------------------------------------------------------
             # SECTION A: Versions Strip
             # -----------------------------------------------------------------
+            def _open_version_dialog(editing_ver: dict[str, Any] | None = None) -> None:
+                is_ver_edit = editing_ver is not None
+                cur_lbl = str((editing_ver or {}).get("version_label") or "")
+                cur_notes = str((editing_ver or {}).get("release_notes") or "")
+                linked_cnt = int((editing_ver or {}).get("case_count") or 0)
+                with ui.dialog() as ver_dlg, ui.card().classes("ll-dialog p-4 gap-3").style(
+                    "width: 28rem; max-width: 92vw;"
+                ):
+                    with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+                        ui.label(
+                            f"Edit Version — v{cur_lbl}" if is_ver_edit else f"Add Version — {sel_app['title']}"
+                        ).classes("text-sm font-semibold ll-text")
+                        ui.button(icon="close", on_click=ver_dlg.close).props("flat round dense size=sm").classes(
+                            "ll-btn-ghost"
+                        )
+                    if is_ver_edit and linked_cnt > 0:
+                        ui.label(
+                            f"Renaming updates all {linked_cnt} linked test case{'s' if linked_cnt != 1 else ''} automatically."
+                        ).classes("text-xs ll-text-muted")
+                    ver_lbl_in = ui.input(
+                        "Version Label *",
+                        value=cur_lbl,
+                        placeholder="e.g. 5.0 / 2.5.1 / Patch 1.4",
+                    ).props("dense outlined").classes("w-full")
+                    ver_notes_in = ui.input(
+                        "Release Notes (optional)",
+                        value=cur_notes,
+                        placeholder="Optional note",
+                    ).props("dense outlined").classes("w-full")
+
+                    def _save_version() -> None:
+                        v_txt = (ver_lbl_in.value or "").strip()
+                        if not v_txt:
+                            ui.notify("Enter a version label.", type="warning")
+                            return
+                        try:
+                            services.save_application_version(
+                                {
+                                    "application_id": int(sel_app_id),
+                                    "version_label": v_txt,
+                                    "release_notes": (ver_notes_in.value or "").strip() or None,
+                                },
+                                item_id=int(editing_ver["id"]) if is_ver_edit else None,
+                            )
+                            ui.notify(
+                                f"Updated version to v{v_txt}" if is_ver_edit else f"Added version v{v_txt}",
+                                type="positive",
+                            )
+                            ver_dlg.close()
+                            refresh_modal()
+                            on_changed()
+                        except Exception as exc:
+                            ui.notify(f"Failed saving version: {exc}", type="negative")
+
+                    ver_lbl_in.on("keydown.enter", lambda _e: _save_version())
+                    ver_notes_in.on("keydown.enter", lambda _e: _save_version())
+                    with ui.row().classes("w-full justify-end gap-2 pt-1"):
+                        ui.button("Cancel", color=None, on_click=ver_dlg.close).props("flat dense no-caps").classes(
+                            "ll-btn-ghost text-xs px-2.5"
+                        )
+                        ui.button(
+                            "Save Changes" if is_ver_edit else "Save Version",
+                            color=None,
+                            on_click=_save_version,
+                        ).props("dense no-caps").classes("ll-btn-primary text-xs px-3")
+                ver_dlg.open()
+
             with ui.column().classes("w-full ll-panel p-3 gap-2 shrink-0"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     ui.label(f"A. Versions ({len(app_versions)})").classes("ll-section-label")
-                    with ui.button("+ Add Version", icon="add", color=None).props("dense no-caps").classes(
-                        "ll-btn-secondary text-xs px-2.5"
-                    ):
-                        with ui.menu().classes("p-3 gap-2"):
-                            ver_lbl_in = ui.input("Version Label *", placeholder="e.g. 2.5.1 / Patch 1.4").props(
-                                "dense outlined"
-                            ).classes("w-56")
-                            ver_notes_in = ui.input("Release Notes (optional)", placeholder="Optional note").props(
-                                "dense outlined"
-                            ).classes("w-56")
-
-                            def _add_version() -> None:
-                                v_txt = (ver_lbl_in.value or "").strip()
-                                if not v_txt:
-                                    ui.notify("Enter a version label.", type="warning")
-                                    return
-                                try:
-                                    services.save_application_version(
-                                        {
-                                            "application_id": int(sel_app_id),
-                                            "version_label": v_txt,
-                                            "release_notes": (ver_notes_in.value or "").strip() or None,
-                                        }
-                                    )
-                                    ui.notify(f"Added version v{v_txt}", type="positive")
-                                    refresh_modal()
-                                    on_changed()
-                                except Exception as exc:
-                                    ui.notify(f"Failed adding version: {exc}", type="negative")
-
-                            ui.button("Save Version", color=None, on_click=_add_version).props("dense no-caps").classes(
-                                "ll-btn-primary text-xs px-3 w-full"
-                            )
+                    ui.button(
+                        "+ Add Version",
+                        icon="add",
+                        color=None,
+                        on_click=lambda: _open_version_dialog(None),
+                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
 
                 if not app_versions:
                     ui.label("No patch/build versions recorded yet. Add versions to run patch-vs-patch sweeps.").classes(
@@ -1409,7 +1453,7 @@ def _render_applications_tab(
                             avid = int(av["id"])
                             v_lbl = str(av["version_label"])
                             c_cnt = int(av.get("case_count") or 0)
-                            tip = f"v{v_lbl} · {c_cnt} test case{'s' if c_cnt != 1 else ''}"
+                            tip = f"v{v_lbl} · {c_cnt} test case{'s' if c_cnt != 1 else ''} · Click to edit"
                             if av.get("release_notes"):
                                 tip += f"\n{av['release_notes']}"
 
@@ -1435,12 +1479,19 @@ def _render_applications_tab(
                                         ui.notify(f"Cannot delete version: {exc}", type="negative")
 
                             with ui.row().classes("items-center gap-1 ll-tag ll-tag-neutral ll-num pr-1").tooltip(tip):
-                                ui.label(f"v{v_lbl}").classes("font-semibold ll-text")
+                                ui.label(f"v{v_lbl}").classes("font-semibold ll-text cursor-pointer").on(
+                                    "click", lambda _e, v_obj=av: _open_version_dialog(v_obj)
+                                )
                                 if c_cnt > 0:
                                     ui.label(f"({c_cnt})").classes("text-[0.65rem] ll-text-subtle")
+                                ui.button(
+                                    icon="edit",
+                                    color=None,
+                                    on_click=lambda v_obj=av: _open_version_dialog(v_obj),
+                                ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip("Edit / rename version")
                                 ui.button(icon="close", color=None, on_click=_del_version).props(
                                     "flat round dense size=xs"
-                                ).classes("ll-btn-ghost")
+                                ).classes("ll-btn-ghost").tooltip("Delete version")
 
             # -----------------------------------------------------------------
             # SECTION B: Benchmark Scenes
@@ -2088,8 +2139,21 @@ def _render_technologies_tab(
                         ui.label(
                             f"SC Telemetry: {st['sc_captures']:,} cap · {st['sc_ticks']:,} ticks ({st['sc_bytes'] / mb:.2f} MB)"
                         ).classes("ll-tag ll-tag-neutral ll-num")
+                    if st.get("hwinfo_captures", 0) > 0:
+                        ui.label(
+                            f"HWiNFO Telemetry: {st['hwinfo_captures']:,} cap · {st['hwinfo_ticks']:,} ticks ({st['hwinfo_bytes'] / mb:.2f} MB)"
+                        ).classes("ll-tag ll-tag-neutral ll-num")
 
         storage_card()
+
+        # 0b. HWiNFO64 REST API Telemetry Configuration Card
+        with ui.column().classes("w-full ll-panel p-3 gap-2 shrink-0"):
+            render_hwinfo_config_section(
+                get_capture_manager(),
+                on_changed=on_changed,
+                inline_persist=True,
+                compact=False,
+            )
 
         # 1. Vendor Normalization & Reconciliation Panel
         with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
