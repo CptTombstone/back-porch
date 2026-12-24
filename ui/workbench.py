@@ -1593,19 +1593,8 @@ def _telemetry_tooltips_from_run(
 
 
 def _short_present_mode(mode: str | None) -> str:
-    s = str(mode or "").strip()
-    if not s:
-        return ""
-    low = s.lower()
-    if "independent flip" in low:
-        return "HW Indep. Flip"
-    if "composed: flip" in low:
-        return "Composed Flip"
-    if "legacy flip" in low:
-        return "HW Legacy Flip"
-    if "copy with gpu gdi" in low:
-        return "Copy GPU GDI"
-    return s[:16]
+    from analysis.invariants import short_present_mode
+    return short_present_mode(mode)
 
 
 def _telemetry_cells_from_run(

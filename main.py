@@ -520,6 +520,40 @@ def main_page() -> None:
                                 ui.element("span").classes("ll-dot").style(f"background-color: {hw_dot};")
                                 ui.label(hw_txt).classes("ll-num whitespace-nowrap ll-text-muted")
 
+                    if s.overlay_enabled:
+                        ui.element("span").classes("ll-status-sep")
+                        ov_st = capture_mgr.overlay_status()
+                        if not ov_st.available:
+                            ov_dot = "var(--ll-warning)"
+                            ov_txt = "Overlay: Missing"
+                        elif ov_st.running and ov_st.visible:
+                            ov_dot = "var(--ll-positive)"
+                            ov_txt = "Overlay: On"
+                        elif ov_st.running and ov_st.cloaked:
+                            ov_dot = "var(--ll-info)"
+                            ov_txt = "Overlay: Cloaked"
+                        else:
+                            ov_dot = "var(--ll-text-subtle)"
+                            ov_txt = "Overlay: Stopped"
+
+                        def _click_overlay_status() -> None:
+                            if not ov_st.available:
+                                toggle_capture_drawer()
+                                return
+                            capture_mgr.toggle_overlay_visibility()
+                            _safe_status_bar()
+
+                        with ui.button(on_click=_click_overlay_status).props("flat dense no-caps").classes(
+                            "ll-status-btn"
+                        ).tooltip(
+                            "Native DirectComposition Overlay — click to toggle Show / Hide"
+                            if ov_st.available
+                            else ov_st.reason
+                        ):
+                            with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                                ui.element("span").classes("ll-dot").style(f"background-color: {ov_dot};")
+                                ui.label(ov_txt).classes("ll-num whitespace-nowrap ll-text-muted")
+
                     if armed_tc:
                         ui.element("span").classes("ll-status-sep")
                         with ui.button(
@@ -639,6 +673,8 @@ def main_page() -> None:
                     ui.notify(ev.get("message") or "PresentMon Bridge error", type="negative")
                     post_run_coalescer.notify_pair_ended()
                     need_deck_refresh = True
+            elif src == "OVERLAY":
+                need_deck_refresh = True
             elif src == "AUTO_CONVERGE":
                 if ev.get("notify") and ev.get("message"):
                     ui.notify(ev["message"], type=ev.get("level", "info"))

@@ -153,6 +153,128 @@ def format_quality_preset(raw: str | None) -> str | None:
     return s
 
 
+def short_present_mode(mode: str | None) -> str:
+    """Return a concise PresentMon present-mode label shared by Workbench and Native Overlay."""
+    s = str(mode or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    if "independent flip" in low:
+        return "HW Indep. Flip"
+    if "composed: flip" in low:
+        return "Composed Flip"
+    if "legacy flip" in low:
+        return "HW Legacy Flip"
+    if "copy with gpu gdi" in low:
+        return "Copy GPU GDI"
+    return s[:16]
+
+
+def classify_present_mode(mode: str | None) -> dict[str, str]:
+    """Classify a PresentMon PresentMode string into ``'ok'``, ``'warn'``, or ``'neutral'``.
+
+    Returns ``{"status": "ok"|"warn"|"neutral", "short_label": str, "raw_mode": str}``.
+    - ``ok``: hardware flip / MPO intact (Independent Flip, Legacy Flip).
+    - ``warn``: DWM software composition or copy fallback (Composed: Flip, Composed: Copy*, Legacy Copy, etc.).
+    - ``neutral``: None, empty, or Unknown.
+    """
+    raw = str(mode or "").strip()
+    if not raw or raw.lower() == "unknown":
+        return {"status": "neutral", "short_label": "Unknown" if raw else "", "raw_mode": raw}
+
+    low = raw.lower()
+    # Check copy fallbacks BEFORE hardware checks so "Hardware: Legacy Copy to Front Buffer" is flagged as warn
+    if "copy" in low:
+        if "composed" in low:
+            return {"status": "warn", "short_label": "Composed: Copy", "raw_mode": raw}
+        if "legacy" in low:
+            return {"status": "warn", "short_label": "Legacy Copy", "raw_mode": raw}
+        return {"status": "warn", "short_label": raw[:20], "raw_mode": raw}
+
+    if "hardware" in low and "independent flip" in low:
+        return {"status": "ok", "short_label": "HW Indep. Flip", "raw_mode": raw}
+    if "hardware" in low and "legacy flip" in low:
+        return {"status": "ok", "short_label": "HW Legacy Flip", "raw_mode": raw}
+    if "hardware" in low and "flip" in low:
+        return {"status": "ok", "short_label": "HW Flip", "raw_mode": raw}
+
+    if "composed" in low:
+        if "flip" in low:
+            return {"status": "warn", "short_label": "Composed: Flip", "raw_mode": raw}
+        if "atlas" in low:
+            return {"status": "warn", "short_label": "Composed: Atlas", "raw_mode": raw}
+        return {"status": "warn", "short_label": raw[:20], "raw_mode": raw}
+
+    return {"status": "neutral", "short_label": raw[:16], "raw_mode": raw}
+
+
+def evaluate_run_present_mode(
+    dominant_mode: str | None,
+    present_mode_counts: dict[str, int] | None = None,
+    *,
+    mixed_warn_threshold: float = 0.05,
+) -> dict[str, Any]:
+    """Evaluate dominant + per-frame PresentMode counts for hardware-flip vs. MPO fallback.
+
+    Flags ``status = 'warn'`` if either the dominant mode is ``'warn'`` OR more than
+    ``mixed_warn_threshold`` (default 5%) of valid frames fell back out of hardware flip.
+    """
+    dom_cls = classify_present_mode(dominant_mode)
+    counts = present_mode_counts or {}
+
+    valid_frames = 0
+    non_hw_frames = 0
+    top_warn_mode: str | None = None
+    top_warn_cnt = 0
+
+    for raw_m, raw_cnt in counts.items():
+        try:
+            cnt = int(raw_cnt)
+        except (TypeError, ValueError):
+            continue
+        if cnt <= 0:
+            continue
+        c = classify_present_mode(raw_m)
+        if c["status"] == "ok":
+            valid_frames += cnt
+        elif c["status"] == "warn":
+            valid_frames += cnt
+            non_hw_frames += cnt
+            if cnt > top_warn_cnt:
+                top_warn_cnt = cnt
+                top_warn_mode = raw_m
+
+    fallback_ratio = (non_hw_frames / float(valid_frames)) if valid_frames > 0 else 0.0
+    is_mixed_fallback = (valid_frames > 0) and (fallback_ratio > float(mixed_warn_threshold))
+
+    if dom_cls["status"] == "warn":
+        lbl = dom_cls["short_label"] or "Composed"
+        return {
+            "status": "warn",
+            "short_label": lbl,
+            "fallback_ratio": fallback_ratio,
+            "warning_text": f"MPO FALLBACK · {lbl} — check bpc / background apps",
+        }
+
+    if is_mixed_fallback:
+        pct = max(1, int(round(fallback_ratio * 100.0)))
+        warn_cls = classify_present_mode(top_warn_mode) if top_warn_mode else {"short_label": "Composed"}
+        warn_tag = "Copy" if "Copy" in warn_cls["short_label"] else "Composed"
+        return {
+            "status": "warn",
+            "short_label": f"Mixed ({pct}%)",
+            "fallback_ratio": fallback_ratio,
+            "warning_text": f"MPO FALLBACK · Mixed MPO ({pct}% {warn_tag}) — check bpc / background apps",
+        }
+
+    return {
+        "status": dom_cls["status"],
+        "short_label": dom_cls["short_label"],
+        "fallback_ratio": fallback_ratio,
+        "warning_text": None,
+    }
+
+
 def format_setting_key(key: str) -> str:
     """Convert snake_case setting keys into clean human-readable labels."""
     words = [w for w in str(key).strip().replace("-", "_").split("_") if w]

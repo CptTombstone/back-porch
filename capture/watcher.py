@@ -26,6 +26,19 @@ from capture.auto_converge import AutoConvergeConfig, AutoConvergeController, Au
 from capture.env_snapshot import capture_host_environment
 from capture.hotkey import HotkeySender, parse_hotkey, send_hotkey
 from capture.hotkey_listener import GlobalHotkeyListener, HotkeyListenerStatus, parse_hotkey_spec
+from capture.overlay_client import (
+    NativeOverlayClient,
+    OverlayConfig,
+    OverlayStatus,
+    build_overlay_sources,
+    build_overlay_state_payload,
+    build_overlay_stats_and_warning_from_run,
+    build_overlay_stats_from_run,
+    clamp_overlay_scale,
+    normalize_overlay_corner,
+    normalize_overlay_visibility_mode,
+)
+from parsers.presentmon import extract_present_mode_counts_from_csv
 from capture.presentmon_bridge import (
     BridgeSnapshot,
     PresentMonBridgeController,
@@ -123,12 +136,26 @@ class EventBus:
         self._lock = threading.Lock()
         self._seq = 0
         self._items: deque[tuple[int, dict[str, Any]]] = deque(maxlen=maxlen)
+        self._listeners: list[Callable[[dict[str, Any]], None]] = []
+
+    def add_listener(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
 
     def put(self, event: dict[str, Any]) -> int:
+        ev_copy = dict(event)
         with self._lock:
             self._seq += 1
-            self._items.append((self._seq, dict(event)))
-            return self._seq
+            seq = self._seq
+            self._items.append((seq, ev_copy))
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb(ev_copy)
+            except Exception:
+                pass
+        return seq
 
     def latest_seq(self) -> int:
         with self._lock:
@@ -181,6 +208,12 @@ class CaptureSettings:
     hwinfo_poll_interval_ms: int = DEFAULT_HWINFO_POLL_MS
     hwinfo_verify_tls: bool = False
     hwinfo_selected_sensor_ids: list[str] = field(default_factory=list)
+    overlay_enabled: bool = False
+    overlay_monitor_index: int = 0
+    overlay_corner: str = "tl"
+    overlay_scale: float = 1.15
+    overlay_visibility_mode: str = "always"  # 'always' | 'auto_cloak_capture'
+    overlay_toggle_hotkey: str = ""
 
     def __post_init__(self) -> None:
         raw_density = str(self.ui_density or "").strip().lower()
@@ -223,6 +256,15 @@ class CaptureSettings:
         self.hwinfo_verify_tls = bool(self.hwinfo_verify_tls)
         raw_sel = self.hwinfo_selected_sensor_ids if isinstance(self.hwinfo_selected_sensor_ids, list) else []
         self.hwinfo_selected_sensor_ids = list(dict.fromkeys(str(x) for x in raw_sel if str(x).strip()))
+        self.overlay_enabled = bool(self.overlay_enabled)
+        try:
+            self.overlay_monitor_index = max(0, int(self.overlay_monitor_index))
+        except (TypeError, ValueError):
+            self.overlay_monitor_index = 0
+        self.overlay_corner = normalize_overlay_corner(self.overlay_corner)
+        self.overlay_scale = clamp_overlay_scale(self.overlay_scale)
+        self.overlay_visibility_mode = normalize_overlay_visibility_mode(self.overlay_visibility_mode)
+        self.overlay_toggle_hotkey = str(self.overlay_toggle_hotkey or "").strip()
 
         # Keep legacy target_precision_ms and ci_target_latency_ms synchronized & clamped
         try:
@@ -437,6 +479,8 @@ class CaptureManager:
         hotkey_listener: GlobalHotkeyListener | None = None,
         bridge_controller: PresentMonBridgeController | None = None,
         beep_fn: Callable[[int, int], Any] | None = None,
+        overlay_client: NativeOverlayClient | None = None,
+        overlay_hotkey_listener: GlobalHotkeyListener | None = None,
     ) -> None:
         self._settings_path = settings_path
         self.settings = CaptureSettings.load(settings_path)
@@ -497,6 +541,17 @@ class CaptureManager:
         self.sc_telemetry = sc_collector or StarCitizenTelemetryCollector()
         self.hwinfo = hwinfo_collector or HWiNFOTelemetryCollector()
         self.hotkey_listener = hotkey_listener or GlobalHotkeyListener(self.handle_bridge_hotkey_press)
+        self.overlay = overlay_client or NativeOverlayClient(on_log=self._log)
+        self.overlay_hotkey_listener = overlay_hotkey_listener or GlobalHotkeyListener(
+            self.handle_overlay_toggle_hotkey
+        )
+        self._overlay_cache_lock = threading.Lock()
+        self._overlay_brief_cache: tuple[int | None, dict[str, Any] | None] = (None, None)
+        self._overlay_saved_case_id: int | None = None
+        self._overlay_saved_pm_summary: dict[str, Any] | None = None
+        self._overlay_saved_pm_mode_counts: dict[str, int] | None = None
+        self._overlay_saved_osltt_summary: dict[str, Any] | None = None
+        self._overlay_saved_active: bool = False
         self.auto_converge = AutoConvergeController(
             evaluate_precision=self._evaluate_case_precision,
             arm_osltt=self.osltt.arm_run,
@@ -510,7 +565,9 @@ class CaptureManager:
             event_bus=self.events,
             on_log=self._log,
         )
+        self.events.add_listener(self._on_bus_event_for_overlay)
         self._sync_bridge_hotkey_listener()
+        self._sync_overlay_config_and_hotkey()
         atexit.register(self.shutdown)
 
     def _evaluate_case_precision(self, case_id: int, target_moe_ms: float) -> dict[str, Any]:
@@ -650,6 +707,14 @@ class CaptureManager:
         except Exception:
             pass
         try:
+            self.overlay_hotkey_listener.stop()
+        except Exception:
+            pass
+        try:
+            self.overlay.shutdown()
+        except Exception:
+            pass
+        try:
             self.bridge.shutdown()
         except Exception:
             pass
@@ -684,6 +749,7 @@ class CaptureManager:
         if was_watching and dirs_changed and self.has_watch_folders():
             self.start_watching()
         self._sync_bridge_hotkey_listener()
+        self._sync_overlay_config_and_hotkey()
 
     def patch_settings(self, **changes: Any) -> CaptureSettings:
         """Atomically patch selected fields on current settings and persist."""
@@ -773,9 +839,18 @@ class CaptureManager:
             self._armed_case_id = norm_id
             if norm_id is not None:
                 self._case_process_snapshots.pop(norm_id, None)
+        with self._overlay_cache_lock:
+            self._overlay_brief_cache = (None, None)
+            if norm_id != self._overlay_saved_case_id:
+                self._overlay_saved_case_id = None
+                self._overlay_saved_pm_summary = None
+                self._overlay_saved_pm_mode_counts = None
+                self._overlay_saved_osltt_summary = None
+            self._overlay_saved_active = False
         if test_case_id is not None and self.settings.auto_watch_on_arm and self.has_watch_folders() and not self.is_watching():
             self.start_watching()
         self._log("INFO", f"Armed Test Case #{test_case_id}" if test_case_id is not None else "Disarmed target test case")
+        self.sync_overlay_state(refresh_case=True)
 
     def forget_run(self, run_id: int) -> None:
         """Evict a deleted run_id from the pairing cache immediately."""
@@ -784,6 +859,9 @@ class CaptureManager:
             stale_cases = [cid for cid, info in self._latest_run_by_case.items() if info["run_id"] == target]
             for cid in stale_cases:
                 del self._latest_run_by_case[cid]
+        with self._overlay_cache_lock:
+            self._overlay_brief_cache = (None, None)
+        self.sync_overlay_state(refresh_case=True)
 
     def is_watching(self) -> bool:
         with self._lock:
@@ -960,9 +1038,354 @@ class CaptureManager:
 
     def pause_bridge_hotkey(self, reason: str = "ui_edit") -> None:
         self.hotkey_listener.pause(reason)
+        self.overlay_hotkey_listener.pause(reason)
 
     def resume_bridge_hotkey(self, reason: str = "ui_edit") -> None:
         self.hotkey_listener.resume(reason)
+        self.overlay_hotkey_listener.resume(reason)
+
+    # --- Native DirectComposition Overlay Integration ---
+
+    def overlay_status(self) -> OverlayStatus:
+        return self.overlay.status()
+
+    def overlay_hotkey_status(self) -> HotkeyListenerStatus:
+        return self.overlay_hotkey_listener.status()
+
+    def toggle_overlay_visibility(self) -> bool:
+        """Toggle manual overlay visibility (used by Live Capture UI button and toggle hotkey)."""
+        vis = self.overlay.toggle_manual_hidden()
+        self.events.put({"source": "OVERLAY", "kind": "visibility", "visible": vis})
+        return vis
+
+    def handle_overlay_toggle_hotkey(self) -> bool:
+        if not self.settings.overlay_enabled:
+            return False
+        return self.toggle_overlay_visibility()
+
+    def _overlay_config_from_settings(self) -> OverlayConfig:
+        s = self.settings
+        return OverlayConfig(
+            enabled=bool(s.overlay_enabled),
+            monitor_index=int(s.overlay_monitor_index),
+            corner=str(s.overlay_corner or "tl"),
+            scale=float(s.overlay_scale),
+            visibility_mode=str(s.overlay_visibility_mode or "always"),
+            toggle_hotkey=str(s.overlay_toggle_hotkey or "").strip(),
+        )
+
+    def _sync_overlay_config_and_hotkey(self) -> None:
+        cfg = self._overlay_config_from_settings().normalized()
+        try:
+            self.overlay.configure(cfg)
+        except Exception as exc:
+            self._log("WARNING", f"Overlay configuration skipped: {exc}")
+
+        should_listen = cfg.enabled and bool(cfg.toggle_hotkey)
+        if not should_listen:
+            self.overlay_hotkey_listener.stop()
+        else:
+            try:
+                parse_hotkey_spec(cfg.toggle_hotkey)
+                cur = self.overlay_hotkey_listener.status()
+                if not (cur.active and cur.combo == cfg.toggle_hotkey):
+                    st = self.overlay_hotkey_listener.rebind(cfg.toggle_hotkey)
+                    if st.backend_mode == "error":
+                        self._log("WARNING", f"Overlay hotkey '{cfg.toggle_hotkey}' could not bind: {st.last_error}")
+            except ValueError as exc:
+                self._log("WARNING", f"Overlay hotkey '{cfg.toggle_hotkey}' invalid: {exc}")
+                self.overlay_hotkey_listener.stop()
+            except Exception as exc:
+                self._log("WARNING", f"Overlay hotkey listener start failed: {exc}")
+
+        if cfg.enabled:
+            self.sync_overlay_state(refresh_case=True)
+
+    def _get_overlay_case_brief(self, case_id: int | None, *, force_refresh: bool = False) -> dict[str, Any] | None:
+        if case_id is None:
+            with self._overlay_cache_lock:
+                self._overlay_brief_cache = (None, None)
+            return None
+        with self._overlay_cache_lock:
+            cached_cid, cached_brief = self._overlay_brief_cache
+            if not force_refresh and cached_cid == case_id and cached_brief is not None:
+                return cached_brief
+        try:
+            brief = services.get_test_case_brief(int(case_id))
+        except Exception:
+            brief = None
+        with self._overlay_cache_lock:
+            self._overlay_brief_cache = (case_id, brief)
+        return brief
+
+    def _record_saved_run_for_overlay(
+        self,
+        case_id: int,
+        run_id: int | None,
+        *,
+        osltt_payload: dict[str, Any] | None = None,
+        present_mode_counts: dict[str, int] | None = None,
+    ) -> None:
+        pm_summary: dict[str, Any] | None = None
+        osltt_summary: dict[str, Any] | None = None
+
+        if osltt_payload is not None:
+            meas = osltt_payload.get("measurements") or []
+            vals = [
+                float(m["total_system_input_lag_ms"])
+                for m in meas
+                if isinstance(m, dict)
+                and m.get("total_system_input_lag_ms") is not None
+                and not m.get("is_excluded")
+            ]
+            failed = int(osltt_payload.get("failed_shots") or 0)
+            if vals:
+                osltt_summary = {
+                    "e2e_avg_ms": sum(vals) / float(len(vals)),
+                    "e2e_min_ms": min(vals),
+                    "e2e_max_ms": max(vals),
+                    "valid_shots": len(vals),
+                    "total_shots": len(vals) + failed,
+                }
+
+        if run_id is not None:
+            try:
+                run_data = services.list_test_runs(int(case_id))
+                target_run = next(
+                    (r for r in (run_data.get("runs") or []) if int(r["id"]) == int(run_id)),
+                    None,
+                )
+                if target_run is not None:
+                    pm_summary = target_run
+            except Exception:
+                pm_summary = None
+
+        with self._overlay_cache_lock:
+            self._overlay_brief_cache = (None, None)
+            if self._overlay_saved_case_id != int(case_id):
+                self._overlay_saved_pm_summary = None
+                self._overlay_saved_pm_mode_counts = None
+                self._overlay_saved_osltt_summary = None
+            self._overlay_saved_case_id = int(case_id)
+            if pm_summary is not None:
+                self._overlay_saved_pm_summary = pm_summary
+            if present_mode_counts is not None:
+                self._overlay_saved_pm_mode_counts = dict(present_mode_counts)
+            if osltt_summary is not None:
+                self._overlay_saved_osltt_summary = osltt_summary
+            self._overlay_saved_active = True
+
+        self.sync_overlay_state(refresh_case=True)
+
+    def _on_bus_event_for_overlay(self, ev: dict[str, Any]) -> None:
+        if not self.settings.overlay_enabled:
+            return
+        src = str(ev.get("source") or "")
+        kind = str(ev.get("kind") or "")
+        if src == "OVERLAY":
+            return
+        if src == "PM_BRIDGE" and kind in ("recording", "standalone_tick"):
+            self.sync_overlay_state(throttle_key="pm_tick", min_interval_s=1.0)
+            return
+        if src == "OSLTT_SERIAL" and kind == "shot":
+            with self._overlay_cache_lock:
+                self._overlay_saved_active = False
+            self.sync_overlay_state()
+            return
+        if src == "PM_BRIDGE" and kind in ("started", "recording_started", "locked"):
+            with self._overlay_cache_lock:
+                self._overlay_saved_active = False
+            self.sync_overlay_state()
+            return
+        if src in ("OSLTT_SERIAL", "PM_BRIDGE", "AUTO_CONVERGE"):
+            if kind in (
+                "connected",
+                "disconnected",
+                "armed",
+                "aborted",
+                "run_empty",
+                "waiting_for_process",
+                "waiting_for_frames",
+                "stopped_event",
+                "finished",
+                "error",
+                "started",
+                "tick",
+            ):
+                self.sync_overlay_state()
+
+    def sync_overlay_state(
+        self,
+        *,
+        refresh_case: bool = False,
+        throttle_key: str | None = None,
+        min_interval_s: float = 0.0,
+    ) -> None:
+        """Compute current live capture state and push a deduplicated JSON frame to the native overlay."""
+        if not self.settings.overlay_enabled:
+            return
+        try:
+            armed_cid = self.armed_case_id
+            armed_tc = self._get_overlay_case_brief(armed_cid, force_refresh=refresh_case)
+            o_snap = self.osltt.snapshot()
+            b_snap = self.bridge.snapshot()
+            st_snap = self.standalone_bridge_snapshot()
+            ac_snap = self.auto_converge.snapshot()
+            b_avail = self.bridge_availability()
+            hw_st = self.hwinfo.snapshot_status()
+            hw_health = self.hwinfo.last_health()
+            s = self.settings
+
+            with self._overlay_cache_lock:
+                saved_active = (
+                    self._overlay_saved_active
+                    and armed_cid is not None
+                    and self._overlay_saved_case_id == armed_cid
+                )
+                saved_pm = self._overlay_saved_pm_summary if saved_active else None
+                saved_pm_counts = self._overlay_saved_pm_mode_counts if saved_active else None
+                saved_osltt = self._overlay_saved_osltt_summary if saved_active else None
+
+            osltt_capturing = o_snap.state == "RUNNING"
+            pm_capturing = b_snap.state == "RECORDING"
+            is_capturing = osltt_capturing or pm_capturing
+            is_cooldown = (
+                (st_snap.active and st_snap.phase == "COUNTDOWN")
+                or (ac_snap.running and ac_snap.state == "COOLDOWN")
+            )
+
+            if is_capturing:
+                status = "CAPTURING"
+            elif is_cooldown:
+                status = "COOLDOWN"
+            elif saved_active and (saved_pm is not None or saved_osltt is not None):
+                status = "SAVED"
+            elif armed_tc is not None:
+                status = "ARMED"
+            else:
+                status = "IDLE"
+
+            progress: dict[str, Any] = {"mode": "none"}
+            stats: list[dict[str, str]] = []
+            warning_banner: dict[str, str] | None = None
+
+            if osltt_capturing or (o_snap.state == "ARMED" and o_snap.connected):
+                n_valid = len(o_snap.shots)
+                total_shots = max(1, int(o_snap.target_shots or 1))
+                frac = min(1.0, float(n_valid) / float(total_shots))
+                vals = [sh.total_system_input_lag_ms for sh in o_snap.shots]
+                if osltt_capturing:
+                    last_part = f"Last E2E: {vals[-1]:.1f} ms" if vals else "Waiting for trigger"
+                    sub_lbl = f"{last_part} · {int(o_snap.failed_shots)} rejected"
+                    lbl = f"{n_valid} / {total_shots} shots"
+                else:
+                    lbl = f"0 / {total_shots} shots"
+                    sub_lbl = "Press OSLTT button to start"
+                progress = {
+                    "mode": "osltt",
+                    "current": n_valid,
+                    "total": total_shots,
+                    "fraction": round(frac, 4),
+                    "label": lbl,
+                    "sublabel": sub_lbl,
+                }
+                if vals:
+                    live_osltt = {
+                        "e2e_avg_ms": sum(vals) / float(len(vals)),
+                        "e2e_min_ms": min(vals),
+                        "e2e_max_ms": max(vals),
+                        "valid_shots": len(vals),
+                        "total_shots": len(vals) + int(o_snap.failed_shots),
+                    }
+                    stats = build_overlay_stats_from_run(None, osltt_summary=live_osltt)
+            elif pm_capturing:
+                frames = int(b_snap.frames or 0)
+                if st_snap.active and st_snap.phase == "RECORDING":
+                    elapsed = max(0.0, float(st_snap.elapsed_s))
+                    dur = max(0.0, float(st_snap.duration_s))
+                else:
+                    rec_mono = self.bridge.recording_started_mono
+                    elapsed = max(0.0, time.monotonic() - rec_mono) if rec_mono is not None else 0.0
+                    dur = 0.0
+                if dur > 0.0:
+                    frac = min(1.0, elapsed / dur)
+                    lbl = f"Capturing · {int(round(elapsed))} / {int(round(dur))} s · {frames:,} frames"
+                else:
+                    frac = 1.0 if frames > 0 else 0.0
+                    lbl = f"Capturing · {int(round(elapsed))} s · {frames:,} frames"
+                sub_bits: list[str] = []
+                if b_snap.lock_fps and float(b_snap.lock_fps) > 0:
+                    sub_bits.append(f"{float(b_snap.lock_fps):.0f} FPS")
+                if b_snap.gpu_power_w is not None:
+                    sub_bits.append(f"{float(b_snap.gpu_power_w):.0f} W")
+                progress = {
+                    "mode": "presentmon",
+                    "current": int(round(elapsed)),
+                    "total": int(round(dur)),
+                    "fraction": round(frac, 4),
+                    "label": lbl,
+                    "sublabel": " · ".join(sub_bits),
+                }
+            elif is_cooldown:
+                if st_snap.active and st_snap.phase == "COUNTDOWN":
+                    rem = max(0.0, float(st_snap.countdown_remaining_s))
+                    tot = max(0.1, float(st_snap.delay_s or rem or 1.0))
+                    progress = {
+                        "mode": "presentmon",
+                        "current": int(round(tot - rem)),
+                        "total": int(round(tot)),
+                        "fraction": round(min(1.0, max(0.0, (tot - rem) / tot)), 4),
+                        "label": f"Lead-in countdown · {rem:.1f} s",
+                        "sublabel": "Press hotkey to cancel",
+                    }
+                else:
+                    progress = {
+                        "mode": "presentmon",
+                        "current": 0,
+                        "total": 0,
+                        "fraction": 0.5,
+                        "label": "Auto-Converge Cooldown",
+                        "sublabel": str(ac_snap.message or "Phase reset"),
+                    }
+            elif status == "SAVED":
+                stats, warning_banner = build_overlay_stats_and_warning_from_run(
+                    saved_pm,
+                    osltt_summary=saved_osltt,
+                    present_mode_counts=saved_pm_counts,
+                )
+
+            sources = build_overlay_sources(
+                capture_source=s.capture_source,
+                bridge_available=bool(b_avail.get("available")),
+                bridge_state=b_snap.state,
+                osltt_connected=bool(o_snap.connected),
+                osltt_state=o_snap.state,
+                hwinfo_enabled=bool(s.hwinfo_enabled),
+                hwinfo_recording=bool(hw_st.get("recording")),
+                hwinfo_offline=bool(hw_st.get("status") == "ERROR" or (hw_health is not None and not hw_health.connected)),
+                hwinfo_sensor_count=len(s.hwinfo_selected_sensor_ids or ()),
+            )
+
+            payload = build_overlay_state_payload(
+                status=status,
+                visible=True,
+                armed_tc=armed_tc,
+                run_count=armed_tc.get("run_count") if armed_tc else None,
+                target_runs=armed_tc.get("target_runs_per_case") if armed_tc else None,
+                sources=sources,
+                progress=progress,
+                stats=stats,
+                warning=warning_banner,
+            )
+            self.overlay.send_state(
+                payload,
+                is_capturing=is_capturing,
+                throttle_key=throttle_key,
+                min_interval_s=min_interval_s,
+            )
+        except Exception:
+            # Strictly fail-soft: overlay errors must never impact capture
+            pass
 
     def _sync_bridge_hotkey_listener(self) -> HotkeyListenerStatus:
         """Keep global hotkey listener active ONLY when PresentMon Bridge + bridge_hotkey_enabled."""
@@ -1499,6 +1922,8 @@ class CaptureManager:
                     run_environment=run_env,
                 )
                 self._record_run_activity(case_id, run_id, "PRESENTMON")
+            pm_mode_counts = extract_present_mode_counts_from_csv(raw_csv)
+            self._record_saved_run_for_overlay(case_id, run_id, present_mode_counts=pm_mode_counts)
             tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
             if early_stop:
                 self._emit_ui(
@@ -1624,6 +2049,7 @@ class CaptureManager:
                 name=f"pm-bridge-sync-stop-{case_id}",
                 daemon=True,
             ).start()
+        self._record_saved_run_for_overlay(case_id, run_id, osltt_payload=payload)
 
     # --- Tier 1 Folder Watcher ---
 
@@ -1800,6 +2226,8 @@ class CaptureManager:
                         process_snapshot=proc_snap,
                     )
                     self._record_run_activity(case_id, run_id, source)
+                    pm_mode_counts = extract_present_mode_counts_from_csv(raw)
+                    self._record_saved_run_for_overlay(case_id, run_id, present_mode_counts=pm_mode_counts)
                     tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
                     self._emit_ui(
                         "ingested",
@@ -1821,6 +2249,8 @@ class CaptureManager:
                         process_snapshot=proc_snap,
                     )
                     self._record_run_activity(case_id, run_id, source)
+                    pm_mode_counts = extract_present_mode_counts_from_csv(raw)
+                    self._record_saved_run_for_overlay(case_id, run_id, present_mode_counts=pm_mode_counts)
                     tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
                     self._emit_ui(
                         "ingested",

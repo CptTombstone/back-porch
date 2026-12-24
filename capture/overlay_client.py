@@ -1,0 +1,837 @@
+"""Event-driven IPC client for the Native DirectComposition HUD Overlay (`backporch-overlay.exe`).
+
+Design invariants:
+- Strictly fail-soft: missing binary or subprocess errors never block or disrupt capture.
+- Deduplicates identical canonical JSON payloads before writing to `stdin`.
+- Immediate delivery for state transitions, OSLTT shots, and run saves; 1 Hz throttle for
+  continuous PresentMon elapsed-time ticks.
+- Shares Workbench pill extraction and centralized palette tokens from `ui/colors.py` and
+  `analysis/invariants.py` (single source of truth).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable
+
+from analysis.invariants import (
+    classify_present_mode,
+    evaluate_run_present_mode,
+    fg_factor_label,
+    fg_stages_for_case,
+    short_present_mode,
+)
+from db import BASE_DIR
+from ui.colors import (
+    OVERLAY_SOURCE_COLORS,
+    OVERLAY_STAT_COLORS,
+    OVERLAY_STATUS_STYLES,
+    OVERLAY_WARNING_BANNER_STYLE,
+    build_case_pill_specs,
+)
+
+_CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+
+OVERLAY_CORNER_OPTIONS: dict[str, str] = {
+    "tl": "Top-Left",
+    "tr": "Top-Right",
+    "bl": "Bottom-Left",
+    "br": "Bottom-Right",
+}
+
+OVERLAY_SCALE_OPTIONS: dict[float, str] = {
+    0.85: "0.85x",
+    1.0: "1.0x",
+    1.15: "1.15x",
+    1.25: "1.25x",
+    1.5: "1.5x",
+}
+
+OVERLAY_VISIBILITY_OPTIONS: dict[str, str] = {
+    "always": "Always On",
+    "auto_cloak_capture": "Auto-Cloak During Capture",
+}
+
+_VALID_CORNERS = frozenset(OVERLAY_CORNER_OPTIONS.keys())
+_VALID_VISIBILITY_MODES = frozenset(OVERLAY_VISIBILITY_OPTIONS.keys())
+_MIN_SCALE = 0.75
+_MAX_SCALE = 1.75
+_MAX_AUTO_RESTARTS = 3
+_HEALTHY_UPTIME_RESET_S = 15.0
+
+
+def clamp_overlay_scale(value: Any, *, default: float = 1.15) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(_MIN_SCALE, min(_MAX_SCALE, round(v, 2)))
+
+
+def normalize_overlay_corner(value: Any, *, default: str = "tl") -> str:
+    raw = str(value or "").strip().lower()
+    return raw if raw in _VALID_CORNERS else default
+
+
+def normalize_overlay_visibility_mode(value: Any, *, default: str = "always") -> str:
+    raw = str(value or "").strip().lower()
+    return raw if raw in _VALID_VISIBILITY_MODES else default
+
+
+def resolve_overlay_exe_path(repo_root: Path = BASE_DIR) -> Path | None:
+    """Resolve `backporch-overlay.exe` from repo build output or bundled release locations."""
+    root = Path(repo_root).resolve()
+    candidates = (
+        root / "native" / "overlay" / "build" / "backporch-overlay.exe",
+        root / "tools" / "backporch-overlay.exe",
+        root / "backporch-overlay.exe",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def check_overlay_availability(repo_root: Path = BASE_DIR) -> dict[str, Any]:
+    """Return availability status and path for `backporch-overlay.exe`."""
+    exe = resolve_overlay_exe_path(repo_root)
+    if exe is None:
+        return {
+            "available": False,
+            "exe_path": "",
+            "reason": "Binary missing — run native/overlay/build.ps1",
+        }
+    return {
+        "available": True,
+        "exe_path": str(exe),
+        "reason": "Ready",
+    }
+
+
+def list_overlay_monitors(
+    repo_root: Path = BASE_DIR,
+    *,
+    timeout_s: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Query connected displays via `backporch-overlay.exe --list-monitors` with safe fallback."""
+    fallback = [
+        {"index": 0, "name": "Primary Monitor", "width": 0, "height": 0, "dpi": 96, "primary": True}
+    ]
+    exe = resolve_overlay_exe_path(repo_root)
+    if exe is None:
+        return fallback
+    try:
+        proc = subprocess.run(
+            [str(exe), "--list-monitors"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_s,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            return fallback
+        parsed = json.loads((proc.stdout or "").strip() or "[]")
+        if not isinstance(parsed, list) or not parsed:
+            return fallback
+        monitors: list[dict[str, Any]] = []
+        for idx, item in enumerate(parsed):
+            if not isinstance(item, dict):
+                continue
+            monitors.append(
+                {
+                    "index": int(item.get("index", idx)),
+                    "name": str(item.get("name") or f"Display {idx + 1}"),
+                    "width": int(item.get("width") or 0),
+                    "height": int(item.get("height") or 0),
+                    "dpi": int(item.get("dpi") or 96),
+                    "primary": bool(item.get("primary", idx == 0)),
+                }
+            )
+        return monitors or fallback
+    except Exception:
+        return fallback
+
+
+def format_monitor_option_label(mon: dict[str, Any]) -> str:
+    idx = int(mon.get("index") or 0)
+    name = str(mon.get("name") or f"Display {idx + 1}")
+    w = int(mon.get("width") or 0)
+    h = int(mon.get("height") or 0)
+    dpi = int(mon.get("dpi") or 96)
+    res_part = f" ({w}×{h}" + (f" @ {int(round(dpi / 96.0 * 100))}%" if dpi > 0 else "") + ")" if (w > 0 and h > 0) else ""
+    prim = " · Primary" if mon.get("primary") else ""
+    return f"#{idx}: {name}{res_part}{prim}"
+
+
+@dataclass(frozen=True)
+class OverlayConfig:
+    enabled: bool = False
+    monitor_index: int = 0
+    corner: str = "tl"
+    scale: float = 1.15
+    visibility_mode: str = "always"
+    toggle_hotkey: str = ""
+
+    def normalized(self) -> OverlayConfig:
+        return OverlayConfig(
+            enabled=bool(self.enabled),
+            monitor_index=max(0, int(self.monitor_index)),
+            corner=normalize_overlay_corner(self.corner),
+            scale=clamp_overlay_scale(self.scale),
+            visibility_mode=normalize_overlay_visibility_mode(self.visibility_mode),
+            toggle_hotkey=str(self.toggle_hotkey or "").strip(),
+        )
+
+
+@dataclass(frozen=True)
+class OverlayStatus:
+    enabled: bool = False
+    available: bool = False
+    running: bool = False
+    visible: bool = False
+    cloaked: bool = False
+    manual_hidden: bool = False
+    exe_path: str = ""
+    reason: str = ""
+    restart_count: int = 0
+    last_error: str | None = None
+
+
+def resolve_overlay_visibility(
+    *,
+    enabled: bool,
+    visibility_mode: str,
+    is_capturing: bool,
+    manual_hidden: bool,
+) -> bool:
+    """Compute effective overlay visibility from settings, capture state, and manual override."""
+    if not enabled or manual_hidden:
+        return False
+    mode = normalize_overlay_visibility_mode(visibility_mode)
+    if mode == "auto_cloak_capture" and is_capturing:
+        return False
+    return True
+
+
+def _case_fg_short(tc: dict[str, Any]) -> str:
+    fg_stages = fg_stages_for_case(tc)
+    if fg_stages:
+        bits = []
+        for s in fg_stages:
+            name = str(s.get("technology_name") or "").strip()
+            factor = fg_factor_label(s.get("mode"), s.get("multiplier"), s.get("target_fps"))
+            bits.append(f"{name} {factor}".strip())
+        return " + ".join(bits)
+    if tc.get("fg_technology"):
+        factor = fg_factor_label(tc.get("fg_mode"), tc.get("fg_multiplier"), tc.get("fg_target_fps"))
+        return f"{tc['fg_technology']} {factor}".strip()
+    return "Baseline"
+
+
+def build_overlay_case_title(tc: dict[str, Any] | None) -> str:
+    """Build crisp Workbench-style header title for the armed case (or Back Porch standby)."""
+    if not tc:
+        return "Back Porch — Standby"
+    cid = tc.get("id")
+    app = str(tc.get("app_title") or tc.get("tested_app") or "").strip()
+    fg = _case_fg_short(tc)
+    prefix = f"#{int(cid)} " if cid is not None else ""
+    if app and fg:
+        return f"{prefix}{app} — {fg}"
+    return f"{prefix}{app or fg or 'Armed Case'}"
+
+
+def build_overlay_case_pills(
+    tc: dict[str, Any] | None,
+    *,
+    run_count: int | None = None,
+    target_runs: int | None = None,
+) -> list[dict[str, str]]:
+    """Build overlay pill payloads directly from the shared Workbench pill builder."""
+    if not tc:
+        return []
+    specs = build_case_pill_specs(
+        tc,
+        invariants=None,
+        dark_mode=True,
+        show_scene_tag=True,
+        include_run_counter=True,
+        run_count=run_count,
+        target_runs=target_runs,
+    )
+    return [
+        {
+            "text": str(sp["text"]),
+            "bg": str(sp["bg"]),
+            "border": str(sp["border"]),
+            "fg": str(sp["fg"]),
+        }
+        for sp in specs
+        if str(sp.get("text") or "").strip()
+    ]
+
+
+def build_overlay_sources(
+    *,
+    capture_source: str,
+    bridge_available: bool,
+    bridge_state: str,
+    osltt_connected: bool,
+    osltt_state: str,
+    hwinfo_enabled: bool = False,
+    hwinfo_recording: bool = False,
+    hwinfo_offline: bool = False,
+    hwinfo_sensor_count: int = 0,
+) -> list[dict[str, str]]:
+    """Build compact inline capture source readiness indicators."""
+    sources: list[dict[str, str]] = []
+
+    b_st = str(bridge_state or "IDLE").upper()
+    if b_st == "RECORDING":
+        pm_lbl, pm_clr = "Recording", OVERLAY_SOURCE_COLORS["active"]
+    elif b_st == "LOCKED":
+        pm_lbl, pm_clr = "Locked", OVERLAY_SOURCE_COLORS["ok"]
+    elif b_st in ("STARTING", "WAITING_PROCESS", "WAITING_FRAMES", "STOPPING"):
+        pm_lbl, pm_clr = b_st.replace("_", " ").title(), OVERLAY_SOURCE_COLORS["warn"]
+    elif b_st == "ERROR":
+        pm_lbl, pm_clr = "Error", OVERLAY_SOURCE_COLORS["error"]
+    elif bridge_available:
+        pm_lbl, pm_clr = "Ready", OVERLAY_SOURCE_COLORS["ok"]
+    else:
+        pm_lbl, pm_clr = "Unavailable", OVERLAY_SOURCE_COLORS["muted"]
+    sources.append({"label": "PM Bridge", "state": pm_lbl, "color": pm_clr})
+
+    o_st = str(osltt_state or "DISCONNECTED").upper()
+    if osltt_connected:
+        if o_st == "RUNNING":
+            o_lbl, o_clr = "Capturing", OVERLAY_SOURCE_COLORS["active"]
+        elif o_st == "ARMED":
+            o_lbl, o_clr = "Armed", OVERLAY_SOURCE_COLORS["warn"]
+        else:
+            o_lbl, o_clr = "Ready", OVERLAY_SOURCE_COLORS["ok"]
+        sources.append({"label": "OSLTT", "state": o_lbl, "color": o_clr})
+    elif str(capture_source or "").upper() == "OSLTT_COMPANION":
+        sources.append({"label": "OSLTT", "state": "Standby", "color": OVERLAY_SOURCE_COLORS["muted"]})
+
+    if hwinfo_enabled:
+        if hwinfo_recording:
+            h_lbl, h_clr = "Polling", OVERLAY_SOURCE_COLORS["active"]
+        elif hwinfo_offline:
+            h_lbl, h_clr = "Offline", OVERLAY_SOURCE_COLORS["error"]
+        elif hwinfo_sensor_count > 0:
+            h_lbl, h_clr = "Ready", OVERLAY_SOURCE_COLORS["ok"]
+        else:
+            h_lbl, h_clr = "0 sensors", OVERLAY_SOURCE_COLORS["warn"]
+        sources.append({"label": "HWiNFO", "state": h_lbl, "color": h_clr})
+
+    return sources
+
+
+def build_mpo_warning_banner(
+    dominant_mode: str | None,
+    present_mode_counts: dict[str, int] | None = None,
+    *,
+    mixed_warn_threshold: float = 0.05,
+) -> dict[str, str] | None:
+    """Return a styled amber warning banner dict if PresentMode fell back out of hardware flip, else None."""
+    ev = evaluate_run_present_mode(
+        dominant_mode,
+        present_mode_counts,
+        mixed_warn_threshold=mixed_warn_threshold,
+    )
+    if ev["status"] != "warn" or not ev.get("warning_text"):
+        return None
+    return {
+        "text": str(ev["warning_text"]),
+        "bg": OVERLAY_WARNING_BANNER_STYLE["bg"],
+        "border": OVERLAY_WARNING_BANNER_STYLE["border"],
+        "fg": OVERLAY_WARNING_BANNER_STYLE["fg"],
+    }
+
+
+def build_overlay_stats_and_warning_from_run(
+    run_summary: dict[str, Any] | None = None,
+    *,
+    osltt_summary: dict[str, Any] | None = None,
+    present_mode_counts: dict[str, int] | None = None,
+) -> tuple[list[dict[str, str]], dict[str, str] | None]:
+    """Build 2-4 compact mono stat columns (with `value_color`) plus optional MPO fallback `warning`."""
+    stats: list[dict[str, str]] = []
+    rs = run_summary or {}
+    os_sum = osltt_summary or {}
+
+    ft = rs.get("frame_time") if isinstance(rs.get("frame_time"), dict) else {}
+    fps_st = rs.get("framerate_stats") if isinstance(rs.get("framerate_stats"), dict) else {}
+    lat_st = rs.get("stats") if isinstance(rs.get("stats"), dict) else {}
+    pc_st = rs.get("pc_latency_stats") if isinstance(rs.get("pc_latency_stats"), dict) else {}
+
+    # 1. Frametime Geomean / Avg FT (PresentMon)
+    ft_gm = (
+        rs.get("ft_geomean_ms")
+        or fps_st.get("geomean_ft_ms")
+        or fps_st.get("avg_ft_ms")
+        or ft.get("avg_ms_between_display_change")
+        or ft.get("avg_ms_between_presents")
+    )
+    ft_p99 = (
+        rs.get("ft_p99_ms")
+        or fps_st.get("p99_ft_ms")
+        or ft.get("p99_ms_between_display_change")
+        or ft.get("p99_ms_between_presents")
+    )
+    pc_lat = (
+        rs.get("pc_latency_ms")
+        or pc_st.get("geomean")
+        or pc_st.get("median")
+        or ft.get("avg_ms_until_displayed")
+    )
+    raw_pm_mode = rs.get("present_mode") or ft.get("present_mode")
+    eff_counts = (
+        present_mode_counts
+        if present_mode_counts is not None
+        else (rs.get("present_mode_counts") if isinstance(rs.get("present_mode_counts"), dict) else None)
+    )
+    pm_eval = evaluate_run_present_mode(raw_pm_mode, eff_counts)
+    present_mode = str(pm_eval["short_label"] or "")
+    pm_status = str(pm_eval["status"])
+    pm_clr = (
+        OVERLAY_STAT_COLORS["positive"]
+        if pm_status == "ok"
+        else (OVERLAY_STAT_COLORS["warn"] if pm_status == "warn" else OVERLAY_STAT_COLORS["muted"])
+    )
+    warning_banner = build_mpo_warning_banner(raw_pm_mode, eff_counts)
+
+    # OSLTT summary fields
+    e2e_avg = os_sum.get("e2e_geomean_ms") or os_sum.get("e2e_avg_ms")
+    if e2e_avg is None and str(rs.get("metric_source") or "").upper() == "OSLTT_TOTAL":
+        e2e_avg = lat_st.get("geomean") or lat_st.get("median")
+    e2e_min = os_sum.get("e2e_min_ms")
+    e2e_max = os_sum.get("e2e_max_ms")
+    if e2e_min is None and str(rs.get("metric_source") or "").upper() == "OSLTT_TOTAL":
+        e2e_min = lat_st.get("min")
+        e2e_max = lat_st.get("max")
+    osltt_valid = os_sum.get("valid_shots")
+    osltt_total = os_sum.get("total_shots")
+
+    has_pm = ft_gm is not None or ft_p99 is not None or bool(present_mode)
+    has_osltt = e2e_avg is not None
+
+    if has_pm and has_osltt:
+        if ft_gm is not None:
+            stats.append({"label": "GEOMEAN", "value": f"{float(ft_gm):.2f} ms", "value_color": OVERLAY_STAT_COLORS["primary"]})
+        if ft_p99 is not None:
+            stats.append({"label": "P99", "value": f"{float(ft_p99):.2f} ms", "value_color": OVERLAY_STAT_COLORS["primary"]})
+        stats.append({"label": "E2E", "value": f"{float(e2e_avg):.1f} ms", "value_color": OVERLAY_STAT_COLORS["e2e"]})
+        if present_mode:
+            stats.append({"label": "PRESENT", "value": present_mode, "value_color": pm_clr})
+        return stats[:4], warning_banner
+
+    if has_pm:
+        if ft_gm is not None:
+            stats.append({"label": "GEOMEAN", "value": f"{float(ft_gm):.2f} ms", "value_color": OVERLAY_STAT_COLORS["primary"]})
+        if ft_p99 is not None:
+            stats.append({"label": "P99", "value": f"{float(ft_p99):.2f} ms", "value_color": OVERLAY_STAT_COLORS["primary"]})
+        if pc_lat is not None:
+            lbl = "PC LAT" if (rs.get("pc_latency_ms") or pc_st.get("geomean") or pc_st.get("median")) else "UNTIL DISP"
+            stats.append({"label": lbl, "value": f"{float(pc_lat):.1f} ms", "value_color": OVERLAY_STAT_COLORS["pc"]})
+        if present_mode:
+            stats.append({"label": "PRESENT", "value": present_mode, "value_color": pm_clr})
+        return stats[:4], warning_banner
+
+    if has_osltt:
+        stats.append({"label": "E2E AVG", "value": f"{float(e2e_avg):.1f} ms", "value_color": OVERLAY_STAT_COLORS["e2e"]})
+        if e2e_min is not None and e2e_max is not None:
+            stats.append(
+                {
+                    "label": "MIN / MAX",
+                    "value": f"{float(e2e_min):.1f} / {float(e2e_max):.1f}",
+                    "value_color": OVERLAY_STAT_COLORS["primary"],
+                }
+            )
+        if osltt_valid is not None:
+            tot = int(osltt_total) if osltt_total is not None else int(osltt_valid)
+            stats.append({"label": "VALID", "value": f"{int(osltt_valid)} / {tot}", "value_color": OVERLAY_STAT_COLORS["positive"]})
+        return stats[:4], None
+
+    return stats, warning_banner
+
+
+def build_overlay_stats_from_run(
+    run_summary: dict[str, Any] | None = None,
+    *,
+    osltt_summary: dict[str, Any] | None = None,
+    present_mode_counts: dict[str, int] | None = None,
+) -> list[dict[str, str]]:
+    """Build 2-4 compact mono stat columns from PresentMon and/or OSLTT run results."""
+    stats, _warn = build_overlay_stats_and_warning_from_run(
+        run_summary,
+        osltt_summary=osltt_summary,
+        present_mode_counts=present_mode_counts,
+    )
+    return stats
+
+
+def build_overlay_state_payload(
+    *,
+    status: str,
+    visible: bool,
+    armed_tc: dict[str, Any] | None = None,
+    run_count: int | None = None,
+    target_runs: int | None = None,
+    sources: list[dict[str, str]] | None = None,
+    progress: dict[str, Any] | None = None,
+    stats: list[dict[str, str]] | None = None,
+    warning: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Assemble the canonical newline-delimited JSON `state` message for `backporch-overlay.exe`."""
+    st_key = str(status or "IDLE").strip().upper()
+    st_style = OVERLAY_STATUS_STYLES.get(st_key, OVERLAY_STATUS_STYLES["IDLE"])
+
+    prog_obj = dict(progress) if isinstance(progress, dict) else {"mode": "none"}
+    if "mode" not in prog_obj:
+        prog_obj["mode"] = "none"
+
+    warn_obj = dict(warning) if (isinstance(warning, dict) and str(warning.get("text") or "").strip()) else None
+
+    return {
+        "type": "state",
+        "visible": bool(visible),
+        "header": {
+            "title": build_overlay_case_title(armed_tc),
+            "status": st_key,
+            "status_bg": st_style["bg"],
+            "status_border": st_style["border"],
+            "status_fg": st_style["fg"],
+            "status_dot": st_style["dot"],
+        },
+        "pills": build_overlay_case_pills(armed_tc, run_count=run_count, target_runs=target_runs),
+        "sources": list(sources or []),
+        "progress": prog_obj,
+        "warning": warn_obj,
+        "stats": list(stats or [])[:4],
+    }
+
+
+def _canonical_json(obj: dict[str, Any]) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+class NativeOverlayClient:
+    """Thread-safe subprocess client managing `backporch-overlay.exe` over UTF-8 `stdin` JSON lines."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path = BASE_DIR,
+        popen_factory: Callable[..., Any] | None = None,
+        clock: Callable[[], float] | None = None,
+        on_log: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._repo_root = Path(repo_root)
+        self._popen_factory = popen_factory or subprocess.Popen
+        self._clock = clock or time.monotonic
+        self._on_log = on_log
+
+        self._lock = threading.Lock()
+        self._config = OverlayConfig()
+        self._proc: Any = None
+        self._started_at: float = 0.0
+        self._restart_count: int = 0
+        self._last_error: str | None = None
+
+        self._manual_hidden: bool = False
+        self._last_visible: bool = False
+        self._last_is_capturing: bool = False
+        self._last_config_line: str | None = None
+        self._last_state_line: str | None = None
+        self._last_state_payload: dict[str, Any] | None = None
+        self._last_throttle_sent: dict[str, float] = {}
+
+    def _log(self, level: str, msg: str) -> None:
+        if self._on_log is not None:
+            try:
+                self._on_log(level, msg)
+            except Exception:
+                pass
+
+    def availability(self) -> dict[str, Any]:
+        return check_overlay_availability(self._repo_root)
+
+    def _is_proc_alive_locked(self) -> bool:
+        if self._proc is None:
+            return False
+        try:
+            return self._proc.poll() is None
+        except Exception:
+            return False
+
+    def _spawn_locked(self) -> bool:
+        avail = check_overlay_availability(self._repo_root)
+        if not avail["available"]:
+            self._last_error = str(avail["reason"])
+            return False
+
+        exe_path = avail["exe_path"]
+        cmd = [
+            exe_path,
+            "--monitor",
+            str(self._config.monitor_index),
+            "--corner",
+            self._config.corner,
+            "--scale",
+            f"{self._config.scale:.2f}",
+        ]
+        try:
+            self._proc = self._popen_factory(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            self._started_at = self._clock()
+            self._last_error = None
+            self._last_config_line = None
+            self._last_state_line = None
+            return True
+        except Exception as exc:
+            self._proc = None
+            self._last_error = str(exc)
+            self._log("WARNING", f"Native overlay failed to launch: {exc}")
+            return False
+
+    def _ensure_running_locked(self) -> bool:
+        if not self._config.enabled:
+            return False
+        if self._is_proc_alive_locked():
+            if self._restart_count > 0 and (self._clock() - self._started_at) >= _HEALTHY_UPTIME_RESET_S:
+                self._restart_count = 0
+            return True
+
+        # Process exited unexpectedly -> bounded auto-restart
+        if self._proc is not None:
+            self._proc = None
+            if self._restart_count >= _MAX_AUTO_RESTARTS:
+                self._last_error = "Overlay exited repeatedly; disabled until re-enabled"
+                return False
+            self._restart_count += 1
+            self._log("WARNING", f"Native overlay exited unexpectedly; restarting ({self._restart_count}/{_MAX_AUTO_RESTARTS})...")
+
+        return self._spawn_locked()
+
+    def _write_line_locked(self, line: str) -> bool:
+        if not self._ensure_running_locked():
+            return False
+        proc = self._proc
+        if proc is None or proc.stdin is None or getattr(proc.stdin, "closed", False):
+            return False
+        try:
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+            return True
+        except Exception as exc:
+            self._last_error = str(exc)
+            self._stop_proc_locked(graceful=False)
+            if self._restart_count < _MAX_AUTO_RESTARTS:
+                self._restart_count += 1
+                if self._spawn_locked() and self._proc is not None and self._proc.stdin is not None:
+                    try:
+                        self._proc.stdin.write(line + "\n")
+                        self._proc.stdin.flush()
+                        return True
+                    except Exception:
+                        self._stop_proc_locked(graceful=False)
+            return False
+
+    def _stop_proc_locked(self, *, graceful: bool = True) -> None:
+        proc = self._proc
+        self._proc = None
+        self._last_config_line = None
+        self._last_state_line = None
+        if proc is None:
+            return
+        if graceful:
+            try:
+                if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
+                    proc.stdin.write('{"type":"quit"}\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.5)
+                return
+            except Exception:
+                pass
+        else:
+            try:
+                if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
+                    proc.stdin.close()
+            except Exception:
+                pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+
+    def _build_config_msg_locked(self, visible: bool) -> dict[str, Any]:
+        return {
+            "type": "config",
+            "monitor": self._config.monitor_index,
+            "corner": self._config.corner,
+            "scale": self._config.scale,
+            "visible": bool(visible),
+        }
+
+    def configure(self, config: OverlayConfig) -> OverlayStatus:
+        """Apply overlay configuration, starting or stopping the subprocess as needed."""
+        norm = config.normalized()
+        with self._lock:
+            was_enabled = self._config.enabled
+            self._config = norm
+            if not norm.enabled:
+                self._manual_hidden = False
+                self._last_visible = False
+                self._restart_count = 0
+                self._stop_proc_locked(graceful=True)
+                return self._status_locked()
+
+            if not was_enabled:
+                self._restart_count = 0
+                self._last_error = None
+
+            vis = resolve_overlay_visibility(
+                enabled=norm.enabled,
+                visibility_mode=norm.visibility_mode,
+                is_capturing=self._last_is_capturing,
+                manual_hidden=self._manual_hidden,
+            )
+            self._last_visible = vis
+            if self._ensure_running_locked():
+                cfg_line = _canonical_json(self._build_config_msg_locked(vis))
+                if cfg_line != self._last_config_line:
+                    if self._write_line_locked(cfg_line):
+                        self._last_config_line = cfg_line
+                if self._last_state_payload is not None:
+                    replay = dict(self._last_state_payload)
+                    replay["visible"] = vis
+                    st_line = _canonical_json(replay)
+                    if st_line != self._last_state_line:
+                        if self._write_line_locked(st_line):
+                            self._last_state_line = st_line
+            return self._status_locked()
+
+    def set_manual_hidden(self, hidden: bool) -> bool:
+        """Manually hide or show the overlay (from UI button or toggle hotkey). Returns new `visible` state."""
+        with self._lock:
+            self._manual_hidden = bool(hidden)
+            vis = resolve_overlay_visibility(
+                enabled=self._config.enabled,
+                visibility_mode=self._config.visibility_mode,
+                is_capturing=self._last_is_capturing,
+                manual_hidden=self._manual_hidden,
+            )
+            self._last_visible = vis
+            if self._config.enabled:
+                cfg_line = _canonical_json(self._build_config_msg_locked(vis))
+                if cfg_line != self._last_config_line:
+                    if self._write_line_locked(cfg_line):
+                        self._last_config_line = cfg_line
+            return vis
+
+    def toggle_manual_hidden(self) -> bool:
+        """Toggle manual visibility override. Returns new `visible` state."""
+        with self._lock:
+            new_hidden = not self._manual_hidden
+        return self.set_manual_hidden(new_hidden)
+
+    def send_state(
+        self,
+        payload: dict[str, Any],
+        *,
+        is_capturing: bool = False,
+        throttle_key: str | None = None,
+        min_interval_s: float = 0.0,
+    ) -> bool:
+        """Send a state update (with deduplication, visibility state machine, and optional throttling).
+
+        Returns ``True`` if a line was written to the overlay process, ``False`` if skipped/disabled.
+        """
+        with self._lock:
+            self._last_is_capturing = bool(is_capturing)
+            vis = resolve_overlay_visibility(
+                enabled=self._config.enabled,
+                visibility_mode=self._config.visibility_mode,
+                is_capturing=self._last_is_capturing,
+                manual_hidden=self._manual_hidden,
+            )
+            vis_changed = vis != self._last_visible
+            self._last_visible = vis
+
+            out_payload = dict(payload)
+            out_payload["type"] = "state"
+            out_payload["visible"] = vis
+            self._last_state_payload = out_payload
+
+            if not self._config.enabled:
+                return False
+
+            line = _canonical_json(out_payload)
+            if line == self._last_state_line:
+                return False
+
+            now = self._clock()
+            if throttle_key and min_interval_s > 0.0 and not vis_changed:
+                last_t = self._last_throttle_sent.get(throttle_key)
+                if last_t is not None and (now - last_t) < min_interval_s:
+                    return False
+
+            if self._write_line_locked(line):
+                self._last_state_line = line
+                if throttle_key:
+                    self._last_throttle_sent[throttle_key] = now
+                return True
+            return False
+
+    def _status_locked(self) -> OverlayStatus:
+        avail = check_overlay_availability(self._repo_root)
+        running = self._is_proc_alive_locked()
+        visible = bool(self._config.enabled and running and self._last_visible)
+        cloaked = bool(self._config.enabled and running and not self._last_visible)
+        return OverlayStatus(
+            enabled=bool(self._config.enabled),
+            available=bool(avail["available"]),
+            running=running,
+            visible=visible,
+            cloaked=cloaked,
+            manual_hidden=bool(self._manual_hidden),
+            exe_path=str(avail["exe_path"]),
+            reason=str(avail["reason"]),
+            restart_count=int(self._restart_count),
+            last_error=self._last_error,
+        )
+
+    def status(self) -> OverlayStatus:
+        with self._lock:
+            return self._status_locked()
+
+    def shutdown(self) -> None:
+        """Stop `backporch-overlay.exe` cleanly on app exit."""
+        with self._lock:
+            self._config = replace(self._config, enabled=False)
+            self._last_visible = False
+            self._stop_proc_locked(graceful=True)

@@ -7,6 +7,17 @@ from typing import Any, Callable
 from nicegui import run, ui
 
 from capture.hotkey import parse_hotkey
+from capture.overlay_client import (
+    OVERLAY_CORNER_OPTIONS,
+    OVERLAY_SCALE_OPTIONS,
+    OVERLAY_VISIBILITY_OPTIONS,
+    check_overlay_availability,
+    clamp_overlay_scale,
+    format_monitor_option_label,
+    list_overlay_monitors,
+    normalize_overlay_corner,
+    normalize_overlay_visibility_mode,
+)
 from capture.presentmon_bridge import (
     check_bridge_availability,
     infer_target_process_from_case,
@@ -400,6 +411,93 @@ def open_watcher_settings_dialog(
                     compact=False,
                 )
 
+            with ui.column().classes("w-full pt-3 ll-divider-t gap-2.5"):
+                ov_avail = check_overlay_availability()
+                ov_st_now = manager.overlay_status()
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    ui.label("Native Overlay (DirectComposition)").classes("ll-section-label")
+                    if not ov_avail["available"]:
+                        ov_badge_txt, ov_badge_cls = "Binary missing — run native/overlay/build.ps1", "ll-badge-warn"
+                    elif ov_st_now.running and ov_st_now.visible:
+                        ov_badge_txt, ov_badge_cls = "Active", "ll-badge-ok"
+                    elif ov_st_now.running and ov_st_now.cloaked:
+                        ov_badge_txt, ov_badge_cls = "Cloaked", "ll-badge-info"
+                    else:
+                        ov_badge_txt, ov_badge_cls = "Stopped", "ll-badge-neutral"
+                    ov_status_badge = ui.label(ov_badge_txt).classes(f"ll-badge {ov_badge_cls} text-[0.66rem]")
+
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    ov_enabled_chk = ui.checkbox(
+                        "Enable Native DirectComposition HUD Overlay (MPO-safe, zero DLL injection)",
+                        value=bool(getattr(s, "overlay_enabled", False)),
+                    ).props("dense").classes("text-xs ll-text")
+
+                    def _do_toggle_ov_vis() -> None:
+                        if not manager.settings.overlay_enabled:
+                            ui.notify("Save with Native Overlay enabled first to test Show/Hide.", type="info")
+                            return
+                        now_vis = manager.toggle_overlay_visibility()
+                        if not ov_status_badge.is_deleted:
+                            ov_status_badge.set_text("Active" if now_vis else "Cloaked")
+                            ov_status_badge.classes(
+                                replace=f"ll-badge {'ll-badge-ok' if now_vis else 'll-badge-info'} text-[0.66rem]"
+                            )
+                        on_saved()
+
+                    ui.button(
+                        "Show / Hide",
+                        icon="visibility",
+                        color=None,
+                        on_click=_do_toggle_ov_vis,
+                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5 shrink-0").tooltip(
+                        "Quickly cloak or uncloak the active overlay via DWMWA_CLOAK"
+                    )
+
+                ov_monitors = list_overlay_monitors()
+                ov_mon_opts = {int(m["index"]): format_monitor_option_label(m) for m in ov_monitors}
+                cur_mon = int(getattr(s, "overlay_monitor_index", 0))
+                if cur_mon not in ov_mon_opts:
+                    ov_mon_opts[cur_mon] = f"#{cur_mon}: Display {cur_mon + 1}"
+
+                cur_scale = clamp_overlay_scale(getattr(s, "overlay_scale", 1.15))
+                ov_scale_opts = dict(OVERLAY_SCALE_OPTIONS)
+                if cur_scale not in ov_scale_opts:
+                    ov_scale_opts[cur_scale] = f"{cur_scale:g}x"
+
+                with ui.grid(columns=2).classes("w-full gap-2.5"):
+                    ov_mon_sel = ui.select(
+                        ov_mon_opts,
+                        value=cur_mon,
+                        label="Monitor",
+                    ).props("dense outlined options-dense")
+                    ov_corner_sel = ui.select(
+                        OVERLAY_CORNER_OPTIONS,
+                        value=normalize_overlay_corner(getattr(s, "overlay_corner", "tl")),
+                        label="Corner",
+                    ).props("dense outlined options-dense")
+                    ov_scale_sel = ui.select(
+                        ov_scale_opts,
+                        value=cur_scale,
+                        label="UI Scale",
+                    ).props("dense outlined options-dense")
+                    ov_vis_sel = ui.select(
+                        OVERLAY_VISIBILITY_OPTIONS,
+                        value=normalize_overlay_visibility_mode(getattr(s, "overlay_visibility_mode", "always")),
+                        label="Visibility Mode",
+                    ).props("dense outlined options-dense")
+
+                ov_hk_in = ui.input(
+                    "Optional Show/Hide Global Hotkey (blank = disabled)",
+                    value=str(getattr(s, "overlay_toggle_hotkey", "") or ""),
+                    placeholder="e.g. Ctrl+Shift+O or Alt+F10",
+                ).props("dense outlined").classes("w-full ll-num")
+                ov_hk_in.on("focus", lambda: manager.pause_bridge_hotkey("settings_edit"))
+                ov_hk_in.on("blur", lambda: manager.resume_bridge_hotkey("settings_edit"))
+                ui.label(
+                    "Auto-Cloak hides the HUD via DWMWA_CLOAK the instant capture begins (safe for OSLTT photodiode placement) "
+                    "and reveals SAVED summary stats when the run completes."
+                ).classes("text-[0.6875rem] ll-text-subtle")
+
         def _close_dlg() -> None:
             manager.resume_bridge_hotkey("settings_edit")
             dlg.close()
@@ -421,6 +519,14 @@ def open_watcher_settings_dialog(
             except ValueError as exc:
                 ui.notify(str(exc), type="warning")
                 return
+
+            ov_hk_val = (ov_hk_in.value or "").strip()
+            if ov_hk_val:
+                try:
+                    parse_hotkey(ov_hk_val)
+                except ValueError as exc:
+                    ui.notify(f"Invalid Overlay Hotkey: {exc}", type="warning")
+                    return
 
             manager.resume_bridge_hotkey("settings_edit")
             manager.patch_settings(
@@ -453,6 +559,12 @@ def open_watcher_settings_dialog(
                     min(5000, int(hw_ctrls["poll_sel"].value or DEFAULT_HWINFO_POLL_MS)),
                 ),
                 hwinfo_verify_tls=bool(hw_ctrls["tls_chk"].value),
+                overlay_enabled=bool(ov_enabled_chk.value),
+                overlay_monitor_index=max(0, int(ov_mon_sel.value if ov_mon_sel.value is not None else 0)),
+                overlay_corner=normalize_overlay_corner(ov_corner_sel.value),
+                overlay_scale=clamp_overlay_scale(ov_scale_sel.value),
+                overlay_visibility_mode=normalize_overlay_visibility_mode(ov_vis_sel.value),
+                overlay_toggle_hotkey=ov_hk_val,
             )
             ui.notify("Capture & bridge settings saved", type="positive")
             dlg.close()
@@ -463,6 +575,9 @@ def open_watcher_settings_dialog(
             ui.button("Save Settings", on_click=save).props("dense no-caps").classes("ll-btn-primary px-3.5")
 
     dlg.open()
+
+
+open_capture_settings_dialog = open_watcher_settings_dialog
 
 
 def _render_hw_connection_section(
@@ -748,6 +863,7 @@ def create_capture_drawer(
         ac_snap = manager.auto_converge.snapshot()
         hk_st = manager.bridge_hotkey_status()
         st_snap = manager.standalone_bridge_snapshot()
+        ov_st = manager.overlay_status()
         s = manager.settings
         return (
             bool(snap.connected),
@@ -780,6 +896,14 @@ def create_capture_drawer(
             s.osltt_dir,
             s.presentmon_dir,
             s.capframex_dir,
+            s.overlay_enabled,
+            s.overlay_monitor_index,
+            s.overlay_corner,
+            s.overlay_scale,
+            s.overlay_visibility_mode,
+            ov_st.running,
+            ov_st.visible,
+            ov_st.cloaked,
         )
 
     def _refresh_all_capture(*, force_body: bool = False) -> None:
@@ -1666,6 +1790,61 @@ def create_capture_drawer(
                         inline_persist=True,
                         compact=True,
                     )
+
+            # 4c. Compact Native Overlay (DirectComposition) Row
+            ov_st = manager.overlay_status()
+
+            def _toggle_overlay_enabled(e: Any) -> None:
+                manager.patch_settings(overlay_enabled=bool(e.value))
+                _refresh_all_capture(force_body=True)
+
+            def _quick_toggle_overlay_vis() -> None:
+                manager.toggle_overlay_visibility()
+                _refresh_all_capture(force_body=True)
+
+            with ui.column().classes("w-full pt-2.5 ll-divider-t gap-1.5"):
+                with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap"):
+                    ui.checkbox(
+                        "Native Overlay",
+                        value=bool(s.overlay_enabled),
+                        on_change=_toggle_overlay_enabled,
+                    ).props("dense").classes("text-xs font-semibold ll-text").tooltip(
+                        "MPO-safe DirectComposition HUD overlay (configured in Capture Settings)"
+                    )
+                    with ui.row().classes("items-center gap-1 flex-nowrap shrink-0"):
+                        if not ov_st.available:
+                            ui.label("Missing").classes("ll-badge ll-badge-warn text-[0.625rem]").tooltip(
+                                ov_st.reason
+                            )
+                        elif not s.overlay_enabled:
+                            ui.label("Off").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+                        elif ov_st.running and ov_st.visible:
+                            ui.label("Active").classes("ll-badge ll-badge-ok text-[0.625rem]")
+                        elif ov_st.running and ov_st.cloaked:
+                            ui.label("Cloaked").classes("ll-badge ll-badge-info text-[0.625rem]")
+                        else:
+                            ui.label("Stopped").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+
+                        if s.overlay_enabled and ov_st.available:
+                            ui.button(
+                                "Hide" if ov_st.visible else "Show",
+                                color=None,
+                                on_click=_quick_toggle_overlay_vis,
+                            ).props("flat dense no-caps").classes("ll-btn-ghost text-[0.66rem] px-1.5")
+
+                        ui.button(
+                            icon="tune",
+                            on_click=lambda: open_watcher_settings_dialog(
+                                manager, lambda: (_refresh_all_capture(force_body=True), on_workspace_refresh())
+                            ),
+                        ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip(
+                            "Configure Overlay Monitor, Corner, Scale, Auto-Cloak & Hotkey"
+                        )
+                if s.overlay_enabled:
+                    mode_short = "Auto-Cloak" if s.overlay_visibility_mode == "auto_cloak_capture" else "Always On"
+                    ui.label(
+                        f"Display #{s.overlay_monitor_index} · {s.overlay_corner.upper()} · {s.overlay_scale:g}x · {mode_short}"
+                    ).classes("text-[0.66rem] ll-num ll-text-subtle pl-6")
 
             # 5. Recent Ingest Log (scoped refreshable so log updates don't rebuild drawer inputs)
             activity_log_section()
