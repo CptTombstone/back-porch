@@ -37,8 +37,16 @@ from analysis.metrics import (
 )
 from analysis.pareto import extract_effective_fps
 from capture.process_identity import list_candidate_game_processes
+from analysis.sc_telemetry import leaf_location as _sc_leaf_location, short_shard_id as _sc_short_shard
 from capture.watcher import CaptureManager
-from hwinfo_watchlist import extract_12vhpwr_pin_summary
+from hwinfo_watchlist import (
+    extract_12vhpwr_pin_summary,
+    extract_hwinfo_device_names,
+    extract_promoted_hwinfo_kpis,
+    group_and_sort_hwinfo_summaries,
+    is_thermal_limit_flag,
+    summarize_hwinfo_limits,
+)
 from pipeline_analysis import BottleneckResult
 from pipeline_overlays import (
     HWINFO_OVERLAY_GROUP,
@@ -104,6 +112,7 @@ from ui.helpers import (
 )
 from ui.refresh_coalescer import guard_refreshable
 from ui.sc_telemetry_views import (
+    open_sc_series_dialog,
     render_sc_case_confounds_banner,
     render_sc_run_badges,
     render_sc_run_telemetry_panel,
@@ -254,13 +263,24 @@ def _fmt_hwinfo_val(val: float | None, unit: str) -> str:
     return f"{float(val):.2f}"
 
 
+def _fmt_clock_ghz(mhz: float | None) -> str:
+    if mhz is None:
+        return "—"
+    v = float(mhz)
+    if v >= 1000.0:
+        return f"{v / 1000.0:.2f} GHz"
+    return f"{round(v)} MHz"
+
+
 def _render_12vhpwr_pin_widget(
     pin_summary: dict[str, Any],
     *,
+    gpu_power_avg_w: float | None = None,
+    gpu_power_peak_w: float | None = None,
     dark_mode: bool = True,
     compact: bool = False,
 ) -> None:
-    """Render a compact WireView Pro II-inspired 6-bar 12V-2x6 / 12VHPWR pin current distribution widget."""
+    """Render a tall half-width WireView Pro II-inspired 6-bar 12V-2x6 pin current + GPU power widget."""
     pins = pin_summary.get("pins") or []
     if len(pins) != 6:
         return
@@ -274,58 +294,55 @@ def _render_12vhpwr_pin_widget(
     peak_lvl = str(pin_summary.get("peak_level") or "cool")
     spread_a = float(pin_summary.get("imbalance_delta_a") or 0.0)
     spread_warn = bool(pin_summary.get("imbalance_warn"))
-    total_w = pin_summary.get("total_power_w")
-    total_max_w = pin_summary.get("total_power_max_w")
-    conn_temp = pin_summary.get("connector_temp_c")
+    conn_w = pin_summary.get("total_power_w")
+    conn_max_w = pin_summary.get("total_power_max_w")
+    eff_pwr_avg = gpu_power_avg_w if gpu_power_avg_w is not None else conn_w
+    eff_pwr_peak = gpu_power_peak_w if gpu_power_peak_w is not None else conn_max_w
+    pwr_is_gpu = gpu_power_avg_w is not None or gpu_power_peak_w is not None
     src_dev = str(pin_summary.get("source_device") or "12V-2x6")
 
-    bar_h_px = 68 if compact else 78
+    bar_h_px = 94 if compact else 112
     peak_clr = p_pal.get(peak_lvl, p_pal["cool"])
 
-    with ui.column().classes("w-full p-2 rounded ll-border gap-1.5").style(
+    with ui.column().classes("w-full h-full p-2.5 rounded ll-border gap-1.5 justify-between").style(
         "background: rgba(148, 163, 184, 0.04);"
     ):
-        # Header row
-        with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
-            ui.label("12V-2x6 / 12VHPWR Pin Current").classes(
-                "text-[0.65rem] font-semibold uppercase tracking-wide ll-text-muted truncate"
+        # Compact header row
+        with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap"):
+            ui.label("12V-2x6 Pin Balance").classes(
+                "text-[0.64rem] font-semibold uppercase tracking-wide ll-text-muted truncate"
             )
             if peak_lvl == "danger":
-                ui.label(f"≥{limit_a:.1f}A LIMIT").classes(
-                    "ll-badge ll-badge-danger ll-num text-[0.6rem] font-semibold shrink-0"
+                ui.label(f"≥{limit_a:.1f}A").classes(
+                    "ll-badge ll-badge-danger ll-num text-[0.58rem] font-semibold shrink-0"
                 )
             elif peak_lvl == "warn":
-                ui.label("HIGH LOAD").classes(
-                    "ll-badge ll-badge-warn ll-num text-[0.6rem] font-semibold shrink-0"
+                ui.label("HIGH").classes(
+                    "ll-badge ll-badge-warn ll-num text-[0.58rem] font-semibold shrink-0"
                 )
             else:
-                ui.label(src_dev).classes("ll-tag ll-tag-neutral ll-num text-[0.6rem] shrink-0")
+                ui.label(src_dev).classes("ll-tag ll-tag-neutral ll-num text-[0.58rem] shrink-0")
 
-        # Main split: Left 6-bar meter + Right WireView numeric readout
+        # Main split inside left half: 6 tall vertical bars + compact vertical GPU Power / Pin readout
         with ui.row().classes("w-full items-stretch gap-2.5 flex-nowrap"):
-            # Left: 6 vertical bars + Y-scale + 9.2 A dashed limit line
             with ui.column().classes("flex-1 min-w-0 gap-1"):
                 with ui.row().classes("w-full items-stretch gap-1 flex-nowrap"):
-                    # Compact Y-axis scale labels
                     with ui.column().classes(
-                        "justify-between items-end shrink-0 ll-num text-[0.58rem] ll-text-subtle leading-none select-none"
-                    ).style(f"height: {bar_h_px}px; width: 1.85rem;"):
+                        "justify-between items-end shrink-0 ll-num text-[0.56rem] ll-text-subtle leading-none select-none"
+                    ).style(f"height: {bar_h_px}px; width: 1.5rem;"):
                         ui.label(f"{y_max:g}A")
                         ui.label("0A")
 
-                    # Plot region with 6 bar tracks and dashed 9.2 A reference line
                     with ui.element("div").classes("flex-1 min-w-0 relative").style(f"height: {bar_h_px}px;"):
-                        # Dashed 9.2 A reference line
                         with ui.element("div").style(
                             f"position: absolute; left: 0; right: 0; bottom: {limit_pct:.2f}%; "
                             f"border-top: 1px dashed {p_pal['limit']}; pointer-events: none; z-index: 4;"
                         ):
                             ui.label(f"{limit_a:.1f}A").classes("ll-num select-none").style(
-                                f"position: absolute; right: 1px; top: -11px; font-size: 0.54rem; "
+                                f"position: absolute; right: 0; top: -10px; font-size: 0.52rem; "
                                 f"line-height: 1; color: {p_pal['limit']}; font-weight: 600;"
                             )
 
-                        # 6 vertical bar columns
                         with ui.row().classes("w-full h-full items-end gap-1.5 flex-nowrap relative").style("z-index: 2;"):
                             for p in pins:
                                 avg_a = float(p["avg_a"])
@@ -343,21 +360,18 @@ def _render_12vhpwr_pin_widget(
                                 with ui.element("div").classes("flex-1 h-full relative rounded-sm cursor-default").style(
                                     f"background: {p_pal['track']};"
                                 ).tooltip(tip_txt):
-                                    # Subtle translucent peak envelope from avg -> max
                                     if max_pct - avg_pct > 0.8:
                                         ui.element("div").style(
                                             f"position: absolute; left: 1px; right: 1px; "
                                             f"bottom: {avg_pct:.2f}%; height: {max_pct - avg_pct:.2f}%; "
                                             f"background: {bar_clr}; opacity: 0.24; border-radius: 1px 1px 0 0;"
                                         )
-                                    # Solid avg bar fill
                                     if avg_pct > 0.0:
                                         ui.element("div").style(
                                             f"position: absolute; left: 1px; right: 1px; bottom: 0; "
                                             f"height: {max(2.0, avg_pct):.2f}%; background: {bar_clr}; "
                                             f"border-radius: 2px 2px 0 0; opacity: 0.92;"
                                         )
-                                    # Crisp horizontal Peak (Max) cap tick
                                     tick_clr = bar_clr if p.get("level") in ("warn", "danger") else p_pal["peak_tick"]
                                     ui.element("div").style(
                                         f"position: absolute; left: 0; right: 0; "
@@ -365,113 +379,253 @@ def _render_12vhpwr_pin_widget(
                                         f"background: {tick_clr}; border-radius: 1px; z-index: 3;"
                                     )
 
-                # Pin labels + avg readout aligned under the 6 bars
                 with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
-                    ui.element("div").classes("shrink-0").style("width: 1.85rem;")
+                    ui.element("div").classes("shrink-0").style("width: 1.5rem;")
                     with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-nowrap"):
                         for p in pins:
                             with ui.column().classes("flex-1 items-center gap-0 leading-tight"):
-                                ui.label(p["short_label"]).classes("ll-num text-[0.6rem] font-semibold ll-text")
-                                ui.label(f"{float(p['avg_a']):.1f}").classes("ll-num text-[0.56rem] ll-text-subtle")
+                                ui.label(p["short_label"]).classes("ll-num text-[0.58rem] font-semibold ll-text")
+                                ui.label(f"{float(p['avg_a']):.1f}").classes("ll-num text-[0.54rem] ll-text-subtle")
 
-            # Right: Compact WireView-style numeric readout
-            with ui.column().classes(
-                "shrink-0 justify-center gap-1 pl-2.5 ll-border-l ll-num"
-            ).style("min-width: 6.4rem;"):
-                if total_w is not None:
-                    tot_tip = (
-                        f"Connector Total Power: Avg {float(total_w):.1f} W"
-                        + (f" / Max {float(total_max_w):.1f} W" if total_max_w is not None else "")
-                    )
-                    with ui.column().classes("gap-0 leading-tight").tooltip(tot_tip):
-                        ui.label("Connector").classes("text-[0.58rem] ll-text-subtle uppercase")
-                        ui.label(f"{float(total_w):.1f} W").classes("text-xs font-semibold ll-text")
+            # Compact vertical readout right next to the 6 bars: GPU Power Avg/Peak + Peak Pin + Spread
+            with ui.column().classes("shrink-0 justify-between gap-1.5 pl-2.5 ll-border-l ll-num").style("min-width: 5.2rem;"):
+                if eff_pwr_avg is not None or eff_pwr_peak is not None:
+                    pwr_lbl = "GPU PWR" if pwr_is_gpu else "CONN PWR"
+                    tip_bits = []
+                    if eff_pwr_avg is not None:
+                        tip_bits.append(f"Avg {float(eff_pwr_avg):.1f} W")
+                    if eff_pwr_peak is not None:
+                        tip_bits.append(f"Peak {float(eff_pwr_peak):.1f} W")
+                    if pwr_is_gpu and conn_w is not None:
+                        tip_bits.append(f"12VHPWR Conn {float(conn_w):.1f} W")
+                    pwr_tip = f"{'GPU Power' if pwr_is_gpu else 'Connector Power'}: " + " · ".join(tip_bits)
+                    with ui.column().classes("gap-0.5 leading-tight").tooltip(pwr_tip):
+                        ui.label(f"{pwr_lbl} AVG").classes("text-[0.52rem] ll-text-subtle")
+                        ui.label(
+                            f"{float(eff_pwr_avg):.1f} W" if eff_pwr_avg is not None else "—"
+                        ).classes("text-xs font-semibold ll-text")
+                    if eff_pwr_peak is not None:
+                        with ui.column().classes("gap-0.5 leading-tight").tooltip(pwr_tip):
+                            ui.label(f"{pwr_lbl} PEAK").classes("text-[0.52rem] ll-text-subtle")
+                            ui.label(f"{float(eff_pwr_peak):.1f} W").classes("text-xs font-semibold ll-text-muted")
 
-                with ui.column().classes("gap-0 leading-tight").tooltip(
-                    f"Highest peak load on Pin {peak_idx}: {peak_a:.2f} A (12V-2x6 limit {limit_a:.1f} A)"
+                with ui.column().classes("gap-0.5 leading-tight").tooltip(
+                    f"Highest peak load on Pin {peak_idx}: {peak_a:.2f} A (limit {limit_a:.1f} A)"
                 ):
-                    ui.label(f"Peak Pin (P{peak_idx})").classes("text-[0.58rem] ll-text-subtle uppercase")
+                    ui.label(f"PEAK P{peak_idx}").classes("text-[0.52rem] ll-text-subtle")
                     ui.label(f"{peak_a:.1f} A").classes("text-xs font-semibold").style(f"color: {peak_clr};")
 
                 spread_cls = "text-xs font-semibold ll-text-warning" if spread_warn else "text-xs font-semibold ll-text"
-                with ui.column().classes("gap-0 leading-tight").tooltip(
+                with ui.column().classes("gap-0.5 leading-tight").tooltip(
                     f"Pin-to-pin avg current spread (max − min): Δ {spread_a:.2f} A"
                     + (" · Elevated imbalance (≥ 1.5 A)" if spread_warn else "")
                 ):
-                    ui.label("Pin Spread").classes("text-[0.58rem] ll-text-subtle uppercase")
+                    ui.label("SPREAD").classes("text-[0.52rem] ll-text-subtle")
                     ui.label(f"Δ {spread_a:.1f} A").classes(spread_cls)
 
-                if conn_temp is not None:
-                    with ui.column().classes("gap-0 leading-tight"):
-                        ui.label("Conn Temp").classes("text-[0.58rem] ll-text-subtle uppercase")
-                        ui.label(f"{float(conn_temp):.1f} °C").classes("text-[0.6875rem] font-semibold ll-text")
 
-
-def _render_hwinfo_summary_card(
-    hwinfo_summary: dict[str, Any] | None,
+def _render_telemetry_lower_5050_row(
     *,
-    multi_run: bool = False,
+    hwinfo_summary: dict[str, Any] | None,
+    hw_telemetry: dict[str, Any] | None = None,
+    engine_telemetry: dict[str, Any] | None = None,
+    sc_run_meta: dict[str, Any] | None = None,
+    sc_run_id: int | None = None,
+    has_sys_info: bool = False,
+    on_open_sys_drawer: Callable[[], None],
     dark_mode: bool = True,
+    ui_density: str = "comfortable",
     compact: bool = False,
 ) -> None:
-    """Render compact HWiNFO Hardware Summary (6-pin WireView widget + Avg / Max + conditional throttle badge)."""
-    if not isinstance(hwinfo_summary, dict):
-        return
-    sensors = [s for s in (hwinfo_summary.get("sensors") or ()) if isinstance(s, dict)]
-    if not sensors:
-        return
-
+    """Bottom 50/50 split row inside L2 & L3 telemetry cards: Left 12V-2x6 pins + GPU power, Right Health & Engine card."""
     pin_summary = extract_12vhpwr_pin_summary(hwinfo_summary)
-    pin_id_set = set(pin_summary.get("pin_sensor_ids") or ()) if pin_summary else set()
+    hk = extract_promoted_hwinfo_kpis(hwinfo_summary)
+    limits = summarize_hwinfo_limits(hwinfo_summary)
 
-    numeric_sensors = [
-        s
-        for s in sensors
-        if not s.get("is_flag")
-        and str(s.get("unit") or "").lower() != "yes/no"
-        and str(s.get("id") or "") not in pin_id_set
-    ]
-    any_tripped = bool(hwinfo_summary.get("any_tripped"))
-    tripped_labels = [str(x) for x in (hwinfo_summary.get("tripped_labels") or ()) if str(x).strip()]
-    cap_cnt = int(hwinfo_summary.get("capture_count") or 1)
-    sample_cnt = int(hwinfo_summary.get("sample_count") or 0)
-    sub_txt = (
-        f"{cap_cnt} run{'s' if cap_cnt != 1 else ''} · {sample_cnt:,} ticks"
-        if multi_run and cap_cnt > 1
-        else f"{sample_cnt:,} ticks"
+    has_pins = pin_summary is not None
+    has_eng_l2 = isinstance(engine_telemetry, dict) and any(
+        engine_telemetry.get(k) is not None
+        for k in ("main_thread_ms", "render_thread_ms", "gpu_ms", "server_fps_avg", "ping_ms_avg")
     )
+    has_sc_l3 = isinstance(sc_run_meta, dict)
+    has_engine = has_eng_l2 or has_sc_l3
+    has_health = bool(limits["has_flags"])
 
-    with ui.column().classes("w-full px-3 py-2 ll-border-t gap-1.5 shrink-0"):
-        with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
-            ui.label("HWiNFO Hardware Summary").classes("ll-facet-label")
-            ui.label(sub_txt).classes("text-[0.65rem] ll-num ll-text-subtle shrink-0")
+    # Skip lower row entirely when there are no 12V-2x6 pins, limit flags, or engine telemetry
+    if not has_pins and not has_health and not has_engine:
+        return
 
-        if any_tripped:
-            trip_txt = ", ".join(tripped_labels[:3])
-            if len(tripped_labels) > 3:
-                trip_txt += f" (+{len(tripped_labels) - 3})"
-            with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
-                ui.label(f"THROTTLE TRIPPED: {trip_txt or 'Yes'}").classes(
-                    "ll-badge ll-badge-warn text-[0.6875rem] font-semibold"
-                ).tooltip("One or more HWiNFO Yes/No throttle or limit flags reported 'Yes': " + ", ".join(tripped_labels))
+    gpu_pwr_avg = hk["gpu_power_w"]
+    if gpu_pwr_avg is None and isinstance(hw_telemetry, dict) and hw_telemetry.get("avg_gpu_power_w") is not None:
+        gpu_pwr_avg = float(hw_telemetry["avg_gpu_power_w"])
+    gpu_pwr_peak = hk["gpu_power_max_w"]
 
-        if pin_summary is not None:
-            _render_12vhpwr_pin_widget(pin_summary, dark_mode=dark_mode, compact=compact)
+    # Normalize L2 pooled vs L3 single-run engine telemetry into one structured readout
+    eng_mt: float | None = None
+    eng_rt: float | None = None
+    eng_gt: float | None = None
+    eng_sfps_avg: float | None = None
+    eng_sfps_min: float | None = None
+    eng_ping_avg: float | None = None
+    eng_ping_max: float | None = None
+    eng_loc: str | None = None
+    eng_shard: str | None = None
+    eng_badge: str | None = None
 
-        if numeric_sensors:
-            with ui.grid(columns=2).classes("w-full gap-x-3 gap-y-1"):
-                for item in numeric_sensors[:12]:
-                    lbl = str(item.get("label") or "")
-                    unit = str(item.get("unit") or "")
-                    avg_s = _fmt_hwinfo_val(item.get("avg"), unit)
-                    max_s = _fmt_hwinfo_val(item.get("max"), unit)
-                    u_sfx = f" {unit}" if unit else ""
-                    tip = f"{item.get('group') or 'HWiNFO'} · {lbl}: Avg {avg_s}{u_sfx} · Min {_fmt_hwinfo_val(item.get('min'), unit)}{u_sfx} · Max {max_s}{u_sfx}"
-                    with ui.row().classes(
-                        "w-full items-center justify-between gap-1.5 text-[0.6875rem] flex-nowrap min-w-0"
-                    ).tooltip(tip):
-                        ui.label(lbl).classes("ll-text-muted truncate min-w-0")
-                        ui.label(f"{avg_s} / {max_s}{u_sfx}").classes("ll-num font-semibold ll-text shrink-0")
+    if isinstance(sc_run_meta, dict):
+        eng_mt = sc_run_meta.get("sc_main_thread_ms_avg")
+        eng_rt = sc_run_meta.get("sc_render_thread_ms_avg")
+        eng_gt = sc_run_meta.get("sc_gpu_ms_avg")
+        eng_sfps_avg = sc_run_meta.get("server_fps_avg")
+        eng_sfps_min = sc_run_meta.get("server_fps_min")
+        eng_ping_avg = sc_run_meta.get("ping_ms_avg")
+        eng_ping_max = sc_run_meta.get("ping_ms_max")
+        eng_loc = _sc_leaf_location(sc_run_meta.get("location_hierarchy"))
+        eng_shard = _sc_short_shard(sc_run_meta.get("shard_id"), sc_run_meta.get("shard_name"), max_len=14)
+        eng_badge = "STAR CITIZEN"
+    elif has_eng_l2 and isinstance(engine_telemetry, dict):
+        eng_mt = engine_telemetry.get("main_thread_ms")
+        eng_rt = engine_telemetry.get("render_thread_ms")
+        eng_gt = engine_telemetry.get("gpu_ms")
+        eng_sfps_avg = engine_telemetry.get("server_fps_avg")
+        eng_sfps_min = engine_telemetry.get("server_fps_min")
+        eng_ping_avg = engine_telemetry.get("ping_ms_avg")
+        eng_ping_max = engine_telemetry.get("ping_ms_max")
+        raw_loc = engine_telemetry.get("location_hierarchy")
+        if raw_loc:
+            eng_loc = _sc_leaf_location(raw_loc) or str(raw_loc)
+        eng_shard = _sc_short_shard(engine_telemetry.get("shard_id"), engine_telemetry.get("shard_name"), max_len=14)
+        src_name = str(engine_telemetry.get("source") or "Engine").upper()
+        r_cnt = int(engine_telemetry.get("run_count") or 0)
+        eng_badge = f"{src_name} · {r_cnt}R" if r_cnt > 0 else src_name
+
+    with ui.row().classes("w-full items-stretch gap-2.5 px-2.5 py-2 ll-border-t flex-nowrap shrink-0"):
+        # Left Half (~54%): Tall Compact 12V-2x6 Pin Balance + GPU Power Widget (only when 6 pin currents exist)
+        if has_pins and pin_summary is not None:
+            with ui.element("div").style("flex: 1 1 54%; min-width: 0;"):
+                _render_12vhpwr_pin_widget(
+                    pin_summary,
+                    gpu_power_avg_w=gpu_pwr_avg,
+                    gpu_power_peak_w=gpu_pwr_peak,
+                    dark_mode=dark_mode,
+                    compact=compact,
+                )
+
+        # Right Half (~46%, or full width when no 6-pin data exists): Health & Engine Telemetry boxed card
+        if has_health or has_engine:
+            card_title = "Health & Engine Telemetry" if has_engine else "Health & Limits"
+            with ui.element("div").style(
+                "flex: 1 1 46%; min-width: 0;" if has_pins else "flex: 1 1 100%; min-width: 0;"
+            ):
+                with ui.column().classes("w-full h-full p-2.5 rounded ll-border gap-2 justify-between").style(
+                    "background: rgba(148, 163, 184, 0.04);"
+                ):
+                    with ui.column().classes("w-full gap-2 min-w-0"):
+                        # Header row matching 12V-2X6 PIN BALANCE card
+                        with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap"):
+                            ui.label(card_title).classes(
+                                "text-[0.64rem] font-semibold uppercase tracking-wide ll-text-muted truncate"
+                            )
+                            if eng_badge:
+                                ui.label(eng_badge).classes(
+                                    "ll-tag ll-tag-neutral ll-num text-[0.58rem] shrink-0"
+                                )
+
+                        # 1. Limits status box: amber ONLY for thermal limits, crisp neutral white for routine limits
+                        if limits["has_flags"]:
+                            tripped_short = limits["tripped_short"]
+                            tripped_raw = limits["tripped_raw"]
+                            if tripped_short:
+                                tip_txt = "Active HWiNFO limit flags: " + ", ".join(tripped_raw)
+                                if limits["has_thermal"]:
+                                    with ui.row().classes(
+                                        "w-full items-center gap-1.5 px-2 py-1.5 rounded ll-callout-warn flex-nowrap"
+                                    ).tooltip(tip_txt):
+                                        ui.icon("warning_amber", size="14px").classes("ll-text-warning shrink-0")
+                                        ui.label(limits["text"]).classes(
+                                            "text-xs font-semibold ll-text-warning truncate"
+                                        )
+                                else:
+                                    with ui.row().classes(
+                                        "w-full items-baseline gap-1.5 px-2 py-1.5 rounded ll-border text-xs flex-wrap"
+                                    ).style("background: rgba(148, 163, 184, 0.06);").tooltip(tip_txt):
+                                        ui.label("Limits :").classes("ll-text-muted font-medium shrink-0")
+                                        ui.label(", ".join(tripped_short)).classes("ll-text font-semibold")
+                            else:
+                                with ui.row().classes(
+                                    "w-full items-baseline gap-1.5 px-2 py-1.5 rounded ll-border text-xs flex-nowrap"
+                                ).style("background: rgba(148, 163, 184, 0.04);").tooltip(
+                                    f"Verified {limits['flag_count']} HWiNFO limit/throttle flags — none tripped"
+                                ):
+                                    ui.label("Limits :").classes("ll-text-muted font-medium shrink-0")
+                                    ui.label("None").classes("ll-text-subtle font-medium")
+
+                        # 2. Structured key-value Engine Telemetry rows
+                        if has_engine:
+                            with ui.column().classes("w-full gap-1.5 pt-0.5"):
+                                if any(v is not None for v in (eng_mt, eng_rt, eng_gt)):
+                                    m_s = f"{float(eng_mt):.1f}" if eng_mt is not None else "—"
+                                    r_s = f"{float(eng_rt):.1f}" if eng_rt is not None else "—"
+                                    g_s = f"{float(eng_gt):.1f}" if eng_gt is not None else "—"
+                                    with ui.row().classes("w-full items-baseline justify-between gap-2 flex-nowrap").tooltip(
+                                        "Engine Main Thread / Render Thread / GPU frame times"
+                                    ):
+                                        ui.label("SC MAIN / RND / GPU").classes(
+                                            "text-[0.62rem] uppercase tracking-wide ll-text-muted shrink-0"
+                                        )
+                                        ui.label(f"{m_s} / {r_s} / {g_s} ms").classes(
+                                            "ll-num text-xs font-semibold ll-text truncate"
+                                        )
+
+                                if eng_sfps_avg is not None:
+                                    sfps_txt = f"{float(eng_sfps_avg):.1f}"
+                                    if eng_sfps_min is not None:
+                                        sfps_txt += f" (min {float(eng_sfps_min):.1f})"
+                                    with ui.row().classes("w-full items-baseline justify-between gap-2 flex-nowrap"):
+                                        ui.label("SERVER FPS").classes(
+                                            "text-[0.62rem] uppercase tracking-wide ll-text-muted shrink-0"
+                                        )
+                                        ui.label(sfps_txt).classes("ll-num text-xs font-semibold ll-text truncate")
+
+                                if eng_ping_avg is not None:
+                                    ping_tip = (
+                                        f"Avg {float(eng_ping_avg):.0f} ms · Max {float(eng_ping_max):.0f} ms"
+                                        if eng_ping_max is not None
+                                        else f"Avg {float(eng_ping_avg):.0f} ms"
+                                    )
+                                    with ui.row().classes("w-full items-baseline justify-between gap-2 flex-nowrap").tooltip(
+                                        ping_tip
+                                    ):
+                                        ui.label("PING").classes(
+                                            "text-[0.62rem] uppercase tracking-wide ll-text-muted shrink-0"
+                                        )
+                                        ui.label(f"{float(eng_ping_avg):.0f} ms").classes(
+                                            "ll-num text-xs font-semibold ll-text truncate"
+                                        )
+
+                                if eng_loc or eng_shard:
+                                    loc_val = eng_loc or eng_shard or ""
+                                    loc_lbl = "LOCATION" if eng_loc else "SHARD"
+                                    loc_tip = f"{eng_loc} · {eng_shard}" if (eng_loc and eng_shard) else loc_val
+                                    with ui.row().classes("w-full items-baseline justify-between gap-2 flex-nowrap").tooltip(
+                                        loc_tip
+                                    ):
+                                        ui.label(loc_lbl).classes(
+                                            "text-[0.62rem] uppercase tracking-wide ll-text-muted shrink-0"
+                                        )
+                                        ui.label(loc_val).classes("ll-num text-xs font-medium ll-text-muted truncate")
+
+                    # 3. Optional SC Timeline shortcut on Level 3
+                    if isinstance(sc_run_meta, dict) and sc_run_id is not None:
+                        with ui.row().classes("w-full items-center justify-end pt-0.5"):
+                            ui.button(
+                                "SC Timeline",
+                                icon="timeline",
+                                color=None,
+                                on_click=lambda rid=int(sc_run_id): open_sc_series_dialog(
+                                    rid, dark_mode=dark_mode, ui_density=ui_density
+                                ),
+                            ).props("dense flat no-caps").classes("ll-btn-ghost text-[0.6875rem] px-1.5")
 
 
 def _render_overlays_menu_button(
@@ -1080,11 +1234,14 @@ def _compare_run_label(tc: dict[str, Any], run_tag: str) -> str:
 def _render_telemetry_cells(
     cells: list[tuple[str, str, str]],
     tooltips: dict[str, str] | None = None,
+    *,
+    compact: bool = True,
 ) -> None:
     tips = tooltips or {}
+    cell_cls = "ll-tele-cell ll-tele-cell--compact" if compact else "ll-tele-cell"
     with ui.element("div").classes("ll-tele-grid"):
         for lbl, val, extra_cls in cells:
-            with ui.element("div").classes("ll-tele-cell"):
+            with ui.element("div").classes(cell_cls):
                 ui.label(lbl).classes("ll-tele-label truncate")
                 ui.label(val).classes(f"ll-tele-val truncate {extra_cls}").tooltip(tips.get(lbl) or val)
 
@@ -1128,62 +1285,212 @@ def _gpu_work_tooltip(wm: dict[str, Any] | None) -> str | None:
     return " · ".join(parts)
 
 
-def _telemetry_tooltips_from_run(r: dict[str, Any]) -> dict[str, str]:
+def _telemetry_tooltips_from_run(
+    r: dict[str, Any],
+    hwinfo_summary: dict[str, Any] | None = None,
+) -> dict[str, str]:
     tips: dict[str, str] = {}
-    clk_tip = _gpu_clock_tooltip(r.get("hw_telemetry"))
-    if clk_tip:
-        tips["GPU Clock"] = clk_tip
-    work_tip = _gpu_work_tooltip(r.get("gpu_work_metrics"))
+    hw = r.get("hw_telemetry") or {}
+    ft = r.get("frame_time") or {}
+    pm_ft = r.get("pm_frametime") or {}
+    wm = r.get("gpu_work_metrics") if isinstance(r.get("gpu_work_metrics"), dict) else None
+    hk = extract_promoted_hwinfo_kpis(hwinfo_summary)
+
+    # CPU Load / Temp tooltip
+    cpu_t_bits: list[str] = []
+    if hw.get("avg_cpu_total_load_pct") is not None:
+        cpu_t_bits.append(f"PM CPU Load: {float(hw['avg_cpu_total_load_pct']):.1f}%")
+    elif hk["cpu_load_pct"] is not None:
+        cpu_t_bits.append(f"HWiNFO CPU Usage: {hk['cpu_load_pct']:.1f}%")
+    if hk["cpu_temp_c"] is not None:
+        max_sfx = f" (Max {hk['cpu_temp_max_c']:.1f}°C)" if hk["cpu_temp_max_c"] is not None else ""
+        cpu_t_bits.append(f"CPU Temp: {hk['cpu_temp_c']:.1f}°C{max_sfx}")
+    if cpu_t_bits:
+        tips["CPU Load / Temp"] = " · ".join(cpu_t_bits)
+
+    # CPU W / Eff. Clk tooltip
+    cpu_p_bits: list[str] = []
+    if hk["cpu_power_w"] is not None:
+        max_p = f" (Max {hk['cpu_power_max_w']:.1f} W)" if hk["cpu_power_max_w"] is not None else ""
+        cpu_p_bits.append(f"CPU Package Power: {hk['cpu_power_w']:.1f} W{max_p}")
+    if hk["cpu_eff_clock_mhz"] is not None:
+        max_c = f" (Max {_fmt_clock_ghz(hk['cpu_eff_clock_max_mhz'])})" if hk["cpu_eff_clock_max_mhz"] is not None else ""
+        cpu_p_bits.append(f"Effective Clock: {_fmt_clock_ghz(hk['cpu_eff_clock_mhz'])}{max_c}")
+    if cpu_p_bits:
+        tips["CPU W / Eff. Clk"] = " · ".join(cpu_p_bits)
+
+    # GPU W / Temp (+ Hot Spot) tooltip
+    gpu_t_bits: list[str] = []
+    gw = hw.get("avg_gpu_power_w") if hw.get("avg_gpu_power_w") is not None else hk["gpu_power_w"]
+    gt = hw.get("avg_gpu_temp_c") if hw.get("avg_gpu_temp_c") is not None else hk["gpu_temp_c"]
+    if gw is not None:
+        gpu_t_bits.append(f"GPU Power: {float(gw):.1f} W")
+    if gt is not None:
+        gpu_t_bits.append(f"Core: {float(gt):.1f}°C")
+    if hk["gpu_hotspot_c"] is not None:
+        hs_max = f" (Max {hk['gpu_hotspot_max_c']:.1f}°C)" if hk["gpu_hotspot_max_c"] is not None else ""
+        gpu_t_bits.append(f"Hot Spot: {hk['gpu_hotspot_c']:.1f}°C{hs_max}")
+    clk_tip = _gpu_clock_tooltip(hw)
+    if clk_tip and "No GPU frequency" not in clk_tip:
+        gpu_t_bits.append(f"Clock: {clk_tip}")
+    if gpu_t_bits:
+        tips["GPU W / Temp"] = " · ".join(gpu_t_bits)
+
+    work_tip = _gpu_work_tooltip(wm)
     if work_tip:
         tips["GPU Work Index"] = work_tip
-    wm = r.get("gpu_work_metrics")
+        tips["GPU Load / Busy"] = work_tip
+
+    # VRAM / RAM tooltip
+    mem_bits: list[str] = []
+    if hw.get("avg_vram_used_mb") is not None:
+        mem_bits.append(f"VRAM Used: {float(hw['avg_vram_used_mb']) / 1024.0:.2f} GB")
+    if hk["ram_used_gb"] is not None:
+        max_r = f" (Max {hk['ram_used_max_gb']:.1f} GB)" if hk["ram_used_max_gb"] is not None else ""
+        load_r = f" · {hk['ram_load_pct']:.1f}% load" if hk["ram_load_pct"] is not None else ""
+        mem_bits.append(f"Physical RAM: {hk['ram_used_gb']:.1f} GB{max_r}{load_r}")
+    if mem_bits:
+        tips["VRAM / RAM Used"] = " · ".join(mem_bits)
+
+    # Water T / Flow tooltip
+    cool_bits: list[str] = []
+    if hk["water_temp_c"] is not None:
+        wt_max = f" (Max {hk['water_temp_max_c']:.1f}°C)" if hk["water_temp_max_c"] is not None else ""
+        cool_bits.append(f"Coolant Temp: {hk['water_temp_c']:.1f}°C{wt_max}")
+    if hk["flow_rate_lpm"] is not None:
+        cool_bits.append(f"Flow Rate: {hk['flow_rate_lpm']:.2f} L/m")
+    if cool_bits:
+        tips["Water T / Flow"] = " · ".join(cool_bits)
+
+    if clk_tip:
+        tips["GPU Clock"] = clk_tip
+        tips["GPU Clk / Energy"] = clk_tip
     if isinstance(wm, dict) and wm.get("mj_per_frame") is not None:
-        tips["Energy / Frame"] = (
-            f"{float(wm['mj_per_frame']):.1f} mJ/frame (1000 × GPU Power W ÷ Effective FPS)"
-        )
-    else:
-        tips["Energy / Frame"] = "Requires GPU Power (W) and Effective FPS telemetry"
+        e_txt = f"{float(wm['mj_per_frame']):.1f} mJ/frame (1000 × GPU Power W ÷ Effective FPS)"
+        tips["Energy / Frame"] = e_txt
+        if "GPU Clk / Energy" in tips:
+            tips["GPU Clk / Energy"] += f" · {e_txt}"
+        else:
+            tips["GPU Clk / Energy"] = e_txt
+
+    def _ft_v(k: str) -> Any:
+        return ft.get(k) if ft.get(k) is not None else pm_ft.get(k)
+
+    pipe_bits: list[str] = []
+    if _ft_v("avg_ms_until_displayed") is not None:
+        pipe_bits.append(f"Until Displayed: {fmt(_ft_v('avg_ms_until_displayed'))} ms")
+    if _ft_v("avg_abs_animation_error_ms") is not None:
+        pipe_bits.append(f"Anim Error: {fmt(_ft_v('avg_abs_animation_error_ms'), 3)} ms")
+    if _ft_v("present_mode"):
+        pipe_bits.append(f"Present Mode: {_ft_v('present_mode')}")
+    if pipe_bits:
+        tips["Disp / Mode"] = " · ".join(pipe_bits)
+
     return tips
 
 
-def _telemetry_cells_from_run(r: dict[str, Any]) -> list[tuple[str, str, str]]:
-    hw, ft, pm_ft = r.get("hw_telemetry"), r.get("frame_time"), r.get("pm_frametime")
+def _short_present_mode(mode: str | None) -> str:
+    s = str(mode or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    if "independent flip" in low:
+        return "HW Indep. Flip"
+    if "composed: flip" in low:
+        return "Composed Flip"
+    if "legacy flip" in low:
+        return "HW Legacy Flip"
+    if "copy with gpu gdi" in low:
+        return "Copy GPU GDI"
+    return s[:16]
+
+
+def _telemetry_cells_from_run(
+    r: dict[str, Any],
+    hwinfo_summary: dict[str, Any] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Build compact unified 3×3 KPI grid pairing PresentMon + promoted HWiNFO metrics."""
+    hw = r.get("hw_telemetry") or {}
+    ft = r.get("frame_time") or {}
+    pm_ft = r.get("pm_frametime") or {}
     wm = r.get("gpu_work_metrics") if isinstance(r.get("gpu_work_metrics"), dict) else None
+    hk = extract_promoted_hwinfo_kpis(hwinfo_summary)
+
+    has_any_hwinfo = any(v is not None for v in hk.values())
+    if not hw and not ft and not pm_ft and not has_any_hwinfo:
+        return []
+
     cells: list[tuple[str, str, str]] = []
-    if hw:
-        gpu_busy = fmt(ft.get("avg_gpu_busy_ms")) if ft else "—"
-        cells.append(("GPU Load / Busy", f"{fmt(hw.get('avg_gpu_load_pct'), 1)}% / {gpu_busy} ms", ""))
-        cells.append(("GPU W / Temp", f"{fmt(hw.get('avg_gpu_power_w'), 0)}W / {fmt(hw.get('avg_gpu_temp_c'), 1)}°C", ""))
-        raw_clk = hw.get("avg_gpu_clock_mhz")
-        if raw_clk is not None and float(raw_clk) > 0.0:
-            clk_txt = f"{round(float(raw_clk))} MHz"
-            clk_cls = ""
+
+    # 1. CPU LOAD / TEMP
+    cpu_load = hw.get("avg_cpu_total_load_pct") if hw.get("avg_cpu_total_load_pct") is not None else hk["cpu_load_pct"]
+    cpu_temp = hk["cpu_temp_c"] if hk["cpu_temp_c"] is not None else hw.get("avg_cpu_temp_c")
+    cpu_l_s = f"{float(cpu_load):.1f}%" if cpu_load is not None else "—"
+    cpu_t_s = f"{float(cpu_temp):.1f}°C" if cpu_temp is not None else "—"
+    cells.append(("CPU Load / Temp", f"{cpu_l_s} / {cpu_t_s}", "" if (cpu_load is not None or cpu_temp is not None) else "ll-text-subtle"))
+
+    # 2. CPU W / EFF. CLK
+    cpu_w = hk["cpu_power_w"] if hk["cpu_power_w"] is not None else hw.get("avg_cpu_power_w")
+    cpu_clk = hk["cpu_eff_clock_mhz"] if hk["cpu_eff_clock_mhz"] is not None else hw.get("avg_cpu_clock_mhz")
+    cpu_w_s = f"{float(cpu_w):.0f} W" if cpu_w is not None else "—"
+    cpu_c_s = _fmt_clock_ghz(cpu_clk)
+    cells.append(("CPU W / Eff. Clk", f"{cpu_w_s} / {cpu_c_s}", "" if (cpu_w is not None or cpu_clk is not None) else "ll-text-subtle"))
+
+    # 3. GPU W / TEMP (+ subtle HS suffix if HWiNFO hotspot exists)
+    gpu_w = hw.get("avg_gpu_power_w") if hw.get("avg_gpu_power_w") is not None else hk["gpu_power_w"]
+    gpu_t = hw.get("avg_gpu_temp_c") if hw.get("avg_gpu_temp_c") is not None else hk["gpu_temp_c"]
+    gpu_w_s = f"{float(gpu_w):.0f}W" if gpu_w is not None else "—"
+    gpu_t_s = f"{float(gpu_t):.1f}°C" if gpu_t is not None else "—"
+    hs_s = f" / {hk['gpu_hotspot_c']:.1f}°C HS" if hk["gpu_hotspot_c"] is not None else ""
+    cells.append(("GPU W / Temp", f"{gpu_w_s} / {gpu_t_s}{hs_s}", "" if (gpu_w is not None or gpu_t is not None) else "ll-text-subtle"))
+
+    # 4. GPU WORK INDEX (or GPU LOAD / BUSY)
+    work_val = wm.get("gpu_work_index_pct") if wm else None
+    gpu_busy = fmt(ft.get("avg_gpu_busy_ms")) if ft and ft.get("avg_gpu_busy_ms") is not None else None
+    if work_val is not None:
+        val_txt = f"{float(work_val):.1f}%" + (f" · {gpu_busy} ms" if gpu_busy else "")
+        cells.append(("GPU Work Index", val_txt, ""))
+    else:
+        g_load = hw.get("avg_gpu_load_pct")
+        gl_s = f"{float(g_load):.1f}%" if g_load is not None else "—"
+        gb_s = f"{gpu_busy} ms" if gpu_busy else "—"
+        cells.append(("GPU Load / Busy", f"{gl_s} / {gb_s}", "" if (g_load is not None or gpu_busy) else "ll-text-subtle"))
+
+    # 5. VRAM / RAM USED (falls back to 'VRAM Used' with 2-decimal precision when no HWiNFO RAM)
+    vram_gb = (float(hw["avg_vram_used_mb"]) / 1024.0) if hw.get("avg_vram_used_mb") else None
+    ram_gb = hk["ram_used_gb"]
+    if vram_gb is not None and ram_gb is not None:
+        cells.append(("VRAM / RAM Used", f"{vram_gb:.1f} / {ram_gb:.1f} GB", ""))
+    elif vram_gb is not None:
+        cells.append(("VRAM Used", f"{vram_gb:.2f} GB", ""))
+    elif ram_gb is not None:
+        cells.append(("VRAM / RAM Used", f"— / {ram_gb:.1f} GB", ""))
+    else:
+        cells.append(("VRAM Used", "—", "ll-text-subtle"))
+
+    # 6. WATER T / FLOW (when liquid cooling sensors exist; else ENERGY / FRAME or GPU CLOCK)
+    if hk["water_temp_c"] is not None or hk["flow_rate_lpm"] is not None:
+        wt_s = f"{hk['water_temp_c']:.1f}°C" if hk["water_temp_c"] is not None else "—"
+        fl_s = f"{hk['flow_rate_lpm']:.1f} L/m" if hk["flow_rate_lpm"] is not None else "—"
+        cells.append(("Water T / Flow", f"{wt_s} / {fl_s}", ""))
+    else:
+        raw_clk = hw.get("avg_gpu_clock_mhz") if hw.get("avg_gpu_clock_mhz") is not None else hk["gpu_clock_mhz"]
+        mj_val = wm.get("mj_per_frame") if wm else None
+        clk_cls = ""
+        if hw:
             clk_n = int(hw.get("gpu_clock_run_count") or 0)
             clk_min = hw.get("gpu_clock_min_mhz")
             clk_max = hw.get("gpu_clock_max_mhz")
             if clk_n >= 2 and clk_min is not None and clk_max is not None and (float(clk_max) - float(clk_min)) >= 100.0:
                 clk_cls = "ll-text-warning"
-        else:
-            clk_txt = "—"
-            clk_cls = "ll-text-subtle"
-        cells.append(("GPU Clock", clk_txt, clk_cls))
-        work_val = wm.get("gpu_work_index_pct") if wm else None
-        if work_val is not None:
-            cells.append(("GPU Work Index", f"{float(work_val):.1f}%", ""))
-        else:
-            cells.append(("GPU Work Index", "—", "ll-text-subtle"))
-        mj_val = wm.get("mj_per_frame") if wm else None
         if mj_val is not None:
             cells.append(("Energy / Frame", f"{round(float(mj_val))} mJ/frame", ""))
+        elif raw_clk is not None and float(raw_clk) > 0.0:
+            cells.append(("GPU Clock", f"{round(float(raw_clk))} MHz", clk_cls))
         else:
-            cells.append(("Energy / Frame", "—", "ll-text-subtle"))
-        vram = f"{fmt(hw['avg_vram_used_mb'] / 1024.0, 2)} GB" if hw.get("avg_vram_used_mb") else "—"
-        cells.append(("VRAM Used", vram, ""))
-        cells.append(("CPU Total / Max", f"{fmt(hw.get('avg_cpu_total_load_pct'), 1)}% / {fmt(hw.get('avg_cpu_core_max_load_pct'), 1)}%", ""))
-    if ft:
-        cells.append(("Presents Avg/P99", f"{fmt(ft.get('avg_ms_between_presents'))} / {fmt(ft.get('p99_ms_between_presents'))} ms", ""))
-        cells.append(("Disp Chg Avg/P99", f"{fmt(ft.get('avg_ms_between_display_change'))} / {fmt(ft.get('p99_ms_between_display_change'))} ms", ""))
+            cells.append(("GPU Clock", "—", "ll-text-subtle"))
 
+    # 7+. Compact Pipeline Row (Presents, Disp Chg, Until Displayed, Anim Error, Present Mode)
     def _ft_val(key: str) -> Any:
         if ft and ft.get(key) is not None:
             return ft.get(key)
@@ -1191,15 +1498,26 @@ def _telemetry_cells_from_run(r: dict[str, Any]) -> list[tuple[str, str, str]]:
             return pm_ft.get(key)
         return None
 
-    until_disp = _ft_val("avg_ms_until_displayed")
-    anim_err = _ft_val("avg_abs_animation_error_ms")
-    pres_mode = _ft_val("present_mode")
-    if until_disp is not None:
-        cells.append(("Until Displayed", f"{fmt(until_disp)} ms", ""))
-    if anim_err is not None:
-        cells.append(("Anim Error", f"{fmt(anim_err, 3)} ms", ""))
-    if pres_mode:
-        cells.append(("Present Mode", str(pres_mode), "ll-text-accent"))
+    if ft or pm_ft:
+        p_avg = _ft_val("avg_ms_between_presents")
+        p_p99 = _ft_val("p99_ms_between_presents")
+        d_avg = _ft_val("avg_ms_between_display_change")
+        d_p99 = _ft_val("p99_ms_between_display_change")
+        if p_avg is not None:
+            cells.append(("Presents Avg/P99", f"{fmt(p_avg)} / {fmt(p_p99)} ms", ""))
+        if d_avg is not None:
+            cells.append(("Disp Chg Avg/P99", f"{fmt(d_avg)} / {fmt(d_p99)} ms", ""))
+
+        until_disp = _ft_val("avg_ms_until_displayed")
+        anim_err = _ft_val("avg_abs_animation_error_ms")
+        pres_mode = _ft_val("present_mode")
+        if until_disp is not None:
+            cells.append(("Until Displayed", f"{fmt(until_disp)} ms", ""))
+        if anim_err is not None:
+            cells.append(("Anim Error", f"{fmt(anim_err, 3)} ms", ""))
+        if pres_mode:
+            cells.append(("Present Mode", str(pres_mode), "ll-text-accent"))
+
     return cells
 
 
@@ -1349,6 +1667,54 @@ def render_workbench(
         dark_mode,
         density=str(ui_state.get("ui_density") or getattr(capture_mgr.settings, "ui_density", "comfortable")),
     )
+
+    # CapFrameX-style collapsible right overlay sidebar state (`System & Sensors`) — closed by default
+    sys_drawer_state: dict[str, Any] = {
+        "open": False,
+        "filter": "",
+        "ctx": None,
+        "ctx_key": None,
+        "edge_sig": None,
+    }
+    safe_sys_drawer_ref: dict[str, Callable[[], None]] = {"fn": lambda: None}
+
+    def _set_sys_drawer_context(ctx_key: Any, ctx_data: dict[str, Any] | None) -> None:
+        prev_key = sys_drawer_state["ctx_key"]
+        prev_edge = sys_drawer_state["edge_sig"]
+        hw_s = ctx_data.get("hwinfo_summary") if isinstance(ctx_data, dict) else None
+        s_cnt = len(hw_s.get("sensors") or ()) if isinstance(hw_s, dict) else 0
+        new_edge = (ctx_data is not None, s_cnt)
+        sys_drawer_state["ctx"] = ctx_data
+        sys_drawer_state["ctx_key"] = ctx_key
+        sys_drawer_state["edge_sig"] = new_edge
+        if ctx_data is None and sys_drawer_state["open"]:
+            sys_drawer_state["open"] = False
+            safe_sys_drawer_ref["fn"]()
+        elif sys_drawer_state["open"]:
+            if prev_key != ctx_key:
+                safe_sys_drawer_ref["fn"]()
+        elif prev_edge != new_edge:
+            safe_sys_drawer_ref["fn"]()
+
+    def _notify_charts_resize() -> None:
+        ui.run_javascript("setTimeout(function() { window.dispatchEvent(new Event('resize')); }, 30);")
+
+    def _open_sys_drawer() -> None:
+        if not sys_drawer_state["open"]:
+            sys_drawer_state["open"] = True
+            safe_sys_drawer_ref["fn"]()
+            _notify_charts_resize()
+
+    def _close_sys_drawer() -> None:
+        if sys_drawer_state["open"]:
+            sys_drawer_state["open"] = False
+            safe_sys_drawer_ref["fn"]()
+            _notify_charts_resize()
+
+    def _toggle_sys_drawer() -> None:
+        sys_drawer_state["open"] = not bool(sys_drawer_state["open"])
+        safe_sys_drawer_ref["fn"]()
+        _notify_charts_resize()
 
     def _notify_case_mutated(case_ids: set[int], *, structural: bool = False) -> None:
         if on_case_mutated is not None:
@@ -2516,12 +2882,14 @@ def render_workbench(
 
                 sel = wb["sel"]
                 if sel["level"] == 1:
+                    _set_sys_drawer_context(None, None)
                     _render_level1_group()
                 elif sel["level"] == 2:
                     tc = cases_by_id.get(sel.get("case_id"))
                     if tc:
                         _render_level2_case(tc)
                     else:
+                        _set_sys_drawer_context(None, None)
                         _render_level1_group()
                 else:
                     tc = cases_by_id.get(sel.get("case_id"))
@@ -4063,24 +4431,47 @@ def render_workbench(
                                                         "ll-text-warning font-semibold" if p["significant"] else "ll-text-positive"
                                                     )
 
-                    # Right 40%: Pooled Pipeline Decomposition & Telemetry
+                    # Right 40%: Unified Pooled Pipeline & Telemetry (Zero-Scroll Card)
+                    l2_case_cap_ids = [
+                        int(cp["id"])
+                        for rr in runs
+                        for cp in (rr.get("captures") or ())
+                        if cp.get("id") is not None
+                    ]
+                    l2_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l2_case_cap_ids)
+                    pooled_hw = cur_data.get("pooled_hw_telemetry")
+                    pooled_ft = cur_data.get("pooled_frame_time")
+                    pooled_wm = cur_data.get("pooled_gpu_work")
+                    _set_sys_drawer_context(
+                        ("L2", cid, len(runs), tuple(sorted(set(l2_case_cap_ids)))),
+                        {
+                            "level": 2,
+                            "title": f"Case #{cid} · {fg_title(cur_tc)}",
+                            "subtitle": f"{len(runs)} run{'s' if len(runs) != 1 else ''}",
+                            "env_confounds": cur_data.get("env_confounds"),
+                            "run_environment": None,
+                            "frame_time": pooled_ft,
+                            "hw_telemetry": pooled_hw,
+                            "hwinfo_summary": l2_hwinfo_summary,
+                            "run_timestamp": None,
+                        },
+                    )
                     with ui.element("div").classes("ll-lower-col").style("flex: 1;"):
                         with ui.row().classes("w-full items-center justify-between ll-col-head"):
                             ui.label("Pooled Pipeline & Telemetry").classes("ll-section-label")
-                            ui.label("OSLTT + PM / CFX").classes("ll-num text-[0.6875rem] ll-text-subtle")
+                            ui.label(
+                                "PM + HWiNFO" if l2_hwinfo_summary else "OSLTT + PM / CFX"
+                            ).classes("ll-num text-[0.6875rem] ll-text-subtle")
 
                         with ui.element("div").classes("ll-col-scroll"):
-                            _render_bottleneck_banner(
-                                cur_data.get("pooled_bottleneck"),
-                                engine_telemetry=cur_data.get("pooled_engine_telemetry"),
-                            )
+                            _render_bottleneck_banner(cur_data.get("pooled_bottleneck"))
                             pipe_dec = cur_data.get("pooled_pipeline_decomposition")
                             if pipe_dec:
                                 pooled_sw = float(pipe_dec["pc_latency_median_ms"])
                                 total_med = float(pipe_dec["total_e2e_median_ms"])
-                                pooled_hw = float(pipe_dec["peripheral_display_overhead_ms"])
+                                pooled_hw_oh = float(pipe_dec["peripheral_display_overhead_ms"])
                                 sw_pct = float(pipe_dec["sw_pct"])
-                                with ui.column().classes("w-full p-3 ll-border-b gap-1.5"):
+                                with ui.column().classes("w-full px-3 py-2 ll-border-b gap-1"):
                                     with ui.row().classes("w-full items-center justify-between text-[0.6875rem]"):
                                         ui.label("E2E Pipeline Decomposition (Median)").classes("ll-text-muted")
                                         ui.label(f"{fmt(total_med)} ms Total E2E").classes("ll-num font-semibold ll-text")
@@ -4089,28 +4480,26 @@ def render_workbench(
                                             f"width: {sw_pct:.1f}%; background: var(--ll-accent); color: {INK_ON_DARK};"
                                         ):
                                             ui.label(f"SW PC: {fmt(pooled_sw, 1)} ms")
-                                        if pooled_hw > 0.05:
+                                        if pooled_hw_oh > 0.05:
                                             with ui.element("div").classes("flex items-center justify-center px-1 truncate").style(
                                                 f"width: {100.0 - sw_pct:.1f}%; background: var(--ll-warning); color: {INK_ON_WARN};"
                                             ):
-                                                ui.label(f"HW: {fmt(pooled_hw, 1)} ms")
-                                    if pooled_hw < 0.0 and has_reprojection_warp(cur_tc):
-                                        ui.label(f"Frame Warp Savings vs SW PC: {pooled_hw:+.2f} ms").classes(
+                                                ui.label(f"HW: {fmt(pooled_hw_oh, 1)} ms")
+                                    if pooled_hw_oh < 0.0 and has_reprojection_warp(cur_tc):
+                                        ui.label(f"Frame Warp Savings vs SW PC: {pooled_hw_oh:+.2f} ms").classes(
                                             "ll-num text-[0.6875rem] ll-text-info font-semibold"
                                         )
 
-                            pooled_hw = cur_data.get("pooled_hw_telemetry")
-                            pooled_ft = cur_data.get("pooled_frame_time")
-                            pooled_wm = cur_data.get("pooled_gpu_work")
-                            if pooled_hw or pooled_ft:
+                            if pooled_hw or pooled_ft or l2_hwinfo_summary:
                                 pooled_obj = {
                                     "hw_telemetry": pooled_hw,
                                     "frame_time": pooled_ft,
                                     "gpu_work_metrics": pooled_wm,
                                 }
                                 _render_telemetry_cells(
-                                    _telemetry_cells_from_run(pooled_obj),
-                                    tooltips=_telemetry_tooltips_from_run(pooled_obj),
+                                    _telemetry_cells_from_run(pooled_obj, hwinfo_summary=l2_hwinfo_summary),
+                                    tooltips=_telemetry_tooltips_from_run(pooled_obj, hwinfo_summary=l2_hwinfo_summary),
+                                    compact=True,
                                 )
                             else:
                                 ref_run = max(
@@ -4119,49 +4508,28 @@ def render_workbench(
                                     default=None,
                                 )
                                 if ref_run:
-                                    _render_telemetry_cells(_telemetry_cells_from_run(ref_run))
+                                    _render_telemetry_cells(
+                                        _telemetry_cells_from_run(ref_run, hwinfo_summary=l2_hwinfo_summary),
+                                        tooltips=_telemetry_tooltips_from_run(ref_run, hwinfo_summary=l2_hwinfo_summary),
+                                        compact=True,
+                                    )
                                 else:
                                     ui.label("Attach PresentMon or CapFrameX captures to view hardware & frame-time telemetry.").classes(
                                         "text-xs ll-text-subtle p-3"
                                     )
 
-                            env_cf = cur_data.get("env_confounds")
-                            if isinstance(env_cf, dict) and int(env_cf.get("observed_run_count") or 0) > 0:
-                                env_rows: list[tuple[str, str]] = []
-                                if env_cf.get("unique_gpu_drivers"):
-                                    env_rows.append(("Observed GPU Driver", " / ".join(env_cf["unique_gpu_drivers"][:3])))
-                                if env_cf.get("dominant_gpu_name"):
-                                    env_rows.append(("Observed GPU", str(env_cf["dominant_gpu_name"])))
-                                if env_cf.get("dominant_os_version"):
-                                    env_rows.append(("Observed OS", str(env_cf["dominant_os_version"])))
-                                d_parts: list[str] = []
-                                if env_cf.get("dominant_display_resolution"):
-                                    d_parts.append(str(env_cf["dominant_display_resolution"]))
-                                if env_cf.get("dominant_display_refresh_hz"):
-                                    d_parts.append(f"{float(env_cf['dominant_display_refresh_hz']):g} Hz")
-                                if d_parts:
-                                    env_rows.append(("Observed Display", " @ ".join(d_parts)))
-                                if env_rows:
-                                    with ui.column().classes("w-full px-3 py-2 ll-border-t gap-1"):
-                                        ui.label(
-                                            f"Observed Host Environment ({env_cf['observed_run_count']} run{'s' if env_cf['observed_run_count'] != 1 else ''})"
-                                        ).classes("ll-facet-label")
-                                        for ek, ev in env_rows:
-                                            with ui.row().classes("w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap"):
-                                                ui.label(ek).classes("ll-text-muted shrink-0")
-                                                ui.label(ev).classes("ll-num ll-text truncate text-right")
-
-                            l2_case_cap_ids = [
-                                int(cp["id"])
-                                for rr in runs
-                                for cp in (rr.get("captures") or ())
-                                if cp.get("id") is not None
-                            ]
-                            l2_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l2_case_cap_ids)
-                            _render_hwinfo_summary_card(
-                                l2_hwinfo_summary,
-                                multi_run=(len(runs) > 1),
+                            env_cf_l2 = cur_data.get("env_confounds")
+                            has_l2_sys = bool(
+                                isinstance(env_cf_l2, dict) and int(env_cf_l2.get("observed_run_count") or 0) > 0
+                            )
+                            _render_telemetry_lower_5050_row(
+                                hwinfo_summary=l2_hwinfo_summary,
+                                hw_telemetry=pooled_hw,
+                                engine_telemetry=cur_data.get("pooled_engine_telemetry"),
+                                has_sys_info=has_l2_sys,
+                                on_open_sys_drawer=_open_sys_drawer,
                                 dark_mode=dark_mode,
+                                ui_density=str(pal.get("density") or "comfortable"),
                                 compact=False,
                             )
 
@@ -4734,31 +5102,47 @@ def render_workbench(
                             else:
                                 ui.label(f"Derived Peripheral + Display Overhead: {fmt(oh)} ms").classes("ll-text-warning font-semibold")
 
+                    l3_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l3_cap_ids)
+                    _set_sys_drawer_context(
+                        ("L3", run_id, tuple(sorted(set(l3_cap_ids)))),
+                        {
+                            "level": 3,
+                            "title": str(r.get("title") or f"Run #{run_id}"),
+                            "subtitle": f"Case #{cid} · {fg_title(tc)}",
+                            "env_confounds": None,
+                            "run_environment": r.get("run_environment"),
+                            "frame_time": r.get("frame_time") or r.get("pm_frametime"),
+                            "hw_telemetry": r.get("hw_telemetry"),
+                            "hwinfo_summary": l3_hwinfo_summary,
+                            "run_timestamp": r.get("run_timestamp"),
+                        },
+                    )
                     with ui.element("div").classes("ll-col-scroll"):
                         _render_bottleneck_banner(r.get("bottleneck"))
                         if r.get("note"):
-                            ui.label(f"Note: {r['note']}").classes("text-xs ll-text-muted px-3 py-2 ll-divider-b")
-                        if r.get("sc_telemetry"):
-                            render_sc_run_telemetry_panel(
-                                run_id,
-                                r["sc_telemetry"],
-                                dark_mode=dark_mode,
-                                ui_density=str(pal.get("density") or "comfortable"),
-                            )
-                        l3_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l3_cap_ids)
-                        _render_hwinfo_summary_card(
-                            l3_hwinfo_summary,
-                            multi_run=False,
-                            dark_mode=dark_mode,
-                            compact=True,
-                        )
-                        cells = _telemetry_cells_from_run(r)
+                            ui.label(f"Note: {r['note']}").classes("text-xs ll-text-muted px-3 py-1.5 ll-divider-b")
+                        cells = _telemetry_cells_from_run(r, hwinfo_summary=l3_hwinfo_summary)
                         if cells:
-                            _render_telemetry_cells(cells, tooltips=_telemetry_tooltips_from_run(r))
+                            _render_telemetry_cells(
+                                cells,
+                                tooltips=_telemetry_tooltips_from_run(r, hwinfo_summary=l3_hwinfo_summary),
+                                compact=True,
+                            )
                         elif not r.get("sc_telemetry") and not l3_hwinfo_summary:
                             ui.label("No companion PresentMon / CapFrameX telemetry attached to this run.").classes(
                                 "text-xs ll-text-subtle p-3"
                             )
+                        _render_telemetry_lower_5050_row(
+                            hwinfo_summary=l3_hwinfo_summary,
+                            hw_telemetry=r.get("hw_telemetry"),
+                            sc_run_meta=r.get("sc_telemetry") if isinstance(r.get("sc_telemetry"), dict) else None,
+                            sc_run_id=run_id,
+                            has_sys_info=bool(r.get("run_environment")),
+                            on_open_sys_drawer=_open_sys_drawer,
+                            dark_mode=dark_mode,
+                            ui_density=str(pal.get("density") or "comfortable"),
+                            compact=True,
+                        )
 
                 # Right 55%: Dense Scrollable Samples Table
                 incl_n = int(r["stats"]["count"])
@@ -4903,9 +5287,224 @@ def render_workbench(
                             l3_samples_rows()
                             l3_sel_refresh_ref["fn"] = guard_refreshable(l3_samples_rows)
 
+        @ui.refreshable
+        def sys_sensors_drawer() -> None:
+            ctx = sys_drawer_state.get("ctx")
+            if not isinstance(ctx, dict):
+                return
+            is_open = bool(sys_drawer_state.get("open", False))
+            hw_sum = ctx.get("hwinfo_summary") if isinstance(ctx.get("hwinfo_summary"), dict) else None
+            sensor_cnt = len(hw_sum.get("sensors") or ()) if hw_sum else 0
+
+            # Slim CapFrameX-style vertical right-edge handle (always accessible on L2 & L3)
+            if not is_open:
+                tab_txt = f"SYSTEM & SENSORS ({sensor_cnt})" if sensor_cnt > 0 else "SYSTEM & SENSORS"
+                with ui.element("div").classes("ll-sys-edge-tab").on("click", _toggle_sys_drawer).tooltip(
+                    "Open System Information & full HWiNFO Sensors sidebar"
+                ):
+                    ui.label(tab_txt)
+                return
+
+            # Docked push sidebar (sibling of detail_shell inside ll-wb-split — pushes content left)
+            with ui.element("aside").classes("ll-sys-sidebar"):
+                # Header
+                with ui.row().classes(
+                    "w-full items-center justify-between gap-2 px-3 py-2 ll-border-b shrink-0"
+                ).style("background-color: var(--ll-surface);"):
+                    with ui.column().classes("gap-0 min-w-0"):
+                        ui.label("System & Sensors").classes("text-xs font-semibold uppercase tracking-wide ll-text")
+                        sub = " · ".join(p for p in (ctx.get("title"), ctx.get("subtitle")) if p)
+                        ui.label(sub).classes("text-[0.65rem] ll-num ll-text-subtle truncate")
+                    ui.button(icon="close", color=None, on_click=_close_sys_drawer).props(
+                        "flat round dense size=sm"
+                    ).classes("ll-btn-ghost").tooltip("Close System & Sensors sidebar")
+
+                # Scrollable body: Section 1 (System Info) + Section 2 (HWiNFO Sensors Min|Avg|Max)
+                with ui.column().classes("w-full flex-1 min-h-0 overflow-y-auto gap-0 flex-nowrap"):
+                    # --- Section 1: SYSTEM INFORMATION ---
+                    sys_rows: list[tuple[str, str]] = []
+                    hw_devs = extract_hwinfo_device_names(hw_sum)
+                    env_cf = ctx.get("env_confounds") if isinstance(ctx.get("env_confounds"), dict) else None
+                    run_env = ctx.get("run_environment") if isinstance(ctx.get("run_environment"), dict) else None
+                    ft_d = ctx.get("frame_time") if isinstance(ctx.get("frame_time"), dict) else {}
+
+                    obs_gpu = (
+                        (env_cf.get("dominant_gpu_name") if env_cf else None)
+                        or (run_env.get("gpu_name") if run_env else None)
+                        or hw_devs.get("gpu")
+                    )
+                    obs_drv = (
+                        (" / ".join(env_cf["unique_gpu_drivers"][:3]) if (env_cf and env_cf.get("unique_gpu_drivers")) else None)
+                        or (run_env.get("gpu_driver_version") if run_env else None)
+                    )
+                    obs_cpu = (
+                        (run_env.get("cpu_name") if run_env else None)
+                        or hw_devs.get("cpu")
+                    )
+                    obs_mobo = hw_devs.get("motherboard")
+                    obs_os = (
+                        (env_cf.get("dominant_os_version") if env_cf else None)
+                        or (run_env.get("os_version") if run_env else None)
+                    )
+                    d_res = (
+                        (env_cf.get("dominant_display_resolution") if env_cf else None)
+                        or (run_env.get("display_resolution") if run_env else None)
+                    )
+                    d_hz = (
+                        (env_cf.get("dominant_display_refresh_hz") if env_cf else None)
+                        or (run_env.get("display_refresh_hz") if run_env else None)
+                    )
+                    d_parts = [str(d_res)] if d_res else []
+                    if d_hz is not None:
+                        d_parts.append(f"{float(d_hz):g} Hz")
+                    obs_disp = " @ ".join(d_parts) if d_parts else None
+                    pres_mode = ft_d.get("present_mode")
+
+                    if obs_gpu:
+                        sys_rows.append(("Observed GPU", str(obs_gpu)))
+                    if obs_drv:
+                        sys_rows.append(("Observed Driver", str(obs_drv)))
+                    if obs_cpu:
+                        sys_rows.append(("CPU", str(obs_cpu)))
+                    if obs_mobo:
+                        sys_rows.append(("Motherboard", str(obs_mobo)))
+                    if obs_os:
+                        sys_rows.append(("Observed OS", str(obs_os)))
+                    if obs_disp:
+                        sys_rows.append(("Observed Display", str(obs_disp)))
+                    if pres_mode:
+                        sys_rows.append(("Present Mode", str(pres_mode)))
+                    if ctx.get("run_timestamp"):
+                        sys_rows.append(("Captured At", str(ctx["run_timestamp"])))
+                    elif env_cf and int(env_cf.get("observed_run_count") or 0) > 0:
+                        obs_n = int(env_cf["observed_run_count"])
+                        sys_rows.append(("Observed Runs", f"{obs_n} run{'s' if obs_n != 1 else ''}"))
+                    if hw_sum and int(hw_sum.get("sample_count") or 0) > 0:
+                        sys_rows.append(("HWiNFO Samples", f"{int(hw_sum['sample_count']):,} ticks"))
+
+                    with ui.column().classes("w-full px-3 py-2.5 ll-border-b gap-1 shrink-0"):
+                        ui.label("System Information").classes("ll-section-label")
+                        if sys_rows:
+                            for sk, sv in sys_rows:
+                                with ui.row().classes(
+                                    "w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap"
+                                ):
+                                    ui.label(sk).classes("ll-text-muted shrink-0")
+                                    ui.label(sv).classes("ll-num ll-text truncate text-right").tooltip(sv)
+                        else:
+                            ui.label("No observed host environment recorded for this selection.").classes(
+                                "text-[0.6875rem] ll-text-subtle"
+                            )
+
+                    # --- Section 2: HWINFO SENSORS (MIN | AVG | MAX) ---
+                    # Omit redundant 6-pin current rows when the tall 12V-2x6 Pin Balance widget already renders them
+                    pin_sum_drawer = extract_12vhpwr_pin_summary(hw_sum)
+                    hidden_pin_ids = set(pin_sum_drawer.get("pin_sensor_ids") or ()) if pin_sum_drawer else set()
+                    raw_grouped = group_and_sort_hwinfo_summaries(hw_sum)
+                    grouped_sensors: list[tuple[str, list[dict[str, Any]]]] = []
+                    visible_sensor_cnt = 0
+                    for cat_name, items in raw_grouped:
+                        kept = [it for it in items if str(it.get("id") or "") not in hidden_pin_ids]
+                        if kept:
+                            grouped_sensors.append((cat_name, kept))
+                            visible_sensor_cnt += len(kept)
+
+                    with ui.column().classes("w-full px-3 py-2.5 gap-2 flex-1 min-h-0"):
+                        with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
+                            ui.label(f"HWiNFO Sensors ({visible_sensor_cnt})").classes("ll-section-label")
+                            ui.label("Min · Avg · Max").classes("text-[0.625rem] ll-num ll-text-subtle")
+
+                        if not grouped_sensors:
+                            ui.label("No HWiNFO telemetry recorded for this run.").classes(
+                                "text-xs ll-text-subtle py-4"
+                            )
+                        else:
+                            def _on_flt(e: Any) -> None:
+                                sys_drawer_state["filter"] = str(e.value or "")
+                                _sensors_table.refresh()
+
+                            ui.input(
+                                value=str(sys_drawer_state.get("filter") or ""),
+                                placeholder="Filter sensors (e.g. CPU, GPU, Pin, Water)...",
+                                on_change=_on_flt,
+                            ).props("dense outlined clearable").classes("w-full text-xs")
+
+                            @ui.refreshable
+                            def _sensors_table() -> None:
+                                fq = str(sys_drawer_state.get("filter") or "").strip().lower()
+                                any_rows = False
+                                with ui.column().classes("w-full gap-1.5 pb-4"):
+                                    for cat_name, items in grouped_sensors:
+                                        matched = [
+                                            it
+                                            for it in items
+                                            if (
+                                                not fq
+                                                or fq
+                                                in f"{cat_name} {it.get('label', '')} {it.get('group', '')} {it.get('unit', '')}".lower()
+                                            )
+                                        ]
+                                        if not matched:
+                                            continue
+                                        any_rows = True
+                                        with ui.column().classes("w-full gap-0 ll-border rounded overflow-hidden").style(
+                                            "background-color: var(--ll-surface);"
+                                        ):
+                                            with ui.row().classes(
+                                                "w-full items-center justify-between px-2 py-1 ll-table-head flex-nowrap gap-1"
+                                            ):
+                                                ui.label(cat_name).classes("flex-1 min-w-0 truncate font-semibold")
+                                                ui.label("Min").classes("w-14 text-right shrink-0")
+                                                ui.label("Avg").classes("w-14 text-right shrink-0")
+                                                ui.label("Max").classes("w-14 text-right shrink-0")
+
+                                            for it in matched:
+                                                lbl = str(it.get("label") or "")
+                                                unit = str(it.get("unit") or "")
+                                                is_fl = bool(it.get("is_flag")) or unit.lower() == "yes/no"
+                                                if is_fl:
+                                                    tripped = bool(it.get("tripped"))
+                                                    min_s = "Yes" if (it.get("min") or 0) >= 0.5 else "No"
+                                                    avg_s = "Yes" if tripped else "No"
+                                                    max_s = "Yes" if (it.get("max") or 0) >= 0.5 else "No"
+                                                    if tripped:
+                                                        val_cls = (
+                                                            "ll-text-warning font-semibold"
+                                                            if is_thermal_limit_flag(lbl)
+                                                            else "ll-text font-semibold"
+                                                        )
+                                                    else:
+                                                        val_cls = "ll-text-subtle"
+                                                else:
+                                                    min_s = _fmt_hwinfo_val(it.get("min"), unit)
+                                                    avg_s = _fmt_hwinfo_val(it.get("avg"), unit)
+                                                    max_s = _fmt_hwinfo_val(it.get("max"), unit)
+                                                    val_cls = "ll-text font-semibold"
+                                                u_lbl = "" if is_fl else unit
+                                                tip = f"{it.get('group') or cat_name} · {lbl}" + (f" ({u_lbl})" if u_lbl else "")
+                                                with ui.row().classes(
+                                                    "w-full items-center px-2 py-1 ll-flat-row text-[0.6875rem] ll-num flex-nowrap gap-1"
+                                                ).tooltip(tip):
+                                                    with ui.row().classes("flex-1 min-w-0 items-center gap-1 flex-nowrap"):
+                                                        ui.label(lbl).classes("truncate ll-text-muted")
+                                                        if u_lbl:
+                                                            ui.label(u_lbl).classes("text-[0.58rem] ll-text-subtle shrink-0")
+                                                    ui.label(min_s).classes("w-14 text-right shrink-0 ll-text-subtle")
+                                                    ui.label(avg_s).classes(f"w-14 text-right shrink-0 {val_cls}")
+                                                    ui.label(max_s).classes("w-14 text-right shrink-0 ll-text-muted")
+
+                                    if not any_rows:
+                                        ui.label("No sensors match that filter.").classes("text-xs ll-text-subtle py-3")
+
+                            _sensors_table()
+
         with detail_shell:
             detail_pane()
+        # Docked sibling inside .ll-wb-split so opening pushes detail_shell cleanly to the left
+        with ui.element("div").classes("ll-sys-slot"):
+            sys_sensors_drawer()
         safe_detail_ref["fn"] = guard_refreshable(detail_pane)
+        safe_sys_drawer_ref["fn"] = guard_refreshable(sys_sensors_drawer)
 
     def _refresh_case_data(affected_case_ids: set[int] | frozenset[int] | None, structural: bool) -> None:
         t0 = time.perf_counter()

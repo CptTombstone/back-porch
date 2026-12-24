@@ -5290,17 +5290,45 @@ def list_test_runs(
             vs = [float(m[key]) for m in sc_runs_meta if m.get(key) is not None and float(m[key]) > 0.0]
             return round(float(np.mean(vs)), 2) if vs else None
 
+        def _sc_min(key: str) -> float | None:
+            vs = [float(m[key]) for m in sc_runs_meta if m.get(key) is not None and float(m[key]) > 0.0]
+            return round(float(min(vs)), 2) if vs else None
+
+        def _sc_max(key: str) -> float | None:
+            vs = [float(m[key]) for m in sc_runs_meta if m.get(key) is not None and float(m[key]) > 0.0]
+            return round(float(max(vs)), 2) if vs else None
+
         sc_main = _sc_mean("sc_main_thread_ms_avg")
         sc_rnd = _sc_mean("sc_render_thread_ms_avg")
         sc_gpu = _sc_mean("sc_gpu_ms_avg")
         sc_ft = _sc_mean("sc_frame_time_ms_avg")
-        if any(v is not None for v in (sc_main, sc_rnd, sc_gpu)):
+        sc_sfps_avg = _sc_mean("server_fps_avg")
+        sc_sfps_min = _sc_min("server_fps_min")
+        sc_ping_avg = _sc_mean("ping_ms_avg")
+        sc_ping_max = _sc_max("ping_ms_max")
+        locs = [str(m["location_hierarchy"]).strip() for m in sc_runs_meta if str(m.get("location_hierarchy") or "").strip()]
+        uniq_locs = list(dict.fromkeys(locs))
+        shards = [
+            (str(m.get("shard_id") or "").strip(), str(m.get("shard_name") or "").strip())
+            for m in sc_runs_meta
+            if str(m.get("shard_id") or "").strip() or str(m.get("shard_name") or "").strip()
+        ]
+        uniq_shards = list(dict.fromkeys(shards))
+
+        if any(v is not None for v in (sc_main, sc_rnd, sc_gpu, sc_sfps_avg, sc_ping_avg)):
             pooled_engine_telemetry = {
                 "source": "Star Citizen",
                 "main_thread_ms": sc_main,
                 "render_thread_ms": sc_rnd,
                 "gpu_ms": sc_gpu,
                 "frame_time_ms": sc_ft,
+                "server_fps_avg": sc_sfps_avg,
+                "server_fps_min": sc_sfps_min,
+                "ping_ms_avg": sc_ping_avg,
+                "ping_ms_max": sc_ping_max,
+                "location_hierarchy": uniq_locs[0] if len(uniq_locs) == 1 else (f"{uniq_locs[0]} (+{len(uniq_locs) - 1})" if uniq_locs else None),
+                "shard_id": uniq_shards[0][0] if len(uniq_shards) == 1 else None,
+                "shard_name": uniq_shards[0][1] if len(uniq_shards) == 1 else (f"{len(uniq_shards)} shards" if uniq_shards else None),
                 "run_count": len(sc_runs_meta),
             }
 

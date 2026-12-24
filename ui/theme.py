@@ -1419,6 +1419,58 @@ body.ll-resizing-col * {
     margin: 0 auto;
 }
 
+/* CapFrameX-style Collapsible System & Sensors Docked Push Sidebar */
+.ll-sys-edge-tab {
+    flex: 0 0 24px;
+    width: 24px;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    writing-mode: vertical-rl;
+    text-orientation: mixed;
+    font-size: 0.625rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ll-text-muted);
+    background-color: var(--ll-surface-alt);
+    border-left: 1px solid var(--ll-border);
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+.ll-sys-edge-tab:hover {
+    background-color: var(--ll-hover);
+    color: var(--ll-text);
+}
+.ll-sys-slot {
+    display: flex;
+    flex: 0 0 auto;
+    height: 100%;
+    min-height: 0;
+}
+.ll-sys-slot > div {
+    display: flex;
+    height: 100%;
+    min-height: 0;
+}
+.ll-sys-sidebar {
+    flex: 0 0 400px;
+    width: 400px;
+    max-width: 38vw;
+    height: 100%;
+    min-height: 0;
+    background-color: var(--ll-surface-alt);
+    border-left: 1px solid var(--ll-border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.ll-tele-cell--compact {
+    padding: 4px 8px;
+}
+
 @media (max-width: 1020px) {
     .ll-lower-split {
         flex-direction: column;

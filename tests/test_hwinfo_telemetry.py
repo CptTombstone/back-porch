@@ -39,10 +39,17 @@ from hwinfo_watchlist import (
     classify_pin_current_level,
     compute_pin_chart_ceiling,
     extract_12vhpwr_pin_summary,
+    extract_hwinfo_device_names,
+    extract_promoted_hwinfo_kpis,
     find_12vhpwr_pin_sensor_ids,
+    group_and_sort_hwinfo_summaries,
     group_sdb_readings_by_sensor,
+    is_thermal_limit_flag,
+    shorten_limit_flag_label,
+    summarize_hwinfo_limits,
 )
 from ui.colors import pin_current_palette
+from ui.workbench import _telemetry_cells_from_run
 from pipeline_overlays import (
     HWINFO_OVERLAY_GROUP,
     HWiNFOProvider,
@@ -993,6 +1000,165 @@ class Test12VHPWRPinCurrentSummaryAndCoolant(unittest.TestCase):
         )
         self.assertIn(make_reading_id("ASUS EC: ASUS ", "", "Water Out T Sensor", "1"), rec)
         self.assertIn(make_reading_id("ASUS EC: ASUS ", "", "Flow Rate", "8"), rec)
+
+    def test_promoted_kpis_logical_sorting_and_virtual_memory_exclusion(self) -> None:
+        # 1. Auto-Select Recommended excludes Virtual Memory & Page File clutter, keeps Physical Memory Used & Load
+        sdb_raw = _sample_sdb_payload()
+        sdb_raw["System: ASUS "]["Physical Memory Used"] = {
+            "8": {"hide": 0, "monitoring": 1, "logging": 1, "Unit": "MB", "Tooltip": "Physical RAM used"}
+        }
+        sdb_raw["System: ASUS "]["Virtual Memory Available"] = {
+            "8": {"hide": 0, "monitoring": 1, "logging": 1, "Unit": "MB", "Tooltip": "Virt avail"}
+        }
+        sdb_raw["System: ASUS "]["Virtual Memory Load"] = {
+            "8": {"hide": 0, "monitoring": 1, "logging": 1, "Unit": "%", "Tooltip": "Virt load"}
+        }
+        sdb_raw["System: ASUS "]["Page File Usage"] = {
+            "8": {"hide": 0, "monitoring": 1, "logging": 1, "Unit": "%", "Tooltip": "Page file"}
+        }
+        sdb = parse_sdb(sdb_raw)
+        rec = auto_select_recommended_sensors(sdb)
+        rec_labels = {r.reading_label for r in sdb if r.reading_id in set(rec)}
+        self.assertIn("Physical Memory Used", rec_labels)
+        self.assertIn("Physical Memory Load", rec_labels)
+        for noisy in ("Virtual Memory Committed", "Virtual Memory Available", "Virtual Memory Load", "Page File Usage"):
+            self.assertNotIn(noisy, rec_labels)
+
+        # 2. Promoted KPIs extract CPU/GPU/RAM(MB->GB)/Coolant and return None cleanly when absent
+        empty_kpis = extract_promoted_hwinfo_kpis(None)
+        self.assertTrue(all(v is None for v in empty_kpis.values()))
+
+        summary = {
+            "sample_count": 30,
+            "any_tripped": False,
+            "tripped_labels": [],
+            "sensors": [
+                # Deliberately put Virtual Memory & Page File FIRST (like raw HWiNFO SDB)
+                {"id": "vm1", "label": "Virtual Memory Committed", "group": "System: ASUS", "unit": "MB", "type_key": "8", "is_flag": False, "min": 20000, "avg": 22000, "max": 24000},
+                {"id": "pf1", "label": "Page File Usage", "group": "System: ASUS", "unit": "%", "type_key": "8", "is_flag": False, "min": 2.0, "avg": 2.5, "max": 3.0},
+                {"id": "ram_u", "label": "Physical Memory Used", "group": "System: ASUS", "unit": "MB", "type_key": "8", "is_flag": False, "min": 40960.0, "avg": 43827.2, "max": 45056.0},
+                {"id": "ram_l", "label": "Physical Memory Load", "group": "System: ASUS", "unit": "%", "type_key": "8", "is_flag": False, "min": 60.0, "avg": 66.8, "max": 70.0},
+                {"id": "wt", "label": "Water Out T Sensor", "group": "ASUS EC: ASUS", "unit": "°C", "type_key": "1", "is_flag": False, "min": 29.0, "avg": 31.2, "max": 32.0},
+                {"id": "fl", "label": "Flow Rate", "group": "ASUS EC: ASUS", "unit": "l/m", "type_key": "8", "is_flag": False, "min": 6.4, "avg": 6.55, "max": 6.6},
+                {"id": "gpu_t", "label": "GPU Temperature", "group": "dGPU [#0]: NVIDIA GeForce RTX 5090", "unit": "°C", "type_key": "1", "is_flag": False, "min": 58.0, "avg": 64.5, "max": 68.0},
+                {"id": "gpu_hs", "label": "GPU Hot Spot Temperature", "group": "dGPU [#0]: NVIDIA GeForce RTX 5090", "unit": "°C", "type_key": "1", "is_flag": False, "min": 66.0, "avg": 71.3, "max": 76.0},
+                {"id": "cpu_t", "label": "CPU (Tctl/Tdie)", "group": "CPU [#0]: AMD Ryzen 7 9800X3D: Enhanced", "unit": "°C", "type_key": "1", "is_flag": False, "min": 55.0, "avg": 64.2, "max": 72.1},
+                {"id": "cpu_p", "label": "CPU Package Power", "group": "CPU [#0]: AMD Ryzen 7 9800X3D: Enhanced", "unit": "W", "type_key": "5", "is_flag": False, "min": 95.0, "avg": 125.4, "max": 142.0},
+                {"id": "cpu_c", "label": "Average Effective Clock", "group": "CPU [#0]: AMD Ryzen 7 9800X3D", "unit": "MHz", "type_key": "6", "is_flag": False, "min": 4950.0, "avg": 5120.0, "max": 5225.0},
+                {"id": "flag1", "label": "Thermal Throttling (HTC)", "group": "CPU [#0]: AMD Ryzen 7 9800X3D: Enhanced", "unit": "Yes/No", "type_key": "8", "is_flag": True, "min": 0.0, "avg": 0.0, "max": 0.0, "tripped": False},
+                {"id": "mobo1", "label": "VRM Temp", "group": "ASUS ROG CROSSHAIR X670E HERO (Nuvoton NCT6799D)", "unit": "°C", "type_key": "1", "is_flag": False, "min": 40.0, "avg": 42.0, "max": 44.0},
+            ],
+        }
+        kpis = extract_promoted_hwinfo_kpis(summary)
+        self.assertAlmostEqual(kpis["cpu_temp_c"] or 0.0, 64.2, places=1)
+        self.assertAlmostEqual(kpis["cpu_power_w"] or 0.0, 125.4, places=1)
+        self.assertAlmostEqual(kpis["cpu_eff_clock_mhz"] or 0.0, 5120.0, places=1)
+        self.assertAlmostEqual(kpis["gpu_hotspot_c"] or 0.0, 71.3, places=1)
+        self.assertAlmostEqual(kpis["ram_used_gb"] or 0.0, 42.8, places=1)
+        self.assertAlmostEqual(kpis["ram_load_pct"] or 0.0, 66.8, places=1)
+        self.assertAlmostEqual(kpis["water_temp_c"] or 0.0, 31.2, places=1)
+        self.assertAlmostEqual(kpis["flow_rate_lpm"] or 0.0, 6.55, places=2)
+
+        # Flow rate in L/h converts cleanly to L/m
+        lh_kpis = extract_promoted_hwinfo_kpis(
+            {"sensors": [{"label": "Flow Rate", "group": "Aquacomputer", "unit": "L/h", "type_key": "8", "avg": 300.0}]}
+        )
+        self.assertAlmostEqual(lh_kpis["flow_rate_lpm"] or 0.0, 5.0, places=2)
+
+        # 3. Logical domain sorting puts CPU & GPU strictly before Cooling & Memory, and Physical RAM before Virtual/Page File
+        grouped = group_and_sort_hwinfo_summaries(summary)
+        cats = [c for c, _ in grouped]
+        self.assertEqual(cats, ["CPU", "GPU", "Cooling", "Memory", "Throttle & Flags", "Other"])
+        mem_labels = [it["label"] for it in dict(grouped)["Memory"]]
+        self.assertEqual(
+            mem_labels,
+            ["Physical Memory Used", "Physical Memory Load", "Virtual Memory Committed", "Page File Usage"],
+        )
+
+        # Hardware device names extracted from headers
+        devs = extract_hwinfo_device_names(summary)
+        self.assertEqual(devs.get("cpu"), "AMD Ryzen 7 9800X3D")
+        self.assertEqual(devs.get("motherboard"), "ASUS ROG CROSSHAIR X670E HERO")
+
+        # 4. Unified KPI cells pair PresentMon + promoted HWiNFO cleanly, and gracefully show '—' when HWiNFO absent
+        run_obj = {
+            "hw_telemetry": {
+                "avg_cpu_total_load_pct": 54.4,
+                "avg_gpu_power_w": 345.0,
+                "avg_gpu_temp_c": 64.5,
+                "avg_vram_used_mb": 16.9 * 1024.0,
+                "avg_gpu_clock_mhz": 2760.0,
+            },
+            "frame_time": {
+                "avg_gpu_busy_ms": 9.5,
+                "avg_ms_between_presents": 11.2,
+                "p99_ms_between_presents": 14.8,
+                "avg_ms_between_display_change": 11.2,
+                "p99_ms_between_display_change": 15.1,
+                "avg_ms_until_displayed": 3.4,
+                "present_mode": "Hardware: Independent Flip",
+            },
+        }
+        cells_with_hw = dict((lbl, val) for lbl, val, _ in _telemetry_cells_from_run(run_obj, hwinfo_summary=summary))
+        self.assertEqual(cells_with_hw["CPU Load / Temp"], "54.4% / 64.2°C")
+        self.assertEqual(cells_with_hw["CPU W / Eff. Clk"], "125 W / 5.12 GHz")
+        self.assertIn("71.3°C HS", cells_with_hw["GPU W / Temp"])
+        self.assertEqual(cells_with_hw["VRAM / RAM Used"], "16.9 / 42.8 GB")
+        self.assertEqual(cells_with_hw["Water T / Flow"], "31.2°C / 6.5 L/m")
+
+        cells_no_hw = dict((lbl, val) for lbl, val, _ in _telemetry_cells_from_run(run_obj, hwinfo_summary=None))
+        self.assertEqual(cells_no_hw["CPU Load / Temp"], "54.4% / —")
+        self.assertEqual(cells_no_hw["CPU W / Eff. Clk"], "— / —")
+        self.assertEqual(cells_no_hw["VRAM Used"], "16.90 GB")
+        self.assertNotIn("Water T / Flow", cells_no_hw)
+
+    def test_limit_formatting_and_thermal_severity_split(self) -> None:
+        # Routine GPU Power & Voltage limits -> crisp white text ("Limits : Power, Voltage"), has_thermal=False
+        routine = summarize_hwinfo_limits(
+            {
+                "sensors": [
+                    {"label": "Performance Limit - Power", "unit": "Yes/No", "is_flag": True, "tripped": True},
+                    {"label": "Performance Limit - Reliability Voltage", "unit": "Yes/No", "is_flag": True, "tripped": True},
+                    {"label": "Performance Limit - Thermal", "unit": "Yes/No", "is_flag": True, "tripped": False},
+                    {"label": "Thermal Throttling (PROCHOT CPU)", "unit": "Yes/No", "is_flag": True, "tripped": False},
+                ]
+            }
+        )
+        self.assertEqual(routine["text"], "Limits : Power, Voltage")
+        self.assertFalse(routine["has_thermal"])
+
+        # Thermal PROCHOT CPU limit -> "Limits : PROCHOT CPU", has_thermal=True
+        thermal = summarize_hwinfo_limits(
+            {
+                "sensors": [
+                    {"label": "Thermal Throttling (PROCHOT CPU)", "unit": "Yes/No", "is_flag": True, "tripped": True},
+                    {"label": "Performance Limit - Power", "unit": "Yes/No", "is_flag": True, "tripped": False},
+                ]
+            }
+        )
+        self.assertEqual(thermal["text"], "Limits : PROCHOT CPU")
+        self.assertTrue(thermal["has_thermal"])
+
+        # No limits tripped
+        clean = summarize_hwinfo_limits(
+            {"sensors": [{"label": "Performance Limit - Power", "unit": "Yes/No", "is_flag": True, "tripped": False}]}
+        )
+        self.assertEqual(clean["text"], "Limits : None")
+        self.assertFalse(clean["has_thermal"])
+
+        # GPU Power max promoted alongside avg
+        kpis_pwr = extract_promoted_hwinfo_kpis(
+            {
+                "sensors": [
+                    {"label": "GPU Power", "group": "dGPU [#0]: NVIDIA GeForce RTX 5090", "unit": "W", "type_key": "5", "avg": 488.9, "max": 551.5}
+                ]
+            }
+        )
+        self.assertAlmostEqual(kpis_pwr["gpu_power_w"] or 0.0, 488.9, places=1)
+        self.assertAlmostEqual(kpis_pwr["gpu_power_max_w"] or 0.0, 551.5, places=1)
+        self.assertTrue(is_thermal_limit_flag("Thermal Throttling (PROCHOT CPU)"))
+        self.assertFalse(is_thermal_limit_flag("Performance Limit - Power"))
+        self.assertEqual(shorten_limit_flag_label("Performance Limit - Reliability Voltage"), "Voltage")
 
 
 if __name__ == "__main__":
