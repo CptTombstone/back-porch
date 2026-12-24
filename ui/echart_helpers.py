@@ -8,6 +8,7 @@ import numpy as np
 
 from analysis.metrics import classify_delta, compute_energy_per_frame_mj, get_metric_spec
 from analysis.pareto import compute_pareto_frontier
+from pipeline_analysis import compute_smoothed_fps
 from stats import HARD_MIN_LATENCY_MS, classify_run_pooled_anomalies, compute_series_ci95, detect_total_latency_outliers
 from ui.colors import VARIANCE_BUCKET_COLORS, contrast_vendor_color, waveform_trace_palette
 from ui.helpers import short_run_label
@@ -1265,33 +1266,225 @@ def build_case_boxplot_option(
     return option, run_ids_by_idx
 
 
+def _run_full_frametime_arrays(
+    r: dict[str, Any],
+    samples: list[dict[str, Any]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(elapsed_s_arr, frametime_ms_arr)` preferring exact full-frame arrays over decimated samples."""
+    raw_ft = r.get("frametime_array")
+    raw_ts = r.get("frametime_elapsed_s")
+    if isinstance(raw_ft, np.ndarray) and raw_ft.size > 0:
+        ft = np.asarray(raw_ft, dtype=np.float64)
+        if isinstance(raw_ts, np.ndarray) and raw_ts.shape == ft.shape:
+            ts = np.asarray(raw_ts, dtype=np.float64)
+        else:
+            ts = np.cumsum(np.where(np.isfinite(ft) & (ft > 0.0), ft, 0.0), dtype=np.float64) / 1000.0
+        keep = np.isfinite(ft) & (ft > 0.0) & np.isfinite(ts)
+        if np.any(keep):
+            return ts[keep], ft[keep]
+
+    if not samples:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
+    ft_list: list[float] = []
+    ts_list: list[float] = []
+    for pt in samples:
+        ft_v = pt.get("frametime_ms")
+        if ft_v is None:
+            fps_v = pt.get("fps")
+            ft_v = (1000.0 / float(fps_v)) if (fps_v is not None and float(fps_v) > 0.0) else None
+        if ft_v is None or not math.isfinite(float(ft_v)) or float(ft_v) <= 0.0:
+            continue
+        ft_list.append(float(ft_v))
+        ts_v = pt.get("timestamp_s")
+        ts_list.append(float(ts_v) if (ts_v is not None and math.isfinite(float(ts_v))) else float("nan"))
+
+    ft_arr = np.asarray(ft_list, dtype=np.float64)
+    ts_arr = np.asarray(ts_list, dtype=np.float64)
+    if ft_arr.size == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    if not np.all(np.isfinite(ts_arr)):
+        ts_arr = np.cumsum(ft_arr, dtype=np.float64) / 1000.0
+    return ts_arr, ft_arr
+
+
+def compute_l2_runs_layout(
+    runs_with_fps: list[tuple[int, dict[str, Any], list[dict[str, Any]]]],
+    *,
+    max_total_points: int = 1800,
+) -> tuple[list[dict[str, Any]], int]:
+    """Compute deterministic per-run X-axis offsets, decimation indices, and elapsed_s slots for L2 charts.
+
+    Shared between Framerate Over Time, Frametime Over Time, and `build_l2_overlay_series`
+    so multi-rate overlays align frame-for-frame with the plotted runs.
+    """
+    raw_runs: list[tuple[int, dict[str, Any], np.ndarray, np.ndarray]] = []
+    total_raw = 0
+    for orig_idx, r, samples in runs_with_fps:
+        ts_s, ft_ms = _run_full_frametime_arrays(r, samples)
+        if ft_ms.size == 0:
+            continue
+        raw_runs.append((orig_idx, r, ts_s, ft_ms))
+        total_raw += int(ft_ms.size)
+
+    step = max(1, total_raw // max(200, int(max_total_points)))
+    layout: list[dict[str, Any]] = []
+    cursor = 0
+    for orig_idx, r, ts_s, ft_ms in raw_runs:
+        n = int(ft_ms.size)
+        if step > 1 and n > 2:
+            idxs = np.arange(0, n, step, dtype=np.int64)
+            if idxs[-1] != n - 1:
+                idxs = np.append(idxs, n - 1)
+        else:
+            idxs = np.arange(n, dtype=np.int64)
+        cap_ids = [int(c["id"]) for c in (r.get("captures") or ()) if c.get("id") is not None]
+        layout.append(
+            {
+                "orig_idx": orig_idx,
+                "run": r,
+                "run_id": int(r["id"]),
+                "run_label": f"Run {orig_idx + 1}",
+                "offset": cursor,
+                "indices": idxs,
+                "full_elapsed_s": ts_s,
+                "full_ft_ms": ft_ms,
+                "run_elapsed_s": ts_s[idxs],
+                "capture_ids": cap_ids,
+            }
+        )
+        cursor += int(idxs.size)
+    return layout, cursor
+
+
+def _build_overlay_echart_series(
+    overlay_traces: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Build ECharts line series definitions for source-agnostic pipeline overlays."""
+    if not overlay_traces:
+        return []
+    out: list[dict[str, Any]] = []
+    for ov in overlay_traces:
+        pts = ov.get("points") or []
+        if not pts:
+            continue
+        is_hf = bool(ov.get("is_high_frequency", True))
+        lstyle = str(ov.get("line_style") or "solid")
+        clr = str(ov.get("color") or "#F59E0B")
+        out.append(
+            {
+                "name": str(ov.get("label") or ov.get("id") or "Overlay"),
+                "type": "line",
+                "data": pts,
+                "connectNulls": False,
+                "showSymbol": (not is_hf) and len(pts) <= 90,
+                "symbolSize": 4,
+                "smooth": 0.15 if not is_hf else False,
+                "clip": True,
+                "lineStyle": {
+                    "color": clr,
+                    "width": 1.75 if lstyle == "solid" else 1.45,
+                    "type": lstyle,
+                    "opacity": 0.92,
+                },
+                "itemStyle": {"color": clr},
+                "z": 8,
+            }
+        )
+    return out
+
+
+def _overlay_legend(pal: dict[str, Any], series_names: list[str]) -> dict[str, Any]:
+    fs = _fonts(pal)
+    return {
+        "show": True,
+        "type": "scroll",
+        "top": 4,
+        "left": 58,
+        "right": 24,
+        "itemWidth": 14,
+        "itemHeight": 8,
+        "itemGap": 12,
+        "textStyle": {
+            "color": pal["text_muted"],
+            "fontFamily": SANS_FONT,
+            "fontSize": fs["legend"],
+        },
+        "data": series_names,
+    }
+
+
+def _axis_tooltip_js(fs: dict[str, int], pal: dict[str, Any], *, primary_unit: str, x_kind: str = "frame") -> str:
+    """Build a crisp axis-triggered ECharts tooltip showing primary series + all active overlays."""
+    hdr_expr = (
+        "Number(xVal || 0).toFixed(2) + 's'"
+        if x_kind == "seconds"
+        else "'Point #' + Math.round(Number(xVal || 0))"
+    )
+    muted = pal["text_muted"]
+    return (
+        "function(params) {"
+        "  const arr = Array.isArray(params) ? params : [params];"
+        "  if (!arr.length) return '';"
+        "  const p0 = arr[0];"
+        "  const d0 = (p0 && p0.data && typeof p0.data === 'object' && !Array.isArray(p0.data)) ? p0.data : null;"
+        "  const xVal = Array.isArray(p0.value) ? p0.value[0] : p0.axisValue;"
+        "  let hdr = (d0 && d0.runLabel) ? (d0.runLabel + ' · ' + Number(d0.timestampS || 0).toFixed(2) + 's (F' + (d0.sampleIndex || '') + ')') : (" + hdr_expr + ");"
+        f"  let html = '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\"><b>' + hdr + '</b>';"
+        "  for (const it of arr) {"
+        "    if (!it || it.value == null) continue;"
+        "    const y = Array.isArray(it.value) ? it.value[1] : it.value;"
+        "    if (y == null || !isFinite(Number(y))) continue;"
+        "    const unit = (it.seriesName && (it.seriesName.indexOf('FPS') >= 0 || it.seriesName.indexOf('Ceiling') >= 0 || it.seriesName === 'Framerate' || it.seriesName === 'Raw FPS')) ? 'FPS' : '" + primary_unit + "';"
+        "    const dec = unit === 'FPS' ? 1 : 2;"
+        "    html += '<br/>' + (it.marker || '') + ' ' + it.seriesName + ': <b>' + Number(y).toFixed(dec) + ' ' + unit + '</b>';"
+        "  }"
+        "  if (d0 && d0.runId) { html += '<br/><span style=\"color:" + muted + "\">Click point to inspect run</span>'; }"
+        "  return html + '</div>';"
+        "}"
+    )
+
+
 def build_case_framerate_timeline_option(
     runs_with_fps: list[tuple[int, dict[str, Any], list[dict[str, Any]]]],
     agg_fps: dict[str, Any],
     pal: dict[str, Any],
     *,
     source_label: str = "Display",
+    fps_window_ms: float = 1000.0,
+    show_raw_trace: bool = False,
+    overlay_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build an ECharts multi-run Framerate Over Time option for Workbench Level 2."""
-    total_pts = sum(len(samples) for _, _, samples in runs_with_fps)
-    step = max(1, total_pts // 1800)
+    """Build an ECharts multi-run Framerate Over Time option for Workbench Level 2.
 
-    line_pts: list[list[float] | None] = []
-    scatter_pts: list[dict[str, Any]] = []
+    Defaults to CapFrameX-style centered harmonic time-window smoothing (`1000 ms`) with the
+    noisy raw trace hidden unless `show_raw_trace=True`. Supports clamped stage ceiling overlays.
+    """
+    layout, cursor = compute_l2_runs_layout(runs_with_fps, max_total_points=1800)
+    win_ms = float(fps_window_ms or 0.0)
+    use_smooth = win_ms > 0.0
+
+    smooth_pts: list[dict[str, Any] | None] = []
+    raw_pts: list[list[float] | None] = []
     boundary_marks: list[dict[str, Any]] = []
-    all_y_vals: list[float] = []
-    cursor = 0
+    primary_y_vals: list[float] = []
     base_clr = pal["positive"]
     fs = _fonts(pal)
 
-    for run_pos, (orig_idx, r, samples) in enumerate(runs_with_fps):
-        rid = int(r["id"])
-        run_lbl = f"Run {orig_idx + 1}"
+    for run_pos, seg in enumerate(layout):
+        rid = int(seg["run_id"])
+        run_lbl = str(seg["run_label"])
+        offset = int(seg["offset"])
+        idxs = seg["indices"]
+        ts_s = seg["full_elapsed_s"]
+        ft_ms = seg["full_ft_ms"]
+
         if run_pos > 0:
-            line_pts.append(None)
+            smooth_pts.append(None)
+            raw_pts.append(None)
             boundary_marks.append(
                 {
-                    "xAxis": cursor - 0.5,
+                    "xAxis": offset - 0.5,
                     "lineStyle": {"type": "dotted", "color": pal["spine"], "width": 1.5},
                     "label": {
                         "position": "insideEndTop",
@@ -1317,41 +1510,45 @@ def build_case_framerate_timeline_option(
                 }
             )
 
-        for idx, pt in enumerate(samples):
-            if step > 1 and (idx % step != 0):
-                continue
-            val = round(float(pt["fps"]), 2)
-            ft_ms = round(float(pt.get("frametime_ms") or (1000.0 / max(val, 0.1))), 2)
-            ts_s = round(float(pt.get("timestamp_s") or 0.0), 2)
-            line_pts.append([cursor, val])
-            all_y_vals.append(val)
-            scatter_pts.append(
+        raw_fps_full = np.clip(1000.0 / np.maximum(ft_ms, 0.05), 0.1, 2000.0)
+        if use_smooth:
+            sm_fps_full = compute_smoothed_fps(ts_s * 1000.0, ft_ms, window_ms=win_ms)
+        else:
+            sm_fps_full = raw_fps_full
+
+        for local_pos, raw_i in enumerate(idxs.tolist()):
+            gx = offset + local_pos
+            y_sm = float(sm_fps_full[raw_i]) if math.isfinite(float(sm_fps_full[raw_i])) else float(raw_fps_full[raw_i])
+            y_raw = float(raw_fps_full[raw_i])
+            y_sm_r = round(y_sm, 2)
+            primary_y_vals.append(y_sm_r)
+            smooth_pts.append(
                 {
-                    "value": [cursor, val],
+                    "value": [gx, y_sm_r],
                     "runId": rid,
                     "runLabel": run_lbl,
-                    "sampleIndex": int(pt.get("sample_index") or idx + 1),
-                    "timestampS": ts_s,
-                    "ftMs": ft_ms,
-                    "itemStyle": {"color": base_clr},
+                    "sampleIndex": int(raw_i + 1),
+                    "timestampS": round(float(ts_s[raw_i]), 2),
+                    "ftMs": round(float(ft_ms[raw_i]), 2),
                 }
             )
-            cursor += 1
+            if show_raw_trace and use_smooth:
+                raw_pts.append([gx, round(y_raw, 2)])
 
     horiz_marks: list[dict[str, Any]] = []
     mark_areas: list[list[dict[str, Any]]] = []
     ref_y_vals: list[float] = []
-    med = agg_fps.get("median")
+    avg_fps_ref = agg_fps.get("avg_fps") or agg_fps.get("median")
     mean = agg_fps.get("mean")
     sd = agg_fps.get("stddev")
-    if med is not None:
-        ref_y_vals.append(float(med))
+    if avg_fps_ref is not None:
+        ref_y_vals.append(float(avg_fps_ref))
         horiz_marks.append(
             {
-                "yAxis": round(float(med), 2),
-                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.4},
+                "yAxis": round(float(avg_fps_ref), 2),
+                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.3},
                 "label": {
-                    "formatter": f"Median {float(med):.1f} FPS",
+                    "formatter": f"Avg {float(avg_fps_ref):.1f} FPS",
                     "position": "insideEndTop",
                     "color": base_clr,
                     "fontFamily": MONO_FONT,
@@ -1359,7 +1556,7 @@ def build_case_framerate_timeline_option(
                 },
             }
         )
-    if mean is not None and sd is not None and float(sd) > 0.0:
+    if mean is not None and sd is not None and float(sd) > 0.0 and not use_smooth:
         lo_sd = max(0.0, float(mean) - float(sd))
         hi_sd = float(mean) + float(sd)
         ref_y_vals.extend([lo_sd, hi_sd])
@@ -1369,68 +1566,69 @@ def build_case_framerate_timeline_option(
                 {"yAxis": round(hi_sd, 2)},
             ]
         )
-        horiz_marks.extend(
-            [
-                {
-                    "yAxis": round(hi_sd, 2),
-                    "lineStyle": {"type": "dotted", "color": pal["text_muted"], "width": 1.0},
-                    "label": {
-                        "formatter": f"+1 SD ({hi_sd:.1f} FPS)",
-                        "position": "insideEndTop",
-                        "color": pal["text_muted"],
-                        "fontFamily": MONO_FONT,
-                        "fontSize": fs["mark_label"],
-                    },
-                },
-                {
-                    "yAxis": round(lo_sd, 2),
-                    "lineStyle": {"type": "dotted", "color": pal["text_muted"], "width": 1.0},
-                    "label": {
-                        "formatter": f"-1 SD ({lo_sd:.1f} FPS)",
-                        "position": "insideEndBottom",
-                        "color": pal["text_muted"],
-                        "fontFamily": MONO_FONT,
-                        "fontSize": fs["mark_label"],
-                    },
-                },
-            ]
-        )
 
-    y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.14)
+    y_min, y_max = compute_y_bounds(primary_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.16)
     y_min = max(0.0, y_min)
+    ov_series = _build_overlay_echart_series(overlay_traces)
+    if ov_series and primary_y_vals:
+        # Clamp Y-axis max to primary game FPS range so high-headroom stage ceilings never crush the curve
+        max_game_fps = max(primary_y_vals)
+        y_max = max(y_max, float(math.ceil(max_game_fps * 1.25)))
 
-    tl_tooltip_js = (
-        "function(p) {"
-        "  const d = p.data || {};"
-        "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
-        f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\">'"
-        "    + '<b>' + (d.runLabel || '') + ' · ' + Number(d.timestampS || 0).toFixed(2) + 's (F' + (d.sampleIndex || '') + ')</b><br/>'"
-        "    + Number(val).toFixed(1) + ' FPS (' + Number(d.ftMs || 0).toFixed(2) + ' ms)'"
-        "    + '<br/><span style=\"color:" + pal["text_muted"] + "\">Click dot to inspect run</span></div>';"
-        "}"
-    )
-
-    line_series: dict[str, Any] = {
-        "name": "Framerate",
+    primary_name = f"Smoothed FPS ({int(win_ms)} ms)" if use_smooth else "Raw FPS"
+    primary_series: dict[str, Any] = {
+        "name": primary_name,
         "type": "line",
-        "data": line_pts,
+        "data": smooth_pts,
         "connectNulls": False,
         "showSymbol": False,
-        "lineStyle": {"color": base_clr, "width": 1.5, "opacity": 0.72},
+        "symbolSize": 5,
+        "lineStyle": {"color": base_clr, "width": 2.0 if use_smooth else 1.4, "opacity": 0.96 if use_smooth else 0.78},
+        "itemStyle": {"color": base_clr},
         "markLine": {"silent": True, "symbol": "none", "data": [*horiz_marks, *boundary_marks]},
+        "z": 6,
     }
     if mark_areas:
-        line_series["markArea"] = {"silent": True, "data": mark_areas}
+        primary_series["markArea"] = {"silent": True, "data": mark_areas}
 
-    return {
+    series_list: list[dict[str, Any]] = []
+    legend_names: list[str] = [primary_name]
+    if show_raw_trace and use_smooth and raw_pts:
+        series_list.append(
+            {
+                "name": "Raw FPS",
+                "type": "line",
+                "data": raw_pts,
+                "connectNulls": False,
+                "showSymbol": False,
+                "silent": True,
+                "lineStyle": {"color": base_clr, "width": 1.0, "opacity": 0.22},
+                "itemStyle": {"color": base_clr},
+                "z": 2,
+            }
+        )
+        legend_names.append("Raw FPS")
+
+    series_list.append(primary_series)
+    for ov_s in ov_series:
+        series_list.append(ov_s)
+        legend_names.append(str(ov_s["name"]))
+
+    has_legend = len(legend_names) > 1
+    opt: dict[str, Any] = {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 160,
-        "grid": {"left": 58, "right": 24, "top": 24, "bottom": 30},
-        "tooltip": echart_tooltip(pal, formatter_js=tl_tooltip_js),
+        "grid": {"left": 58, "right": 24, "top": 56 if has_legend else 32, "bottom": 30},
+        "tooltip": echart_tooltip(
+            pal,
+            trigger="axis",
+            formatter_js=_axis_tooltip_js(fs, pal, primary_unit="FPS", x_kind="frame"),
+            axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+        ),
         "xAxis": echart_value_axis(
             pal,
-            name="Sequential Framerate Window # (all runs)",
+            name="Sequential Frame # (all runs)",
             min_val=-0.5,
             max_val=max(1.0, cursor - 0.5),
             show_grid=False,
@@ -1446,18 +1644,11 @@ def build_case_framerate_timeline_option(
             max_val=y_max,
             show_grid=True,
         ),
-        "series": [
-            line_series,
-            {
-                "name": "Samples",
-                "type": "scatter",
-                "symbolSize": 5 if total_pts <= 350 else 3.5,
-                "itemStyle": {"color": base_clr},
-                "data": scatter_pts,
-                "z": 6,
-            },
-        ],
+        "series": series_list,
     }
+    if has_legend:
+        opt["legend"] = _overlay_legend(pal, legend_names)
+    return opt
 
 
 def build_case_framerate_boxplot_option(
@@ -1548,27 +1739,30 @@ def build_case_frametime_timeline_option(
     pal: dict[str, Any],
     *,
     source_label: str = "Display",
+    overlay_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build an ECharts multi-run Frametime (ms) Over Time option for Workbench Level 2."""
-    total_pts = sum(len(samples) for _, _, samples in runs_with_fps)
-    step = max(1, total_pts // 1800)
+    """Build an ECharts multi-run raw Frametime (ms) Over Time option for Workbench Level 2."""
+    layout, cursor = compute_l2_runs_layout(runs_with_fps, max_total_points=1800)
 
-    line_pts: list[list[float] | None] = []
-    scatter_pts: list[dict[str, Any]] = []
+    line_pts: list[dict[str, Any] | None] = []
     boundary_marks: list[dict[str, Any]] = []
     all_y_vals: list[float] = []
-    cursor = 0
     base_clr = pal["accent"]
     fs = _fonts(pal)
 
-    for run_pos, (orig_idx, r, samples) in enumerate(runs_with_fps):
-        rid = int(r["id"])
-        run_lbl = f"Run {orig_idx + 1}"
+    for run_pos, seg in enumerate(layout):
+        rid = int(seg["run_id"])
+        run_lbl = str(seg["run_label"])
+        offset = int(seg["offset"])
+        idxs = seg["indices"]
+        ts_s = seg["full_elapsed_s"]
+        ft_ms = seg["full_ft_ms"]
+
         if run_pos > 0:
             line_pts.append(None)
             boundary_marks.append(
                 {
-                    "xAxis": cursor - 0.5,
+                    "xAxis": offset - 0.5,
                     "lineStyle": {"type": "dotted", "color": pal["spine"], "width": 1.5},
                     "label": {
                         "position": "insideEndTop",
@@ -1594,26 +1788,19 @@ def build_case_frametime_timeline_option(
                 }
             )
 
-        for idx, pt in enumerate(samples):
-            if step > 1 and (idx % step != 0):
-                continue
-            ft_ms = round(float(pt.get("frametime_ms") or (1000.0 / max(float(pt.get("fps") or 1.0), 0.1))), 3)
-            fps_v = round(float(pt.get("fps") or (1000.0 / max(ft_ms, 0.01))), 1)
-            ts_s = round(float(pt.get("timestamp_s") or 0.0), 2)
-            line_pts.append([cursor, ft_ms])
-            all_y_vals.append(ft_ms)
-            scatter_pts.append(
+        for local_pos, raw_i in enumerate(idxs.tolist()):
+            gx = offset + local_pos
+            ft_v = round(float(ft_ms[raw_i]), 3)
+            all_y_vals.append(ft_v)
+            line_pts.append(
                 {
-                    "value": [cursor, ft_ms],
+                    "value": [gx, ft_v],
                     "runId": rid,
                     "runLabel": run_lbl,
-                    "sampleIndex": int(pt.get("sample_index") or idx + 1),
-                    "timestampS": ts_s,
-                    "fpsVal": fps_v,
-                    "itemStyle": {"color": base_clr},
+                    "sampleIndex": int(raw_i + 1),
+                    "timestampS": round(float(ts_s[raw_i]), 2),
                 }
             )
-            cursor += 1
 
     horiz_marks: list[dict[str, Any]] = []
     ref_y_vals: list[float] = []
@@ -1650,26 +1837,47 @@ def build_case_frametime_timeline_option(
             }
         )
 
-    y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.14)
-    y_min = max(0.0, y_min)
+    ov_series = _build_overlay_echart_series(overlay_traces)
+    ov_y_vals: list[float] = []
+    for ov in (overlay_traces or ()):
+        for pt in (ov.get("points") or ()):
+            if pt is not None and len(pt) >= 2 and math.isfinite(float(pt[1])):
+                ov_y_vals.append(float(pt[1]))
 
-    tl_tooltip_js = (
-        "function(p) {"
-        "  const d = p.data || {};"
-        "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
-        f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\">'"
-        "    + '<b>' + (d.runLabel || '') + ' · ' + Number(d.timestampS || 0).toFixed(2) + 's (F' + (d.sampleIndex || '') + ')</b><br/>'"
-        "    + Number(val).toFixed(2) + ' ms (' + Number(d.fpsVal || 0).toFixed(1) + ' FPS)'"
-        "    + '<br/><span style=\"color:" + pal["text_muted"] + "\">Click dot to inspect run</span></div>';"
-        "}"
-    )
+    y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=[*ref_y_vals, *ov_y_vals], pad_lo=0.12, pad_hi=0.14)
+    y_min = 0.0 if ov_series else max(0.0, y_min)
 
-    return {
+    series_list: list[dict[str, Any]] = [
+        {
+            "name": "Frametime",
+            "type": "line",
+            "data": line_pts,
+            "connectNulls": False,
+            "showSymbol": False,
+            "symbolSize": 5,
+            "lineStyle": {"color": base_clr, "width": 1.35, "opacity": 0.78 if ov_series else 0.85},
+            "itemStyle": {"color": base_clr},
+            "markLine": {"silent": True, "symbol": "none", "data": [*horiz_marks, *boundary_marks]},
+            "z": 5,
+        }
+    ]
+    legend_names = ["Frametime"]
+    for ov_s in ov_series:
+        series_list.append(ov_s)
+        legend_names.append(str(ov_s["name"]))
+
+    has_legend = len(legend_names) > 1
+    opt: dict[str, Any] = {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 160,
-        "grid": {"left": 58, "right": 24, "top": 24, "bottom": 30},
-        "tooltip": echart_tooltip(pal, formatter_js=tl_tooltip_js),
+        "grid": {"left": 58, "right": 24, "top": 56 if has_legend else 32, "bottom": 30},
+        "tooltip": echart_tooltip(
+            pal,
+            trigger="axis",
+            formatter_js=_axis_tooltip_js(fs, pal, primary_unit="ms", x_kind="frame"),
+            axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+        ),
         "xAxis": echart_value_axis(
             pal,
             name="Sequential Frame # (all runs)",
@@ -1688,26 +1896,11 @@ def build_case_frametime_timeline_option(
             max_val=y_max,
             show_grid=True,
         ),
-        "series": [
-            {
-                "name": "Frametime",
-                "type": "line",
-                "data": line_pts,
-                "connectNulls": False,
-                "showSymbol": False,
-                "lineStyle": {"color": base_clr, "width": 1.4, "opacity": 0.72},
-                "markLine": {"silent": True, "symbol": "none", "data": [*horiz_marks, *boundary_marks]},
-            },
-            {
-                "name": "Frames",
-                "type": "scatter",
-                "symbolSize": 5 if total_pts <= 350 else 3.5,
-                "itemStyle": {"color": base_clr},
-                "data": scatter_pts,
-                "z": 6,
-            },
-        ],
+        "series": series_list,
     }
+    if has_legend:
+        opt["legend"] = _overlay_legend(pal, legend_names)
+    return opt
 
 
 def build_case_frametime_boxplot_option(
@@ -2157,29 +2350,70 @@ def build_run_framerate_scatter_option(
     pal: dict[str, Any],
     *,
     source_label: str = "Display",
+    frametime_array: np.ndarray | None = None,
+    frametime_elapsed_s: np.ndarray | None = None,
+    fps_window_ms: float = 1000.0,
+    show_raw_trace: bool = False,
+    overlay_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build an ECharts single-run Framerate Over Time chart for Workbench Level 3."""
+    """Build an ECharts single-run Framerate Over Time chart for Workbench Level 3.
+
+    Uses a numeric elapsed-seconds X-axis so multi-rate pipeline overlays align directly
+    with the capture timeline, and defaults to 1000 ms centered harmonic FPS smoothing.
+    """
     base_clr = pal["positive"]
     fs = _fonts(pal)
-    step = max(1, len(fps_samples) // 1500)
-    plot_s = fps_samples[::step] if step > 1 else fps_samples
-    x_labels = [f"{float(p.get('timestamp_s') or 0.0):.2f}s" for p in plot_s]
-    y_vals = [round(float(p["fps"]), 2) for p in plot_s]
+    win_ms = float(fps_window_ms or 0.0)
+    use_smooth = win_ms > 0.0
+
+    ts_s, ft_ms = _run_full_frametime_arrays(
+        {"frametime_array": frametime_array, "frametime_elapsed_s": frametime_elapsed_s},
+        fps_samples,
+    )
+    n = int(ft_ms.size)
+    if n == 0:
+        return {
+            "backgroundColor": pal["surface"],
+            "textStyle": {"fontFamily": SANS_FONT},
+            "xAxis": echart_value_axis(pal, name="Elapsed Time (s)", min_val=0.0, max_val=1.0),
+            "yAxis": echart_value_axis(pal, name=f"{source_label} Framerate (FPS)", min_val=0.0, max_val=100.0),
+            "series": [],
+        }
+
+    raw_fps_full = np.clip(1000.0 / np.maximum(ft_ms, 0.05), 0.1, 2000.0)
+    sm_fps_full = compute_smoothed_fps(ts_s * 1000.0, ft_ms, window_ms=win_ms) if use_smooth else raw_fps_full
+
+    step = max(1, n // 1500)
+    if step > 1 and n > 2:
+        idxs = np.arange(0, n, step, dtype=np.int64)
+        if idxs[-1] != n - 1:
+            idxs = np.append(idxs, n - 1)
+    else:
+        idxs = np.arange(n, dtype=np.int64)
+
+    smooth_pts: list[list[float]] = []
+    raw_pts: list[list[float]] = []
+    primary_y_vals: list[float] = []
+    for raw_i in idxs.tolist():
+        tx = round(float(ts_s[raw_i]), 3)
+        y_sm = float(sm_fps_full[raw_i]) if math.isfinite(float(sm_fps_full[raw_i])) else float(raw_fps_full[raw_i])
+        y_sm_r = round(y_sm, 2)
+        smooth_pts.append([tx, y_sm_r])
+        primary_y_vals.append(y_sm_r)
+        if show_raw_trace and use_smooth:
+            raw_pts.append([tx, round(float(raw_fps_full[raw_i]), 2)])
 
     horiz_marks: list[dict[str, Any]] = []
-    mark_areas: list[list[dict[str, Any]]] = []
     ref_y: list[float] = []
-    med = fps_stats.get("median")
-    mean = fps_stats.get("mean")
-    sd = fps_stats.get("stddev")
-    if med is not None:
-        ref_y.append(float(med))
+    avg_ref = fps_stats.get("avg_fps") or fps_stats.get("median")
+    if avg_ref is not None:
+        ref_y.append(float(avg_ref))
         horiz_marks.append(
             {
-                "yAxis": round(float(med), 2),
-                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.4},
+                "yAxis": round(float(avg_ref), 2),
+                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.3},
                 "label": {
-                    "formatter": f"Median {float(med):.1f} FPS",
+                    "formatter": f"Avg {float(avg_ref):.1f} FPS",
                     "position": "insideEndTop",
                     "color": base_clr,
                     "fontFamily": MONO_FONT,
@@ -2187,72 +2421,238 @@ def build_run_framerate_scatter_option(
                 },
             }
         )
-    if mean is not None and sd is not None and float(sd) > 0.0:
-        lo_sd = max(0.0, float(mean) - float(sd))
-        hi_sd = float(mean) + float(sd)
-        ref_y.extend([lo_sd, hi_sd])
-        mark_areas.append(
-            [
-                {"yAxis": round(lo_sd, 2), "itemStyle": {"color": pal.get("box_hw_bg", "rgba(32, 201, 151, 0.12)")}},
-                {"yAxis": round(hi_sd, 2)},
-            ]
-        )
 
-    y_min, y_max = compute_y_bounds(y_vals, extra_vals=ref_y, pad_lo=0.12, pad_hi=0.14)
+    y_min, y_max = compute_y_bounds(primary_y_vals, extra_vals=ref_y, pad_lo=0.12, pad_hi=0.16)
     y_min = max(0.0, y_min)
+    ov_series = _build_overlay_echart_series(overlay_traces)
+    if ov_series and primary_y_vals:
+        y_max = max(y_max, float(math.ceil(max(primary_y_vals) * 1.25)))
 
-    scatter_pts = [
+    max_x = max(0.5, float(ts_s[-1])) if ts_s.size > 0 else 1.0
+    primary_name = f"Smoothed FPS ({int(win_ms)} ms)" if use_smooth else "Raw FPS"
+
+    series_list: list[dict[str, Any]] = []
+    legend_names: list[str] = [primary_name]
+    if show_raw_trace and use_smooth and raw_pts:
+        series_list.append(
+            {
+                "name": "Raw FPS",
+                "type": "line",
+                "data": raw_pts,
+                "showSymbol": False,
+                "silent": True,
+                "lineStyle": {"color": base_clr, "width": 1.0, "opacity": 0.22},
+                "itemStyle": {"color": base_clr},
+                "z": 2,
+            }
+        )
+        legend_names.append("Raw FPS")
+
+    series_list.append(
         {
-            "value": [idx, round(float(p["fps"]), 2)],
-            "sampleIndex": int(p.get("sample_index") or idx + 1),
-            "timestampS": round(float(p.get("timestamp_s") or 0.0), 2),
-            "ftMs": round(float(p.get("frametime_ms") or (1000.0 / max(float(p["fps"]), 0.1))), 2),
+            "name": primary_name,
+            "type": "line",
+            "data": smooth_pts,
+            "showSymbol": False,
+            "lineStyle": {"color": base_clr, "width": 2.0 if use_smooth else 1.4, "opacity": 0.96 if use_smooth else 0.78},
             "itemStyle": {"color": base_clr},
+            "markLine": {"silent": True, "symbol": "none", "data": horiz_marks},
+            "z": 6,
         }
-        for idx, p in enumerate(plot_s)
-    ]
-
-    tip_js = (
-        "function(p) {"
-        "  const d = p.data || {};"
-        "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
-        f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\">'"
-        "    + '<b>' + Number(d.timestampS || 0).toFixed(2) + 's · F' + (d.sampleIndex || '') + '</b><br/>'"
-        "    + Number(val).toFixed(1) + ' FPS (' + Number(d.ftMs || 0).toFixed(2) + ' ms)</div>';"
-        "}"
     )
+    for ov_s in ov_series:
+        series_list.append(ov_s)
+        legend_names.append(str(ov_s["name"]))
 
-    line_s: dict[str, Any] = {
-        "name": "Framerate",
-        "type": "line",
-        "data": y_vals,
-        "showSymbol": False,
-        "lineStyle": {"color": base_clr, "width": 1.5, "opacity": 0.72},
-        "markLine": {"silent": True, "symbol": "none", "data": horiz_marks},
-    }
-    if mark_areas:
-        line_s["markArea"] = {"silent": True, "data": mark_areas}
-
-    return {
+    has_legend = len(legend_names) > 1
+    opt: dict[str, Any] = {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 160,
-        "grid": {"left": 56, "right": 22, "top": 22, "bottom": 30},
-        "tooltip": echart_tooltip(pal, formatter_js=tip_js),
-        "xAxis": echart_category_axis(pal, x_labels),
-        "yAxis": echart_value_axis(pal, name=f"{source_label} Framerate (FPS)", min_val=y_min, max_val=y_max, show_grid=True),
-        "series": [
-            line_s,
-            {
-                "name": "Samples",
-                "type": "scatter",
-                "symbolSize": 5 if len(plot_s) <= 300 else 3.5,
-                "itemStyle": {"color": base_clr},
-                "data": scatter_pts,
-                "z": 6,
+        "grid": {"left": 56, "right": 22, "top": 56 if has_legend else 32, "bottom": 30},
+        "tooltip": echart_tooltip(
+            pal,
+            trigger="axis",
+            formatter_js=_axis_tooltip_js(fs, pal, primary_unit="FPS", x_kind="seconds"),
+            axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+        ),
+        "xAxis": {
+            **echart_value_axis(
+                pal,
+                name="Elapsed Time (s)",
+                min_val=0.0,
+                max_val=round(max_x, 3),
+                show_grid=False,
+                show_axis_line=True,
+                name_location="middle",
+                name_gap=20,
+                name_font_size=fs["axis_name"],
+            ),
+            "axisLabel": {
+                "color": pal["text_muted"],
+                "fontFamily": MONO_FONT,
+                "fontSize": fs["axis_label"],
+                ":formatter": "function(v) { return Number(v).toFixed(1) + 's'; }",
             },
-        ],
+        },
+        "yAxis": echart_value_axis(
+            pal,
+            name=f"{source_label} Framerate (FPS)",
+            min_val=y_min,
+            max_val=y_max,
+            show_grid=True,
+        ),
+        "series": series_list,
     }
+    if has_legend:
+        opt["legend"] = _overlay_legend(pal, legend_names)
+    return opt
+
+
+def build_run_frametime_option(
+    fps_samples: list[dict[str, Any]],
+    fps_stats: dict[str, Any],
+    pal: dict[str, Any],
+    *,
+    source_label: str = "Display",
+    frametime_array: np.ndarray | None = None,
+    frametime_elapsed_s: np.ndarray | None = None,
+    overlay_traces: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build an ECharts single-run unfiltered Frametime (ms) chart for Workbench Level 3."""
+    base_clr = pal["accent"]
+    fs = _fonts(pal)
+    ts_s, ft_ms = _run_full_frametime_arrays(
+        {"frametime_array": frametime_array, "frametime_elapsed_s": frametime_elapsed_s},
+        fps_samples,
+    )
+    n = int(ft_ms.size)
+    if n == 0:
+        return {
+            "backgroundColor": pal["surface"],
+            "textStyle": {"fontFamily": SANS_FONT},
+            "xAxis": echart_value_axis(pal, name="Elapsed Time (s)", min_val=0.0, max_val=1.0),
+            "yAxis": echart_value_axis(pal, name=f"{source_label} Frametime (ms)", min_val=0.0, max_val=33.3),
+            "series": [],
+        }
+
+    step = max(1, n // 1600)
+    if step > 1 and n > 2:
+        idxs = np.arange(0, n, step, dtype=np.int64)
+        if idxs[-1] != n - 1:
+            idxs = np.append(idxs, n - 1)
+    else:
+        idxs = np.arange(n, dtype=np.int64)
+
+    line_pts = [[round(float(ts_s[i]), 3), round(float(ft_ms[i]), 3)] for i in idxs.tolist()]
+    y_vals = [pt[1] for pt in line_pts]
+
+    horiz_marks: list[dict[str, Any]] = []
+    ref_y: list[float] = []
+    avg_ft = fps_stats.get("avg_ft_ms")
+    p99_ft = fps_stats.get("p99_ft_ms")
+    if avg_ft is not None:
+        ref_y.append(float(avg_ft))
+        horiz_marks.append(
+            {
+                "yAxis": round(float(avg_ft), 3),
+                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.3},
+                "label": {
+                    "formatter": f"Mean {float(avg_ft):.2f} ms",
+                    "position": "insideEndTop",
+                    "color": base_clr,
+                    "fontFamily": MONO_FONT,
+                    "fontSize": fs["mark_label"],
+                },
+            }
+        )
+    if p99_ft is not None:
+        ref_y.append(float(p99_ft))
+        horiz_marks.append(
+            {
+                "yAxis": round(float(p99_ft), 3),
+                "lineStyle": {"type": "dotted", "color": pal["warning"], "width": 1.2},
+                "label": {
+                    "formatter": f"P99 {float(p99_ft):.2f} ms",
+                    "position": "insideEndTop",
+                    "color": pal["warning"],
+                    "fontFamily": MONO_FONT,
+                    "fontSize": fs["mark_label"],
+                },
+            }
+        )
+
+    ov_series = _build_overlay_echart_series(overlay_traces)
+    ov_y_vals = [
+        float(pt[1])
+        for ov in (overlay_traces or ())
+        for pt in (ov.get("points") or ())
+        if pt is not None and len(pt) >= 2 and math.isfinite(float(pt[1]))
+    ]
+    y_min, y_max = compute_y_bounds(y_vals, extra_vals=[*ref_y, *ov_y_vals], pad_lo=0.12, pad_hi=0.14)
+    y_min = 0.0 if ov_series else max(0.0, y_min)
+    max_x = max(0.5, float(ts_s[-1])) if ts_s.size > 0 else 1.0
+
+    series_list: list[dict[str, Any]] = [
+        {
+            "name": "Frametime",
+            "type": "line",
+            "data": line_pts,
+            "showSymbol": False,
+            "lineStyle": {"color": base_clr, "width": 1.35, "opacity": 0.78 if ov_series else 0.85},
+            "itemStyle": {"color": base_clr},
+            "markLine": {"silent": True, "symbol": "none", "data": horiz_marks},
+            "z": 5,
+        }
+    ]
+    legend_names = ["Frametime"]
+    for ov_s in ov_series:
+        series_list.append(ov_s)
+        legend_names.append(str(ov_s["name"]))
+
+    has_legend = len(legend_names) > 1
+    opt: dict[str, Any] = {
+        "backgroundColor": pal["surface"],
+        "textStyle": {"fontFamily": SANS_FONT},
+        "animationDuration": 160,
+        "grid": {"left": 56, "right": 22, "top": 56 if has_legend else 32, "bottom": 30},
+        "tooltip": echart_tooltip(
+            pal,
+            trigger="axis",
+            formatter_js=_axis_tooltip_js(fs, pal, primary_unit="ms", x_kind="seconds"),
+            axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+        ),
+        "xAxis": {
+            **echart_value_axis(
+                pal,
+                name="Elapsed Time (s)",
+                min_val=0.0,
+                max_val=round(max_x, 3),
+                show_grid=False,
+                show_axis_line=True,
+                name_location="middle",
+                name_gap=20,
+                name_font_size=fs["axis_name"],
+            ),
+            "axisLabel": {
+                "color": pal["text_muted"],
+                "fontFamily": MONO_FONT,
+                "fontSize": fs["axis_label"],
+                ":formatter": "function(v) { return Number(v).toFixed(1) + 's'; }",
+            },
+        },
+        "yAxis": echart_value_axis(
+            pal,
+            name=f"{source_label} Frametime (ms)",
+            min_val=y_min,
+            max_val=y_max,
+            show_grid=True,
+        ),
+        "series": series_list,
+    }
+    if has_legend:
+        opt["legend"] = _overlay_legend(pal, legend_names)
+    return opt
 
 
 def build_run_scatter_option(

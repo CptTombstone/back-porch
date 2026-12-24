@@ -845,11 +845,16 @@ class CaptureManager:
         except Exception as exc:
             self._log("WARNING", f"Star Citizen telemetry start skipped: {exc}")
 
-    def _stop_sc_telemetry_safe(self, *, discard: bool = False) -> SCTelemetryCaptureResult | None:
+    def _stop_sc_telemetry_safe(
+        self,
+        *,
+        discard: bool = False,
+        anchor_mono: float | None = None,
+    ) -> SCTelemetryCaptureResult | None:
         try:
             if not self.sc_telemetry.is_recording():
                 return None
-            return self.sc_telemetry.stop(timeout_s=1.5, discard=discard)
+            return self.sc_telemetry.stop(timeout_s=1.5, discard=discard, anchor_mono=anchor_mono)
         except Exception as exc:
             self._log("WARNING", f"Star Citizen telemetry stop warning (capture unaffected): {exc}")
             return None
@@ -977,6 +982,12 @@ class CaptureManager:
 
     def _handle_bridge_recording_started(self, case_id: int) -> None:
         """Called by PresentMonBridgeController the instant frames begin recording."""
+        rec_mono = self.bridge.recording_started_mono
+        if rec_mono is not None and self.sc_telemetry.is_recording():
+            try:
+                self.sc_telemetry.rebase_t0(rec_mono)
+            except Exception:
+                pass
         with self._standalone_lock:
             if self._standalone_phase not in ("WAITING", "RECORDING") or self._standalone_case_id != int(case_id):
                 return
@@ -1366,7 +1377,9 @@ class CaptureManager:
             pm_pid_raw = result.get("pid")
             pm_pid = int(pm_pid_raw) if pm_pid_raw is not None else None
             proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=pm_pid, merge_cached=True)
-            sc_result = self._stop_sc_telemetry_safe(discard=False)
+            rec_mono_raw = result.get("recording_started_mono")
+            anchor_mono = float(rec_mono_raw) if rec_mono_raw is not None else None
+            sc_result = self._stop_sc_telemetry_safe(discard=False, anchor_mono=anchor_mono)
             run_env = capture_host_environment(capture_source="presentmon_bridge")
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "PRESENTMON")

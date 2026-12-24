@@ -52,6 +52,17 @@ PIPELINE_STAGE_COLORS: dict[str, str] = {
     "pc_total": "#38bdf8",
 }
 
+# Color-blind-friendly pipeline overlay traces (PresentMon + extensible Engine Telemetry channels)
+PIPELINE_OVERLAY_COLORS: dict[str, str] = {
+    "pm.gpu_busy": "#F59E0B",      # Amber
+    "pm.cpu_busy": "#38BDF8",      # Sky Blue
+    "pm.cpu_wait": "#94A3B8",      # Slate
+    "pm.gpu_wait": "#A78BFA",      # Violet
+    "sc.main_thread": "#FB7185",   # Coral / Rose
+    "sc.render_thread": "#C084FC", # Orchid / Purple
+    "sc.gpu": "#2DD4BF",           # Teal
+}
+
 WAVEFORM_TRACE_COLORS: dict[bool, dict[str, Any]] = {
     True: {
         "normal": "#38BDF8",

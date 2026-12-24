@@ -254,6 +254,12 @@ class PresentMonBridgeController:
         with self._lock:
             return self._copy_snap_locked()
 
+    @property
+    def recording_started_mono(self) -> float | None:
+        """Monotonic timestamp when PresentMon Bridge transitioned into RECORDING."""
+        with self._lock:
+            return self._recording_started_mono
+
     def is_active(self) -> bool:
         with self._lock:
             return self._ingesting or (self._proc is not None and self._snap.state not in ("IDLE", "ERROR"))
@@ -677,6 +683,7 @@ class PresentMonBridgeController:
                 "swapchain": final_snap.swapchain,
                 "frames": final_snap.frames,
                 "duration_s": elapsed_s,
+                "recording_started_mono": self._recording_started_mono,
                 "stop_reason": stop_reason,
                 "early_stop": early_stop,
                 "returncode": rc,

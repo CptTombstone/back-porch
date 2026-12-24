@@ -35,7 +35,8 @@ Repository: <https://github.com/CptTombstone/back-porch>
 ### Master-Detail Workbench (`2. Workbench`) & Chart Studio (`4. Chart Studio`)
 
 * **Hierarchical Outliner & Atomic Facets**: Recessed left tree (`Group -> Test Case -> Run`) with `Group by` selector, live search, collapsible atomic facets, deterministic version-keyed color shifts, and one-click `Arm` / `Send to Compare` / `Send to Chart Studio`.
-* **Context-Sensitive Apache ECharts Analytics**: Level 1 (Condition Group comparison bars + omnibus test), Level 2 (Run-to-Run Boxplot/Scatter, Shots/Frametime Over Time, Waveforms, Run Consistency & Pooled Pipeline Breakdown), and Level 3 (Per-shot/frame inspection, click-to-exclude outliers, waveform inspector, and telemetry).
+* **Context-Sensitive Apache ECharts Analytics**: Level 1 (Condition Group comparison bars + omnibus test), Level 2 (Run-to-Run Boxplot/Scatter, Smoothed `1000 ms` Harmonic FPS Over Time, Unfiltered Frametime Over Time, Waveforms, Run Consistency, Pooled Pipeline Breakdown & Backpressure-Aware Bottleneck Summary), and Level 3 (Single-run Latency, Smoothed Framerate, Raw Frametime, click-to-exclude outliers, waveform inspector, and telemetry).
+* **Source-Agnostic Pipeline Overlays (`pipeline_analysis.py` + `pipeline_overlays.py`)**: Compact `Overlays ▾` popover menu on L2 and L3 charts exposing PresentMon per-frame pipeline timings (`GPU Busy`, `CPU Busy`, `CPU Wait`, `GPU Wait`) for all games and auto-discovering engine/hook telemetry channels (e.g., Star Citizen `Main Thread`, `Render Thread`, `SC GPU`) with Y-axis clamping on Framerate ceiling curves and backpressure-aware Bottleneck Classification (`GPU-Bound`, `Render-Thread-Bound`, `Main-Thread-Bound`, `CPU-Bound`, `Cap / Sync-Limited`).
 * **Publication-Ready Chart Studio (300 DPI PNG & SVG)**: Supports **Horizontal Bars**, **Vertical Bars** (with dual-axis telemetry overlays), **Range Plots**, **Scaling / Scaling Bands**, **Pareto Frontier**, and **Pipeline Waterfall** (with Frame Warp Savings visualization), using shared invariant-collapsing compound subtitle pills in both Dark and Light export themes.
 
 ## Requirements
@@ -113,6 +114,8 @@ back-porch/
 ├── db.py                    # SQLite WAL schema init, migrations, VACUUM, resolve_db_path() & env helpers
 ├── series_codec.py          # Self-describing columnar binary + zlib codec for cold frame series
 ├── series_store.py          # Centralized repository for sat_pm_frame_series & sat_cfx_frame_series
+├── pipeline_analysis.py     # Centered time-window harmonic FPS filter, multi-rate alignment & bottleneck classifier
+├── pipeline_overlays.py     # Source-agnostic pipeline overlay registry (PresentMon + extensible Engine Telemetry)
 ├── schema.sql               # Data Vault Hub-and-Satellite schema, curated views & seed tech
 ├── services.py              # Data access, multi-source ingestion, caching & pipeline math
 ├── stats.py                 # Summary stats, MAD/IQR outliers, KW/MWU tests & diagnostics

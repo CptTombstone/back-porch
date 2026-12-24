@@ -114,6 +114,7 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
             t_min = ts if t_min is None else min(t_min, ts)
             t_max = ts if t_max is None else max(t_max, ts)
 
+        row_vals: dict[str, float] = {}
         for bucket, hdr, mode in active_specs:
             val = parse_finite_float(
                 row.get(hdr),
@@ -122,6 +123,7 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
             )
             if val is not None:
                 buckets[bucket].append(val)
+                row_vals[bucket] = val
 
         ud = parse_finite_float(_get(row, "msuntildisplayed"), positive_only=True)
         if ud is not None:
@@ -143,21 +145,33 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
         pc_lat = parse_finite_float(_get(row, "mspclatency"), positive_only=True)
         inst_lat = parse_finite_float(_get(row, "instrumentedlatency"), positive_only=True)
 
-        if any(x is not None for x in (click_lat, all_input_lat, pc_lat, inst_lat)):
-            latency_samples.append(
-                {
-                    "frame_idx": frame_idx,
-                    "time_in_seconds": ts,
-                    "click_to_photon_ms": click_lat,
-                    "all_input_to_photon_ms": all_input_lat,
-                    "pc_latency_ms": pc_lat,
-                    "instrumented_latency_ms": inst_lat,
-                    "render_present_latency_ms": rp,
-                    "until_displayed_ms": ud,
-                    "gpu_latency_ms": gl,
-                    "is_excluded": 0,
-                }
-            )
+        gpu_busy_v = row_vals.get("gpu_busy")
+        gpu_wait_v = row_vals.get("gpu_wait")
+        cpu_busy_v = row_vals.get("cpu_busy")
+        cpu_wait_v = row_vals.get("cpu_wait")
+        has_pipeline_row = any(x is not None for x in (gpu_busy_v, gpu_wait_v, cpu_busy_v, cpu_wait_v))
+
+        if any(x is not None for x in (click_lat, all_input_lat, pc_lat, inst_lat)) or has_pipeline_row:
+            entry: dict[str, Any] = {
+                "frame_idx": frame_idx,
+                "time_in_seconds": ts,
+                "click_to_photon_ms": click_lat,
+                "all_input_to_photon_ms": all_input_lat,
+                "pc_latency_ms": pc_lat,
+                "instrumented_latency_ms": inst_lat,
+                "render_present_latency_ms": rp,
+                "until_displayed_ms": ud,
+                "gpu_latency_ms": gl,
+                "is_excluded": 0,
+            }
+            if has_pipeline_row:
+                entry["ms_between_presents"] = row_vals.get("presents")
+                entry["ms_between_display_change"] = row_vals.get("disp_change")
+                entry["ms_gpu_busy"] = gpu_busy_v
+                entry["ms_gpu_wait"] = gpu_wait_v
+                entry["ms_cpu_busy"] = cpu_busy_v
+                entry["ms_cpu_wait"] = cpu_wait_v
+            latency_samples.append(entry)
 
     if total_frames == 0 or (not buckets["presents"] and not buckets["disp_change"]):
         raise ValueError("PresentMon CSV contains no valid frame timing rows.")
