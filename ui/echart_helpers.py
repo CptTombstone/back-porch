@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import json
 import math
 from typing import Any
 
@@ -1414,20 +1415,34 @@ def _overlay_legend(pal: dict[str, Any], series_names: list[str]) -> dict[str, A
     }
 
 
-def _axis_tooltip_js(fs: dict[str, int], pal: dict[str, Any], *, primary_unit: str, x_kind: str = "frame") -> str:
-    """Build a crisp axis-triggered ECharts tooltip showing primary series + all active overlays."""
+def _axis_tooltip_js(
+    fs: dict[str, int],
+    pal: dict[str, Any],
+    *,
+    primary_unit: str,
+    x_kind: str = "frame",
+    series_meta: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Build a crisp axis-triggered ECharts tooltip showing primary series + all active overlays & strip sensors."""
     hdr_expr = (
         "Number(xVal || 0).toFixed(2) + 's'"
         if x_kind == "seconds"
         else "'Point #' + Math.round(Number(xVal || 0))"
     )
     muted = pal["text_muted"]
+    meta_json = json.dumps(series_meta or {}, ensure_ascii=False)
     return (
         "function(params) {"
         "  const arr = Array.isArray(params) ? params : [params];"
         "  if (!arr.length) return '';"
+        f"  const sMeta = {meta_json};"
+        "  let d0 = null;"
+        "  for (const cand of arr) {"
+        "    if (cand && cand.data && typeof cand.data === 'object' && !Array.isArray(cand.data) && cand.data.runLabel) {"
+        "      d0 = cand.data; break;"
+        "    }"
+        "  }"
         "  const p0 = arr[0];"
-        "  const d0 = (p0 && p0.data && typeof p0.data === 'object' && !Array.isArray(p0.data)) ? p0.data : null;"
         "  const xVal = Array.isArray(p0.value) ? p0.value[0] : p0.axisValue;"
         "  let hdr = (d0 && d0.runLabel) ? (d0.runLabel + ' · ' + Number(d0.timestampS || 0).toFixed(2) + 's (F' + (d0.sampleIndex || '') + ')') : (" + hdr_expr + ");"
         f"  let html = '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\"><b>' + hdr + '</b>';"
@@ -1435,14 +1450,250 @@ def _axis_tooltip_js(fs: dict[str, int], pal: dict[str, Any], *, primary_unit: s
         "    if (!it || it.value == null) continue;"
         "    const y = Array.isArray(it.value) ? it.value[1] : it.value;"
         "    if (y == null || !isFinite(Number(y))) continue;"
-        "    const unit = (it.seriesName && (it.seriesName.indexOf('FPS') >= 0 || it.seriesName.indexOf('Ceiling') >= 0 || it.seriesName === 'Framerate' || it.seriesName === 'Raw FPS')) ? 'FPS' : '" + primary_unit + "';"
-        "    const dec = unit === 'FPS' ? 1 : 2;"
-        "    html += '<br/>' + (it.marker || '') + ' ' + it.seriesName + ': <b>' + Number(y).toFixed(dec) + ' ' + unit + '</b>';"
+        "    const meta = sMeta[it.seriesName];"
+        "    if (meta && meta.isFlag) {"
+        "      const flagTxt = Number(y) >= 0.5 ? 'Yes' : 'No';"
+        "      html += '<br/>' + (it.marker || '') + ' ' + it.seriesName + ': <b>' + flagTxt + '</b>';"
+        "      continue;"
+        "    }"
+        "    const unit = meta ? String(meta.unit || '') : ((it.seriesName && (it.seriesName.indexOf('FPS') >= 0 || it.seriesName.indexOf('Ceiling') >= 0 || it.seriesName === 'Framerate' || it.seriesName === 'Raw FPS')) ? 'FPS' : '" + primary_unit + "');"
+        "    const dec = (unit === 'FPS' || unit === 'MHz' || unit === 'RPM' || unit === 'MB') ? 1 : (unit === '°C' || unit === 'W' || unit === '%' ? 1 : 2);"
+        "    const uSuffix = unit ? (' ' + unit) : '';"
+        "    html += '<br/>' + (it.marker || '') + ' ' + it.seriesName + ': <b>' + Number(y).toFixed(dec) + uSuffix + '</b>';"
         "  }"
         "  if (d0 && d0.runId) { html += '<br/><span style=\"color:" + muted + "\">Click point to inspect run</span>'; }"
         "  return html + '</div>';"
         "}"
     )
+
+
+def _strip_trace_unit_bucket(tr: dict[str, Any]) -> str:
+    raw_u = str(tr.get("unit") or "").strip()
+    if bool(tr.get("is_flag")) or raw_u.lower() in ("yes/no", "flag"):
+        return "Flag"
+    return raw_u or "Value"
+
+
+def _apply_telemetry_strip_dual_grid(
+    opt: dict[str, Any],
+    strip_traces: list[dict[str, Any]] | None,
+    pal: dict[str, Any],
+    *,
+    primary_unit: str,
+    x_kind: str = "frame",
+    boundary_x_positions: list[float] | None = None,
+) -> dict[str, Any]:
+    """Upgrade a single-grid Workbench timeline option into a linked dual-grid option when strip traces are active.
+
+    When ``strip_traces`` is empty, returns ``opt`` completely untouched (zero v3.2.0 visual change).
+    """
+    valid_traces = [tr for tr in (strip_traces or ()) if tr.get("points")]
+    if not valid_traces:
+        return opt
+
+    # Enforce 2-unit cap defensively while assigning left (yAxisIndex=1) and optional right (yAxisIndex=2) axes
+    unit_order: list[str] = []
+    accepted: list[tuple[dict[str, Any], int, str]] = []
+    for tr in valid_traces:
+        u_tok = _strip_trace_unit_bucket(tr)
+        if u_tok in unit_order:
+            u_idx = unit_order.index(u_tok)
+        elif len(unit_order) < 2:
+            u_idx = len(unit_order)
+            unit_order.append(u_tok)
+        else:
+            continue
+        accepted.append((tr, u_idx, u_tok))
+
+    if not accepted:
+        return opt
+
+    fs = _fonts(pal)
+    has_right = len(unit_order) >= 2
+    left_pad = 58
+    right_pad = 58 if has_right else 24
+
+    # 1. Dual stacked grid (~62% top main chart, ~26% bottom hardware telemetry strip)
+    opt["grid"] = [
+        {"left": left_pad, "right": right_pad, "top": 46, "bottom": "37%"},
+        {"left": left_pad, "right": right_pad, "top": "67%", "bottom": 42},
+    ]
+
+    # 2. Linked dual X-axes sharing exact domain (hide tick labels on top grid to avoid duplication)
+    orig_x = dict(opt["xAxis"]) if isinstance(opt.get("xAxis"), dict) else {}
+    top_x = dict(orig_x)
+    top_x["gridIndex"] = 0
+    top_x["name"] = ""
+    top_x["axisLabel"] = {"show": False}
+    top_x["axisTick"] = {"show": False}
+
+    bottom_x = dict(orig_x)
+    bottom_x["gridIndex"] = 1
+    bottom_x["nameGap"] = 18
+    opt["xAxis"] = [top_x, bottom_x]
+
+    # 3. Main Y-axis on grid 0 + 1 or 2 dynamic strip Y-axes on grid 1
+    orig_y = dict(opt["yAxis"]) if isinstance(opt.get("yAxis"), dict) else {}
+    orig_y["gridIndex"] = 0
+    y_axes: list[dict[str, Any]] = [orig_y]
+
+    for u_idx, u_tok in enumerate(unit_order):
+        pos = "left" if u_idx == 0 else "right"
+        if u_tok == "Flag":
+            flag_axis: dict[str, Any] = {
+                **echart_value_axis(
+                    pal,
+                    name="Flag",
+                    min_val=0,
+                    max_val=1,
+                    show_grid=(u_idx == 0),
+                    show_axis_line=True,
+                ),
+                "gridIndex": 1,
+                "position": pos,
+                "interval": 1,
+                "axisLabel": {
+                    "color": pal["text_muted"],
+                    "fontFamily": MONO_FONT,
+                    "fontSize": max(9, fs["axis_label"] - 1),
+                    ":formatter": "function(v) { return Number(v) >= 0.5 ? 'Yes' : 'No'; }",
+                },
+            }
+            y_axes.append(flag_axis)
+        else:
+            u_vals: list[float] = []
+            for tr, tr_u_idx, _ in accepted:
+                if tr_u_idx != u_idx:
+                    continue
+                for pt in tr.get("points") or ():
+                    if pt is not None and len(pt) >= 2 and pt[1] is not None:
+                        try:
+                            fv = float(pt[1])
+                            if math.isfinite(fv):
+                                u_vals.append(fv)
+                        except (TypeError, ValueError):
+                            pass
+            y_lo, y_hi = compute_y_bounds(u_vals, pad_lo=0.10, pad_hi=0.14) if u_vals else (0.0, 100.0)
+            strip_y: dict[str, Any] = {
+                **echart_value_axis(
+                    pal,
+                    name=u_tok,
+                    min_val=y_lo,
+                    max_val=y_hi,
+                    scale=True,
+                    show_grid=(u_idx == 0),
+                    show_axis_line=True,
+                    name_font_size=max(9, fs["axis_name"] - 1),
+                ),
+                "gridIndex": 1,
+                "position": pos,
+                "splitNumber": 3,
+            }
+            y_axes.append(strip_y)
+
+    opt["yAxis"] = y_axes
+
+    # 4. Bind existing primary series explicitly to grid 0
+    existing_series = list(opt.get("series") or [])
+    legend_names: list[str] = []
+    used_names: set[str] = set()
+    for s_item in existing_series:
+        s_item["xAxisIndex"] = 0
+        s_item["yAxisIndex"] = 0
+        s_name = str(s_item.get("name") or "")
+        if s_name and s_name not in used_names:
+            used_names.add(s_name)
+            legend_names.append(s_name)
+
+    # 5. Append strip series on grid 1 + collect per-series tooltip metadata
+    series_meta: dict[str, dict[str, Any]] = {}
+    strip_boundary_marks: list[dict[str, Any]] = []
+    for bx in (boundary_x_positions or ()):
+        strip_boundary_marks.append(
+            {
+                "xAxis": bx,
+                "lineStyle": {"type": "dotted", "color": pal["spine"], "width": 1.2},
+                "label": {"show": False},
+            }
+        )
+
+    for s_idx, (tr, u_idx, u_tok) in enumerate(accepted):
+        base_lbl = str(tr.get("label") or tr.get("id") or "Sensor").strip()
+        s_name = base_lbl
+        if s_name in used_names:
+            grp = str(tr.get("sensor_group") or "").strip()
+            s_name = f"{base_lbl} ({grp[:18]})" if grp else f"{base_lbl} #{s_idx + 1}"
+        used_names.add(s_name)
+        legend_names.append(s_name)
+
+        is_flag = (u_tok == "Flag") or bool(tr.get("is_flag"))
+        clr = str(tr.get("color") or "#FB923C")
+        series_meta[s_name] = {
+            "unit": "" if is_flag else str(tr.get("unit") or ""),
+            "isFlag": is_flag,
+        }
+        s_dict: dict[str, Any] = {
+            "name": s_name,
+            "type": "line",
+            "xAxisIndex": 1,
+            "yAxisIndex": 1 + u_idx,
+            "data": tr["points"],
+            "connectNulls": False,
+            "showSymbol": False,
+            "symbolSize": 4,
+            "clip": True,
+            "itemStyle": {"color": clr},
+            "z": 7,
+        }
+        if is_flag:
+            s_dict["step"] = "end"
+            s_dict["lineStyle"] = {"color": clr, "width": 1.5, "opacity": 0.92}
+            s_dict["areaStyle"] = {"color": clr, "opacity": 0.22}
+        else:
+            s_dict["smooth"] = 0.1
+            s_dict["lineStyle"] = {"color": clr, "width": 1.75, "opacity": 0.94}
+        if s_idx == 0 and strip_boundary_marks:
+            s_dict["markLine"] = {"silent": True, "symbol": "none", "data": strip_boundary_marks}
+        existing_series.append(s_dict)
+
+    opt["series"] = existing_series
+    opt["legend"] = _overlay_legend(pal, legend_names)
+
+    # 6. Shared vertical crosshair across both grids + lockstep zoom/pan
+    opt["axisPointer"] = {"link": [{"xAxisIndex": "all"}]}
+    opt["dataZoom"] = [
+        {
+            "type": "inside",
+            "xAxisIndex": [0, 1],
+            "filterMode": "none",
+        },
+        {
+            "type": "slider",
+            "xAxisIndex": [0, 1],
+            "height": 14,
+            "bottom": 4,
+            "borderColor": pal["grid"],
+            "backgroundColor": pal["bg"],
+            "fillerColor": "rgba(33, 150, 243, 0.16)",
+            "showDetail": False,
+            "filterMode": "none",
+        },
+    ]
+
+    # 7. Unified axis tooltip displaying native units + Yes/No flags
+    opt["tooltip"] = echart_tooltip(
+        pal,
+        trigger="axis",
+        formatter_js=_axis_tooltip_js(
+            fs,
+            pal,
+            primary_unit=primary_unit,
+            x_kind=x_kind,
+            series_meta=series_meta,
+        ),
+        axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+    )
+    return opt
 
 
 def build_case_framerate_timeline_option(
@@ -1454,6 +1705,7 @@ def build_case_framerate_timeline_option(
     fps_window_ms: float = 1000.0,
     show_raw_trace: bool = False,
     overlay_traces: list[dict[str, Any]] | None = None,
+    strip_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts multi-run Framerate Over Time option for Workbench Level 2.
 
@@ -1648,6 +1900,16 @@ def build_case_framerate_timeline_option(
     }
     if has_legend:
         opt["legend"] = _overlay_legend(pal, legend_names)
+    if strip_traces:
+        bx_list = [float(seg["offset"]) - 0.5 for seg_i, seg in enumerate(layout) if seg_i > 0]
+        return _apply_telemetry_strip_dual_grid(
+            opt,
+            strip_traces,
+            pal,
+            primary_unit="FPS",
+            x_kind="frame",
+            boundary_x_positions=bx_list,
+        )
     return opt
 
 
@@ -1740,6 +2002,7 @@ def build_case_frametime_timeline_option(
     *,
     source_label: str = "Display",
     overlay_traces: list[dict[str, Any]] | None = None,
+    strip_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts multi-run raw Frametime (ms) Over Time option for Workbench Level 2."""
     layout, cursor = compute_l2_runs_layout(runs_with_fps, max_total_points=1800)
@@ -1900,6 +2163,16 @@ def build_case_frametime_timeline_option(
     }
     if has_legend:
         opt["legend"] = _overlay_legend(pal, legend_names)
+    if strip_traces:
+        bx_list = [float(seg["offset"]) - 0.5 for seg_i, seg in enumerate(layout) if seg_i > 0]
+        return _apply_telemetry_strip_dual_grid(
+            opt,
+            strip_traces,
+            pal,
+            primary_unit="ms",
+            x_kind="frame",
+            boundary_x_positions=bx_list,
+        )
     return opt
 
 
@@ -2355,6 +2628,7 @@ def build_run_framerate_scatter_option(
     fps_window_ms: float = 1000.0,
     show_raw_trace: bool = False,
     overlay_traces: list[dict[str, Any]] | None = None,
+    strip_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts single-run Framerate Over Time chart for Workbench Level 3.
 
@@ -2506,6 +2780,14 @@ def build_run_framerate_scatter_option(
     }
     if has_legend:
         opt["legend"] = _overlay_legend(pal, legend_names)
+    if strip_traces:
+        return _apply_telemetry_strip_dual_grid(
+            opt,
+            strip_traces,
+            pal,
+            primary_unit="FPS",
+            x_kind="seconds",
+        )
     return opt
 
 
@@ -2518,6 +2800,7 @@ def build_run_frametime_option(
     frametime_array: np.ndarray | None = None,
     frametime_elapsed_s: np.ndarray | None = None,
     overlay_traces: list[dict[str, Any]] | None = None,
+    strip_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts single-run unfiltered Frametime (ms) chart for Workbench Level 3."""
     base_clr = pal["accent"]
@@ -2652,6 +2935,14 @@ def build_run_frametime_option(
     }
     if has_legend:
         opt["legend"] = _overlay_legend(pal, legend_names)
+    if strip_traces:
+        return _apply_telemetry_strip_dual_grid(
+            opt,
+            strip_traces,
+            pal,
+            primary_unit="ms",
+            x_kind="seconds",
+        )
     return opt
 
 

@@ -352,7 +352,7 @@ def _enrich_attrs_with_tech_nulls(
 def extract_config_attributes(config: dict[str, Any]) -> dict[str, str]:
     """
     Procedurally extract all non-empty leaf attributes from a pipeline_tech_configs row:
-      - scaling_mode (e.g. 'DLAA / Native', 'Quality', 'Balanced', 'Performance')
+      - scaling_mode (e.g. 'Native', 'Quality', 'Balanced', 'Performance')
       - model_variant (e.g. 'CNN', 'TRN', 'TRNv2', 'INT8', 'FP8')
       - multiplier (e.g. 'X2', 'X3', 'X4', 'X6', 'X8')
       - quality_preset (unified preset facet: `model_preset` if present, else `quality_preset`)

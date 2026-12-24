@@ -31,6 +31,7 @@ Repository: <https://github.com/CptTombstone/back-porch>
 * **OSLTT 2.0 Hardware Serial (Optional)**: Connects directly to OSLTT 2.0 hardware (Seeed XIAO M0 / Adafruit Feather M0) over USB serial (`pyserial`), syncs shot count, interval, trigger mode, and `Mouse Action` from the armed test case, streams shots + raw optical waveforms with an exact NumPy port of OSLTT's edge-detection processor, and pairs companion PresentMon captures automatically.
 * **Watch Folders (Passive Auto-Ingest)**: Watches **PresentMon**, **CapFrameX**, and **OSLTT** export folders (`watchdog` OS events with a built-in polling fallback) using Windows exclusive file-lock checks and configurable auto-pairing windows.
 * **Automatic Host Environment Snapshotting (`sat_run_environment`)**: Captures observed runtime metadata (`gpu_driver_version`, `os_build`, `display_refresh_hz`, `display_resolution`) on live runs without blocking arming, enabling automatic cross-run confound detection separate from planned `system_profile` hardware identity.
+* **HWiNFO64 REST API Telemetry (`hwinfo_client.py` + `sat_hwinfo_series`)**: Optional, strictly **read-only** integration with HWiNFO64's built-in REST API (v8.70+, default `http://127.0.0.1:8085` to avoid colliding with Back Porch on port `8080`). Calls only `GET /api/ping`, `GET /api/sensors/sdb`, and `GET /api/sensors/read` (never mutating HWiNFO's Sensor Status window), syncs clocks via minimum-RTT ping, records a client-side watchlist (with 1-click **Auto-Select Recommended**) into compressed `sat_hwinfo_series` BLOBs + instant `summary_json` cards, and exposes opt-in zoom-linked dual-grid hardware strips (up to 2 simultaneous units) under Workbench `Overlays ▾` (all OFF by default).
 
 ### Master-Detail Workbench (`2. Workbench`) & Chart Studio (`4. Chart Studio`)
 
@@ -86,6 +87,12 @@ cd back-porch
 
 4. Open `http://localhost:8080` in your browser. A fresh `back_porch.db` SQLite database is initialized automatically on first launch (or an existing `latency_lab.db` in the project directory is opened seamlessly via automatic legacy fallback).
 
+### HWiNFO64 REST API Setup (Optional)
+
+1. In **HWiNFO64 v8.70+**, open **Sensors**, enable the built-in **REST API Server**, and bind it to port **`8085`** (avoid port `8080`, which Back Porch uses for its web UI). Both `http://` and self-signed `https://` are supported (leave **Verify TLS cert** unchecked for self-signed certs).
+2. In Back Porch (**Live Capture -> Settings** or **5. Library & DB -> HWiNFO64 REST API**), enable **HWiNFO64 Hardware Telemetry**, verify `http://127.0.0.1:8085` with **Test Connection**, and open **Configure Sensors** -> **Auto-Select Recommended** (or customize your watchlist).
+3. Back Porch is strictly **read-only** against HWiNFO (`GET /api/ping`, `/api/sensors/sdb`, `/api/sensors/read` only) — your watchlist is stored client-side in `lab_settings.json` and never alters HWiNFO's desktop Sensor Status window. Note that HWiNFO's free-tier REST server stops automatically after 12 hours; if offline, Back Porch logs a non-fatal warning and completes captures normally.
+
 ### Environment Variables
 
 All `BACK_PORCH_*` variables automatically fall back to their legacy `LATENCY_LAB_*` counterparts if unset:
@@ -113,9 +120,11 @@ back-porch/
 ├── main.py                  # NiceGUI entry point, 5-tab shell, status bar & event loop
 ├── db.py                    # SQLite WAL schema init, migrations, VACUUM, resolve_db_path() & env helpers
 ├── series_codec.py          # Self-describing columnar binary + zlib codec for cold frame series
-├── series_store.py          # Centralized repository for sat_pm_frame_series & sat_cfx_frame_series
+├── series_store.py          # Centralized repository for sat_pm_frame_series, sat_cfx_frame_series & sat_hwinfo_series
+├── hwinfo_client.py         # Read-only HWiNFO64 REST API client, clock sync & background poller
+├── hwinfo_watchlist.py      # HWiNFO recommended sensor matcher, grouping & summary pooling
 ├── pipeline_analysis.py     # Centered time-window harmonic FPS filter, multi-rate alignment & bottleneck classifier
-├── pipeline_overlays.py     # Source-agnostic pipeline overlay registry (PresentMon + extensible Engine Telemetry)
+├── pipeline_overlays.py     # Source-agnostic pipeline overlay registry (PresentMon, Star Citizen & HWiNFO)
 ├── schema.sql               # Data Vault Hub-and-Satellite schema, curated views & seed tech
 ├── services.py              # Data access, multi-source ingestion, caching & pipeline math
 ├── stats.py                 # Summary stats, MAD/IQR outliers, KW/MWU tests & diagnostics

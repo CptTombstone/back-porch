@@ -27,9 +27,11 @@ from analysis.settings import (
     parse_json_dict,
     suggest_model_variant_for_preset,
 )
+from capture.watcher import get_capture_manager
 import services
 from ui.app_compat_picker import render_app_tech_compat_picker
 from ui.colors import VENDOR_COLORS, vendor_family_for_tech
+from ui.hwinfo_picker import render_hwinfo_config_section
 from ui.helpers import (
     confirm_dialog,
     current_client,
@@ -558,6 +560,8 @@ def _render_tech_tab(
         init_variant_val = str((item or {}).get("model_variant") or "").strip()
         init_instr_val = str((item or {}).get("instruction") or "").strip()
         init_scaling_val = str((item or {}).get("scaling_mode") or "").strip()
+        if init_scaling_val.lower() == "dlaa / native":
+            init_scaling_val = "Native"
         init_scale_pct = (item or {}).get("render_scale_pct")
 
         def _preset_opts_for_tech(t_obj: dict[str, Any], cur: str = "") -> list[str]:
@@ -2088,8 +2092,21 @@ def _render_technologies_tab(
                         ui.label(
                             f"SC Telemetry: {st['sc_captures']:,} cap · {st['sc_ticks']:,} ticks ({st['sc_bytes'] / mb:.2f} MB)"
                         ).classes("ll-tag ll-tag-neutral ll-num")
+                    if st.get("hwinfo_captures", 0) > 0:
+                        ui.label(
+                            f"HWiNFO Telemetry: {st['hwinfo_captures']:,} cap · {st['hwinfo_ticks']:,} ticks ({st['hwinfo_bytes'] / mb:.2f} MB)"
+                        ).classes("ll-tag ll-tag-neutral ll-num")
 
         storage_card()
+
+        # 0b. HWiNFO64 REST API Telemetry Configuration Card
+        with ui.column().classes("w-full ll-panel p-3 gap-2 shrink-0"):
+            render_hwinfo_config_section(
+                get_capture_manager(),
+                on_changed=on_changed,
+                inline_persist=True,
+                compact=False,
+            )
 
         # 1. Vendor Normalization & Reconciliation Panel
         with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):

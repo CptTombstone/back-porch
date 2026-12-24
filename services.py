@@ -97,13 +97,16 @@ from db import (
     get_pm_frame_count,
     make_frame_sample_id,
     read_cfx_frame_series_bulk,
+    read_hwinfo_summaries,
     read_pm_frame_series_bulk,
     split_frame_sample_id,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
     write_cfx_latency_rows,
+    write_hwinfo_series,
     write_pm_latency_rows,
 )
+from hwinfo_watchlist import aggregate_hwinfo_summaries
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv, parse_osltt_raw_csv
 from parsers.presentmon import parse_presentmon_csv
@@ -1565,6 +1568,68 @@ def _persist_sc_telemetry_conn(
             exc,
         )
         return False
+
+
+def _persist_hwinfo_telemetry_conn(
+    conn: sqlite3.Connection,
+    capture_id: int,
+    hwinfo_telemetry: Any,
+) -> bool:
+    """Fail-soft, savepoint-isolated insert into ``sat_hwinfo_series`` via ``series_store``."""
+    if hwinfo_telemetry is None:
+        return False
+    try:
+        if isinstance(hwinfo_telemetry, dict):
+            columns = hwinfo_telemetry.get("columns")
+            sensor_meta = hwinfo_telemetry.get("sensor_meta")
+            summary = hwinfo_telemetry.get("summary")
+        else:
+            columns = getattr(hwinfo_telemetry, "columns", None)
+            sensor_meta = getattr(hwinfo_telemetry, "sensor_meta", None)
+            summary = getattr(hwinfo_telemetry, "summary", None)
+
+        if not isinstance(columns, dict) or not columns:
+            return False
+
+        conn.execute("SAVEPOINT hwinfo_telem_sp;")
+        try:
+            write_hwinfo_series(
+                conn,
+                int(capture_id),
+                columns,
+                sensor_meta=sensor_meta,
+                summary=summary,
+            )
+            conn.execute("RELEASE SAVEPOINT hwinfo_telem_sp;")
+            return True
+        except Exception as exc:
+            conn.execute("ROLLBACK TO SAVEPOINT hwinfo_telem_sp;")
+            conn.execute("RELEASE SAVEPOINT hwinfo_telem_sp;")
+            logging.getLogger(__name__).warning(
+                "Failed persisting HWiNFO telemetry for capture #%s (ignored): %s",
+                capture_id,
+                exc,
+            )
+            return False
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Invalid HWiNFO telemetry payload for capture #%s (ignored): %s",
+            capture_id,
+            exc,
+        )
+        return False
+
+
+def get_hwinfo_summaries_for_captures(capture_ids: Sequence[int]) -> dict[str, Any] | None:
+    """Return pooled HWiNFO summary stats for ``capture_ids`` using metadata-only SQL (no BLOB decode)."""
+    uniq = sorted({int(c) for c in capture_ids if c is not None})
+    if not uniq:
+        return None
+    with get_connection() as conn:
+        by_cap = read_hwinfo_summaries(conn, uniq)
+    if not by_cap:
+        return None
+    return aggregate_hwinfo_summaries([by_cap[cid] for cid in sorted(by_cap.keys())])
 
 
 def get_run_sc_telemetry_series(test_run_id: int) -> dict[str, Any] | None:
@@ -5465,6 +5530,7 @@ def _persist_osltt_capture(
     run_id: int | None = None,
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
     sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
     run_environment: dict[str, Any] | None = None,
 ) -> int:
     if not measurements:
@@ -5602,6 +5668,8 @@ def _persist_osltt_capture(
 
         if sc_telemetry is not None:
             _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
+        if hwinfo_telemetry is not None:
+            _persist_hwinfo_telemetry_conn(conn, capture_id, hwinfo_telemetry)
         if run_environment is not None:
             _persist_run_environment_conn(conn, capture_id, run_environment)
 
@@ -5632,6 +5700,7 @@ def import_osltt_bytes(
     raw_waveform_bytes: bytes | None = None,
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
     sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
 ) -> int:
     parsed = parse_osltt_csv(raw_bytes, filename=filename)
     file_hash = parsed.get("file_hash") or hashlib.sha256(raw_bytes).hexdigest()
@@ -5659,6 +5728,7 @@ def import_osltt_bytes(
         run_id=run_id,
         process_snapshot=process_snapshot,
         sc_telemetry=sc_telemetry,
+        hwinfo_telemetry=hwinfo_telemetry,
     )
 
 
@@ -5680,6 +5750,7 @@ def import_osltt_direct(
     run_id: int | None = None,
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
     sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
     run_environment: dict[str, Any] | None = None,
 ) -> int:
     """Persist a Tier 2 direct-serial OSLTT capture into hub_capture, sat_osltt_*, and test_run."""
@@ -5703,6 +5774,7 @@ def import_osltt_direct(
         run_id=run_id,
         process_snapshot=process_snapshot,
         sc_telemetry=sc_telemetry,
+        hwinfo_telemetry=hwinfo_telemetry,
         run_environment=run_environment,
     )
 
@@ -6333,6 +6405,7 @@ def import_presentmon_bytes(
     ingest_method: str = "FILE_IMPORT",
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
     sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
     run_environment: dict[str, Any] | None = None,
 ) -> int:
     parsed = parse_presentmon_csv(raw_bytes, filename=filename)
@@ -6350,6 +6423,8 @@ def import_presentmon_bytes(
 
         if sc_telemetry is not None:
             _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
+        if hwinfo_telemetry is not None:
+            _persist_hwinfo_telemetry_conn(conn, capture_id, hwinfo_telemetry)
         if run_environment is not None:
             _persist_run_environment_conn(conn, capture_id, run_environment)
 

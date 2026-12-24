@@ -671,6 +671,7 @@ class TestAppSettingsModel(unittest.TestCase):
             self.assertEqual(suggest_model_variant_for_preset("DLSS-RR", p), "Transformer")
 
         # Scaling-to-percent defaults
+        self.assertEqual(default_render_scale_for_mode("Native"), 100.0)
         self.assertEqual(default_render_scale_for_mode("DLAA / Native"), 100.0)
         self.assertEqual(default_render_scale_for_mode("Quality"), 67.0)
         self.assertEqual(default_render_scale_for_mode("Balanced"), 58.0)
@@ -975,7 +976,7 @@ class TestAppSettingsModel(unittest.TestCase):
 
         # Scenario B: Sweep across scaling tiers on fixed DLSS-SR 310.9.16.0 · Preset M (Transformer)
         cases_b = [
-            _mk_case(10, "DLSS-SR", "NVIDIA", "310.9.16.0", "DLAA / Native", 100.0, "Preset M", "Transformer"),
+            _mk_case(10, "DLSS-SR", "NVIDIA", "310.9.16.0", "Native", 100.0, "Preset M", "Transformer"),
             _mk_case(11, "DLSS-SR", "NVIDIA", "310.9.16.0", "Quality", 67.0, "Preset M", "Transformer"),
             _mk_case(12, "DLSS-SR", "NVIDIA", "310.9.16.0", "Performance", 50.0, "Preset M", "Transformer"),
         ]
@@ -989,7 +990,10 @@ class TestAppSettingsModel(unittest.TestCase):
             format_upscaling_stage_label(c["tech_stack"][0], invariants=inv_b)
             for c in cases_b
         ]
-        self.assertEqual(labels_b, ["DLAA (100%)", "Quality (67%)", "Performance (50%)"])
+        self.assertEqual(labels_b, ["Native (100%)", "Quality (67%)", "Performance (50%)"])
+        # Legacy "DLAA / Native" rows also normalize cleanly to "Native (100%)"
+        legacy_case = _mk_case(13, "CIG TSR", "Generic", None, "DLAA / Native", 100.0, None, None)
+        self.assertEqual(format_upscaling_stage_label(legacy_case["tech_stack"][0]), "CIG TSR · Native (100%)")
 
     def test_short_name_consolidation_idempotency_and_fk_integrity(self) -> None:
         with tempfile.TemporaryDirectory(prefix="llab_short_names_") as td:

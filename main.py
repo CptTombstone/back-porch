@@ -498,6 +498,28 @@ def main_page() -> None:
                         ).tooltip("OSLTT Hardware Serial (optional — click to open Live Capture)"):
                             ui.label("OSLTT · Standby").classes("ll-text-subtle whitespace-nowrap")
 
+                    if s.hwinfo_enabled:
+                        ui.element("span").classes("ll-status-sep")
+                        hw_st = capture_mgr.hwinfo.snapshot_status()
+                        hw_health = capture_mgr.hwinfo.last_health()
+                        hw_cnt = len(s.hwinfo_selected_sensor_ids or ())
+                        if hw_st.get("recording"):
+                            hw_dot = "var(--ll-positive)"
+                            hw_txt = f"HWiNFO: Polling ({hw_st.get('tick_count', 0)}t)"
+                        elif hw_st.get("status") == "ERROR" or (hw_health is not None and not hw_health.connected):
+                            hw_dot = "var(--ll-danger)"
+                            hw_txt = "HWiNFO: Offline"
+                        else:
+                            hw_dot = "var(--ll-positive)" if hw_cnt > 0 else "var(--ll-warning)"
+                            hw_txt = f"HWiNFO: Ready ({hw_cnt} sensors)"
+
+                        with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
+                            "ll-status-btn"
+                        ).tooltip(f"HWiNFO64 REST API ({s.hwinfo_base_url})"):
+                            with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                                ui.element("span").classes("ll-dot").style(f"background-color: {hw_dot};")
+                                ui.label(hw_txt).classes("ll-num whitespace-nowrap ll-text-muted")
+
                     if armed_tc:
                         ui.element("span").classes("ll-status-sep")
                         with ui.button(

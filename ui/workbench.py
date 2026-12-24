@@ -38,20 +38,33 @@ from analysis.metrics import (
 from analysis.pareto import extract_effective_fps
 from capture.process_identity import list_candidate_game_processes
 from capture.watcher import CaptureManager
+from hwinfo_watchlist import extract_12vhpwr_pin_summary
 from pipeline_analysis import BottleneckResult
 from pipeline_overlays import (
+    HWINFO_OVERLAY_GROUP,
+    MAX_STRIP_UNITS,
     OverlayChannel,
     build_l2_overlay_series,
     build_l3_overlay_series,
     discover_available_overlays,
+    enforce_strip_unit_cap,
     load_overlay_traces,
+    partition_overlay_specs,
+    strip_channel_unit,
 )
 import services
 from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
 from ui.case_matrix_dialogs import open_bulk_edit_group_dialog
 from ui.matrix_planner import open_matrix_planner_dialog
-from ui.colors import INK_ON_DARK, INK_ON_WARN, bar_color_for_case, pill_style_css, resolve_tech_pill_colors
+from ui.colors import (
+    INK_ON_DARK,
+    INK_ON_WARN,
+    bar_color_for_case,
+    pill_style_css,
+    pin_current_palette,
+    resolve_tech_pill_colors,
+)
 from ui.echart_helpers import (
     build_case_boxplot_option,
     build_case_framerate_boxplot_option,
@@ -230,6 +243,237 @@ def _render_bottleneck_banner(
                 )
 
 
+def _fmt_hwinfo_val(val: float | None, unit: str) -> str:
+    if val is None:
+        return "—"
+    u = str(unit or "").strip()
+    if u in ("MHz", "RPM", "MB"):
+        return f"{float(val):.0f}"
+    if u in ("°C", "W", "%"):
+        return f"{float(val):.1f}"
+    return f"{float(val):.2f}"
+
+
+def _render_12vhpwr_pin_widget(
+    pin_summary: dict[str, Any],
+    *,
+    dark_mode: bool = True,
+    compact: bool = False,
+) -> None:
+    """Render a compact WireView Pro II-inspired 6-bar 12V-2x6 / 12VHPWR pin current distribution widget."""
+    pins = pin_summary.get("pins") or []
+    if len(pins) != 6:
+        return
+
+    p_pal = pin_current_palette(dark_mode=dark_mode)
+    y_max = max(1.0, float(pin_summary.get("y_max_a") or 10.0))
+    limit_a = float(pin_summary.get("limit_a") or 9.2)
+    limit_pct = min(98.0, max(2.0, (limit_a / y_max) * 100.0))
+    peak_a = float(pin_summary.get("peak_pin_a") or 0.0)
+    peak_idx = int(pin_summary.get("peak_pin_index") or 1)
+    peak_lvl = str(pin_summary.get("peak_level") or "cool")
+    spread_a = float(pin_summary.get("imbalance_delta_a") or 0.0)
+    spread_warn = bool(pin_summary.get("imbalance_warn"))
+    total_w = pin_summary.get("total_power_w")
+    total_max_w = pin_summary.get("total_power_max_w")
+    conn_temp = pin_summary.get("connector_temp_c")
+    src_dev = str(pin_summary.get("source_device") or "12V-2x6")
+
+    bar_h_px = 68 if compact else 78
+    peak_clr = p_pal.get(peak_lvl, p_pal["cool"])
+
+    with ui.column().classes("w-full p-2 rounded ll-border gap-1.5").style(
+        "background: rgba(148, 163, 184, 0.04);"
+    ):
+        # Header row
+        with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
+            ui.label("12V-2x6 / 12VHPWR Pin Current").classes(
+                "text-[0.65rem] font-semibold uppercase tracking-wide ll-text-muted truncate"
+            )
+            if peak_lvl == "danger":
+                ui.label(f"≥{limit_a:.1f}A LIMIT").classes(
+                    "ll-badge ll-badge-danger ll-num text-[0.6rem] font-semibold shrink-0"
+                )
+            elif peak_lvl == "warn":
+                ui.label("HIGH LOAD").classes(
+                    "ll-badge ll-badge-warn ll-num text-[0.6rem] font-semibold shrink-0"
+                )
+            else:
+                ui.label(src_dev).classes("ll-tag ll-tag-neutral ll-num text-[0.6rem] shrink-0")
+
+        # Main split: Left 6-bar meter + Right WireView numeric readout
+        with ui.row().classes("w-full items-stretch gap-2.5 flex-nowrap"):
+            # Left: 6 vertical bars + Y-scale + 9.2 A dashed limit line
+            with ui.column().classes("flex-1 min-w-0 gap-1"):
+                with ui.row().classes("w-full items-stretch gap-1 flex-nowrap"):
+                    # Compact Y-axis scale labels
+                    with ui.column().classes(
+                        "justify-between items-end shrink-0 ll-num text-[0.58rem] ll-text-subtle leading-none select-none"
+                    ).style(f"height: {bar_h_px}px; width: 1.85rem;"):
+                        ui.label(f"{y_max:g}A")
+                        ui.label("0A")
+
+                    # Plot region with 6 bar tracks and dashed 9.2 A reference line
+                    with ui.element("div").classes("flex-1 min-w-0 relative").style(f"height: {bar_h_px}px;"):
+                        # Dashed 9.2 A reference line
+                        with ui.element("div").style(
+                            f"position: absolute; left: 0; right: 0; bottom: {limit_pct:.2f}%; "
+                            f"border-top: 1px dashed {p_pal['limit']}; pointer-events: none; z-index: 4;"
+                        ):
+                            ui.label(f"{limit_a:.1f}A").classes("ll-num select-none").style(
+                                f"position: absolute; right: 1px; top: -11px; font-size: 0.54rem; "
+                                f"line-height: 1; color: {p_pal['limit']}; font-weight: 600;"
+                            )
+
+                        # 6 vertical bar columns
+                        with ui.row().classes("w-full h-full items-end gap-1.5 flex-nowrap relative").style("z-index: 2;"):
+                            for p in pins:
+                                avg_a = float(p["avg_a"])
+                                max_a = float(p["max_a"])
+                                bar_clr = p_pal.get(str(p.get("level") or "cool"), p_pal["cool"])
+                                avg_pct = min(100.0, max(0.0, (avg_a / y_max) * 100.0))
+                                max_pct = min(100.0, max(avg_pct, (max_a / y_max) * 100.0))
+                                tip_parts = [f"Pin {p['pin']}: Avg {avg_a:.2f} A / Max {max_a:.2f} A"]
+                                if p.get("voltage_v") is not None:
+                                    tip_parts.append(f"{float(p['voltage_v']):.2f} V")
+                                if p.get("power_w") is not None:
+                                    tip_parts.append(f"{float(p['power_w']):.1f} W")
+                                tip_txt = " · ".join(tip_parts)
+
+                                with ui.element("div").classes("flex-1 h-full relative rounded-sm cursor-default").style(
+                                    f"background: {p_pal['track']};"
+                                ).tooltip(tip_txt):
+                                    # Subtle translucent peak envelope from avg -> max
+                                    if max_pct - avg_pct > 0.8:
+                                        ui.element("div").style(
+                                            f"position: absolute; left: 1px; right: 1px; "
+                                            f"bottom: {avg_pct:.2f}%; height: {max_pct - avg_pct:.2f}%; "
+                                            f"background: {bar_clr}; opacity: 0.24; border-radius: 1px 1px 0 0;"
+                                        )
+                                    # Solid avg bar fill
+                                    if avg_pct > 0.0:
+                                        ui.element("div").style(
+                                            f"position: absolute; left: 1px; right: 1px; bottom: 0; "
+                                            f"height: {max(2.0, avg_pct):.2f}%; background: {bar_clr}; "
+                                            f"border-radius: 2px 2px 0 0; opacity: 0.92;"
+                                        )
+                                    # Crisp horizontal Peak (Max) cap tick
+                                    tick_clr = bar_clr if p.get("level") in ("warn", "danger") else p_pal["peak_tick"]
+                                    ui.element("div").style(
+                                        f"position: absolute; left: 0; right: 0; "
+                                        f"bottom: min(calc(100% - 2px), {max_pct:.2f}%); height: 2px; "
+                                        f"background: {tick_clr}; border-radius: 1px; z-index: 3;"
+                                    )
+
+                # Pin labels + avg readout aligned under the 6 bars
+                with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
+                    ui.element("div").classes("shrink-0").style("width: 1.85rem;")
+                    with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-nowrap"):
+                        for p in pins:
+                            with ui.column().classes("flex-1 items-center gap-0 leading-tight"):
+                                ui.label(p["short_label"]).classes("ll-num text-[0.6rem] font-semibold ll-text")
+                                ui.label(f"{float(p['avg_a']):.1f}").classes("ll-num text-[0.56rem] ll-text-subtle")
+
+            # Right: Compact WireView-style numeric readout
+            with ui.column().classes(
+                "shrink-0 justify-center gap-1 pl-2.5 ll-border-l ll-num"
+            ).style("min-width: 6.4rem;"):
+                if total_w is not None:
+                    tot_tip = (
+                        f"Connector Total Power: Avg {float(total_w):.1f} W"
+                        + (f" / Max {float(total_max_w):.1f} W" if total_max_w is not None else "")
+                    )
+                    with ui.column().classes("gap-0 leading-tight").tooltip(tot_tip):
+                        ui.label("Connector").classes("text-[0.58rem] ll-text-subtle uppercase")
+                        ui.label(f"{float(total_w):.1f} W").classes("text-xs font-semibold ll-text")
+
+                with ui.column().classes("gap-0 leading-tight").tooltip(
+                    f"Highest peak load on Pin {peak_idx}: {peak_a:.2f} A (12V-2x6 limit {limit_a:.1f} A)"
+                ):
+                    ui.label(f"Peak Pin (P{peak_idx})").classes("text-[0.58rem] ll-text-subtle uppercase")
+                    ui.label(f"{peak_a:.1f} A").classes("text-xs font-semibold").style(f"color: {peak_clr};")
+
+                spread_cls = "text-xs font-semibold ll-text-warning" if spread_warn else "text-xs font-semibold ll-text"
+                with ui.column().classes("gap-0 leading-tight").tooltip(
+                    f"Pin-to-pin avg current spread (max − min): Δ {spread_a:.2f} A"
+                    + (" · Elevated imbalance (≥ 1.5 A)" if spread_warn else "")
+                ):
+                    ui.label("Pin Spread").classes("text-[0.58rem] ll-text-subtle uppercase")
+                    ui.label(f"Δ {spread_a:.1f} A").classes(spread_cls)
+
+                if conn_temp is not None:
+                    with ui.column().classes("gap-0 leading-tight"):
+                        ui.label("Conn Temp").classes("text-[0.58rem] ll-text-subtle uppercase")
+                        ui.label(f"{float(conn_temp):.1f} °C").classes("text-[0.6875rem] font-semibold ll-text")
+
+
+def _render_hwinfo_summary_card(
+    hwinfo_summary: dict[str, Any] | None,
+    *,
+    multi_run: bool = False,
+    dark_mode: bool = True,
+    compact: bool = False,
+) -> None:
+    """Render compact HWiNFO Hardware Summary (6-pin WireView widget + Avg / Max + conditional throttle badge)."""
+    if not isinstance(hwinfo_summary, dict):
+        return
+    sensors = [s for s in (hwinfo_summary.get("sensors") or ()) if isinstance(s, dict)]
+    if not sensors:
+        return
+
+    pin_summary = extract_12vhpwr_pin_summary(hwinfo_summary)
+    pin_id_set = set(pin_summary.get("pin_sensor_ids") or ()) if pin_summary else set()
+
+    numeric_sensors = [
+        s
+        for s in sensors
+        if not s.get("is_flag")
+        and str(s.get("unit") or "").lower() != "yes/no"
+        and str(s.get("id") or "") not in pin_id_set
+    ]
+    any_tripped = bool(hwinfo_summary.get("any_tripped"))
+    tripped_labels = [str(x) for x in (hwinfo_summary.get("tripped_labels") or ()) if str(x).strip()]
+    cap_cnt = int(hwinfo_summary.get("capture_count") or 1)
+    sample_cnt = int(hwinfo_summary.get("sample_count") or 0)
+    sub_txt = (
+        f"{cap_cnt} run{'s' if cap_cnt != 1 else ''} · {sample_cnt:,} ticks"
+        if multi_run and cap_cnt > 1
+        else f"{sample_cnt:,} ticks"
+    )
+
+    with ui.column().classes("w-full px-3 py-2 ll-border-t gap-1.5 shrink-0"):
+        with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
+            ui.label("HWiNFO Hardware Summary").classes("ll-facet-label")
+            ui.label(sub_txt).classes("text-[0.65rem] ll-num ll-text-subtle shrink-0")
+
+        if any_tripped:
+            trip_txt = ", ".join(tripped_labels[:3])
+            if len(tripped_labels) > 3:
+                trip_txt += f" (+{len(tripped_labels) - 3})"
+            with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
+                ui.label(f"THROTTLE TRIPPED: {trip_txt or 'Yes'}").classes(
+                    "ll-badge ll-badge-warn text-[0.6875rem] font-semibold"
+                ).tooltip("One or more HWiNFO Yes/No throttle or limit flags reported 'Yes': " + ", ".join(tripped_labels))
+
+        if pin_summary is not None:
+            _render_12vhpwr_pin_widget(pin_summary, dark_mode=dark_mode, compact=compact)
+
+        if numeric_sensors:
+            with ui.grid(columns=2).classes("w-full gap-x-3 gap-y-1"):
+                for item in numeric_sensors[:12]:
+                    lbl = str(item.get("label") or "")
+                    unit = str(item.get("unit") or "")
+                    avg_s = _fmt_hwinfo_val(item.get("avg"), unit)
+                    max_s = _fmt_hwinfo_val(item.get("max"), unit)
+                    u_sfx = f" {unit}" if unit else ""
+                    tip = f"{item.get('group') or 'HWiNFO'} · {lbl}: Avg {avg_s}{u_sfx} · Min {_fmt_hwinfo_val(item.get('min'), unit)}{u_sfx} · Max {max_s}{u_sfx}"
+                    with ui.row().classes(
+                        "w-full items-center justify-between gap-1.5 text-[0.6875rem] flex-nowrap min-w-0"
+                    ).tooltip(tip):
+                        ui.label(lbl).classes("ll-text-muted truncate min-w-0")
+                        ui.label(f"{avg_s} / {max_s}{u_sfx}").classes("ll-num font-semibold ll-text shrink-0")
+
+
 def _render_overlays_menu_button(
     prefs: dict[str, Any],
     available_channels: list[OverlayChannel],
@@ -240,24 +484,30 @@ def _render_overlays_menu_button(
 ) -> None:
     """Compact `Overlays ▾` toolbar popover shared by Workbench L2 and L3."""
     avail_ids = {ch.id for ch in available_channels}
-    sel_ids: list[str] = [str(x) for x in (prefs.get("selected_ids") or ()) if x]
+    raw_sel_ids: list[str] = [str(x) for x in (prefs.get("selected_ids") or ()) if x]
+    sel_ids, active_strip_units = enforce_strip_unit_cap(
+        available_channels, raw_sel_ids, max_units=MAX_STRIP_UNITS
+    )
+    sel_set = set(sel_ids)
     active_cnt = sum(1 for cid in sel_ids if cid in avail_ids)
 
     pm_channels = [ch for ch in available_channels if ch.group == "PresentMon Pipeline"]
+    strip_channels = [ch for ch in available_channels if ch.render_target == "strip"]
     extra_groups: dict[str, list[OverlayChannel]] = {}
     for ch in available_channels:
-        if ch.group != "PresentMon Pipeline":
+        if ch.group != "PresentMon Pipeline" and ch.render_target != "strip":
             extra_groups.setdefault(ch.group, []).append(ch)
     has_hf = any(ch.is_high_frequency for ch in available_channels)
     has_time_sync = any(ch.supports_time_sync for ch in available_channels)
+    active_strip_cnt = sum(1 for ch in strip_channels if ch.id in sel_set)
 
     btn_lbl = f"Overlays ({active_cnt})" if active_cnt > 0 else "Overlays"
     btn_cls = "ll-btn-primary text-xs px-2.5" if active_cnt > 0 else "ll-btn-secondary text-xs px-2.5"
 
     with ui.button(btn_lbl, icon="layers", color=None).props(
         "dense no-caps icon-right=arrow_drop_down"
-    ).classes(btn_cls).tooltip("Configure Framerate smoothing filter and pipeline stage overlays"):
-        with ui.menu().classes("p-3 gap-2.5").style("min-width: 17.5rem; max-width: 22rem;"):
+    ).classes(btn_cls).tooltip("Configure Framerate smoothing filter, pipeline overlays, and HWiNFO hardware strip"):
+        with ui.menu().classes("p-3 gap-2.5").style("min-width: 18.5rem; max-width: 24rem;"):
             if is_fps_view:
                 ui.label("Framerate Filter").classes("ll-section-label")
                 cur_win = int(prefs.get("fps_window_ms", 1000))
@@ -306,7 +556,7 @@ def _render_overlays_menu_button(
 
                     with ui.row().classes("w-full items-center gap-1.5 flex-nowrap"):
                         ui.element("span").classes("ll-dot shrink-0").style(f"background-color: {ch.color};")
-                        ui.checkbox(ch.label, value=(ch.id in sel_ids), on_change=_toggle_ch).props("dense").classes(
+                        ui.checkbox(ch.label, value=(ch.id in sel_set), on_change=_toggle_ch).props("dense").classes(
                             "text-xs ll-text"
                         )
             else:
@@ -330,9 +580,80 @@ def _render_overlays_menu_button(
 
                     with ui.row().classes("w-full items-center gap-1.5 flex-nowrap"):
                         ui.element("span").classes("ll-dot shrink-0").style(f"background-color: {ch.color};")
-                        ui.checkbox(ch.label, value=(ch.id in sel_ids), on_change=_toggle_eng).props("dense").classes(
+                        ui.checkbox(ch.label, value=(ch.id in sel_set), on_change=_toggle_eng).props("dense").classes(
                             "text-xs ll-text"
                         )
+
+            if strip_channels:
+                ui.separator().classes("my-1")
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
+                    ui.label(HWINFO_OVERLAY_GROUP).classes("ll-section-label")
+                    if active_strip_cnt > 0:
+                        strip_id_set = {ch.id for ch in strip_channels}
+
+                        def _clear_strip() -> None:
+                            cur = [str(x) for x in (prefs.get("selected_ids") or ()) if x]
+                            prefs["selected_ids"] = [x for x in cur if x not in strip_id_set]
+                            on_changed()
+
+                        ui.button("Clear Strip", color=None, on_click=_clear_strip).props(
+                            "flat dense no-caps"
+                        ).classes("ll-btn-ghost text-[0.6875rem] px-1.5 py-0")
+
+                if active_strip_units:
+                    ui.label(
+                        f"Strip axes ({len(active_strip_units)}/{MAX_STRIP_UNITS}): "
+                        + " · ".join(active_strip_units)
+                    ).classes("text-[0.65rem] ll-num ll-text-subtle")
+
+                with ui.column().classes("w-full gap-1 max-h-52 overflow-y-auto pr-1"):
+                    for ch in strip_channels:
+                        u_tok = strip_channel_unit(ch)
+                        is_checked = ch.id in sel_set
+                        blocked_by_cap = (
+                            (not is_checked)
+                            and (len(active_strip_units) >= MAX_STRIP_UNITS)
+                            and (u_tok not in active_strip_units)
+                        )
+
+                        def _toggle_strip(e: Any, ch_id: str = ch.id) -> None:
+                            cur = [str(x) for x in (prefs.get("selected_ids") or ()) if x]
+                            if bool(e.value):
+                                if ch_id not in cur:
+                                    cur.append(ch_id)
+                                capped, _u = enforce_strip_unit_cap(
+                                    available_channels, cur, max_units=MAX_STRIP_UNITS
+                                )
+                                if ch_id not in capped:
+                                    ui.notify(
+                                        "Max 2 units on telemetry strip — uncheck a unit to switch",
+                                        type="warning",
+                                    )
+                                    return
+                                cur = capped
+                            else:
+                                cur = [x for x in cur if x != ch_id]
+                            prefs["selected_ids"] = cur
+                            on_changed()
+
+                        row_w = ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap")
+                        if blocked_by_cap:
+                            row_w.tooltip("Max 2 units on telemetry strip — uncheck a unit to switch")
+                        elif ch.sensor_group:
+                            row_w.tooltip(f"{ch.sensor_group} · {ch.label}")
+                        with row_w:
+                            with ui.row().classes("items-center gap-1.5 min-w-0 flex-1 flex-nowrap"):
+                                ui.element("span").classes("ll-dot shrink-0").style(f"background-color: {ch.color};")
+                                chk = ui.checkbox(
+                                    ch.label,
+                                    value=is_checked,
+                                    on_change=_toggle_strip,
+                                ).props("dense").classes("text-xs ll-text")
+                                if blocked_by_cap:
+                                    chk.disable()
+                            unit_badge = "Flag" if ch.is_flag else (ch.unit or "")
+                            if unit_badge:
+                                ui.label(unit_badge).classes("ll-tag ll-tag-neutral ll-num text-[0.625rem] shrink-0")
 
             if has_hf:
                 ui.separator().classes("my-1")
@@ -2970,8 +3291,10 @@ def render_workbench(
                 "eff_focus": eff_focus,
                 "renderer": None,
                 "run_ids_by_idx": [],
+                "strip_active": False,
             }
-            with ui.element("div").classes("ll-upper-chart"):
+            l2_upper_box = ui.element("div").classes("ll-upper-chart")
+            with l2_upper_box:
                 runs_with_vals = _extract_runs_with_vals(data["runs"])
                 runs_with_fps = _extract_runs_with_fps(data["runs"])
                 pooled_fences = data.get("pooled_fences")
@@ -3037,13 +3360,19 @@ def render_workbench(
                                     sync_report=ov_sync_report,
                                 )
 
+                        l2_primary_specs, l2_strip_specs = partition_overlay_specs(l2_ov_specs)
+                        if l2_strip_specs:
+                            l2_chart_state["strip_active"] = True
+                            l2_upper_box.style("flex: 0 0 56%; min-height: 310px;")
+
                         tl_opt = (
                             build_case_frametime_timeline_option(
                                 runs_with_fps,
                                 data.get("aggregate_framerate_stats") or {},
                                 pal,
                                 source_label=fps_src_label,
-                                overlay_traces=l2_ov_specs,
+                                overlay_traces=l2_primary_specs,
+                                strip_traces=l2_strip_specs,
                             )
                             if is_ft_mode
                             else build_case_framerate_timeline_option(
@@ -3053,7 +3382,8 @@ def render_workbench(
                                 source_label=fps_src_label,
                                 fps_window_ms=float(ov_prefs.get("fps_window_ms", 1000)),
                                 show_raw_trace=bool(ov_prefs.get("show_raw_fps", False)),
-                                overlay_traces=l2_ov_specs,
+                                overlay_traces=l2_primary_specs,
+                                strip_traces=l2_strip_specs,
                             )
                         )
 
@@ -3821,6 +4151,20 @@ def render_workbench(
                                                 ui.label(ek).classes("ll-text-muted shrink-0")
                                                 ui.label(ev).classes("ll-num ll-text truncate text-right")
 
+                            l2_case_cap_ids = [
+                                int(cp["id"])
+                                for rr in runs
+                                for cp in (rr.get("captures") or ())
+                                if cp.get("id") is not None
+                            ]
+                            l2_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l2_case_cap_ids)
+                            _render_hwinfo_summary_card(
+                                l2_hwinfo_summary,
+                                multi_run=(len(runs) > 1),
+                                dark_mode=dark_mode,
+                                compact=False,
+                            )
+
             l2_lower_split()
             safe_l2_pattern = guard_refreshable(l2_header_pattern)
             safe_l2_lower = guard_refreshable(l2_lower_split)
@@ -3901,13 +4245,17 @@ def render_workbench(
                                         mode="frametime" if is_ft_now else "framerate",
                                         sync_report=ov_sync_report,
                                     )
+                            fresh_primary_specs, fresh_strip_specs = partition_overlay_specs(fresh_ov_specs)
+                            if bool(fresh_strip_specs) != bool(l2_chart_state.get("strip_active")):
+                                return False
                             new_opt = (
                                 build_case_frametime_timeline_option(
                                     fresh_rwf,
                                     fresh_data.get("aggregate_framerate_stats") or {},
                                     pal,
                                     source_label=src_lbl_now,
-                                    overlay_traces=fresh_ov_specs,
+                                    overlay_traces=fresh_primary_specs,
+                                    strip_traces=fresh_strip_specs,
                                 )
                                 if is_ft_now
                                 else build_case_framerate_timeline_option(
@@ -3917,7 +4265,8 @@ def render_workbench(
                                     source_label=src_lbl_now,
                                     fps_window_ms=float(ov_prefs.get("fps_window_ms", 1000)),
                                     show_raw_trace=bool(ov_prefs.get("show_raw_fps", False)),
-                                    overlay_traces=fresh_ov_specs,
+                                    overlay_traces=fresh_primary_specs,
+                                    strip_traces=fresh_strip_specs,
                                 )
                             )
                         else:
@@ -4262,7 +4611,8 @@ def render_workbench(
             # Upper ECharts Pane (~46%): Inline Waveforms OR Framerate Over Time OR Shot-by-Shot Scatter
             l3_wf_handle: dict[str, Any] | None = None
             l3_sel_refresh_ref: dict[str, Callable[[], None] | None] = {"fn": None}
-            with ui.element("div").classes("ll-upper-chart").style("flex: 0 0 46%;"):
+            l3_upper_box = ui.element("div").classes("ll-upper-chart").style("flex: 0 0 46%;")
+            with l3_upper_box:
                 if run_display_metric in ("framerate", "frametime") and run_has_fps:
                     l3_sel_ids = list(l3_overlay_prefs.get("selected_ids") or ())
                     l3_ov_specs: list[dict[str, Any]] = []
@@ -4291,6 +4641,9 @@ def render_workbench(
                                 sync_report=ov_sync_report,
                                 run_duration_s=l3_run_dur_s,
                             )
+                    l3_primary_specs, l3_strip_specs = partition_overlay_specs(l3_ov_specs)
+                    if l3_strip_specs:
+                        l3_upper_box.style("flex: 0 0 56%; min-height: 310px;")
                     if run_display_metric == "frametime":
                         l3_chart_opt = build_run_frametime_option(
                             r_fps_samples,
@@ -4299,7 +4652,8 @@ def render_workbench(
                             source_label=l3_fps_src_label,
                             frametime_array=r.get("frametime_array"),
                             frametime_elapsed_s=r.get("frametime_elapsed_s"),
-                            overlay_traces=l3_ov_specs,
+                            overlay_traces=l3_primary_specs,
+                            strip_traces=l3_strip_specs,
                         )
                     else:
                         l3_chart_opt = build_run_framerate_scatter_option(
@@ -4311,7 +4665,8 @@ def render_workbench(
                             frametime_elapsed_s=r.get("frametime_elapsed_s"),
                             fps_window_ms=float(l3_overlay_prefs.get("fps_window_ms", 1000)),
                             show_raw_trace=bool(l3_overlay_prefs.get("show_raw_fps", False)),
-                            overlay_traces=l3_ov_specs,
+                            overlay_traces=l3_primary_specs,
+                            strip_traces=l3_strip_specs,
                         )
                     ui.echart(
                         l3_chart_opt,
@@ -4390,10 +4745,17 @@ def render_workbench(
                                 dark_mode=dark_mode,
                                 ui_density=str(pal.get("density") or "comfortable"),
                             )
+                        l3_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l3_cap_ids)
+                        _render_hwinfo_summary_card(
+                            l3_hwinfo_summary,
+                            multi_run=False,
+                            dark_mode=dark_mode,
+                            compact=True,
+                        )
                         cells = _telemetry_cells_from_run(r)
                         if cells:
                             _render_telemetry_cells(cells, tooltips=_telemetry_tooltips_from_run(r))
-                        elif not r.get("sc_telemetry"):
+                        elif not r.get("sc_telemetry") and not l3_hwinfo_summary:
                             ui.label("No companion PresentMon / CapFrameX telemetry attached to this run.").classes(
                                 "text-xs ll-text-subtle p-3"
                             )

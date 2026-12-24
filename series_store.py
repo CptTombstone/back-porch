@@ -7,6 +7,8 @@ other module executes raw SQL directly against compressed series tables.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import json
+import math
 import sqlite3
 from typing import Any
 
@@ -464,6 +466,317 @@ def update_cfx_frame_exclusions(
 
 
 # ---------------------------------------------------------------------------
+# HWiNFO64 REST Telemetry Series (`sat_hwinfo_series`)
+# ---------------------------------------------------------------------------
+
+
+def _enrich_hwinfo_columns_json(
+    columns_json: str,
+    sensor_meta: Sequence[Mapping[str, Any]] | None,
+) -> str:
+    """Attach per-sensor metadata onto `columns_json` descriptors while keeping `decode_series()` compatible."""
+    if not sensor_meta:
+        return columns_json
+    meta_by_col = {str(m.get("col") or m.get("name") or ""): dict(m) for m in sensor_meta}
+    schema = json.loads(columns_json)
+    for entry in schema:
+        cname = str(entry.get("name") or "")
+        meta = meta_by_col.get(cname)
+        if not meta:
+            continue
+        for k in ("id", "label", "group", "sub_group", "unit", "type_key", "is_flag"):
+            if k in meta:
+                entry[k] = meta[k]
+    return json.dumps(schema, separators=(",", ":"), ensure_ascii=False)
+
+
+def _build_default_hwinfo_summary(
+    columns_dict: Mapping[str, np.ndarray | Sequence[Any]],
+    sensor_meta: Sequence[Mapping[str, Any]] | None,
+    sample_count: int,
+) -> dict[str, Any]:
+    meta_by_col = {
+        str(m.get("col") or m.get("name") or ""): dict(m)
+        for m in (sensor_meta or ())
+    }
+    sensors_out: list[dict[str, Any]] = []
+    any_tripped = False
+    tripped_labels: list[str] = []
+
+    elapsed = columns_dict.get("elapsed_s")
+    dur_s = 0.0
+    if elapsed is not None and len(elapsed) >= 2:
+        el_arr = np.asarray(elapsed, dtype=np.float64)
+        fin = el_arr[np.isfinite(el_arr)]
+        if fin.size >= 2:
+            dur_s = round(float(fin[-1] - fin[0]), 3)
+
+    for col_name, vals in columns_dict.items():
+        if col_name == "elapsed_s":
+            continue
+        arr = np.asarray(
+            [np.nan if v is None else float(v) for v in vals] if not isinstance(vals, np.ndarray) else vals,
+            dtype=np.float64,
+        )
+        fin = arr[np.isfinite(arr)]
+        avg_v = round(float(np.mean(fin)), 3) if fin.size > 0 else None
+        min_v = round(float(np.min(fin)), 3) if fin.size > 0 else None
+        max_v = round(float(np.max(fin)), 3) if fin.size > 0 else None
+        meta = meta_by_col.get(col_name, {})
+        is_flag = bool(meta.get("is_flag", False))
+        tripped = bool(is_flag and max_v is not None and max_v >= 0.5)
+        label = str(meta.get("label") or col_name)
+        if tripped:
+            any_tripped = True
+            tripped_labels.append(label)
+        sensors_out.append(
+            {
+                "col": col_name,
+                "id": str(meta.get("id") or col_name),
+                "label": label,
+                "group": str(meta.get("group") or ""),
+                "sub_group": str(meta.get("sub_group") or ""),
+                "unit": str(meta.get("unit") or ""),
+                "type_key": str(meta.get("type_key") or "8"),
+                "is_flag": is_flag,
+                "avg": avg_v,
+                "min": min_v,
+                "max": max_v,
+                "tripped": tripped,
+            }
+        )
+
+    return {
+        "version": 1,
+        "sample_count": int(sample_count),
+        "duration_s": dur_s,
+        "any_tripped": any_tripped,
+        "tripped_labels": tripped_labels,
+        "sensors": sensors_out,
+    }
+
+
+def write_hwinfo_series(
+    conn: sqlite3.Connection,
+    capture_id: int,
+    columns_dict: Mapping[str, np.ndarray | Sequence[Any]],
+    *,
+    sensor_meta: Sequence[Mapping[str, Any]] | None = None,
+    summary: Mapping[str, Any] | None = None,
+    dtype_hints: Mapping[str, str] | None = None,
+    level: int = 6,
+) -> int:
+    """Encode and upsert an HWiNFO64 REST telemetry series into `sat_hwinfo_series`."""
+    hints: dict[str, str] = {"elapsed_s": "<f8"}
+    for col_name in columns_dict:
+        if col_name != "elapsed_s":
+            hints[col_name] = "<f4"
+    if dtype_hints:
+        hints.update(dtype_hints)
+
+    sample_count, columns_json, payload = encode_series(columns_dict, dtype_hints=hints, level=level)
+    enriched_cols_json = _enrich_hwinfo_columns_json(columns_json, sensor_meta)
+    eff_summary = (
+        dict(summary)
+        if summary is not None
+        else _build_default_hwinfo_summary(columns_dict, sensor_meta, sample_count)
+    )
+    summary_json = json.dumps(eff_summary, separators=(",", ":"), ensure_ascii=False)
+
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO sat_hwinfo_series (
+            capture_id, sample_count, format_version, columns_json, summary_json, payload
+        ) VALUES (?, ?, ?, ?, ?, ?);
+        """,
+        (
+            int(capture_id),
+            int(sample_count),
+            int(FORMAT_VERSION),
+            enriched_cols_json,
+            summary_json,
+            sqlite3.Binary(payload),
+        ),
+    )
+    return int(sample_count)
+
+
+def _decode_hwinfo_row(
+    capture_id: int,
+    sample_count: int,
+    columns_json: str,
+    summary_json: str,
+    payload: bytes | memoryview,
+    columns: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    schema = json.loads(columns_json)
+    sensor_meta: list[dict[str, Any]] = []
+    id_to_col: dict[str, str] = {}
+    for entry in schema:
+        cname = str(entry.get("name") or "")
+        if cname == "elapsed_s":
+            continue
+        meta = {
+            "col": cname,
+            "id": str(entry.get("id") or cname),
+            "label": str(entry.get("label") or cname),
+            "group": str(entry.get("group") or ""),
+            "sub_group": str(entry.get("sub_group") or ""),
+            "unit": str(entry.get("unit") or ""),
+            "type_key": str(entry.get("type_key") or "8"),
+            "is_flag": bool(entry.get("is_flag", False)),
+        }
+        sensor_meta.append(meta)
+        id_to_col[meta["id"]] = cname
+
+    select_cols: list[str] | None = None
+    if columns is not None:
+        resolved: list[str] = []
+        for c in columns:
+            c_str = str(c)
+            mapped = id_to_col.get(c_str, c_str)
+            if mapped not in resolved:
+                resolved.append(mapped)
+        select_cols = resolved
+
+    arrays = decode_series(columns_json, payload, int(sample_count), select_columns=select_cols)
+    try:
+        summary = json.loads(summary_json) if summary_json else {}
+    except Exception:
+        summary = {}
+    return {
+        "capture_id": int(capture_id),
+        "sample_count": int(sample_count),
+        "columns": arrays,
+        "sensor_meta": sensor_meta,
+        "summary": summary if isinstance(summary, dict) else {},
+    }
+
+
+def read_hwinfo_series(
+    conn: sqlite3.Connection,
+    capture_id: int,
+    columns: Sequence[str] | None = None,
+) -> dict[str, Any] | None:
+    """Decode one capture's compressed HWiNFO telemetry series (or None if absent)."""
+    row = conn.execute(
+        """
+        SELECT sample_count, columns_json, summary_json, payload
+        FROM sat_hwinfo_series
+        WHERE capture_id = ?;
+        """,
+        (int(capture_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    return _decode_hwinfo_row(
+        int(capture_id),
+        int(row[0]),
+        str(row[1]),
+        str(row[2]),
+        row[3],
+        columns=columns,
+    )
+
+
+def read_hwinfo_series_bulk(
+    conn: sqlite3.Connection,
+    capture_ids: Sequence[int],
+    columns: Sequence[str] | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Decode multiple captures' compressed HWiNFO series in chunked batches."""
+    uniq = sorted({int(c) for c in capture_ids if c is not None})
+    if not uniq:
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    cur = conn.cursor()
+    cur.row_factory = None
+    for i in range(0, len(uniq), 500):
+        chunk = uniq[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+        for cap_id, sample_count, columns_json, summary_json, payload in cur.execute(
+            f"""
+            SELECT capture_id, sample_count, columns_json, summary_json, payload
+            FROM sat_hwinfo_series
+            WHERE capture_id IN ({ph})
+            ORDER BY capture_id ASC;
+            """,
+            chunk,
+        ):
+            out[int(cap_id)] = _decode_hwinfo_row(
+                int(cap_id),
+                int(sample_count),
+                str(columns_json),
+                str(summary_json),
+                payload,
+                columns=columns,
+            )
+    return out
+
+
+def read_hwinfo_summaries(
+    conn: sqlite3.Connection,
+    capture_ids: Sequence[int],
+) -> dict[int, dict[str, Any]]:
+    """Read compact `summary_json` metadata for `capture_ids` without touching `payload` BLOBs."""
+    uniq = sorted({int(c) for c in capture_ids if c is not None})
+    if not uniq:
+        return {}
+    tables = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name = 'sat_hwinfo_series';"
+        ).fetchall()
+    }
+    if "sat_hwinfo_series" not in tables:
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    cur = conn.cursor()
+    cur.row_factory = None
+    for i in range(0, len(uniq), 500):
+        chunk = uniq[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+        for cap_id, sample_count, summary_json in cur.execute(
+            f"""
+            SELECT capture_id, sample_count, summary_json
+            FROM sat_hwinfo_series
+            WHERE capture_id IN ({ph})
+            ORDER BY capture_id ASC;
+            """,
+            chunk,
+        ):
+            try:
+                parsed = json.loads(str(summary_json)) if summary_json else {}
+            except Exception:
+                parsed = {}
+            if not isinstance(parsed, dict):
+                parsed = {}
+            parsed.setdefault("sample_count", int(sample_count or 0))
+            out[int(cap_id)] = parsed
+    return out
+
+
+def get_hwinfo_storage_stats(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return HWiNFO capture count, tick count, and compressed payload bytes (metadata-only SQL)."""
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name = 'sat_hwinfo_series';"
+    ).fetchone()
+    if not row:
+        return {"hwinfo_captures": 0, "hwinfo_ticks": 0, "hwinfo_bytes": 0}
+    agg = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(sample_count), 0), COALESCE(SUM(LENGTH(payload)), 0) "
+        "FROM sat_hwinfo_series;"
+    ).fetchone()
+    if not agg:
+        return {"hwinfo_captures": 0, "hwinfo_ticks": 0, "hwinfo_bytes": 0}
+    return {
+        "hwinfo_captures": int(agg[0] or 0),
+        "hwinfo_ticks": int(agg[1] or 0),
+        "hwinfo_bytes": int(agg[2] or 0),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Compressed Storage Summary (Metadata-Only SQL — Zero BLOB Decompression)
 # ---------------------------------------------------------------------------
 
@@ -529,9 +842,17 @@ def get_compressed_storage_summary(conn: sqlite3.Connection) -> dict[str, Any]:
         if "sat_sc_telemetry_series" in tables
         else (0, 0, 0)
     )
+    hw_caps, hw_ticks, hw_bytes = (
+        _agg(
+            "SELECT COUNT(*), COALESCE(SUM(sample_count), 0), COALESCE(SUM(LENGTH(payload)), 0) "
+            "FROM sat_hwinfo_series;"
+        )
+        if "sat_hwinfo_series" in tables
+        else (0, 0, 0)
+    )
 
-    total_bytes = pm_bytes + cfx_bytes + ft_bytes + wf_bytes + sc_bytes
-    total_samples = pm_frames + cfx_frames + ft_frames + wf_samples + sc_ticks
+    total_bytes = pm_bytes + cfx_bytes + ft_bytes + wf_bytes + sc_bytes + hw_bytes
+    total_samples = pm_frames + cfx_frames + ft_frames + wf_samples + sc_ticks + hw_ticks
     return {
         "pm_captures": pm_caps,
         "pm_frames": pm_frames,
@@ -549,6 +870,9 @@ def get_compressed_storage_summary(conn: sqlite3.Connection) -> dict[str, Any]:
         "sc_captures": sc_caps,
         "sc_ticks": sc_ticks,
         "sc_bytes": sc_bytes,
+        "hwinfo_captures": hw_caps,
+        "hwinfo_ticks": hw_ticks,
+        "hwinfo_bytes": hw_bytes,
         "total_compressed_bytes": total_bytes,
         "total_compressed_samples": total_samples,
     }

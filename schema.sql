@@ -499,6 +499,16 @@ CREATE TABLE IF NOT EXISTS sat_sc_telemetry_series (
     series_blob BLOB NOT NULL
 );
 
+-- 4D-bis. HWiNFO64 REST API Hardware Telemetry Satellite (Cold Compressed Series + Hot Summary JSON)
+CREATE TABLE IF NOT EXISTS sat_hwinfo_series (
+    capture_id     INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    sample_count   INTEGER NOT NULL,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    columns_json   TEXT NOT NULL,
+    summary_json   TEXT NOT NULL,
+    payload        BLOB NOT NULL
+);
+
 -- 4E. Observed Runtime Host Environment Satellite (Fail-Soft Auto-Snapshot on Live Captures)
 CREATE TABLE IF NOT EXISTS sat_run_environment (
     capture_id         INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
