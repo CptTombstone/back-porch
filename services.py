@@ -29,6 +29,7 @@ from analysis.environment import compute_environment_confounds
 from analysis.frametime_series import (
     FRAMETIME_SERIES_ENCODING,
     build_per_frame_fps_samples,
+    cumulative_seconds,
     decode_float32_series,
     encode_float32_series,
 )
@@ -106,6 +107,7 @@ from db import (
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv, parse_osltt_raw_csv
 from parsers.presentmon import parse_presentmon_csv
+from pipeline_analysis import classify_bottleneck
 from stats import (
     DEFAULT_TARGET_MOE_MS,
     HARD_MIN_LATENCY_MS,
@@ -1260,7 +1262,9 @@ def _load_hw_and_ft_for_runs(
                 "p99_ms_between_display_change": p_ft.get("p99_ms_between_display_change"),
                 "avg_gpu_busy_ms": gpu_b,
                 "avg_gpu_busy_pct": busy_pct,
+                "avg_ms_gpu_wait": p_ft.get("avg_ms_gpu_wait"),
                 "avg_ms_cpu_busy": p_ft.get("avg_ms_cpu_busy"),
+                "avg_ms_cpu_wait": p_ft.get("avg_ms_cpu_wait"),
                 "avg_ms_until_displayed": p_ft.get("avg_ms_until_displayed"),
                 "avg_ms_in_present_api": None,
                 "avg_ms_until_render_complete": None,
@@ -4170,6 +4174,9 @@ def pool_run_telemetry(
         )
         pooled_ft = {
             "avg_gpu_busy_ms": _mean_pos(all_ft, "avg_gpu_busy_ms"),
+            "avg_ms_gpu_wait": _mean_pos(extra_ft, "avg_ms_gpu_wait", allow_zero=True),
+            "avg_ms_cpu_busy": _mean_pos(extra_ft, "avg_ms_cpu_busy"),
+            "avg_ms_cpu_wait": _mean_pos(extra_ft, "avg_ms_cpu_wait", allow_zero=True),
             "avg_ms_between_presents": _mean_pos(all_ft, "avg_ms_between_presents"),
             "p99_ms_between_presents": _mean_pos(all_ft, "p99_ms_between_presents"),
             "avg_ms_between_display_change": _mean_pos(all_ft, "avg_ms_between_display_change"),
@@ -4928,8 +4935,32 @@ def list_test_runs(
         run["pm_frametime"] = pm_ft_by_run.get(rid)
         run["framerate_samples"] = fps_samples_by_run.get(rid, [])
         run["framerate_stats"] = fps_stats_by_run.get(rid, _compute_fps_stats([]))
+        raw_ft_arr = ft_arrays_by_run.get(rid)
+        run["frametime_array"] = raw_ft_arr if (raw_ft_arr is not None and raw_ft_arr.size > 0) else None
+        run["frametime_elapsed_s"] = (
+            cumulative_seconds(raw_ft_arr) if (raw_ft_arr is not None and raw_ft_arr.size > 0) else None
+        )
         run["sc_telemetry"] = sc_meta_by_run.get(rid)
         run["run_environment"] = run_env_by_run.get(rid)
+        r_ft_d = run["frame_time"] or {}
+        r_pm_d = run["pm_frametime"] or {}
+        r_sc_d = run["sc_telemetry"] or {}
+        r_ft_ms = (
+            r_ft_d.get("avg_ms_between_display_change")
+            or r_ft_d.get("avg_ms_between_presents")
+            or r_sc_d.get("sc_frame_time_ms_avg")
+        )
+        run["bottleneck"] = classify_bottleneck(
+            r_ft_ms,
+            gpu_busy_ms=r_ft_d.get("avg_gpu_busy_ms") or r_pm_d.get("avg_ms_gpu_busy"),
+            cpu_busy_ms=r_ft_d.get("avg_ms_cpu_busy") or r_pm_d.get("avg_ms_cpu_busy"),
+            cpu_wait_ms=r_ft_d.get("avg_ms_cpu_wait") if r_ft_d.get("avg_ms_cpu_wait") is not None else r_pm_d.get("avg_ms_cpu_wait"),
+            gpu_wait_ms=r_ft_d.get("avg_ms_gpu_wait") if r_ft_d.get("avg_ms_gpu_wait") is not None else r_pm_d.get("avg_ms_gpu_wait"),
+            engine_gpu_ms=r_sc_d.get("sc_gpu_ms_avg"),
+            render_thread_ms=r_sc_d.get("sc_render_thread_ms_avg"),
+            main_thread_ms=r_sc_d.get("sc_main_thread_ms_avg"),
+            fps_cap=tc_dict.get("tested_framerate_cap") if tc_dict else None,
+        )
         run["_is_hw_primary"] = is_hw
         run["is_anomaly"] = False
         runs.append(run)
@@ -5187,6 +5218,46 @@ def list_test_runs(
             run_series=pacing_series,
         )
 
+    sc_runs_meta = [r["sc_telemetry"] for r in runs if isinstance(r.get("sc_telemetry"), dict)]
+    pooled_engine_telemetry: dict[str, Any] | None = None
+    if sc_runs_meta:
+        def _sc_mean(key: str) -> float | None:
+            vs = [float(m[key]) for m in sc_runs_meta if m.get(key) is not None and float(m[key]) > 0.0]
+            return round(float(np.mean(vs)), 2) if vs else None
+
+        sc_main = _sc_mean("sc_main_thread_ms_avg")
+        sc_rnd = _sc_mean("sc_render_thread_ms_avg")
+        sc_gpu = _sc_mean("sc_gpu_ms_avg")
+        sc_ft = _sc_mean("sc_frame_time_ms_avg")
+        if any(v is not None for v in (sc_main, sc_rnd, sc_gpu)):
+            pooled_engine_telemetry = {
+                "source": "Star Citizen",
+                "main_thread_ms": sc_main,
+                "render_thread_ms": sc_rnd,
+                "gpu_ms": sc_gpu,
+                "frame_time_ms": sc_ft,
+                "run_count": len(sc_runs_meta),
+            }
+
+    p_ft_d = pooled_frame_time or {}
+    p_eng_d = pooled_engine_telemetry or {}
+    p_ft_ms = (
+        p_ft_d.get("avg_ms_between_display_change")
+        or p_ft_d.get("avg_ms_between_presents")
+        or p_eng_d.get("frame_time_ms")
+    )
+    pooled_bottleneck = classify_bottleneck(
+        p_ft_ms,
+        gpu_busy_ms=p_ft_d.get("avg_gpu_busy_ms"),
+        cpu_busy_ms=p_ft_d.get("avg_ms_cpu_busy"),
+        cpu_wait_ms=p_ft_d.get("avg_ms_cpu_wait"),
+        gpu_wait_ms=p_ft_d.get("avg_ms_gpu_wait"),
+        engine_gpu_ms=p_eng_d.get("gpu_ms"),
+        render_thread_ms=p_eng_d.get("render_thread_ms"),
+        main_thread_ms=p_eng_d.get("main_thread_ms"),
+        fps_cap=tc_dict.get("tested_framerate_cap") if tc_dict else None,
+    )
+
     log_slow_operation(
         "list_test_runs",
         (time.perf_counter() - t_start) * 1000.0,
@@ -5203,6 +5274,8 @@ def list_test_runs(
         },
         "excluded_sw_run_count": excluded_sw_runs,
         "aggregate_stats": agg_stats,
+        "pooled_engine_telemetry": pooled_engine_telemetry,
+        "pooled_bottleneck": pooled_bottleneck,
         "aggregate_framerate_stats": agg_fps_stats,
         "has_framerate_data": has_framerate_data,
         "has_efficiency_data": has_efficiency_data,

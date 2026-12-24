@@ -38,6 +38,14 @@ from analysis.metrics import (
 from analysis.pareto import extract_effective_fps
 from capture.process_identity import list_candidate_game_processes
 from capture.watcher import CaptureManager
+from pipeline_analysis import BottleneckResult
+from pipeline_overlays import (
+    OverlayChannel,
+    build_l2_overlay_series,
+    build_l3_overlay_series,
+    discover_available_overlays,
+    load_overlay_traces,
+)
 import services
 from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
@@ -55,7 +63,9 @@ from ui.echart_helpers import (
     build_group_bars_option,
     build_group_range_option,
     build_run_framerate_scatter_option,
+    build_run_frametime_option,
     build_run_scatter_option,
+    compute_l2_runs_layout,
     echart_palette,
     echart_renderer_for_points,
 )
@@ -152,6 +162,266 @@ def ensure_wb_state(
     wb.setdefault("run_chart_mode", "scatter")
     wb.setdefault("protocol_drawer_open", False)
     return wb
+
+
+def _ensure_overlay_prefs(ui_state: dict[str, Any]) -> dict[str, Any]:
+    """Session-persistent overlay & framerate filter preferences across cases/runs."""
+    prefs = ui_state.setdefault(
+        "pipeline_overlay_prefs",
+        {
+            "selected_ids": [],
+            "fps_window_ms": 1000,
+            "show_raw_fps": False,
+            "overlay_smooth_ms": 500,
+            "sync_mode": "auto",
+            "manual_offset_s": 0.0,
+        },
+    )
+    prefs.setdefault("selected_ids", [])
+    prefs.setdefault("fps_window_ms", 1000)
+    prefs.setdefault("show_raw_fps", False)
+    prefs.setdefault("overlay_smooth_ms", 500)
+    prefs.setdefault("sync_mode", "auto")
+    prefs.setdefault("manual_offset_s", 0.0)
+    return prefs
+
+
+_BOTTLENECK_BADGE_CLS: dict[str, str] = {
+    "positive": "ll-badge-ok",
+    "warning": "ll-badge-warn",
+    "info": "ll-badge-info",
+    "danger": "ll-badge-err",
+    "neutral": "ll-badge-neutral",
+}
+
+
+def _render_bottleneck_banner(
+    bottleneck: BottleneckResult | None,
+    *,
+    engine_telemetry: dict[str, Any] | None = None,
+) -> None:
+    """Render compact Bottleneck Summary badge + optional pooled Engine Threads summary."""
+    show_bn = bottleneck is not None and bottleneck.label != "Indeterminate"
+    show_eng = isinstance(engine_telemetry, dict) and any(
+        engine_telemetry.get(k) is not None for k in ("main_thread_ms", "render_thread_ms", "gpu_ms")
+    )
+    if not show_bn and not show_eng:
+        return
+
+    with ui.column().classes("w-full px-3 py-2 ll-border-b gap-1.5 shrink-0"):
+        if show_bn and bottleneck is not None:
+            b_cls = _BOTTLENECK_BADGE_CLS.get(bottleneck.severity, "ll-badge-neutral")
+            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                ui.label("Bottleneck").classes("ll-facet-label")
+                ui.label(bottleneck.badge_text).classes(
+                    f"ll-badge {b_cls} ll-num font-semibold text-[0.6875rem]"
+                ).tooltip(bottleneck.detail_text)
+        if show_eng and engine_telemetry is not None:
+            m_txt = f"{float(engine_telemetry['main_thread_ms']):.1f}" if engine_telemetry.get("main_thread_ms") is not None else "—"
+            r_txt = f"{float(engine_telemetry['render_thread_ms']):.1f}" if engine_telemetry.get("render_thread_ms") is not None else "—"
+            g_txt = f"{float(engine_telemetry['gpu_ms']):.1f}" if engine_telemetry.get("gpu_ms") is not None else "—"
+            src_name = str(engine_telemetry.get("source") or "Engine")
+            r_cnt = int(engine_telemetry.get("run_count") or 0)
+            with ui.row().classes("w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap"):
+                ui.label("Engine Threads (Main / Rnd / GPU)").classes("ll-text-muted shrink-0")
+                ui.label(f"{m_txt} / {r_txt} / {g_txt} ms").classes("ll-num font-semibold ll-text text-right").tooltip(
+                    f"Pooled {src_name} telemetry across {r_cnt} run{'s' if r_cnt != 1 else ''}: "
+                    f"Main {m_txt} ms · Render {r_txt} ms · GPU {g_txt} ms"
+                )
+
+
+def _render_overlays_menu_button(
+    prefs: dict[str, Any],
+    available_channels: list[OverlayChannel],
+    *,
+    is_fps_view: bool,
+    on_changed: Callable[[], None],
+    sync_status_ref: dict[str, Any] | None = None,
+) -> None:
+    """Compact `Overlays ▾` toolbar popover shared by Workbench L2 and L3."""
+    avail_ids = {ch.id for ch in available_channels}
+    sel_ids: list[str] = [str(x) for x in (prefs.get("selected_ids") or ()) if x]
+    active_cnt = sum(1 for cid in sel_ids if cid in avail_ids)
+
+    pm_channels = [ch for ch in available_channels if ch.group == "PresentMon Pipeline"]
+    extra_groups: dict[str, list[OverlayChannel]] = {}
+    for ch in available_channels:
+        if ch.group != "PresentMon Pipeline":
+            extra_groups.setdefault(ch.group, []).append(ch)
+    has_hf = any(ch.is_high_frequency for ch in available_channels)
+    has_time_sync = any(ch.supports_time_sync for ch in available_channels)
+
+    btn_lbl = f"Overlays ({active_cnt})" if active_cnt > 0 else "Overlays"
+    btn_cls = "ll-btn-primary text-xs px-2.5" if active_cnt > 0 else "ll-btn-secondary text-xs px-2.5"
+
+    with ui.button(btn_lbl, icon="layers", color=None).props(
+        "dense no-caps icon-right=arrow_drop_down"
+    ).classes(btn_cls).tooltip("Configure Framerate smoothing filter and pipeline stage overlays"):
+        with ui.menu().classes("p-3 gap-2.5").style("min-width: 17.5rem; max-width: 22rem;"):
+            if is_fps_view:
+                ui.label("Framerate Filter").classes("ll-section-label")
+                cur_win = int(prefs.get("fps_window_ms", 1000))
+                win_opts = {250: "250 ms", 500: "500 ms", 1000: "1000 ms", 0: "Raw"}
+
+                def _set_fps_win(e: Any) -> None:
+                    val = int(e.value if e.value is not None else 1000)
+                    if prefs.get("fps_window_ms") != val:
+                        prefs["fps_window_ms"] = val
+                        on_changed()
+
+                ui.select(
+                    win_opts,
+                    value=cur_win if cur_win in win_opts else 1000,
+                    label="Harmonic Window",
+                    on_change=_set_fps_win,
+                ).props("dense outlined options-dense").classes("w-full text-xs")
+
+                def _set_raw_fps(e: Any) -> None:
+                    val = bool(e.value)
+                    if bool(prefs.get("show_raw_fps")) != val:
+                        prefs["show_raw_fps"] = val
+                        on_changed()
+
+                raw_sw = ui.switch(
+                    "Show raw trace underneath",
+                    value=bool(prefs.get("show_raw_fps", False)),
+                    on_change=_set_raw_fps,
+                ).props("dense").classes("text-xs ll-text")
+                if cur_win == 0:
+                    raw_sw.disable()
+                ui.separator().classes("my-1")
+
+            ui.label("PresentMon Pipeline").classes("ll-section-label")
+            if pm_channels:
+                for ch in pm_channels:
+                    def _toggle_ch(e: Any, ch_id: str = ch.id) -> None:
+                        cur = [str(x) for x in (prefs.get("selected_ids") or ()) if x]
+                        if bool(e.value):
+                            if ch_id not in cur:
+                                cur.append(ch_id)
+                        else:
+                            cur = [x for x in cur if x != ch_id]
+                        prefs["selected_ids"] = cur
+                        on_changed()
+
+                    with ui.row().classes("w-full items-center gap-1.5 flex-nowrap"):
+                        ui.element("span").classes("ll-dot shrink-0").style(f"background-color: {ch.color};")
+                        ui.checkbox(ch.label, value=(ch.id in sel_ids), on_change=_toggle_ch).props("dense").classes(
+                            "text-xs ll-text"
+                        )
+            else:
+                ui.label("No per-frame PM pipeline columns in this capture.").classes(
+                    "text-[0.6875rem] ll-text-subtle"
+                )
+
+            for grp_name, grp_channels in extra_groups.items():
+                ui.separator().classes("my-1")
+                ui.label(grp_name).classes("ll-section-label")
+                for ch in grp_channels:
+                    def _toggle_eng(e: Any, ch_id: str = ch.id) -> None:
+                        cur = [str(x) for x in (prefs.get("selected_ids") or ()) if x]
+                        if bool(e.value):
+                            if ch_id not in cur:
+                                cur.append(ch_id)
+                        else:
+                            cur = [x for x in cur if x != ch_id]
+                        prefs["selected_ids"] = cur
+                        on_changed()
+
+                    with ui.row().classes("w-full items-center gap-1.5 flex-nowrap"):
+                        ui.element("span").classes("ll-dot shrink-0").style(f"background-color: {ch.color};")
+                        ui.checkbox(ch.label, value=(ch.id in sel_ids), on_change=_toggle_eng).props("dense").classes(
+                            "text-xs ll-text"
+                        )
+
+            if has_hf:
+                ui.separator().classes("my-1")
+                ui.label("Overlay Smoothing (PM)").classes("ll-section-label")
+                cur_ov_win = int(prefs.get("overlay_smooth_ms", 500))
+                ov_opts = {0: "Raw", 500: "500 ms", 1000: "1000 ms"}
+
+                def _set_ov_win(e: Any) -> None:
+                    val = int(e.value if e.value is not None else 500)
+                    if prefs.get("overlay_smooth_ms") != val:
+                        prefs["overlay_smooth_ms"] = val
+                        on_changed()
+
+                ui.select(
+                    ov_opts,
+                    value=cur_ov_win if cur_ov_win in ov_opts else 500,
+                    on_change=_set_ov_win,
+                ).props("dense outlined options-dense").classes("w-full text-xs")
+                ui.label("1 Hz engine telemetry stays unsmoothed.").classes("text-[0.65rem] ll-text-subtle")
+
+            if has_time_sync:
+                ui.separator().classes("my-1")
+                ui.label("Telemetry Time Sync").classes("ll-section-label")
+                cur_sync_mode = str(prefs.get("sync_mode") or "auto")
+                sync_opts = {"auto": "Auto", "manual": "Manual", "raw": "Raw (0.0s)"}
+                if cur_sync_mode not in sync_opts:
+                    cur_sync_mode = "auto"
+
+                def _set_sync_mode(e: Any) -> None:
+                    val = str(e.value or "auto")
+                    if val not in sync_opts:
+                        val = "auto"
+                    if prefs.get("sync_mode") != val:
+                        prefs["sync_mode"] = val
+                        on_changed()
+
+                ui.select(
+                    sync_opts,
+                    value=cur_sync_mode,
+                    on_change=_set_sync_mode,
+                ).props("dense outlined options-dense").classes("w-full text-xs")
+
+                if cur_sync_mode == "manual":
+                    cur_manual = round(max(-4.0, min(4.0, float(prefs.get("manual_offset_s") or 0.0))), 1)
+
+                    def _apply_manual_offset(new_val: float) -> None:
+                        clamped = round(max(-4.0, min(4.0, float(new_val))), 1)
+                        if clamped == 0.0:
+                            clamped = 0.0
+                        if abs(float(prefs.get("manual_offset_s") or 0.0) - clamped) >= 1e-6:
+                            prefs["manual_offset_s"] = clamped
+                            on_changed()
+
+                    with ui.row().classes("w-full items-center gap-1.5 flex-nowrap"):
+                        ui.button(
+                            "−0.1",
+                            color=None,
+                            on_click=lambda: _apply_manual_offset(float(prefs.get("manual_offset_s") or 0.0) - 0.1),
+                        ).props("dense flat no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5 ll-num")
+                        ui.number(
+                            value=cur_manual,
+                            min=-4.0,
+                            max=4.0,
+                            step=0.1,
+                            format="%.1f",
+                            suffix="s",
+                            on_change=lambda e: _apply_manual_offset(float(e.value)) if e.value is not None else None,
+                        ).props("dense outlined").classes("flex-1 text-xs ll-num")
+                        ui.button(
+                            "+0.1",
+                            color=None,
+                            on_click=lambda: _apply_manual_offset(float(prefs.get("manual_offset_s") or 0.0) + 0.1),
+                        ).props("dense flat no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5 ll-num")
+
+                    s_el = ui.slider(min=-4.0, max=4.0, step=0.1, value=cur_manual).props("dense").classes("w-full px-1")
+                    s_el.on("change", lambda e: _apply_manual_offset(float(e.args)) if e.args is not None else None)
+
+                default_sync_txt = (
+                    "Raw timestamps (0.0 s)"
+                    if cur_sync_mode == "raw"
+                    else (
+                        f"Manual offset: {float(prefs.get('manual_offset_s') or 0.0):+.1f} s"
+                        if cur_sync_mode == "manual"
+                        else "Auto-align ready (enable an engine overlay)"
+                    )
+                )
+                sync_lbl = ui.label(default_sync_txt).classes("text-[0.65rem] ll-num ll-text-subtle leading-tight")
+                if sync_status_ref is not None:
+                    sync_status_ref["label"] = sync_lbl
 
 
 def sync_default_case_collapse(wb: dict[str, Any], cases: list[dict[str, Any]]) -> None:
@@ -2595,6 +2865,24 @@ def render_workbench(
                             )
                             segmented_toggle(l2_chart_opts, chart_mode, set_case_chart_mode)
 
+                        overlay_prefs = _ensure_overlay_prefs(ui_state)
+                        l2_sync_status_ref: dict[str, Any] = {"label": None}
+                        if display_metric in ("framerate", "frametime") and chart_mode == "timeline":
+                            l2_cap_ids = [
+                                int(c["id"])
+                                for r_item in data["runs"]
+                                for c in (r_item.get("captures") or ())
+                                if c.get("id") is not None
+                            ]
+                            l2_avail_overlays = discover_available_overlays(l2_cap_ids)
+                            _render_overlays_menu_button(
+                                overlay_prefs,
+                                l2_avail_overlays,
+                                is_fps_view=(display_metric == "framerate"),
+                                on_changed=_refresh_detail_safe,
+                                sync_status_ref=l2_sync_status_ref,
+                            )
+
                         status_sync = {"flag": False}
 
                         async def on_status_change(e: Any) -> None:
@@ -2721,12 +3009,41 @@ def render_workbench(
                                 f"No {'frametime' if is_ft_mode else 'framerate'} telemetry recorded for Case #{cid} yet."
                             ).classes("text-xs ll-text-muted")
                     elif l2_chart_state["mode"] == "timeline" and fps_has_timeline:
+                        ov_prefs = _ensure_overlay_prefs(ui_state)
+                        l2_sel_ids = list(ov_prefs.get("selected_ids") or ())
+                        l2_ov_specs: list[dict[str, Any]] = []
+                        if l2_sel_ids:
+                            l2_layout, _ = compute_l2_runs_layout(runs_with_fps, max_total_points=1800)
+                            l2_all_caps = [
+                                int(c_id) for seg in l2_layout for c_id in (seg.get("capture_ids") or ())
+                            ]
+                            ov_chs, ov_traces, ov_sync_report = load_overlay_traces(
+                                l2_all_caps,
+                                l2_sel_ids,
+                                overlay_smooth_window_ms=float(ov_prefs.get("overlay_smooth_ms", 500)),
+                                sync_mode=str(ov_prefs.get("sync_mode") or "auto"),
+                                manual_offset_s=float(ov_prefs.get("manual_offset_s") or 0.0),
+                            )
+                            if l2_sync_status_ref.get("label") is not None:
+                                l2_sync_status_ref["label"].set_text(
+                                    ov_sync_report.format_status(multi_run=(len(runs_with_fps) > 1))
+                                )
+                            if ov_chs:
+                                l2_ov_specs = build_l2_overlay_series(
+                                    l2_layout,
+                                    ov_chs,
+                                    ov_traces,
+                                    mode="frametime" if is_ft_mode else "framerate",
+                                    sync_report=ov_sync_report,
+                                )
+
                         tl_opt = (
                             build_case_frametime_timeline_option(
                                 runs_with_fps,
                                 data.get("aggregate_framerate_stats") or {},
                                 pal,
                                 source_label=fps_src_label,
+                                overlay_traces=l2_ov_specs,
                             )
                             if is_ft_mode
                             else build_case_framerate_timeline_option(
@@ -2734,6 +3051,9 @@ def render_workbench(
                                 data.get("aggregate_framerate_stats") or {},
                                 pal,
                                 source_label=fps_src_label,
+                                fps_window_ms=float(ov_prefs.get("fps_window_ms", 1000)),
+                                show_raw_trace=bool(ov_prefs.get("show_raw_fps", False)),
+                                overlay_traces=l2_ov_specs,
                             )
                         )
 
@@ -3420,6 +3740,10 @@ def render_workbench(
                             ui.label("OSLTT + PM / CFX").classes("ll-num text-[0.6875rem] ll-text-subtle")
 
                         with ui.element("div").classes("ll-col-scroll"):
+                            _render_bottleneck_banner(
+                                cur_data.get("pooled_bottleneck"),
+                                engine_telemetry=cur_data.get("pooled_engine_telemetry"),
+                            )
                             pipe_dec = cur_data.get("pooled_pipeline_decomposition")
                             if pipe_dec:
                                 pooled_sw = float(pipe_dec["pc_latency_median_ms"])
@@ -3550,12 +3874,40 @@ def render_workbench(
                             fps_pts = sum(len(s) for _, _, s in fresh_rwf)
                             if echart_renderer_for_points(fps_pts) != l2_chart_state["renderer"]:
                                 return False
+                            ov_prefs = _ensure_overlay_prefs(ui_state)
+                            fresh_sel_ids = list(ov_prefs.get("selected_ids") or ())
+                            fresh_ov_specs: list[dict[str, Any]] = []
+                            if fresh_sel_ids:
+                                fresh_layout, _ = compute_l2_runs_layout(fresh_rwf, max_total_points=1800)
+                                fresh_caps = [
+                                    int(c_id) for seg in fresh_layout for c_id in (seg.get("capture_ids") or ())
+                                ]
+                                ov_chs, ov_traces, ov_sync_report = load_overlay_traces(
+                                    fresh_caps,
+                                    fresh_sel_ids,
+                                    overlay_smooth_window_ms=float(ov_prefs.get("overlay_smooth_ms", 500)),
+                                    sync_mode=str(ov_prefs.get("sync_mode") or "auto"),
+                                    manual_offset_s=float(ov_prefs.get("manual_offset_s") or 0.0),
+                                )
+                                if l2_sync_status_ref.get("label") is not None:
+                                    l2_sync_status_ref["label"].set_text(
+                                        ov_sync_report.format_status(multi_run=(len(fresh_rwf) > 1))
+                                    )
+                                if ov_chs:
+                                    fresh_ov_specs = build_l2_overlay_series(
+                                        fresh_layout,
+                                        ov_chs,
+                                        ov_traces,
+                                        mode="frametime" if is_ft_now else "framerate",
+                                        sync_report=ov_sync_report,
+                                    )
                             new_opt = (
                                 build_case_frametime_timeline_option(
                                     fresh_rwf,
                                     fresh_data.get("aggregate_framerate_stats") or {},
                                     pal,
                                     source_label=src_lbl_now,
+                                    overlay_traces=fresh_ov_specs,
                                 )
                                 if is_ft_now
                                 else build_case_framerate_timeline_option(
@@ -3563,6 +3915,9 @@ def render_workbench(
                                     fresh_data.get("aggregate_framerate_stats") or {},
                                     pal,
                                     source_label=src_lbl_now,
+                                    fps_window_ms=float(ov_prefs.get("fps_window_ms", 1000)),
+                                    show_raw_trace=bool(ov_prefs.get("show_raw_fps", False)),
+                                    overlay_traces=fresh_ov_specs,
                                 )
                             )
                         else:
@@ -3785,9 +4140,16 @@ def render_workbench(
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
                         r_fps_samples = list(r.get("framerate_samples") or [])
                         r_fps_stats = r.get("framerate_stats") or {}
-                        run_has_fps = bool(r_fps_samples)
+                        run_has_fps = bool(r_fps_samples or r.get("frametime_array") is not None)
                         raw_l3_mode = str(wb.get("case_display_metric") or "latency")
-                        run_display_metric = "framerate" if (raw_l3_mode == "framerate" and run_has_fps) else "latency"
+                        run_display_metric = (
+                            raw_l3_mode
+                            if (raw_l3_mode in ("framerate", "frametime") and run_has_fps)
+                            else "latency"
+                        )
+                        l3_overlay_prefs = _ensure_overlay_prefs(ui_state)
+                        l3_cap_ids = [int(c["id"]) for c in captures if c.get("id") is not None]
+                        l3_sync_status_ref: dict[str, Any] = {"label": None}
 
                         if run_has_fps:
                             def set_run_display_metric(metric_val: str) -> None:
@@ -3799,12 +4161,13 @@ def render_workbench(
                                 [
                                     ("latency", "Latency", "timer"),
                                     ("framerate", "Framerate", "speed"),
+                                    ("frametime", "Frametime", "av_timer"),
                                 ],
                                 run_display_metric,
                                 set_run_display_metric,
                             )
 
-                            if run_display_metric == "framerate":
+                            if run_display_metric in ("framerate", "frametime"):
                                 def set_run_fps_source(src_val: str) -> None:
                                     if wb.get("case_fps_source") != src_val:
                                         wb["case_fps_source"] = src_val
@@ -3818,9 +4181,17 @@ def render_workbench(
                                     l3_fps_source,
                                     set_run_fps_source,
                                 )
+                                l3_avail_overlays = discover_available_overlays(l3_cap_ids)
+                                _render_overlays_menu_button(
+                                    l3_overlay_prefs,
+                                    l3_avail_overlays,
+                                    is_fps_view=(run_display_metric == "framerate"),
+                                    on_changed=_refresh_detail_safe,
+                                    sync_status_ref=l3_sync_status_ref,
+                                )
 
                         run_chart_mode = wb.get("run_chart_mode", "scatter")
-                        if not r.get("has_osltt") or run_display_metric == "framerate":
+                        if not r.get("has_osltt") or run_display_metric in ("framerate", "frametime"):
                             run_chart_mode = "scatter"
 
                         if r.get("has_osltt") and run_display_metric == "latency":
@@ -3892,12 +4263,58 @@ def render_workbench(
             l3_wf_handle: dict[str, Any] | None = None
             l3_sel_refresh_ref: dict[str, Callable[[], None] | None] = {"fn": None}
             with ui.element("div").classes("ll-upper-chart").style("flex: 0 0 46%;"):
-                if run_display_metric == "framerate" and r_fps_samples:
-                    fps_opt = build_run_framerate_scatter_option(
-                        r_fps_samples, r_fps_stats, pal, source_label=l3_fps_src_label
-                    )
+                if run_display_metric in ("framerate", "frametime") and run_has_fps:
+                    l3_sel_ids = list(l3_overlay_prefs.get("selected_ids") or ())
+                    l3_ov_specs: list[dict[str, Any]] = []
+                    if l3_sel_ids and l3_cap_ids:
+                        ft_el_arr = r.get("frametime_elapsed_s")
+                        l3_run_dur_s: float | None = None
+                        if ft_el_arr is not None and len(ft_el_arr) > 0:
+                            l3_run_dur_s = float(ft_el_arr[-1])
+                        elif r_fps_samples and r_fps_samples[-1].get("timestamp_s") is not None:
+                            l3_run_dur_s = float(r_fps_samples[-1]["timestamp_s"])
+                        ov_chs, ov_traces, ov_sync_report = load_overlay_traces(
+                            l3_cap_ids,
+                            l3_sel_ids,
+                            overlay_smooth_window_ms=float(l3_overlay_prefs.get("overlay_smooth_ms", 500)),
+                            sync_mode=str(l3_overlay_prefs.get("sync_mode") or "auto"),
+                            manual_offset_s=float(l3_overlay_prefs.get("manual_offset_s") or 0.0),
+                        )
+                        if l3_sync_status_ref.get("label") is not None:
+                            l3_sync_status_ref["label"].set_text(ov_sync_report.format_status(multi_run=False))
+                        if ov_chs:
+                            l3_ov_specs = build_l3_overlay_series(
+                                l3_cap_ids,
+                                ov_chs,
+                                ov_traces,
+                                mode=run_display_metric,
+                                sync_report=ov_sync_report,
+                                run_duration_s=l3_run_dur_s,
+                            )
+                    if run_display_metric == "frametime":
+                        l3_chart_opt = build_run_frametime_option(
+                            r_fps_samples,
+                            r_fps_stats,
+                            pal,
+                            source_label=l3_fps_src_label,
+                            frametime_array=r.get("frametime_array"),
+                            frametime_elapsed_s=r.get("frametime_elapsed_s"),
+                            overlay_traces=l3_ov_specs,
+                        )
+                    else:
+                        l3_chart_opt = build_run_framerate_scatter_option(
+                            r_fps_samples,
+                            r_fps_stats,
+                            pal,
+                            source_label=l3_fps_src_label,
+                            frametime_array=r.get("frametime_array"),
+                            frametime_elapsed_s=r.get("frametime_elapsed_s"),
+                            fps_window_ms=float(l3_overlay_prefs.get("fps_window_ms", 1000)),
+                            show_raw_trace=bool(l3_overlay_prefs.get("show_raw_fps", False)),
+                            overlay_traces=l3_ov_specs,
+                        )
                     ui.echart(
-                        fps_opt,
+                        l3_chart_opt,
                         renderer=echart_renderer_for_points(len(r_fps_samples)),
                     ).classes("ll-echart-box")
                 elif r.get("has_osltt") and run_chart_mode == "waveforms":
@@ -3963,6 +4380,7 @@ def render_workbench(
                                 ui.label(f"Derived Peripheral + Display Overhead: {fmt(oh)} ms").classes("ll-text-warning font-semibold")
 
                     with ui.element("div").classes("ll-col-scroll"):
+                        _render_bottleneck_banner(r.get("bottleneck"))
                         if r.get("note"):
                             ui.label(f"Note: {r['note']}").classes("text-xs ll-text-muted px-3 py-2 ll-divider-b")
                         if r.get("sc_telemetry"):

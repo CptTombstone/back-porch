@@ -18,6 +18,12 @@ from series_codec import FORMAT_VERSION, decode_series, encode_series
 PM_FRAME_SERIES_DTYPE_HINTS: dict[str, str] = {
     "frame_idx": "<i4",
     "time_in_seconds": "<f8",
+    "ms_between_presents": "<f4",
+    "ms_between_display_change": "<f4",
+    "ms_gpu_busy": "<f4",
+    "ms_gpu_wait": "<f4",
+    "ms_cpu_busy": "<f4",
+    "ms_cpu_wait": "<f4",
     "click_to_photon_ms": "<f4",
     "all_input_to_photon_ms": "<f4",
     "pc_latency_ms": "<f4",
@@ -27,6 +33,21 @@ PM_FRAME_SERIES_DTYPE_HINTS: dict[str, str] = {
     "gpu_latency_ms": "<f4",
     "is_excluded": "<i1",
 }
+
+_PM_PIPELINE_STAGE_COLS: tuple[str, ...] = (
+    "ms_between_presents",
+    "ms_between_display_change",
+    "ms_gpu_busy",
+    "ms_gpu_wait",
+    "ms_cpu_busy",
+    "ms_cpu_wait",
+)
+_PM_PRIMARY_LATENCY_COLS: tuple[str, ...] = (
+    "pc_latency_ms",
+    "click_to_photon_ms",
+    "all_input_to_photon_ms",
+    "instrumented_latency_ms",
+)
 
 CFX_FRAME_SERIES_DTYPE_HINTS: dict[str, str] = {
     "frame_idx": "<i4",
@@ -61,10 +82,23 @@ def _compute_valid_count(columns: Mapping[str, np.ndarray | Sequence[Any]], fram
     if frame_count <= 0:
         return 0
     excl = columns.get("is_excluded")
-    if excl is None:
-        return int(frame_count)
-    arr = np.asarray(excl, dtype=np.int8)
-    return int(np.count_nonzero(arr == 0))
+    not_excl = (np.asarray(excl, dtype=np.int8) == 0) if excl is not None else np.ones(frame_count, dtype=bool)
+    has_pipeline_cols = any(col in columns for col in ("ms_gpu_busy", "ms_gpu_wait", "ms_cpu_busy", "ms_cpu_wait"))
+    if has_pipeline_cols:
+        # When full-frame pipeline timings are stored alongside sparse latency columns,
+        # keep valid_count scoped to valid latency-bearing frames so status counters stay accurate.
+        has_lat = np.zeros(frame_count, dtype=bool)
+        for col_name in _PM_PRIMARY_LATENCY_COLS:
+            raw = columns.get(col_name)
+            if raw is None:
+                continue
+            arr = np.asarray(
+                [np.nan if v is None else float(v) for v in raw] if not isinstance(raw, np.ndarray) else raw,
+                dtype=np.float64,
+            )
+            has_lat |= np.isfinite(arr)
+        return int(np.count_nonzero(not_excl & has_lat))
+    return int(np.count_nonzero(not_excl))
 
 
 def _write_frame_series(
@@ -268,6 +302,12 @@ def write_pm_latency_rows(
         "gpu_latency_ms": [],
         "is_excluded": [],
     }
+    active_pipe_cols = [
+        c for c in _PM_PIPELINE_STAGE_COLS if any(s.get(c) is not None for s in rows)
+    ]
+    for c in active_pipe_cols:
+        cols[c] = []
+
     for s in rows:
         cols["frame_idx"].append(int(s["frame_idx"]))
         cols["time_in_seconds"].append(s.get("time_in_seconds"))
@@ -279,6 +319,8 @@ def write_pm_latency_rows(
         cols["until_displayed_ms"].append(s.get("until_displayed_ms"))
         cols["gpu_latency_ms"].append(s.get("gpu_latency_ms"))
         cols["is_excluded"].append(int(s.get("is_excluded") or 0))
+        for c in active_pipe_cols:
+            cols[c].append(s.get(c))
     return write_pm_frame_series(conn, capture_id, cols)
 
 

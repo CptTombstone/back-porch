@@ -551,6 +551,7 @@ class StarCitizenTelemetryCollector:
         self._last_error: str | None = None
         self._last_status: str = "IDLE"
         self._t0: float = 0.0
+        self._t0_anchor_mono: float | None = None
 
     def _open_channel_and_stub(self, endpoint: str) -> tuple[Any, Any]:
         if not HAS_SC_TELEMETRY and self._channel_factory is None and self._stub_factory is None:
@@ -703,6 +704,7 @@ class StarCitizenTelemetryCollector:
             self._last_status = "CONNECTING"
             self._recording = True
             self._t0 = time.monotonic()
+            self._t0_anchor_mono = None
 
         t = threading.Thread(
             target=self._stream_worker,
@@ -714,6 +716,17 @@ class StarCitizenTelemetryCollector:
             self._thread = t
         t.start()
         return True
+
+    def rebase_t0(self, anchor_mono: float) -> None:
+        """Anchor ``t_rel_s = 0.0`` to an external monotonic clock (e.g. PresentMon recording start).
+
+        Does not bake any engine EMA lag compensation; purely removes startup clock skew
+        between the gRPC poller and PresentMon's first recorded frame.
+        """
+        t0 = float(anchor_mono)
+        with self._lock:
+            self._t0 = t0
+            self._t0_anchor_mono = t0
 
     def _set_error(
         self,
@@ -761,12 +774,15 @@ class StarCitizenTelemetryCollector:
                 if self._stop_event.is_set():
                     break
                 now = time.monotonic()
-                t_rel = max(0.0, now - self._t0)
+                with self._lock:
+                    t0_ref = self._t0
+                t_rel = max(0.0, now - t0_ref)
                 try:
                     tick = extract_tick_from_response(resp, t_rel_s=t_rel)
                 except Exception as parse_exc:
                     logger.warning("Star Citizen telemetry frame parse warning: %s", parse_exc)
                     continue
+                tick["_t_mono"] = now
 
                 seq = tick.get("sequence")
                 if seq is not None and seq == last_seq:
@@ -816,8 +832,19 @@ class StarCitizenTelemetryCollector:
                 if self._last_status == "STREAMING":
                     self._last_status = "IDLE"
 
-    def stop(self, *, timeout_s: float = 1.5, discard: bool = False) -> SCTelemetryCaptureResult | None:
-        """Cancel the gRPC stream cleanly and return aggregated meta + compressed series (or None)."""
+    def stop(
+        self,
+        *,
+        timeout_s: float = 1.5,
+        discard: bool = False,
+        anchor_mono: float | None = None,
+    ) -> SCTelemetryCaptureResult | None:
+        """Cancel the gRPC stream cleanly and return aggregated meta + compressed series (or None).
+
+        If ``anchor_mono`` is supplied (or ``rebase_t0`` was called during recording), each tick's
+        ``t_rel_s`` is rebased to ``tick_mono - anchor_mono`` and pre-roll ticks occurring before
+        capture start (``t_rel_s < -0.05``) are discarded cleanly before aggregation.
+        """
         self._stop_event.set()
         with self._lock:
             call = self._active_call
@@ -842,12 +869,34 @@ class StarCitizenTelemetryCollector:
             self._active_channel = None
             self._recording = False
             ticks = [] if discard else list(self._ticks)
+            eff_anchor = float(anchor_mono) if anchor_mono is not None else self._t0_anchor_mono
             self._ticks.clear()
+            self._t0_anchor_mono = None
             if self._last_status in ("CONNECTING", "STREAMING"):
                 self._last_status = "IDLE"
 
         if discard or not ticks:
             return None
+
+        if eff_anchor is not None:
+            rebased: list[dict[str, Any]] = []
+            for tick in ticks:
+                t_mono = tick.get("_t_mono")
+                if t_mono is None:
+                    rebased.append(tick)
+                    continue
+                delta_s = float(t_mono) - eff_anchor
+                if delta_s < -0.05:
+                    # Pre-roll tick recorded while waiting for PresentMon swapchain lock
+                    continue
+                t_copy = dict(tick)
+                t_copy["t_rel_s"] = round(max(0.0, delta_s), 3)
+                rebased.append(t_copy)
+            rebased.sort(key=lambda item: float(item.get("t_rel_s") or 0.0))
+            ticks = rebased
+            if not ticks:
+                return None
+
         try:
             return aggregate_sc_ticks(ticks)
         except Exception as exc:
