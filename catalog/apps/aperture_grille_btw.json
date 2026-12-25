@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "slug": "aperture_grille_btw",
+  "title": "Aperture Grille BtW",
+  "executable": "AGBlackToWhite.exe",
+  "tech_compat_configured": false,
+  "supported_technologies": [],
+  "versions": [],
+  "scenes": [],
+  "settings": [],
+  "presets": []
+}

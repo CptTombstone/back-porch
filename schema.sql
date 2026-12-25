@@ -69,13 +69,16 @@ CREATE TABLE IF NOT EXISTS peripheral (
 
 CREATE TABLE IF NOT EXISTS application (
     id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug                   TEXT,
     title                  TEXT NOT NULL,
     executable_name        TEXT,
     version                TEXT,
-    tech_compat_configured INTEGER NOT NULL DEFAULT 0 CHECK (tech_compat_configured IN (0, 1))
+    tech_compat_configured INTEGER NOT NULL DEFAULT 0 CHECK (tech_compat_configured IN (0, 1)),
+    origin                 TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('catalog', 'local'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_application_title ON application(LOWER(TRIM(title)));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_application_slug ON application(slug);
 
 CREATE TABLE IF NOT EXISTS application_version (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,6 +86,7 @@ CREATE TABLE IF NOT EXISTS application_version (
     version_label   TEXT NOT NULL,
     release_notes   TEXT,
     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    origin          TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('catalog', 'local')),
     UNIQUE(application_id, version_label)
 );
 
@@ -96,6 +100,7 @@ CREATE TABLE IF NOT EXISTS application_setting_def (
     value_type          TEXT NOT NULL DEFAULT 'choice' CHECK (value_type IN ('choice', 'boolean', 'number', 'text')),
     allowed_values_json TEXT NOT NULL DEFAULT '[]',
     sort_order          INTEGER NOT NULL DEFAULT 0,
+    origin              TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('catalog', 'local')),
     UNIQUE(application_id, setting_key)
 );
 
@@ -104,27 +109,34 @@ CREATE INDEX IF NOT EXISTS idx_application_setting_def_app ON application_settin
 CREATE TABLE IF NOT EXISTS application_presets (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+    slug           TEXT,
     name           TEXT NOT NULL,
-    settings_json  TEXT  -- Canonical JSON (sort_keys=True), e.g. {"path_tracing": true, "upscaler": "DLSS Quality"}
+    settings_json  TEXT, -- Canonical JSON (sort_keys=True), e.g. {"path_tracing": true, "upscaler": "DLSS Quality"}
+    origin         TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('catalog', 'local'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_application_presets_app ON application_presets(application_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_application_presets_app_slug ON application_presets(application_id, slug);
 
 CREATE TABLE IF NOT EXISTS application_scene (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,
+    slug           TEXT,
     name           TEXT NOT NULL,
     load_profile   TEXT,
     route_notes    TEXT,
     created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    origin         TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('catalog', 'local')),
     UNIQUE(application_id, name)
 );
 
 CREATE INDEX IF NOT EXISTS idx_application_scene_app ON application_scene(application_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_application_scene_app_slug ON application_scene(application_id, slug);
 
 -- Composable Pipeline Technologies (unifies Reconstruction, Frame Gen, and Latency Reduction)
 CREATE TABLE IF NOT EXISTS pipeline_technology (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug              TEXT,
     name              TEXT NOT NULL UNIQUE,
     vendor            TEXT NOT NULL,
     integration_layer TEXT NOT NULL CHECK (
@@ -139,11 +151,15 @@ CREATE TABLE IF NOT EXISTS pipeline_technology (
     reduces_latency   INTEGER NOT NULL DEFAULT 0 CHECK (reduces_latency IN (0, 1)),
     generates_frames  INTEGER NOT NULL DEFAULT 0 CHECK (generates_frames IN (0, 1)),
     upscales_frames   INTEGER NOT NULL DEFAULT 0 CHECK (upscales_frames IN (0, 1)),
-    denoises_frames   INTEGER NOT NULL DEFAULT 0 CHECK (denoises_frames IN (0, 1))
+    denoises_frames   INTEGER NOT NULL DEFAULT 0 CHECK (denoises_frames IN (0, 1)),
+    origin            TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('catalog', 'local'))
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_technology_slug ON pipeline_technology(slug);
 
 CREATE TABLE IF NOT EXISTS pipeline_tech_config (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug             TEXT,
     technology_id    INTEGER NOT NULL REFERENCES pipeline_technology(id) ON DELETE RESTRICT,
     app_version      TEXT,
     model_version    TEXT,
@@ -158,10 +174,17 @@ CREATE TABLE IF NOT EXISTS pipeline_tech_config (
     ),
     multiplier       REAL CHECK (multiplier IS NULL OR multiplier > 0),
     target_fps       INTEGER CHECK (target_fps IS NULL OR target_fps > 0),
-    extra_params     TEXT  -- Canonical JSON (e.g. LSFG capture_api/queue_target/flow_scale; Reflex 2 draw_ahead/input_delay)
+    extra_params     TEXT, -- Canonical JSON (e.g. LSFG capture_api/queue_target/flow_scale; Reflex 2 draw_ahead/input_delay)
+    origin           TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('catalog', 'local'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_pipeline_tech_config_tech ON pipeline_tech_config(technology_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_tech_config_slug ON pipeline_tech_config(slug);
+
+CREATE TABLE IF NOT EXISTS catalog_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS lnk_app_supported_tech (
     application_id INTEGER NOT NULL REFERENCES application(id) ON DELETE CASCADE,

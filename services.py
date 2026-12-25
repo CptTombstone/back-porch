@@ -87,8 +87,17 @@ from analysis.waveform import (
     parse_waveform_flags,
 )
 from capture.process_identity import CaptureProcessSnapshot, format_start_time_local
+from catalog_sync import (
+    DEFAULT_CATALOG_DIR,
+    export_all_to_catalog as _export_all_to_catalog_conn,
+    export_app_to_catalog as _export_app_to_catalog_conn,
+    get_catalog_status as _get_catalog_status_db,
+    sync_catalog as _sync_catalog_conn,
+)
 from db import (
+    build_pipeline_config_slug,
     compact_database_file,
+    deduplicate_catalog_slug,
     get_cfx_frame_count,
     get_connection,
     get_database_storage_stats,
@@ -99,6 +108,7 @@ from db import (
     read_cfx_frame_series_bulk,
     read_hwinfo_summaries,
     read_pm_frame_series_bulk,
+    slugify_catalog_key,
     split_frame_sample_id,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
@@ -1896,17 +1906,44 @@ def get_reference_data() -> dict[str, list[dict[str, Any]]]:
         return _clone_ref_data(fresh)
 
 
+def _unique_table_slug(
+    conn: sqlite3.Connection,
+    table: str,
+    base_slug: str,
+    *,
+    parent_col: str | None = None,
+    parent_id: int | None = None,
+    exclude_id: int | None = None,
+) -> str:
+    conds: list[str] = ["slug IS NOT NULL", "TRIM(slug) != ''"]
+    params: list[Any] = []
+    if parent_col and parent_id is not None:
+        conds.append(f"{parent_col} = ?")
+        params.append(int(parent_id))
+    if exclude_id is not None:
+        conds.append("id != ?")
+        params.append(int(exclude_id))
+    used = {
+        str(r["slug"]).strip()
+        for r in conn.execute(f"SELECT slug FROM {table} WHERE {' AND '.join(conds)};", params).fetchall()
+    }
+    return deduplicate_catalog_slug(base_slug, used)
+
+
 def save_application(data: dict[str, Any], item_id: int | None = None) -> int:
     title = str(data.get("title") or "").strip()
     if not title:
         raise ValueError("Application title is required.")
     legacy_ver = (data.get("version") or "").strip() or None
-    fields = {
+    fields: dict[str, Any] = {
         "title": title,
         "executable_name": (data.get("executable_name") or "").strip() or None,
         "version": None,
     }
     with get_connection() as conn:
+        if item_id is None:
+            raw_slug = str(data.get("slug") or "").strip() or slugify_catalog_key(title, fallback="app")
+            fields["slug"] = _unique_table_slug(conn, "application", raw_slug)
         saved_id = _upsert_row(conn, "application", fields, item_id)
         if legacy_ver:
             conn.execute(
@@ -2036,6 +2073,13 @@ def create_application_scene(
         "route_notes": clean_notes,
     }
     with get_connection() as conn:
+        fields["slug"] = _unique_table_slug(
+            conn,
+            "application_scene",
+            slugify_catalog_key(clean_name, fallback="scene"),
+            parent_col="application_id",
+            parent_id=int(application_id),
+        )
         saved_id = _upsert_row(conn, "application_scene", fields, None)
     _mark_services_mutation(ref_data_changed=True)
     return saved_id
@@ -2361,6 +2405,15 @@ def save_application_preset(data: dict[str, Any], item_id: int | None = None) ->
         "settings_json": _canonical_json(data.get("settings_json")),
     }
     with get_connection() as conn:
+        if item_id is None:
+            raw_slug = str(data.get("slug") or "").strip() or slugify_catalog_key(name, fallback="preset")
+            fields["slug"] = _unique_table_slug(
+                conn,
+                "application_presets",
+                raw_slug,
+                parent_col="application_id",
+                parent_id=int(data["application_id"]),
+            )
         saved_id = _upsert_row(conn, "application_presets", fields, item_id)
     _mark_services_mutation(ref_data_changed=True)
     return saved_id
@@ -2479,6 +2532,9 @@ def save_pipeline_technology(data: dict[str, Any], item_id: int | None = None) -
         "denoises_frames": 1 if is_den else 0,
     }
     with get_connection() as conn:
+        if item_id is None:
+            raw_slug = str(data.get("slug") or "").strip() or slugify_catalog_key(name, fallback="tech")
+            fields["slug"] = _unique_table_slug(conn, "pipeline_technology", raw_slug)
         saved_id = _upsert_row(conn, "pipeline_technology", fields, item_id)
     _mark_services_mutation(ref_data_changed=True)
     return saved_id
@@ -2570,9 +2626,61 @@ def save_tech_config(data: dict[str, Any], item_id: int | None = None) -> int:
             raise ValueError(
                 f"An identical pipeline tech config already exists (#{dup_row['id']})."
             )
+        if item_id is None:
+            t_row = conn.execute(
+                "SELECT slug, name FROM pipeline_technology WHERE id = ?;",
+                (int(fields["technology_id"]),),
+            ).fetchone()
+            t_slug = (
+                str(t_row["slug"]).strip()
+                if (t_row and str(t_row["slug"] or "").strip())
+                else slugify_catalog_key(t_row["name"] if t_row else f"tech_{fields['technology_id']}")
+            )
+            raw_slug = str(data.get("slug") or "").strip() or build_pipeline_config_slug(t_slug, fields)
+            fields["slug"] = _unique_table_slug(conn, "pipeline_tech_config", raw_slug)
         saved_id = _upsert_row(conn, "pipeline_tech_config", fields, item_id)
     _mark_services_mutation(ref_data_changed=True)
     return saved_id
+
+
+# --- Version-Controlled Reference Catalog (`catalog/`) ---
+
+
+def get_reference_catalog_status(catalog_dir: Path = DEFAULT_CATALOG_DIR) -> dict[str, Any]:
+    """Return status of `catalog/` files vs local DB `catalog_meta` sync hash."""
+    return _get_catalog_status_db(catalog_dir=catalog_dir)
+
+
+def sync_reference_catalog(
+    *,
+    force: bool = False,
+    catalog_dir: Path = DEFAULT_CATALOG_DIR,
+) -> dict[str, Any]:
+    """Idempotently sync `catalog/` JSON files into the active SQLite DB and invalidate ref caches."""
+    with get_connection() as conn:
+        res = _sync_catalog_conn(conn, catalog_dir=catalog_dir, force=force)
+    if not res.get("skipped") and (res.get("added") or res.get("updated")):
+        _mark_services_mutation(ref_data_changed=True)
+    return res
+
+
+def export_application_to_catalog(
+    application_id: int,
+    *,
+    catalog_dir: Path = DEFAULT_CATALOG_DIR,
+) -> dict[str, Any]:
+    """Export a single application (plus its referenced technologies) into `catalog/`."""
+    with get_connection() as conn:
+        return _export_app_to_catalog_conn(conn, int(application_id), catalog_dir=catalog_dir)
+
+
+def export_all_reference_catalog(
+    *,
+    catalog_dir: Path = DEFAULT_CATALOG_DIR,
+) -> dict[str, Any]:
+    """Export all shared reference metadata (technologies, pipeline configs, applications) into `catalog/`."""
+    with get_connection() as conn:
+        return _export_all_to_catalog_conn(conn, catalog_dir=catalog_dir)
 
 
 

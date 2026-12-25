@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 from typing import Any, Iterator
@@ -2216,6 +2217,240 @@ def migrate_cold_series_storage(db_path: Path | None = None) -> dict[str, Any]:
     return summary
 
 
+_CATALOG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def slugify_catalog_key(value: str | None, *, fallback: str = "item") -> str:
+    """Convert a display title/name into a deterministic lowercase `snake_case` natural key."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return fallback
+    slug = _CATALOG_NON_ALNUM_RE.sub("_", raw).strip("_")
+    return slug or fallback
+
+
+def deduplicate_catalog_slug(base_slug: str, used: set[str]) -> str:
+    """Return `base_slug` if unused, else append `_2`, `_3`, ... deterministically (and record in `used`)."""
+    clean = slugify_catalog_key(base_slug)
+    if clean not in used:
+        used.add(clean)
+        return clean
+    idx = 2
+    while f"{clean}_{idx}" in used:
+        idx += 1
+    out = f"{clean}_{idx}"
+    used.add(out)
+    return out
+
+
+def _fmt_cfg_num(value: float | int) -> str:
+    f = float(value)
+    return str(int(f)) if f.is_integer() else f"{f:g}".replace(".", "_")
+
+
+def build_pipeline_config_slug(tech_slug: str, row: dict[str, Any]) -> str:
+    """Build a deterministic, human-readable `snake_case` slug for a `pipeline_tech_config` row."""
+    parts: list[str] = [slugify_catalog_key(tech_slug, fallback="tech")]
+    app_v = str(row.get("app_version") or "").strip()
+    if app_v:
+        parts.append(f"app_{slugify_catalog_key(app_v)}")
+    mod_v = str(row.get("model_version") or "").strip()
+    if mod_v:
+        parts.append(f"v{slugify_catalog_key(mod_v)}")
+    mode = str(row.get("mode") or "ON").strip().upper()
+    parts.append(slugify_catalog_key(mode, fallback="on"))
+    if row.get("multiplier") is not None:
+        parts.append(f"{_fmt_cfg_num(row['multiplier'])}x")
+    if row.get("target_fps") is not None:
+        parts.append(f"{int(row['target_fps'])}fps")
+    sm = str(row.get("scaling_mode") or "").strip()
+    if sm:
+        parts.append(slugify_catalog_key(sm))
+    if row.get("render_scale_pct") is not None:
+        parts.append(f"{_fmt_cfg_num(row['render_scale_pct'])}pct")
+    mp = str(row.get("model_preset") or "").strip()
+    if mp:
+        parts.append(slugify_catalog_key(mp))
+    mv = str(row.get("model_variant") or "").strip()
+    if mv:
+        parts.append(slugify_catalog_key(mv))
+    ins = str(row.get("instruction") or "").strip()
+    if ins:
+        parts.append(slugify_catalog_key(ins))
+    qp = str(row.get("quality_preset") or "").strip()
+    qp_norm = format_model_preset(qp) if qp else None
+    if (
+        qp
+        and slugify_catalog_key(qp) != slugify_catalog_key(mp)
+        and slugify_catalog_key(qp_norm) != slugify_catalog_key(mp)
+    ):
+        parts.append(slugify_catalog_key(qp))
+    extra = parse_json_dict(row.get("extra_params"))
+    if extra:
+        for k in sorted(extra.keys()):
+            v = extra[k]
+            v_str = "true" if v is True else ("false" if v is False else str(v))
+            parts.append(f"{slugify_catalog_key(k)}_{slugify_catalog_key(v_str)}")
+    return "_".join(p for p in parts if p)
+
+
+def ensure_catalog_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently add canonical `slug` + `origin` columns, `catalog_meta`, and backfill slugs.
+
+    Non-destructive: never alters existing integer primary keys or foreign keys.
+    """
+    tables = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        ).fetchall()
+    }
+    if "application" not in tables:
+        return False
+
+    changed = False
+
+    if "catalog_meta" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS catalog_meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        changed = True
+
+    col_specs: tuple[tuple[str, str, str], ...] = (
+        ("pipeline_technology", "slug", "TEXT"),
+        ("pipeline_technology", "origin", "TEXT NOT NULL DEFAULT 'local'"),
+        ("pipeline_tech_config", "slug", "TEXT"),
+        ("pipeline_tech_config", "origin", "TEXT NOT NULL DEFAULT 'local'"),
+        ("application", "slug", "TEXT"),
+        ("application", "origin", "TEXT NOT NULL DEFAULT 'local'"),
+        ("application_version", "origin", "TEXT NOT NULL DEFAULT 'local'"),
+        ("application_scene", "slug", "TEXT"),
+        ("application_scene", "origin", "TEXT NOT NULL DEFAULT 'local'"),
+        ("application_setting_def", "origin", "TEXT NOT NULL DEFAULT 'local'"),
+        ("application_presets", "slug", "TEXT"),
+        ("application_presets", "origin", "TEXT NOT NULL DEFAULT 'local'"),
+    )
+    cols_cache: dict[str, set[str]] = {}
+    for tbl, col_name, col_def in col_specs:
+        if tbl not in tables:
+            continue
+        if tbl not in cols_cache:
+            cols_cache[tbl] = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl});")}
+        if col_name not in cols_cache[tbl]:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def};")
+            cols_cache[tbl].add(col_name)
+            changed = True
+
+    # Backfill slugs deterministically (global scope: pipeline_technology, pipeline_tech_config, application)
+    if "pipeline_technology" in tables:
+        tech_rows = [
+            dict(r)
+            for r in conn.execute("SELECT id, name, slug FROM pipeline_technology ORDER BY id ASC;").fetchall()
+        ]
+        used_tech: set[str] = {
+            str(r["slug"]).strip() for r in tech_rows if str(r.get("slug") or "").strip()
+        }
+        tech_slug_by_id: dict[int, str] = {}
+        for r in tech_rows:
+            cur_s = str(r.get("slug") or "").strip()
+            if not cur_s:
+                cur_s = deduplicate_catalog_slug(slugify_catalog_key(r["name"], fallback="tech"), used_tech)
+                conn.execute("UPDATE pipeline_technology SET slug = ? WHERE id = ?;", (cur_s, int(r["id"])))
+                changed = True
+            tech_slug_by_id[int(r["id"])] = cur_s
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_technology_slug ON pipeline_technology(slug);"
+        )
+    else:
+        tech_slug_by_id = {}
+
+    if "pipeline_tech_config" in tables:
+        cfg_rows = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM pipeline_tech_config ORDER BY id ASC;").fetchall()
+        ]
+        used_cfg: set[str] = {
+            str(r["slug"]).strip() for r in cfg_rows if str(r.get("slug") or "").strip()
+        }
+        for r in cfg_rows:
+            if not str(r.get("slug") or "").strip():
+                t_slug = tech_slug_by_id.get(int(r["technology_id"]), f"tech_{int(r['technology_id'])}")
+                new_s = deduplicate_catalog_slug(build_pipeline_config_slug(t_slug, r), used_cfg)
+                conn.execute("UPDATE pipeline_tech_config SET slug = ? WHERE id = ?;", (new_s, int(r["id"])))
+                changed = True
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_tech_config_slug ON pipeline_tech_config(slug);"
+        )
+
+    app_rows = [
+        dict(r) for r in conn.execute("SELECT id, title, slug FROM application ORDER BY id ASC;").fetchall()
+    ]
+    used_app: set[str] = {str(r["slug"]).strip() for r in app_rows if str(r.get("slug") or "").strip()}
+    for r in app_rows:
+        if not str(r.get("slug") or "").strip():
+            new_s = deduplicate_catalog_slug(slugify_catalog_key(r["title"], fallback="app"), used_app)
+            conn.execute("UPDATE application SET slug = ? WHERE id = ?;", (new_s, int(r["id"])))
+            changed = True
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_application_slug ON application(slug);")
+
+    if "application_scene" in tables:
+        sc_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, application_id, name, slug FROM application_scene ORDER BY application_id ASC, id ASC;"
+            ).fetchall()
+        ]
+        used_sc_by_app: dict[int, set[str]] = defaultdict(set)
+        for r in sc_rows:
+            cur_s = str(r.get("slug") or "").strip()
+            if cur_s:
+                used_sc_by_app[int(r["application_id"])].add(cur_s)
+        for r in sc_rows:
+            if not str(r.get("slug") or "").strip():
+                aid = int(r["application_id"])
+                new_s = deduplicate_catalog_slug(
+                    slugify_catalog_key(r["name"], fallback="scene"),
+                    used_sc_by_app[aid],
+                )
+                conn.execute("UPDATE application_scene SET slug = ? WHERE id = ?;", (new_s, int(r["id"])))
+                changed = True
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_application_scene_app_slug ON application_scene(application_id, slug);"
+        )
+
+    if "application_presets" in tables:
+        pr_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, application_id, name, slug FROM application_presets ORDER BY application_id ASC, id ASC;"
+            ).fetchall()
+        ]
+        used_pr_by_app: dict[int, set[str]] = defaultdict(set)
+        for r in pr_rows:
+            cur_s = str(r.get("slug") or "").strip()
+            if cur_s:
+                used_pr_by_app[int(r["application_id"])].add(cur_s)
+        for r in pr_rows:
+            if not str(r.get("slug") or "").strip():
+                aid = int(r["application_id"])
+                new_s = deduplicate_catalog_slug(
+                    slugify_catalog_key(r["name"], fallback="preset"),
+                    used_pr_by_app[aid],
+                )
+                conn.execute("UPDATE application_presets SET slug = ? WHERE id = ?;", (new_s, int(r["id"])))
+                changed = True
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_application_presets_app_slug ON application_presets(application_id, slug);"
+        )
+
+    return changed
+
+
 def migrate_db(db_path: Path | None = None) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing Back Porch SQLite database."""
     resolved = _active_db_path(db_path)
@@ -2243,6 +2478,7 @@ def migrate_db(db_path: Path | None = None) -> dict[str, Any]:
     series_res = migrate_cold_series_storage(resolved)
     with get_connection(resolved) as conn:
         ensure_application_scene_schema(conn)
+        ensure_catalog_schema(conn)
         ensure_performance_indexes(conn)
     res["series_migration"] = series_res
     return res

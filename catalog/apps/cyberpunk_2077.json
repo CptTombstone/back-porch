@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "slug": "cyberpunk_2077",
+  "title": "Cyberpunk 2077",
+  "executable": "Cyberpunk2077.exe",
+  "tech_compat_configured": true,
+  "supported_technologies": [
+    "amd_fsr",
+    "anti_lag2",
+    "dlss_fg",
+    "dlss_rr",
+    "dlss_sr",
+    "fsr_fg",
+    "intel_xess",
+    "native",
+    "reflex",
+    "taa",
+    "xefg",
+    "xell"
+  ],
+  "versions": [
+    {
+      "version_string": "2.5.0"
+    },
+    {
+      "version_string": "2.5.1"
+    }
+  ],
+  "scenes": [
+    {
+      "slug": "glenn_underpass",
+      "name": "Glenn Underpass",
+      "load_profile": "GPU-Heavy",
+      "route_notes": "High contrast area for latency testing"
+    },
+    {
+      "slug": "kabuki_shipping_container",
+      "name": "Kabuki Shipping Container",
+      "load_profile": "GPU-Heavy",
+      "route_notes": "High contrast area for latency testing"
+    }
+  ],
+  "settings": [
+    {
+      "key": "crowd_density",
+      "label": "Crowd Density",
+      "type": "choice",
+      "allowed_values": [
+        "High"
+      ]
+    },
+    {
+      "key": "fov",
+      "label": "FOV",
+      "type": "number"
+    },
+    {
+      "key": "hdr",
+      "label": "HDR",
+      "type": "choice",
+      "allowed_values": [
+        "HDR10_PQ"
+      ]
+    },
+    {
+      "key": "path_tracing",
+      "label": "Path Tracing",
+      "type": "boolean"
+    },
+    {
+      "key": "ray_reconstruction",
+      "label": "Ray Reconstruction",
+      "type": "boolean"
+    },
+    {
+      "key": "textures",
+      "label": "Textures",
+      "type": "choice",
+      "allowed_values": [
+        "High"
+      ]
+    },
+    {
+      "key": "upscaling",
+      "label": "Upscaling",
+      "type": "choice",
+      "allowed_values": [
+        "DLSS Performance (Transformer)",
+        "DLAA (Transformer)",
+        "DLSS Quality (Transformer)"
+      ]
+    },
+    {
+      "key": "window_mode",
+      "label": "Window Mode",
+      "type": "choice",
+      "allowed_values": [
+        "BorderlessWindowed"
+      ]
+    }
+  ],
+  "presets": [
+    {
+      "slug": "rt_overdrive_dlaa",
+      "name": "RT Overdrive (DLAA)",
+      "settings": {
+        "crowd_density": "High",
+        "fov": 100,
+        "hdr": "HDR10_PQ",
+        "path_tracing": true,
+        "ray_reconstruction": true,
+        "textures": "High",
+        "upscaling": "DLAA (Transformer)",
+        "window_mode": "BorderlessWindowed"
+      }
+    },
+    {
+      "slug": "rt_overdrive_dlss_performance",
+      "name": "RT Overdrive (DLSS Performance)",
+      "settings": {
+        "crowd_density": "High",
+        "fov": 100,
+        "hdr": "HDR10_PQ",
+        "path_tracing": true,
+        "ray_reconstruction": true,
+        "textures": "High",
+        "upscaling": "DLSS Performance (Transformer)",
+        "window_mode": "BorderlessWindowed"
+      }
+    },
+    {
+      "slug": "rt_overdrive_dlss_quality",
+      "name": "RT Overdrive (DLSS Quality)",
+      "settings": {
+        "crowd_density": "High",
+        "fov": 100,
+        "hdr": "HDR10_PQ",
+        "path_tracing": true,
+        "ray_reconstruction": true,
+        "textures": "High",
+        "upscaling": "DLSS Quality (Transformer)",
+        "window_mode": "BorderlessWindowed"
+      }
+    }
+  ]
+}

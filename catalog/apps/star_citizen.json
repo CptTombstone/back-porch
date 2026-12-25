@@ -1,0 +1,293 @@
+{
+  "schema_version": 1,
+  "slug": "star_citizen",
+  "title": "Star Citizen",
+  "executable": "StarCitizen.exe",
+  "tech_compat_configured": true,
+  "supported_technologies": [
+    "amd_fsr",
+    "cig_tsr",
+    "dlss_sr",
+    "native"
+  ],
+  "versions": [
+    {
+      "version_string": "5.0",
+      "release_notes": "Alpha 5.0 (2026 December)"
+    }
+  ],
+  "scenes": [
+    {
+      "slug": "arena_commander_free_flight",
+      "name": "Arena Commander - Free Flight"
+    },
+    {
+      "slug": "lorville_run",
+      "name": "Lorville Run",
+      "load_profile": "Traversal",
+      "route_notes": "L19 residences to Teasa Spaceport New Deal shop"
+    },
+    {
+      "slug": "nyx_i_orbit",
+      "name": "Nyx I Orbit"
+    },
+    {
+      "slug": "nyx_i_surface",
+      "name": "Nyx I Surface"
+    },
+    {
+      "slug": "orison_rooftop",
+      "name": "Orison Rooftop",
+      "load_profile": "GPU-Heavy"
+    },
+    {
+      "slug": "quantum_travel",
+      "name": "Quantum Travel",
+      "load_profile": "GPU-Heavy"
+    }
+  ],
+  "settings": [
+    {
+      "key": "object_detail",
+      "label": "Object Detail",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High",
+        "Ultra"
+      ]
+    },
+    {
+      "key": "object_view_distance",
+      "label": "Object View Distance",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High",
+        "Ultra"
+      ]
+    },
+    {
+      "key": "textures_quality",
+      "label": "Textures Quality",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High",
+        "Ultra"
+      ]
+    },
+    {
+      "key": "detail_textures",
+      "label": "Detail Textures",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High"
+      ]
+    },
+    {
+      "key": "ground_textures",
+      "label": "Ground Textures",
+      "type": "choice",
+      "allowed_values": [
+        "Medium",
+        "High"
+      ]
+    },
+    {
+      "key": "texture_filtering",
+      "label": "Texture Filtering",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High"
+      ]
+    },
+    {
+      "key": "shadow_maps",
+      "label": "Shadow Maps",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High",
+        "Ultra"
+      ]
+    },
+    {
+      "key": "screen_space_shadows",
+      "label": "Screen Space Shadows",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "planet_terrain_quality_nyx",
+      "label": "Planet Terrain Quality (Nyx)",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High",
+        "Ultra"
+      ]
+    },
+    {
+      "key": "planet_object_draw_distance_nyx",
+      "label": "Planet Object Draw Distance (Nyx)",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High",
+        "Ultra"
+      ]
+    },
+    {
+      "key": "planet_volumetric_clouds_quality",
+      "label": "Planet Volumetric Clouds Quality",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High",
+        "Photo Mode (Slow)"
+      ]
+    },
+    {
+      "key": "gas_clouds",
+      "label": "Gas Clouds",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "fog",
+      "label": "Fog",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High",
+        "Ultra"
+      ]
+    },
+    {
+      "key": "water_caustics",
+      "label": "Water Caustics",
+      "type": "boolean"
+    },
+    {
+      "key": "water_simulations",
+      "label": "Water Simulations",
+      "type": "choice",
+      "allowed_values": [
+        "None",
+        "Few",
+        "Many",
+        "Max"
+      ]
+    },
+    {
+      "key": "shader_quality",
+      "label": "Shader Quality",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "post_effects",
+      "label": "Post Effects",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "video_comms",
+      "label": "Video Comms",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "fov",
+      "label": "FOV",
+      "type": "number"
+    },
+    {
+      "key": "motion_blur",
+      "label": "Motion Blur",
+      "type": "boolean"
+    },
+    {
+      "key": "film_grain",
+      "label": "Film Grain",
+      "type": "boolean"
+    },
+    {
+      "key": "chromatic_aberration",
+      "label": "Chromatic Aberration",
+      "type": "number"
+    }
+  ],
+  "presets": [
+    {
+      "slug": "ultra",
+      "name": "Ultra",
+      "settings": {
+        "object_detail": "Ultra",
+        "object_view_distance": "Ultra",
+        "textures_quality": "Ultra",
+        "detail_textures": "High",
+        "ground_textures": "Medium",
+        "texture_filtering": "High",
+        "shadow_maps": "Ultra",
+        "screen_space_shadows": "Very High",
+        "planet_terrain_quality_nyx": "Ultra",
+        "planet_object_draw_distance_nyx": "Ultra",
+        "planet_volumetric_clouds_quality": "Very High",
+        "gas_clouds": "Very High",
+        "fog": "Ultra",
+        "water_caustics": true,
+        "water_simulations": "Max",
+        "shader_quality": "Very High",
+        "post_effects": "Very High",
+        "video_comms": "Very High"
+      }
+    }
+  ]
+}

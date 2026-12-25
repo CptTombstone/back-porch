@@ -7,6 +7,7 @@ from typing import Any, Callable
 from nicegui import app, background_tasks, run, ui
 
 from capture.watcher import CaptureSettings, get_capture_manager
+from catalog_sync import sync_catalog_db
 from db import get_env_bool, init_db, resolve_db_path
 import services
 from ui.capture_deck import create_capture_drawer
@@ -852,6 +853,15 @@ def main_page() -> None:
 
 _active_db = resolve_db_path()
 init_db(_active_db)
+try:
+    _cat_sync = sync_catalog_db(_active_db, force=False)
+    if not _cat_sync.get("skipped") and (_cat_sync.get("added") or _cat_sync.get("updated")):
+        print(
+            f"[Catalog] Synced reference catalog: {_cat_sync['added']} added, "
+            f"{_cat_sync['updated']} updated ({_cat_sync['unchanged']} unchanged)."
+        )
+except Exception as _cat_exc:
+    print(f"[Catalog] WARNING: Startup catalog sync skipped due to error: {_cat_exc}")
 register_static_fonts(app)
 app.on_shutdown(lambda: get_capture_manager().shutdown())
 _dev_reload = get_env_bool("RELOAD", default=False)

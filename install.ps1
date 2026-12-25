@@ -318,6 +318,17 @@ else:
     }
 }
 
+# 5b. Sync version-controlled reference catalog (catalog/) into SQLite
+Write-Step "Syncing reference catalog (catalog/)"
+try {
+    & $venvPy -m catalog_sync sync
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "WARNING: Reference catalog sync exited with code $LASTEXITCODE; continuing setup." -ForegroundColor Yellow
+    }
+} catch {
+    Write-Host "WARNING: Reference catalog sync failed: $_" -ForegroundColor Yellow
+}
+
 function Test-MsvcBuildToolsAvailable {
     if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
         return $true

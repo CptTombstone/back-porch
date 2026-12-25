@@ -1,0 +1,1266 @@
+{
+  "schema_version": 1,
+  "pipeline_configs": [
+    {
+      "slug": "cig_tsr_on_balanced_58pct",
+      "tech_slug": "cig_tsr",
+      "mode": "ON",
+      "scaling_mode": "Balanced",
+      "render_scale_pct": 58
+    },
+    {
+      "slug": "cig_tsr_on_native_100pct",
+      "tech_slug": "cig_tsr",
+      "mode": "ON",
+      "scaling_mode": "Native",
+      "render_scale_pct": 100
+    },
+    {
+      "slug": "cig_tsr_on_performance_50pct",
+      "tech_slug": "cig_tsr",
+      "mode": "ON",
+      "scaling_mode": "Performance",
+      "render_scale_pct": 50
+    },
+    {
+      "slug": "cig_tsr_on_quality_67pct",
+      "tech_slug": "cig_tsr",
+      "mode": "ON",
+      "scaling_mode": "Quality",
+      "render_scale_pct": 67
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_2x_preset_b",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "B",
+      "model_preset": "Preset B",
+      "multiplier": 2
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_2x_preset_c",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "C",
+      "model_preset": "Preset C",
+      "multiplier": 2
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_3x_preset_b",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "B",
+      "model_preset": "Preset B",
+      "multiplier": 3
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_3x_preset_c",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "C",
+      "model_preset": "Preset C",
+      "multiplier": 3
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_4x_preset_b",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "B",
+      "model_preset": "Preset B",
+      "multiplier": 4
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_4x_preset_c",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "C",
+      "model_preset": "Preset C",
+      "multiplier": 4
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_5x_preset_b",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "B",
+      "model_preset": "Preset B",
+      "multiplier": 5
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_5x_preset_c",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "C",
+      "model_preset": "Preset C",
+      "multiplier": 5
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_6x_preset_b",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "B",
+      "model_preset": "Preset B",
+      "multiplier": 6
+    },
+    {
+      "slug": "dlss_fg_v310_9_16_0_fixed_6x_preset_c",
+      "tech_slug": "dlss_fg",
+      "mode": "FIXED",
+      "model_version": "310.9.16.0",
+      "quality_preset": "C",
+      "model_preset": "Preset C",
+      "multiplier": 6
+    },
+    {
+      "slug": "dlss_rr_v310_9_16_0_on_balanced_58pct_preset_f_transformer",
+      "tech_slug": "dlss_rr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Balanced",
+      "model_preset": "Preset F",
+      "model_variant": "Transformer",
+      "render_scale_pct": 58
+    },
+    {
+      "slug": "dlss_rr_v310_9_16_0_on_native_100pct_preset_f_transformer",
+      "tech_slug": "dlss_rr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Native",
+      "model_preset": "Preset F",
+      "model_variant": "Transformer",
+      "render_scale_pct": 100
+    },
+    {
+      "slug": "dlss_rr_v310_9_16_0_on_performance_50pct_preset_f_transformer",
+      "tech_slug": "dlss_rr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Performance",
+      "model_preset": "Preset F",
+      "model_variant": "Transformer",
+      "render_scale_pct": 50
+    },
+    {
+      "slug": "dlss_rr_v310_9_16_0_on_quality_67pct_preset_f_transformer",
+      "tech_slug": "dlss_rr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Quality",
+      "model_preset": "Preset F",
+      "model_variant": "Transformer",
+      "render_scale_pct": 67
+    },
+    {
+      "slug": "dlss_rr_v310_9_16_0_on_ultra_performance_33pct",
+      "tech_slug": "dlss_rr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Ultra Performance",
+      "render_scale_pct": 33
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_balanced_58pct_preset_l_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Balanced",
+      "model_preset": "Preset L",
+      "model_variant": "Transformer",
+      "render_scale_pct": 58
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_balanced_58pct_preset_m_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Balanced",
+      "model_preset": "Preset M",
+      "model_variant": "Transformer",
+      "render_scale_pct": 58
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_native_100pct_preset_l_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Native",
+      "model_preset": "Preset L",
+      "model_variant": "Transformer",
+      "render_scale_pct": 100
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_native_100pct_preset_m_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Native",
+      "model_preset": "Preset M",
+      "model_variant": "Transformer",
+      "render_scale_pct": 100
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_performance_50pct_preset_l_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Performance",
+      "model_preset": "Preset L",
+      "model_variant": "Transformer",
+      "render_scale_pct": 50
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_performance_50pct_preset_m_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Performance",
+      "model_preset": "Preset M",
+      "model_variant": "Transformer",
+      "render_scale_pct": 50
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_quality_67pct_preset_l_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Quality",
+      "model_preset": "Preset L",
+      "model_variant": "Transformer",
+      "render_scale_pct": 67
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_quality_67pct_preset_m_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Quality",
+      "model_preset": "Preset M",
+      "model_variant": "Transformer",
+      "render_scale_pct": 67
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_ultra_performance_33pct_preset_l_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Ultra Performance",
+      "model_preset": "Preset L",
+      "model_variant": "Transformer",
+      "render_scale_pct": 33
+    },
+    {
+      "slug": "dlss_sr_v310_9_16_0_on_ultra_performance_33pct_preset_m_transformer",
+      "tech_slug": "dlss_sr",
+      "mode": "ON",
+      "model_version": "310.9.16.0",
+      "scaling_mode": "Ultra Performance",
+      "model_preset": "Preset M",
+      "model_variant": "Transformer",
+      "render_scale_pct": 33
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_performance_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_performance_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_performance_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_performance_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_performance_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_2x_performance_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_performance_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_performance_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_performance_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_performance_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_performance_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_4x_performance_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_6x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 6,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_6x_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 6,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_2_2_v3_1_fixed_8x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.2.2",
+      "model_version": "3.1",
+      "multiplier": 8,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_old_capture_v3_1_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0 Old Capture",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_old_capture_v3_1_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0 Old Capture",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_performance_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_performance_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_performance_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_performance_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_performance_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_2x_performance_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_performance_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_performance_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_performance_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_performance_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_performance_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_4x_performance_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "quality_preset": "Performance",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v3_1_fixed_6x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "3.1",
+      "multiplier": 6,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_2x_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_2x_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_2x_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_4x_capture_api_dxgi_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_4x_capture_api_dxgi_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_4x_capture_api_dxgi_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "DXGI",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_2",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 2
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_6x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 6,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_6x_capture_api_wgc_flow_scale_100_queue_target_1",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 6,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 1
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_fixed_8x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0",
+      "multiplier": 8,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_v10_2_fixed_2x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0 v10.2",
+      "multiplier": 2,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_v10_2_fixed_4x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0 v10.2",
+      "multiplier": 4,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_v10_2_fixed_6x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0 v10.2",
+      "multiplier": 6,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "lsfg_app_3_3_0_v4_0_v10_2_fixed_8x_capture_api_wgc_flow_scale_100_queue_target_0",
+      "tech_slug": "lsfg",
+      "mode": "FIXED",
+      "app_version": "3.3.0",
+      "model_version": "4.0 v10.2",
+      "multiplier": 8,
+      "extra_params": {
+        "capture_api": "WGC",
+        "flow_scale": 100,
+        "queue_target": 0
+      }
+    },
+    {
+      "slug": "reflex_on",
+      "tech_slug": "reflex",
+      "mode": "ON"
+    },
+    {
+      "slug": "reflex_2_frame_warp_app_310_7_0_0_on",
+      "tech_slug": "reflex_2_frame_warp",
+      "mode": "ON",
+      "app_version": "310.7.0.0"
+    },
+    {
+      "slug": "reflex_2_frame_warp_mod_app_310_7_0_0_on",
+      "tech_slug": "reflex_2_frame_warp_mod",
+      "mode": "ON",
+      "app_version": "310.7.0.0"
+    },
+    {
+      "slug": "smooth_motion_on",
+      "tech_slug": "smooth_motion",
+      "mode": "ON"
+    }
+  ]
+}

@@ -244,11 +244,35 @@ def render_refs_workspace(
             except Exception as exc:
                 ui.notify(f"Cannot delete (likely referenced by a test case): {exc}", type="negative")
 
+        def _do_sync_catalog_now() -> None:
+            try:
+                res = services.sync_reference_catalog(force=True)
+                if res.get("skipped"):
+                    ui.notify(f"Catalog sync skipped ({res.get('reason') or 'no catalog files'})", type="info")
+                else:
+                    ui.notify(
+                        f"Catalog synced: {res['added']} added, {res['updated']} updated, {res['unchanged']} unchanged",
+                        type="positive",
+                    )
+                modal_content.refresh()
+                on_changed()
+            except Exception as exc:
+                ui.notify(f"Catalog sync failed: {exc}", type="negative")
+
         with ui.column().classes("w-full flex-nowrap gap-3 p-4").style(f"height: {height_css};"):
-            with ui.row().classes("w-full gap-1 ll-border-b shrink-0 flex-wrap"):
-                for tid, label in _TABS_CONFIG:
-                    cls = "ll-tab ll-tab--active" if state["tab"] == tid else "ll-tab"
-                    ui.button(label, on_click=lambda t=tid: switch_tab(t)).props("flat dense no-caps").classes(cls)
+            with ui.row().classes("w-full items-center justify-between gap-2 ll-border-b shrink-0 flex-wrap"):
+                with ui.row().classes("gap-1 flex-wrap"):
+                    for tid, label in _TABS_CONFIG:
+                        cls = "ll-tab ll-tab--active" if state["tab"] == tid else "ll-tab"
+                        ui.button(label, on_click=lambda t=tid: switch_tab(t)).props("flat dense no-caps").classes(cls)
+                ui.button(
+                    "Sync Catalog",
+                    icon="sync",
+                    color=None,
+                    on_click=_do_sync_catalog_now,
+                ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5 mb-1 shrink-0").tooltip(
+                    "Idempotently import shared Technologies, Pipeline Configs, and Applications from catalog/ without removing local data"
+                )
 
             if state["tab"] == "app":
                 _render_applications_tab(ref_data, state, handle_delete, modal_content.refresh, on_changed)
@@ -1357,11 +1381,30 @@ def _render_applications_tab(
             defs_by_key = {str(d["setting_key"]): d for d in app_defs}
 
             # Selected App Title Banner
+            def _do_export_selected_app() -> None:
+                try:
+                    res = services.export_application_to_catalog(int(sel_app_id))
+                    ui.notify(
+                        f"Exported '{res['title']}' -> catalog/apps/{res['app_slug']}.json "
+                        f"({res['versions']} ver · {res['scenes']} scenes · {res['settings']} settings · {res['presets']} presets)",
+                        type="positive",
+                    )
+                except Exception as exc:
+                    ui.notify(f"Catalog export failed: {exc}", type="negative")
+
             with ui.row().classes("w-full items-center justify-between gap-2 pb-1 ll-divider-b shrink-0"):
                 with ui.row().classes("items-baseline gap-2 min-w-0 flex-wrap"):
                     ui.label(sel_app["title"]).classes("text-sm font-semibold ll-text")
                     if sel_app.get("executable_name"):
                         ui.label(sel_app["executable_name"]).classes("ll-num text-xs ll-text-subtle")
+                ui.button(
+                    "Export to Catalog",
+                    icon="upload_file",
+                    color=None,
+                    on_click=_do_export_selected_app,
+                ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5 shrink-0").tooltip(
+                    "Write this Application's versions, scenes, supported technologies, tracked settings, and presets to catalog/apps/<slug>.json"
+                )
 
             # -----------------------------------------------------------------
             # SECTION A: Versions Strip
@@ -2145,6 +2188,87 @@ def _render_technologies_tab(
                         ).classes("ll-tag ll-tag-neutral ll-num")
 
         storage_card()
+
+        # 0a. Reference Catalog (`catalog/`) Sync & Export Card
+        @ui.refreshable
+        def catalog_card() -> None:
+            cat_st = services.get_reference_catalog_status()
+
+            def _sync_from_card() -> None:
+                try:
+                    res = services.sync_reference_catalog(force=True)
+                    if res.get("skipped"):
+                        ui.notify(f"Catalog sync skipped ({res.get('reason') or 'empty'})", type="info")
+                    else:
+                        ui.notify(
+                            f"Catalog synced: {res['added']} added, {res['updated']} updated, {res['unchanged']} unchanged",
+                            type="positive",
+                        )
+                    refresh_modal()
+                    on_changed()
+                except Exception as exc:
+                    ui.notify(f"Catalog sync failed: {exc}", type="negative")
+
+            def _export_all_from_card() -> None:
+                try:
+                    res = services.export_all_reference_catalog()
+                    ui.notify(
+                        f"Exported full catalog: {res['technologies_count']} technologies, "
+                        f"{res['pipeline_configs_count']} pipeline configs, {res['apps_count']} app(s) -> catalog/",
+                        type="positive",
+                    )
+                    catalog_card.refresh()
+                except Exception as exc:
+                    ui.notify(f"Catalog export failed: {exc}", type="negative")
+
+            with ui.column().classes("w-full ll-panel p-3 gap-2 shrink-0"):
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.row().classes("items-center gap-2 flex-wrap min-w-0"):
+                        ui.label("Reference Catalog (catalog/)").classes("ll-section-label")
+                        if not cat_st["has_catalog"]:
+                            ui.label("No catalog files").classes("ll-badge ll-badge-neutral text-[0.66rem]")
+                        elif cat_st["in_sync"]:
+                            ui.label("In Sync").classes("ll-badge ll-badge-ok text-[0.66rem]")
+                        else:
+                            ui.label("Pending Sync").classes("ll-badge ll-badge-warn text-[0.66rem]")
+                        if cat_st["current_hash"]:
+                            ui.label(f"SHA {cat_st['current_hash'][:10]}").classes(
+                                "text-[0.6875rem] ll-text-subtle ll-num"
+                            ).tooltip(cat_st["current_hash"])
+
+                    with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
+                        ui.button(
+                            "Sync Catalog",
+                            icon="sync",
+                            color=None,
+                            on_click=_sync_from_card,
+                        ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5").tooltip(
+                            "Force-sync catalog/ JSON files into SQLite (additive; preserves local apps, hardware, and runs)"
+                        )
+                        ui.button(
+                            "Export All to Catalog",
+                            icon="upload_file",
+                            color=None,
+                            on_click=_export_all_from_card,
+                        ).props("dense no-caps").classes("ll-btn-primary text-xs px-2.5").tooltip(
+                            "Export all shared Technologies, Pipeline Configs, and Applications to Git-diffable JSON under catalog/"
+                        )
+
+                with ui.row().classes("w-full items-center gap-1.5 flex-wrap text-[0.6875rem]"):
+                    ui.label(
+                        f"Apps: {cat_st['app_file_count']} file(s) · "
+                        f"technologies.json: {'present' if cat_st['has_technologies_file'] else 'missing'} · "
+                        f"pipeline_configs.json: {'present' if cat_st['has_pipeline_configs_file'] else 'missing'}"
+                    ).classes("ll-tag ll-tag-neutral ll-num")
+                    if cat_st["last_synced_at"]:
+                        ui.label(f"Last synced: {cat_st['last_synced_at']}").classes(
+                            "ll-tag ll-tag-neutral ll-num"
+                        )
+                    ui.label(
+                        "Shared reference metadata only (Hardware profiles, Projects, Test Cases & Runs stay local)."
+                    ).classes("ll-text-subtle")
+
+        catalog_card()
 
         # 0b. HWiNFO64 REST API Telemetry Configuration Card
         with ui.column().classes("w-full ll-panel p-3 gap-2 shrink-0"):
