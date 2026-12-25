@@ -1472,6 +1472,11 @@ def render_chart_studio_workspace(
                                         f"#{cid} {fg_title(tc)} ({m_str})", value=included, on_change=on_toggle
                                     ).props("dense").classes("text-xs ll-text min-w-0 truncate")
 
+                                    if "author" not in c_set and tc.get("author_name"):
+                                        ui.label(str(tc["author_name"])).classes(
+                                            "ll-tag ll-tag-neutral text-[0.625rem] shrink-0"
+                                        )
+
                                     if cfg.chart_type == "waterfall" and bd_tag:
                                         badge_cls = (
                                             "ll-badge-ok"

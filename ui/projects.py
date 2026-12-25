@@ -28,11 +28,13 @@ from ui.case_matrix_dialogs import (
     open_inline_new_scene_dialog,
     open_inline_new_version_dialog,
 )
+from ui.identity_sync_panel import trigger_single_project_bundle_export
 from ui.matrix_planner import (
     build_matrix_planner_state,
     open_matrix_planner_dialog,
     render_matrix_planner_workspace,
 )
+from ui.refresh_coalescer import guard_refreshable
 
 
 _PRECISION_PRESET_OPTIONS: dict[str, str] = {
@@ -1136,198 +1138,303 @@ def render_projects_tab(
     on_delete_project: Callable[[dict[str, Any]], None],
 ) -> None:
     """Render Tab 1: Projects Portfolio & Release Curation."""
-    projects = state["projects"]
+    all_projects = state["projects"]
+    ref_meta = services.get_reference_data()
+    local_author_id = str(ref_meta.get("local_author_id") or "")
+    authors_list: list[dict[str, Any]] = list(ref_meta.get("authors") or [])
+    is_multi_author = bool(ref_meta.get("is_multi_author")) or any(
+        bool(p.get("mixed_authors")) for p in all_projects
+    )
+
+    state.setdefault("projects_author_filter", "all")
 
     def _on_created_project(pid: int) -> None:
         state["projects"] = services.list_projects()
         on_select_project(pid, True)
 
-    with ui.column().classes("w-full gap-0"):
-        # Flat CapFrameX Toolbar
-        with ui.row().classes(
-            "w-full items-center justify-between px-3 py-2 ll-surface-alt ll-border-b flex-wrap gap-2"
-        ):
-            with ui.row().classes("items-baseline gap-2"):
-                ui.label("Projects Portfolio").classes("ll-section-label")
-                ui.label(f"({len(projects)} projects)").classes("text-xs ll-text-subtle ll-num")
-            with ui.row().classes("items-center gap-2"):
-                ui.button(
-                    "New Project",
-                    icon="add",
-                    color=None,
-                    on_click=lambda: open_new_project_wizard(on_created=_on_created_project),
-                ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
-                ui.button(
-                    "Publish Release ZIP",
-                    icon="archive",
-                    on_click=lambda: open_publish_release_dialog(state["projects"]),
-                ).props("dense no-caps").classes("ll-btn-primary text-xs px-3")
+    portfolio_ref: dict[str, Callable[[], None]] = {}
 
-        if not projects:
-            with ui.column().classes("w-full py-16 items-center gap-3"):
-                ui.icon("folder_open", size="36px").classes("ll-text-subtle")
-                ui.label("No projects yet. Create one to start benchmarking.").classes("text-sm ll-text-muted")
-                ui.button(
-                    "Create Project",
-                    icon="add",
-                    on_click=lambda: open_new_project_wizard(on_created=_on_created_project),
-                ).props("dense no-caps").classes("ll-btn-primary text-xs px-3.5")
-            return
+    def _safe_portfolio_refresh() -> None:
+        fn = portfolio_ref.get("fn")
+        if fn is not None:
+            fn()
 
-        with ui.element("div").classes("w-full overflow-x-auto"):
-            with ui.row().classes("w-full ll-table-head px-3 py-2 items-center flex-nowrap gap-3"):
-                ui.label("Publish").classes("w-14 shrink-0")
-                ui.label("Project Name & Description").classes("flex-1 min-w-[14rem]")
-                ui.label("Progress").classes("w-32 shrink-0")
-                ui.label("Runs").classes("w-12 text-right shrink-0")
-                ui.label("Samples").classes("w-28 shrink-0")
-                ui.label("CI Target").classes("w-36 shrink-0")
-                ui.label("Data Health").classes("w-36 shrink-0")
-                ui.label("Last Modified").classes("w-24 shrink-0")
-                ui.label("Action").classes("w-60 text-right shrink-0")
-
-            for p in projects:
-                pid = int(p["id"])
-                is_active = pid == state["project_id"]
-                total_c = int(p.get("test_case_count") or 0)
-                done_c = int(p.get("completed_case_count") or 0)
-                pct = int(round((done_c / total_c) * 100)) if total_c > 0 else 0
-                run_cnt = int(p.get("run_count") or 0)
-                out_cnt = int(p.get("outlier_count") or 0)
-                osltt_n = int(p.get("osltt_sample_count") or 0)
-                pm_n = int(p.get("presentmon_sample_count") or 0)
-                ci_target = float(p.get("target_ci_moe_ms") or DEFAULT_TARGET_MOE_MS)
-                ci_mode = normalize_ci_target_mode(p.get("ci_target_mode"))
-                ci_pct_cfg = float(p.get("ci_target_pct") or DEFAULT_CI_TARGET_PCT)
-                ci_summary_lbl = format_project_precision_summary(ci_mode, ci_pct_cfg, ci_target)
-                ci_total = int(p.get("ci_target_case_count", p.get("publishable_case_count", total_c)) or 0)
-                ci_conv = int(p.get("ci_converged_count") or 0)
-                ci_pct = p.get("ci_converged_pct")
-                priv_c = int(p.get("private_case_count") or 0)
-                row_style = "box-shadow: inset 3px 0 0 var(--ll-accent);" if is_active else ""
-
-                def on_pub_toggle(e: Any, proj_id: int = pid, proj_name: str = p["name"]) -> None:
-                    services.set_project_published(proj_id, bool(e.value))
-                    state["projects"] = services.list_projects()
-                    ui.notify(
-                        f'"{proj_name}" {"marked for" if e.value else "removed from"} public release',
-                        type="info",
+    @ui.refreshable
+    def portfolio_view() -> None:
+        all_projs = state["projects"]
+        author_filter = str(state.get("projects_author_filter") or "all")
+        if is_multi_author and author_filter != "all":
+            if author_filter == "mine":
+                projects = [
+                    p
+                    for p in all_projs
+                    if (
+                        str(p.get("author_id") or "") == local_author_id
+                        or local_author_id in (p.get("contributor_ids") or [])
                     )
-
-                with ui.row().classes(
-                    "w-full ll-flat-row items-center px-3 py-2 flex-nowrap gap-3 text-xs"
-                ).style(row_style):
-                    # Publish checkbox
-                    with ui.row().classes("w-14 shrink-0 items-center"):
-                        ui.checkbox(
-                            value=bool(p.get("is_published")),
-                            on_change=on_pub_toggle,
-                        ).props("dense").tooltip("Include in cumulative GitHub Release ZIP (is_published)")
-
-                    # Name, Description & Targets subtitle
-                    p_dom_meta = project_domain_meta(p.get("primary_domain"))
-                    with ui.column().classes("flex-1 min-w-[14rem] gap-0.5"):
-                        with ui.row().classes("items-center gap-1.5 flex-nowrap min-w-0"):
-                            ui.label(p["name"]).classes("text-[0.845rem] font-semibold ll-text truncate")
-                            ui.label(str(p_dom_meta["short_label"])).classes(
-                                "ll-badge ll-badge-info text-[0.625rem] shrink-0"
-                            ).tooltip(f"Primary Domain: {p_dom_meta['label']}")
-                        desc_bits: list[str] = []
-                        if p.get("description"):
-                            desc_bits.append(str(p["description"]))
-                        unit_word = "shots" if p_dom_meta["requires_latency_inputs"] else "frames"
-                        desc_bits.append(
-                            f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} {unit_word}/run · CI {ci_summary_lbl}"
-                        )
-                        ui.label(" · ".join(desc_bits)).classes("text-xs ll-text-muted truncate")
-
-                    # Flat Progress Bar + completed / total
-                    with ui.row().classes("w-32 shrink-0 items-center gap-1.5 flex-nowrap"):
-                        with ui.element("div").classes("ll-progress-track"):
-                            ui.element("div").classes("ll-progress-fill").style(f"width: {pct}%;")
-                        ui.label(f"{done_c}/{total_c}").classes("ll-num text-xs ll-text whitespace-nowrap")
-
-                    # Runs Count
-                    ui.label(str(run_cnt)).classes("w-12 text-right shrink-0 ll-num text-xs ll-text")
-
-                    # Samples (two-line OSLTT + PresentMon cell)
-                    with ui.column().classes("w-28 shrink-0 gap-0 leading-tight ll-num").tooltip(
-                        f"OSLTT valid shots: {osltt_n:,} · PresentMon frames/samples: {pm_n:,}"
-                    ):
-                        osltt_txt = f"{osltt_n:,} OSLTT" if osltt_n > 0 else "— OSLTT"
-                        pm_txt = f"{format_compact_sample_count(pm_n)} PM" if pm_n > 0 else "— PM"
-                        ui.label(osltt_txt).classes("text-[0.72rem] ll-text whitespace-nowrap")
-                        ui.label(pm_txt).classes("text-[0.6875rem] ll-text-muted whitespace-nowrap")
-
-                    # CI Target Convergence column (excludes COMPLETED-PRIVATE cases)
-                    ci_tip = f"Publishable cases converged within {ci_summary_lbl} 95% CI ({ci_conv} of {ci_total}"
-                    ci_tip += f", {priv_c} private excluded)" if priv_c > 0 else ")"
-                    with ui.column().classes("w-36 shrink-0 gap-0.5").tooltip(ci_tip):
-                        if ci_total == 0 or ci_pct is None:
-                            ui.label("—").classes("ll-num text-xs ll-text-subtle")
-                        else:
-                            ci_pct_int = int(ci_pct)
-                            if ci_pct_int >= 100:
-                                ci_badge_cls = "ll-badge ll-badge-ok"
-                                fill_color = "var(--ll-positive)"
-                            elif ci_pct_int > 0:
-                                ci_badge_cls = "ll-badge ll-badge-info"
-                                fill_color = "var(--ll-info)"
-                            else:
-                                ci_badge_cls = "ll-badge ll-badge-neutral"
-                                fill_color = "var(--ll-border-strong)"
-                            with ui.row().classes("items-center gap-1.5 flex-nowrap"):
-                                ui.label(f"{ci_pct_int}% ({ci_conv}/{ci_total})").classes(
-                                    f"{ci_badge_cls} ll-num whitespace-nowrap"
-                                )
-                            with ui.element("div").classes("ll-progress-track").style("width: 100%; max-width: 7.5rem;"):
-                                ui.element("div").classes("ll-progress-fill").style(
-                                    f"width: {ci_pct_int}%; background-color: {fill_color};"
-                                )
-
-                    # Data Health Metric
-                    with ui.row().classes("w-36 shrink-0 items-center"):
-                        if total_c == 0:
-                            ui.label("Empty").classes("ll-badge ll-badge-neutral")
-                        elif done_c < total_c:
-                            with ui.row().classes("ll-badge ll-badge-neutral items-center gap-1"):
-                                ui.icon("radio_button_unchecked", size="12px")
-                                ui.label(f"In progress ({done_c}/{total_c})")
-                        elif out_cnt > 0:
-                            with ui.row().classes("ll-badge ll-badge-warn ll-num items-center gap-1"):
-                                ui.icon("warning_amber", size="13px")
-                                ui.label(f"{out_cnt} outlier{'s' if out_cnt != 1 else ''}")
-                        else:
-                            with ui.row().classes("ll-badge ll-badge-ok items-center gap-1"):
-                                ui.icon("check_circle", size="13px")
-                                ui.label("Strong (KW OK)")
-
-                    # Last Modified
-                    ui.label(str(p.get("ts_last_modified") or "—")[:10]).classes(
-                        "w-24 shrink-0 ll-num text-xs ll-text-muted"
+                ]
+            else:
+                projects = [
+                    p
+                    for p in all_projs
+                    if (
+                        str(p.get("author_id") or "") == author_filter
+                        or author_filter in (p.get("contributor_ids") or [])
                     )
+                ]
+        else:
+            projects = all_projs
 
-                    # Actions: Open Workbench + Plan Matrix + Edit + Delete
-                    with ui.row().classes("w-60 justify-end items-center gap-1 shrink-0 flex-nowrap"):
-                        ui.button(
-                            "Open Workbench",
-                            on_click=lambda xid=pid: on_select_project(xid, True),
-                        ).props("dense no-caps icon-right=arrow_forward").classes(
-                            "ll-btn-primary text-xs px-2.5 whitespace-nowrap"
+        with ui.column().classes("w-full gap-0"):
+            # Flat CapFrameX Toolbar
+            with ui.row().classes(
+                "w-full items-center justify-between px-3 py-2 ll-surface-alt ll-border-b flex-wrap gap-2"
+            ):
+                with ui.row().classes("items-center gap-2.5 flex-wrap"):
+                    with ui.row().classes("items-baseline gap-2"):
+                        ui.label("Projects Portfolio").classes("ll-section-label")
+                        cnt_txt = (
+                            f"({len(projects)}/{len(all_projs)} projects)"
+                            if len(projects) != len(all_projs)
+                            else f"({len(projects)} projects)"
                         )
-                        ui.button(
-                            icon="grid_on",
-                            on_click=lambda xid=pid, pname=p["name"]: open_matrix_planner_dialog(
-                                xid,
-                                on_created=on_data_changed,
-                                seed_title=pname,
+                        ui.label(cnt_txt).classes("text-xs ll-text-subtle ll-num")
+                    if is_multi_author:
+                        auth_opts: dict[str, str] = {"all": "All Authors", "mine": "Mine Only"}
+                        for a in authors_list:
+                            aid = str(a["author_id"])
+                            lbl = f"{a['display_name']} (You)" if a.get("is_local") else str(a["display_name"])
+                            auth_opts[aid] = lbl
+                        if author_filter not in auth_opts:
+                            author_filter = "all"
+                            state["projects_author_filter"] = "all"
+                        ui.select(
+                            auth_opts,
+                            value=author_filter,
+                            label="Author",
+                            on_change=lambda e: (
+                                state.__setitem__("projects_author_filter", str(e.value or "all")),
+                                _safe_portfolio_refresh(),
                             ),
-                        ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip("Plan Matrix")
-                        ui.button(
-                            icon="edit",
-                            on_click=lambda proj=p: open_edit_project_dialog(proj, on_saved=on_data_changed),
-                        ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip("Edit Project")
-                        ui.button(
-                            icon="delete_outline",
-                            on_click=lambda proj=p: on_delete_project(proj),
-                        ).props("flat round dense size=sm").classes("ll-btn-danger-ghost").tooltip("Delete Project")
+                        ).props("dense outlined options-dense").classes("w-44 text-xs")
+                with ui.row().classes("items-center gap-2"):
+                    ui.button(
+                        "New Project",
+                        icon="add",
+                        color=None,
+                        on_click=lambda: open_new_project_wizard(on_created=_on_created_project),
+                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
+                    ui.button(
+                        "Publish Release ZIP",
+                        icon="archive",
+                        on_click=lambda: open_publish_release_dialog(state["projects"]),
+                    ).props("dense no-caps").classes("ll-btn-primary text-xs px-3")
+
+            if not all_projs:
+                with ui.column().classes("w-full py-16 items-center gap-3"):
+                    ui.icon("folder_open", size="36px").classes("ll-text-subtle")
+                    ui.label("No projects yet. Create one to start benchmarking.").classes("text-sm ll-text-muted")
+                    ui.button(
+                        "Create Project",
+                        icon="add",
+                        on_click=lambda: open_new_project_wizard(on_created=_on_created_project),
+                    ).props("dense no-caps").classes("ll-btn-primary text-xs px-3.5")
+                return
+
+            if not projects:
+                with ui.column().classes("w-full py-12 items-center gap-2"):
+                    ui.label("No projects match the selected author filter.").classes("text-sm ll-text-muted")
+                    ui.button(
+                        "Show All Authors",
+                        color=None,
+                        on_click=lambda: (
+                            state.__setitem__("projects_author_filter", "all"),
+                            _safe_portfolio_refresh(),
+                        ),
+                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-3")
+                return
+
+            with ui.element("div").classes("w-full overflow-x-auto"):
+                with ui.row().classes("w-full ll-table-head px-3 py-2 items-center flex-nowrap gap-3"):
+                    ui.label("Publish").classes("w-14 shrink-0")
+                    ui.label("Project Name & Description").classes("flex-1 min-w-[14rem]")
+                    ui.label("Progress").classes("w-32 shrink-0")
+                    ui.label("Runs").classes("w-12 text-right shrink-0")
+                    ui.label("Samples").classes("w-28 shrink-0")
+                    ui.label("CI Target").classes("w-36 shrink-0")
+                    ui.label("Data Health").classes("w-36 shrink-0")
+                    ui.label("Last Modified").classes("w-24 shrink-0")
+                    ui.label("Action").classes("w-68 text-right shrink-0")
+
+                for p in projects:
+                    pid = int(p["id"])
+                    is_active = pid == state["project_id"]
+                    total_c = int(p.get("test_case_count") or 0)
+                    done_c = int(p.get("completed_case_count") or 0)
+                    pct = int(round((done_c / total_c) * 100)) if total_c > 0 else 0
+                    run_cnt = int(p.get("run_count") or 0)
+                    out_cnt = int(p.get("outlier_count") or 0)
+                    osltt_n = int(p.get("osltt_sample_count") or 0)
+                    pm_n = int(p.get("presentmon_sample_count") or 0)
+                    ci_target = float(p.get("target_ci_moe_ms") or DEFAULT_TARGET_MOE_MS)
+                    ci_mode = normalize_ci_target_mode(p.get("ci_target_mode"))
+                    ci_pct_cfg = float(p.get("ci_target_pct") or DEFAULT_CI_TARGET_PCT)
+                    ci_summary_lbl = format_project_precision_summary(ci_mode, ci_pct_cfg, ci_target)
+                    ci_total = int(p.get("ci_target_case_count", p.get("publishable_case_count", total_c)) or 0)
+                    ci_conv = int(p.get("ci_converged_count") or 0)
+                    ci_pct = p.get("ci_converged_pct")
+                    priv_c = int(p.get("private_case_count") or 0)
+                    row_style = "box-shadow: inset 3px 0 0 var(--ll-accent);" if is_active else ""
+
+                    def on_pub_toggle(e: Any, proj_id: int = pid, proj_name: str = p["name"]) -> None:
+                        services.set_project_published(proj_id, bool(e.value))
+                        state["projects"] = services.list_projects()
+                        ui.notify(
+                            f'"{proj_name}" {"marked for" if e.value else "removed from"} public release',
+                            type="info",
+                        )
+
+                    with ui.row().classes(
+                        "w-full ll-flat-row items-center px-3 py-2 flex-nowrap gap-3 text-xs"
+                    ).style(row_style):
+                        # Publish checkbox
+                        with ui.row().classes("w-14 shrink-0 items-center"):
+                            ui.checkbox(
+                                value=bool(p.get("is_published")),
+                                on_change=on_pub_toggle,
+                            ).props("dense").tooltip("Include in cumulative GitHub Release ZIP (is_published)")
+
+                        # Name, Description & Targets subtitle
+                        p_dom_meta = project_domain_meta(p.get("primary_domain"))
+                        p_auth_id = str(p.get("author_id") or "")
+                        p_auth_name = str(p.get("author_name") or "").strip()
+                        p_mixed = bool(p.get("mixed_authors"))
+                        p_is_remote = bool(local_author_id and p_auth_id and p_auth_id != local_author_id)
+                        with ui.column().classes("flex-1 min-w-[14rem] gap-0.5"):
+                            with ui.row().classes("items-center gap-1.5 flex-nowrap min-w-0"):
+                                ui.label(p["name"]).classes("text-[0.845rem] font-semibold ll-text truncate")
+                                ui.label(str(p_dom_meta["short_label"])).classes(
+                                    "ll-badge ll-badge-info text-[0.625rem] shrink-0"
+                                ).tooltip(f"Primary Domain: {p_dom_meta['label']}")
+                                if is_multi_author:
+                                    if p_mixed:
+                                        contrib_names = ", ".join(p.get("contributor_names") or [])
+                                        with ui.row().classes(
+                                            "ll-tag ll-tag-neutral items-center gap-0.5 text-[0.625rem] shrink-0"
+                                        ).tooltip(f"Contributors: {contrib_names or 'Multiple authors'}"):
+                                            ui.icon("group", size="11px")
+                                            ui.label(f"{len(p.get('contributor_ids') or [])} authors")
+                                    elif p_is_remote and p_auth_name:
+                                        with ui.row().classes(
+                                            "ll-tag ll-tag-neutral items-center gap-0.5 text-[0.625rem] shrink-0"
+                                        ).tooltip(f"Imported from {p_auth_name}"):
+                                            ui.icon("person", size="11px")
+                                            ui.label(p_auth_name)
+                            desc_bits: list[str] = []
+                            if p.get("description"):
+                                desc_bits.append(str(p["description"]))
+                            unit_word = "shots" if p_dom_meta["requires_latency_inputs"] else "frames"
+                            desc_bits.append(
+                                f"Target: {p['target_runs_per_case']} runs/case · Min {p['min_valid_shots_per_run']} {unit_word}/run · CI {ci_summary_lbl}"
+                            )
+                            ui.label(" · ".join(desc_bits)).classes("text-xs ll-text-muted truncate")
+
+                        # Flat Progress Bar + completed / total
+                        with ui.row().classes("w-32 shrink-0 items-center gap-1.5 flex-nowrap"):
+                            with ui.element("div").classes("ll-progress-track"):
+                                ui.element("div").classes("ll-progress-fill").style(f"width: {pct}%;")
+                            ui.label(f"{done_c}/{total_c}").classes("ll-num text-xs ll-text whitespace-nowrap")
+
+                        # Runs Count
+                        ui.label(str(run_cnt)).classes("w-12 text-right shrink-0 ll-num text-xs ll-text")
+
+                        # Samples (two-line OSLTT + PresentMon cell)
+                        with ui.column().classes("w-28 shrink-0 gap-0 leading-tight ll-num").tooltip(
+                            f"OSLTT valid shots: {osltt_n:,} · PresentMon frames/samples: {pm_n:,}"
+                        ):
+                            osltt_txt = f"{osltt_n:,} OSLTT" if osltt_n > 0 else "— OSLTT"
+                            pm_txt = f"{format_compact_sample_count(pm_n)} PM" if pm_n > 0 else "— PM"
+                            ui.label(osltt_txt).classes("text-[0.72rem] ll-text whitespace-nowrap")
+                            ui.label(pm_txt).classes("text-[0.6875rem] ll-text-muted whitespace-nowrap")
+
+                        # CI Target Convergence column (excludes COMPLETED-PRIVATE cases)
+                        ci_tip = f"Publishable cases converged within {ci_summary_lbl} 95% CI ({ci_conv} of {ci_total}"
+                        ci_tip += f", {priv_c} private excluded)" if priv_c > 0 else ")"
+                        with ui.column().classes("w-36 shrink-0 gap-0.5").tooltip(ci_tip):
+                            if ci_total == 0 or ci_pct is None:
+                                ui.label("—").classes("ll-num text-xs ll-text-subtle")
+                            else:
+                                ci_pct_int = int(ci_pct)
+                                if ci_pct_int >= 100:
+                                    ci_badge_cls = "ll-badge ll-badge-ok"
+                                    fill_color = "var(--ll-positive)"
+                                elif ci_pct_int > 0:
+                                    ci_badge_cls = "ll-badge ll-badge-info"
+                                    fill_color = "var(--ll-info)"
+                                else:
+                                    ci_badge_cls = "ll-badge ll-badge-neutral"
+                                    fill_color = "var(--ll-border-strong)"
+                                with ui.row().classes("items-center gap-1.5 flex-nowrap"):
+                                    ui.label(f"{ci_pct_int}% ({ci_conv}/{ci_total})").classes(
+                                        f"{ci_badge_cls} ll-num whitespace-nowrap"
+                                    )
+                                with ui.element("div").classes("ll-progress-track").style("width: 100%; max-width: 7.5rem;"):
+                                    ui.element("div").classes("ll-progress-fill").style(
+                                        f"width: {ci_pct_int}%; background-color: {fill_color};"
+                                    )
+
+                        # Data Health Metric
+                        with ui.row().classes("w-36 shrink-0 items-center"):
+                            if total_c == 0:
+                                ui.label("Empty").classes("ll-badge ll-badge-neutral")
+                            elif done_c < total_c:
+                                with ui.row().classes("ll-badge ll-badge-neutral items-center gap-1"):
+                                    ui.icon("radio_button_unchecked", size="12px")
+                                    ui.label(f"In progress ({done_c}/{total_c})")
+                            elif out_cnt > 0:
+                                with ui.row().classes("ll-badge ll-badge-warn ll-num items-center gap-1"):
+                                    ui.icon("warning_amber", size="13px")
+                                    ui.label(f"{out_cnt} outlier{'s' if out_cnt != 1 else ''}")
+                            else:
+                                with ui.row().classes("ll-badge ll-badge-ok items-center gap-1"):
+                                    ui.icon("check_circle", size="13px")
+                                    ui.label("Strong (KW OK)")
+
+                        # Last Modified
+                        ui.label(str(p.get("ts_last_modified") or "—")[:10]).classes(
+                            "w-24 shrink-0 ll-num text-xs ll-text-muted"
+                        )
+
+                        # Actions: Open Workbench + Export Bundle + Plan Matrix + Edit + Delete
+                        with ui.row().classes("w-68 justify-end items-center gap-1 shrink-0 flex-nowrap"):
+                            ui.button(
+                                "Open Workbench",
+                                on_click=lambda xid=pid: on_select_project(xid, True),
+                            ).props("dense no-caps icon-right=arrow_forward").classes(
+                                "ll-btn-primary text-xs px-2.5 whitespace-nowrap"
+                            )
+                            ui.button(
+                                icon="file_download",
+                                on_click=lambda proj=p: trigger_single_project_bundle_export(proj),
+                            ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip(
+                                "Export Slim Project Bundle (.db)"
+                            )
+                            ui.button(
+                                icon="grid_on",
+                                on_click=lambda xid=pid, pname=p["name"]: open_matrix_planner_dialog(
+                                    xid,
+                                    on_created=on_data_changed,
+                                    seed_title=pname,
+                                ),
+                            ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip("Plan Matrix")
+                            ui.button(
+                                icon="edit",
+                                on_click=lambda proj=p: open_edit_project_dialog(proj, on_saved=on_data_changed),
+                            ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip("Edit Project")
+                            ui.button(
+                                icon="delete_outline",
+                                on_click=lambda proj=p: on_delete_project(proj),
+                            ).props("flat round dense size=sm").classes("ll-btn-danger-ghost").tooltip("Delete Project")
+
+    portfolio_view()
+    portfolio_ref["fn"] = guard_refreshable(portfolio_view)

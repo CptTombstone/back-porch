@@ -102,16 +102,22 @@ from db import (
     get_connection,
     get_database_storage_stats,
     get_db_cache_token,
+    get_db_instance_id,
+    get_db_local_author_id,
     get_env_bool,
     get_pm_frame_count,
+    load_or_create_local_author,
     make_frame_sample_id,
+    populate_provenance_fields,
     read_cfx_frame_series_bulk,
     read_hwinfo_summaries,
     read_pm_frame_series_bulk,
+    save_local_author,
     slugify_catalog_key,
     split_frame_sample_id,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
+    upsert_author,
     write_cfx_latency_rows,
     write_hwinfo_series,
     write_pm_latency_rows,
@@ -239,12 +245,15 @@ def _upsert_row(
     fields: dict[str, Any],
     item_id: int | None = None,
 ) -> int:
-    cols = list(fields.keys())
-    vals = [fields[c] for c in cols]
     if item_id is not None:
+        cols = list(fields.keys())
+        vals = [fields[c] for c in cols]
         set_sql = ", ".join(f"{c} = ?" for c in cols)
         conn.execute(f"UPDATE {table} SET {set_sql} WHERE id = ?;", (*vals, item_id))
         return int(item_id)
+    insert_fields = populate_provenance_fields(conn, table, fields)
+    cols = list(insert_fields.keys())
+    vals = [insert_fields[c] for c in cols]
     col_sql = ", ".join(cols)
     ph_sql = ", ".join("?" for _ in cols)
     cur = conn.execute(f"INSERT INTO {table} ({col_sql}) VALUES ({ph_sql});", vals)
@@ -1729,7 +1738,11 @@ def is_project_summary_cached(project_id: int) -> bool:
 
 def _clone_ref_data(data: dict[str, Any]) -> dict[str, Any]:
     return {
-        k: [dict(r) if isinstance(r, dict) else r for r in rows]
+        k: (
+            [dict(r) if isinstance(r, dict) else r for r in rows]
+            if isinstance(rows, list)
+            else (dict(rows) if isinstance(rows, dict) else rows)
+        )
         for k, rows in data.items()
     }
 
@@ -1795,7 +1808,122 @@ def _load_project_latency_samples_fast(
 # --- Reference Data ---
 
 
-def get_reference_data() -> dict[str, list[dict[str, Any]]]:
+def sort_hardware_local_first(
+    items: Sequence[dict[str, Any]],
+    local_author_id: str | None,
+) -> list[dict[str, Any]]:
+    """Sort Tier 2 hardware rows with local-owner rows first (preserving descending ID within each group)."""
+    local_id = str(local_author_id or "").strip()
+
+    def _key(row: dict[str, Any]) -> tuple[int, int]:
+        aid = str(row.get("author_id") or "").strip()
+        is_remote = 1 if (local_id and aid and aid != local_id) else 0
+        return (is_remote, -int(row.get("id") or 0))
+
+    return sorted([dict(r) for r in items], key=_key)
+
+
+def format_hardware_owner_label(
+    base_label: str,
+    item: dict[str, Any],
+    local_author_id: str | None,
+) -> str:
+    """Append `(<Author Name>)` to hardware dropdown labels when owned by a remote author."""
+    local_id = str(local_author_id or "").strip()
+    aid = str(item.get("author_id") or "").strip()
+    if local_id and aid and aid != local_id:
+        owner = str(item.get("author_name") or "").strip() or "Imported"
+        return f"{base_label} ({owner})"
+    return base_label
+
+
+def get_identity_summary() -> dict[str, Any]:
+    """Return local persona, DB instance ID, and per-author project/case/capture counts."""
+    with get_connection() as conn:
+        instance_id = get_db_instance_id(conn) or ""
+        local_author_id = get_db_local_author_id(conn) or ""
+
+        authors_rows = conn.execute(
+            """
+            SELECT ha.author_id,
+                   ha.display_name,
+                   ha.created_at,
+                   ha.updated_at,
+                   (SELECT COUNT(*) FROM project p WHERE p.author_id = ha.author_id) AS project_count,
+                   (SELECT COUNT(*) FROM test_case tc WHERE tc.author_id = ha.author_id) AS case_count,
+                   (SELECT COUNT(*) FROM hub_capture hc WHERE hc.author_id = ha.author_id) AS capture_count
+            FROM hub_author ha
+            ORDER BY CASE WHEN ha.author_id = ? THEN 0 ELSE 1 END ASC, LOWER(ha.display_name) ASC;
+            """,
+            (local_author_id,),
+        ).fetchall()
+
+        authors = [
+            {
+                "author_id": str(r["author_id"]),
+                "display_name": str(r["display_name"]),
+                "created_at": str(r["created_at"] or ""),
+                "updated_at": str(r["updated_at"] or ""),
+                "is_local": bool(local_author_id and str(r["author_id"]) == local_author_id),
+                "project_count": int(r["project_count"] or 0),
+                "case_count": int(r["case_count"] or 0),
+                "capture_count": int(r["capture_count"] or 0),
+            }
+            for r in authors_rows
+        ]
+        local_entry = next((a for a in authors if a["is_local"]), None)
+        if local_entry is not None:
+            eff_id = local_entry["author_id"]
+            eff_name = local_entry["display_name"]
+        else:
+            eff_id, eff_name = load_or_create_local_author(persist=False)
+
+    return {
+        "author_id": eff_id,
+        "author_name": eff_name,
+        "instance_id": instance_id,
+        "authors": authors,
+        "is_multi_author": len(authors) > 1,
+    }
+
+
+def update_local_persona(
+    display_name: str,
+    *,
+    settings_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Update local author's display name in both `lab_settings.json` and `hub_author` without altering `author_id`."""
+    clean_name = str(display_name or "").strip()
+    if not clean_name:
+        raise ValueError("Display name cannot be empty.")
+
+    with get_connection() as conn:
+        db_local_id = get_db_local_author_id(conn)
+        if db_local_id:
+            saved_id, saved_name = save_local_author(
+                clean_name,
+                author_id=db_local_id,
+                settings_path=settings_path,
+            )
+        else:
+            saved_id, saved_name = save_local_author(
+                clean_name,
+                settings_path=settings_path,
+            )
+        now = _now_iso()
+        upsert_author(
+            conn,
+            saved_id,
+            saved_name,
+            updated_at=now,
+            protect_existing_name=False,
+        )
+    invalidate_summary_cache()
+    _mark_services_mutation(ref_data_changed=True)
+    return {"author_id": saved_id, "author_name": saved_name, "updated_at": now}
+
+
+def get_reference_data() -> dict[str, Any]:
     queries = {
         "applications": "SELECT id, title, executable_name, version, tech_compat_configured FROM application ORDER BY LOWER(title) ASC, id ASC;",
         "app_supported_techs": "SELECT application_id, technology_id FROM lnk_app_supported_tech ORDER BY application_id ASC, technology_id ASC;",
@@ -1847,10 +1975,30 @@ def get_reference_data() -> dict[str, list[dict[str, Any]]]:
             JOIN application a ON a.id = sc.application_id
             ORDER BY sc.application_id ASC, LOWER(sc.name) ASC, sc.id ASC;
         """,
-        "operating_systems": "SELECT * FROM operating_system ORDER BY id DESC;",
-        "system_profiles": "SELECT * FROM system_profile ORDER BY id DESC;",
-        "displays": "SELECT * FROM display ORDER BY id DESC;",
-        "peripherals": "SELECT * FROM peripheral ORDER BY id DESC;",
+        "operating_systems": """
+            SELECT o.*, ha.display_name AS author_name
+            FROM operating_system o
+            LEFT JOIN hub_author ha ON ha.author_id = o.author_id
+            ORDER BY o.id DESC;
+        """,
+        "system_profiles": """
+            SELECT sp.*, ha.display_name AS author_name
+            FROM system_profile sp
+            LEFT JOIN hub_author ha ON ha.author_id = sp.author_id
+            ORDER BY sp.id DESC;
+        """,
+        "displays": """
+            SELECT d.*, ha.display_name AS author_name
+            FROM display d
+            LEFT JOIN hub_author ha ON ha.author_id = d.author_id
+            ORDER BY d.id DESC;
+        """,
+        "peripherals": """
+            SELECT p.*, ha.display_name AS author_name
+            FROM peripheral p
+            LEFT JOIN hub_author ha ON ha.author_id = p.author_id
+            ORDER BY p.id DESC;
+        """,
         "pipeline_technologies": """
             SELECT t.*,
                    (SELECT COUNT(*) FROM pipeline_tech_config cfg WHERE cfg.technology_id = t.id) AS config_count
@@ -1880,10 +2028,37 @@ def get_reference_data() -> dict[str, list[dict[str, Any]]]:
                 cached = _REF_DATA_CACHE.get(token)
                 if cached is not None:
                     return _clone_ref_data(cached)
-        fresh = {
+        fresh: dict[str, Any] = {
             key: [dict(r) for r in conn.execute(sql)]
             for key, sql in queries.items()
         }
+        local_author_id = get_db_local_author_id(conn) or ""
+        authors_list = [
+            {
+                "author_id": str(r["author_id"]),
+                "display_name": str(r["display_name"]),
+                "is_local": bool(local_author_id and str(r["author_id"]) == local_author_id),
+            }
+            for r in conn.execute(
+                """
+                SELECT author_id, display_name
+                FROM hub_author
+                ORDER BY CASE WHEN author_id = ? THEN 0 ELSE 1 END ASC, LOWER(display_name) ASC;
+                """,
+                (local_author_id,),
+            ).fetchall()
+        ]
+        fresh["local_author_id"] = local_author_id
+        fresh["authors"] = authors_list
+        fresh["is_multi_author"] = len(authors_list) > 1
+
+        # Sort Tier 2 personal hardware profiles with local owner first so new cases default to local rig
+        for hw_key in ("operating_systems", "system_profiles", "displays", "peripherals"):
+            sorted_hw = sort_hardware_local_first(fresh[hw_key], local_author_id)
+            for hw_row in sorted_hw:
+                aid = str(hw_row.get("author_id") or "").strip()
+                hw_row["is_local_owner"] = not bool(local_author_id and aid and aid != local_author_id)
+            fresh[hw_key] = sorted_hw
         # Lightweight distinct GPU driver versions (test_case + sat_run_environment) for matrix sweeps
         drv_rows = conn.execute(
             """
@@ -2704,9 +2879,20 @@ def list_projects() -> list[dict[str, Any]]:
                 if cached is not None:
                     return [dict(item) for item in cached]
 
+        proj_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(project);")}
+        tc_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(test_case);")}
+        has_hub_author = (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_author';").fetchone()
+            is not None
+        )
+        has_proj_author = has_hub_author and "author_id" in proj_cols
+        author_select_sql = "ha.display_name AS author_name," if has_proj_author else "NULL AS author_name,"
+        author_join_sql = "LEFT JOIN hub_author ha ON ha.author_id = p.author_id" if has_proj_author else ""
+
         rows = conn.execute(
-            """
+            f"""
             SELECT p.*,
+                   {author_select_sql}
                    (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id) AS test_case_count,
                    (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id AND tc.status IN ('COMPLETED', 'COMPLETED-PRIVATE')) AS completed_case_count,
                    (SELECT COUNT(*) FROM test_case tc WHERE tc.project_id = p.id AND tc.status = 'COMPLETED-PRIVATE') AS private_case_count,
@@ -2722,11 +2908,35 @@ def list_projects() -> list[dict[str, Any]]:
                        FROM test_run tr
                        JOIN test_case tc ON tc.id = tr.test_case_id
                        WHERE tc.project_id = p.id AND tc.status != 'COMPLETED-PRIVATE'
-                   ) AS publishable_run_count
+                   ) AS publishable_run_count,
+                   (
+                       SELECT COUNT(DISTINCT lrc.capture_id)
+                       FROM lnk_run_capture lrc
+                       JOIN test_run tr ON tr.id = lrc.test_run_id
+                       JOIN test_case tc ON tc.id = tr.test_case_id
+                       WHERE tc.project_id = p.id
+                   ) AS capture_count
             FROM project p
+            {author_join_sql}
             ORDER BY p.ts_last_modified DESC, p.id DESC;
             """
         ).fetchall()
+
+        # Lightweight distinct case authors per project for multi-author badges & filtering
+        contrib_by_proj: dict[int, list[tuple[str, str]]] = defaultdict(list)
+        if has_hub_author and "author_id" in tc_cols:
+            for ar in conn.execute(
+                """
+                SELECT DISTINCT tc.project_id,
+                                tc.author_id,
+                                COALESCE(ha.display_name, 'Unknown') AS author_name
+                FROM test_case tc
+                LEFT JOIN hub_author ha ON ha.author_id = tc.author_id
+                WHERE tc.author_id IS NOT NULL
+                ORDER BY tc.project_id ASC, LOWER(author_name) ASC;
+                """
+            ).fetchall():
+                contrib_by_proj[int(ar["project_id"])].append((str(ar["author_id"]), str(ar["author_name"])))
 
         # Fast capture-link scan: avoids scanning 543k+ sat_pm_latency rows for HW OSLTT cases or already-cached captures
         cur = conn.cursor()
@@ -2866,6 +3076,13 @@ def list_projects() -> list[dict[str, Any]]:
         item["ci_target_case_count"] = ci_total_c
         item["ci_converged_count"] = conv_c
         item["ci_converged_pct"] = int(round((conv_c / ci_total_c) * 100.0)) if ci_total_c > 0 else None
+        contribs = contrib_by_proj.get(pid_i, [])
+        all_aids = {aid for aid, _ in contribs}
+        if item.get("author_id"):
+            all_aids.add(str(item["author_id"]))
+        item["contributor_ids"] = sorted(all_aids)
+        item["contributor_names"] = [nm for _, nm in contribs]
+        item["mixed_authors"] = len(all_aids) > 1
         result.append(item)
 
     if token is not None:
@@ -3411,6 +3628,7 @@ def list_test_cases_with_stats(
         rows = conn.execute(
             """
             SELECT tc.*,
+                   ha.display_name AS author_name,
                    a.title AS app_title,
                    a.executable_name AS app_executable,
                    COALESCE(av.version_label, a.version) AS app_version,
@@ -3425,6 +3643,7 @@ def list_test_cases_with_stats(
                    sp.gpu_idle_power_w,
                    sp.gpu_tdp_w
             FROM test_case tc
+            LEFT JOIN hub_author ha ON ha.author_id = tc.author_id
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_version av ON av.id = tc.application_version_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
@@ -3449,8 +3668,10 @@ def list_test_cases_with_stats(
         for rr in conn.execute(
             """
             SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp,
+                   tr.author_id, rha.display_name AS author_name,
                    tr.game_exe, tr.game_pid, tr.game_start_time_ms, tr.game_session_key
             FROM test_run tr
+            LEFT JOIN hub_author rha ON rha.author_id = tr.author_id
             JOIN test_case tc ON tc.id = tr.test_case_id
             WHERE tc.project_id = ?
             ORDER BY tr.test_case_id ASC, tr.id ASC;
@@ -3627,6 +3848,8 @@ def list_test_cases_with_stats(
                     "outlier_count": out_cnt,
                     "pattern": pat.to_dict(),
                     "game_pid": rm.get("game_pid"),
+                    "author_id": rm.get("author_id"),
+                    "author_name": rm.get("author_name"),
                     "session_warning": session_warnings["by_run"].get(rid),
                     "sc_telemetry": sc_meta_by_run.get(rid),
                 }
@@ -4862,7 +5085,13 @@ def list_test_runs(
                         fb_max_power = fp if fb_max_power is None else max(fb_max_power, fp)
 
         run_rows = conn.execute(
-            "SELECT * FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
+            """
+            SELECT tr.*, ha.display_name AS author_name
+            FROM test_run tr
+            LEFT JOIN hub_author ha ON ha.author_id = tr.author_id
+            WHERE tr.test_case_id = ?
+            ORDER BY tr.id ASC;
+            """,
             (test_case_id,),
         ).fetchall()
         run_ids = [int(rr["id"]) for rr in run_rows]

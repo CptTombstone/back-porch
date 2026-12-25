@@ -213,6 +213,8 @@ class CaptureSettings:
     overlay_scale: float = 1.15
     overlay_visibility_mode: str = "always"  # 'always' | 'auto_cloak_capture'
     overlay_toggle_hotkey: str = ""
+    author_id: str = ""
+    author_name: str = ""
 
     def __post_init__(self) -> None:
         raw_density = str(self.ui_density or "").strip().lower()
@@ -338,7 +340,20 @@ class CaptureSettings:
         return cls()
 
     def save(self, path: Path = SETTINGS_PATH) -> None:
-        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        payload = asdict(self)
+        if path.exists():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    if not str(payload.get("author_id") or "").strip() and existing.get("author_id"):
+                        payload["author_id"] = str(existing["author_id"])
+                        self.author_id = payload["author_id"]
+                    if not str(payload.get("author_name") or "").strip() and existing.get("author_name"):
+                        payload["author_name"] = str(existing["author_name"])
+                        self.author_name = payload["author_name"]
+            except Exception:
+                pass
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 _SOURCE_GLOB = {"OSLTT": "*.csv", "PRESENTMON": "*.csv", "CAPFRAMEX": "*.json"}

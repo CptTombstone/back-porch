@@ -108,6 +108,18 @@ cd back-porch
    - Choose **Monitor**, **Corner** (`TL`/`TR`/`BL`/`BR`), **UI Scale** (`0.85x`–`1.5x`), **Visibility Mode** (`Always On` or `Auto-Cloak During Capture`), and an optional global **Show/Hide Hotkey**.
 3. See [native/overlay/README.md](native/overlay/README.md) for the newline-delimited JSON IPC protocol and MPO verification steps.
 
+### Sharing & Multi-Author Collaboration
+
+Back Porch separates **shared reference definitions** from **personal hardware & observational benchmarks** via two complementary workflows:
+
+1. **Reference Catalog (`catalog/` via Git):**
+   - Share new games, patch versions, benchmark scenes, tracked settings, presets, technologies, and pipeline configs as deterministic, Git-diffable JSON files (`catalog/technologies.json`, `catalog/pipeline_configs.json`, `catalog/apps/<slug>.json`).
+   - Use **`5. Library & DB -> Technologies & DB -> Export All to Catalog / Sync Catalog`** (or `python -m catalog_sync export` / `python -m catalog_sync sync`). Syncing is strictly additive and never overwrites local projects, captures, or personal hardware.
+2. **Project Bundles & Database Merge (`5. Library & DB -> Identity & Merge` or `python -m db_merge`):**
+   - Each database has a persistent `instance_id` (`db_meta`) and local persona (`author_id` + customizable `author_name` mirrored across `lab_settings.json` and `hub_author`), while hardware profiles, projects, test cases, runs, and captures carry globally unique RFC 9562 `UUIDv7` UIDs.
+   - **Export Slim Project Bundle:** Select one or more projects in **`5. Library & DB -> Identity & Merge`** (or click the quick **Export Bundle** button on any project row in **`1. Projects`**, or run `python -m db_merge export --output bundle.db --project-uid <uid>`) to download a compact, `VACUUM`-ed `.db` containing only those projects and their transitive dependencies.
+   - **Dry-Run Import & Merge:** Upload a `.db` bundle or provide a local file path in **`Identity & Merge`** (or run `python -m db_merge merge --source incoming.db --dry-run`) to inspect incoming projects read-only, preview exact additions/matches/skips, optionally create a timestamped `.pre_merge_<ts>.bak` backup, and merge atomically without integer PK collisions or duplicating captures. When multiple authors exist in a database, Back Porch progressively surfaces author badges, **All Authors / Mine Only / Author** filters, and owner tags on imported hardware profiles.
+
 ### Environment Variables
 
 All `BACK_PORCH_*` variables automatically fall back to their legacy `LATENCY_LAB_*` counterparts if unset:
@@ -134,6 +146,9 @@ back-porch/
 ├── requirements.txt         # Pinned Python dependencies
 ├── main.py                  # NiceGUI entry point, 5-tab shell, status bar & event loop
 ├── db.py                    # SQLite WAL schema init, migrations, VACUUM, resolve_db_path() & env helpers
+├── identity.py              # RFC 9562 monotonic UUIDv7 generator & local author persona persistence
+├── db_merge.py              # Atomic SQLite DB merge engine, read-only inspector & slim project-bundle exporter
+├── catalog_sync.py          # Git-diffable JSON reference catalog export & idempotent sync (`catalog/`)
 ├── series_codec.py          # Self-describing columnar binary + zlib codec for cold frame series
 ├── series_store.py          # Centralized repository for sat_pm_frame_series, sat_cfx_frame_series & sat_hwinfo_series
 ├── hwinfo_client.py         # Read-only HWiNFO64 REST API client, clock sync & background poller

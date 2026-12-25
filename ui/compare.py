@@ -92,12 +92,14 @@ def ensure_compare_state(ui_state: dict[str, Any], active_project_id: int | None
             "picker_scope": "active",  # "active" | "all" | int project_id
             "picker_search": "",
             "picker_filter": "all",  # "all" | "cases" | "runs"
+            "picker_author": "all",  # "all" | "mine" | <author_id>
             "expanded_cases": set(),
             "last_active_pid": active_project_id,
         },
     )
     cs.setdefault("expanded_cases", set())
     cs.setdefault("sort_best_first", False)
+    cs.setdefault("picker_author", "all")
     cs["last_active_pid"] = active_project_id
     return cs
 
@@ -110,7 +112,12 @@ def _format_count_short(n: int) -> str:
     return str(n)
 
 
-def _build_case_label(tc: dict[str, Any], *, include_project: bool = False) -> str:
+def _build_case_label(
+    tc: dict[str, Any],
+    *,
+    include_project: bool = False,
+    include_author: bool = False,
+) -> str:
     app = str(tc.get("tested_app") or "").strip()
     short_app = app.split("(")[0].strip() if app else ""
     app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
@@ -140,6 +147,8 @@ def _build_case_label(tc: dict[str, Any], *, include_project: bool = False) -> s
     base = f"{parts[0]} {' · '.join(parts[1:])}" if len(parts) > 1 else parts[0]
     if include_project and tc.get("project_name"):
         base += f" [{tc['project_name']}]"
+    if include_author and tc.get("author_name"):
+        base += f" ({tc['author_name']})"
     return base
 
 
@@ -210,6 +219,10 @@ def render_compare_tab(
     cs = ensure_compare_state(ui_state, active_project_id)
     pal = echart_palette(dark_mode, density=ui_density)
     projects = ui_state.get("projects") or services.list_projects()
+    ref_meta = services.get_reference_data()
+    local_author_id = str(ref_meta.get("local_author_id") or "")
+    ref_authors: list[dict[str, Any]] = list(ref_meta.get("authors") or [])
+    is_multi_author = bool(ref_meta.get("is_multi_author"))
     client = current_client()
 
     # Local mutable view state
@@ -610,6 +623,22 @@ def render_compare_tab(
                             lambda m: (cs.__setitem__("picker_filter", m), _refresh_picker()),
                         )
 
+                    if is_multi_author:
+                        c_auth_opts: dict[str, str] = {"all": "All Authors", "mine": "Mine Only"}
+                        for a in ref_authors:
+                            aid = str(a["author_id"])
+                            c_auth_opts[aid] = f"{a['display_name']} (You)" if a.get("is_local") else str(a["display_name"])
+                        cur_ca = str(cs.get("picker_author") or "all")
+                        if cur_ca not in c_auth_opts:
+                            cur_ca = "all"
+                            cs["picker_author"] = "all"
+                        ui.select(
+                            c_auth_opts,
+                            value=cur_ca,
+                            label="Author",
+                            on_change=lambda e: (cs.__setitem__("picker_author", str(e.value or "all")), _refresh_picker()),
+                        ).props("dense outlined options-dense").classes("w-full text-xs")
+
                 with ui.element("div").classes("ll-ol-tree"):
                     if view_state["picker_loading"]:
                         with ui.column().classes("w-full items-center py-8 gap-2"):
@@ -617,7 +646,23 @@ def render_compare_tab(
                             ui.label("Loading library…").classes("text-xs ll-text-muted")
                         return
 
-                    cands: list[dict[str, Any]] = view_state["candidates"]
+                    cands: list[dict[str, Any]] = list(view_state["candidates"])
+                    ca_filter = str(cs.get("picker_author") or "all")
+                    if is_multi_author and ca_filter != "all":
+                        if ca_filter == "mine":
+                            cands = [
+                                c
+                                for c in cands
+                                if str(c.get("author_id") or "") == local_author_id
+                                or any(str(r.get("author_id") or "") == local_author_id for r in (c.get("runs") or []))
+                            ]
+                        else:
+                            cands = [
+                                c
+                                for c in cands
+                                if str(c.get("author_id") or "") == ca_filter
+                                or any(str(r.get("author_id") or "") == ca_filter for r in (c.get("runs") or []))
+                            ]
                     if not cands:
                         with ui.column().classes("w-full items-center py-8 gap-1 text-center"):
                             ui.label("No measured cases or runs found.").classes("text-xs ll-text-muted")
@@ -633,7 +678,11 @@ def render_compare_tab(
                             is_exp = (cid in expanded) or (p_filter == "runs")
                             case_in_tray = ("case", cid) in tray_keys
                             runs_list = tc.get("runs") or []
-                            case_lbl = _build_case_label(tc, include_project=multi_proj)
+                            case_lbl = _build_case_label(
+                                tc,
+                                include_project=multi_proj,
+                                include_author=is_multi_author,
+                            )
                             case_sub = _build_tray_sublabel(
                                 "case",
                                 run_count=len(runs_list),
@@ -692,6 +741,12 @@ def render_compare_tab(
                                             ui.label(app_txt).classes(
                                                 "text-[0.6875rem] ll-text-muted truncate min-w-0 flex-1"
                                             ).tooltip(case_lbl)
+                                            tc_aid = str(tc.get("author_id") or "")
+                                            tc_aname = str(tc.get("author_name") or "").strip()
+                                            if is_multi_author and local_author_id and tc_aid and tc_aid != local_author_id and tc_aname:
+                                                ui.label(tc_aname).classes(
+                                                    "ll-tag ll-tag-neutral text-[0.58rem] shrink-0"
+                                                )
                                             with ui.row().classes("items-center gap-1 shrink-0 ll-num text-[0.66rem] ll-text-subtle"):
                                                 if tc.get("has_waveforms"):
                                                     ui.icon("waves", size="12px").classes("ll-text-positive").tooltip("Has raw waveforms")
@@ -723,6 +778,10 @@ def render_compare_tab(
                                             run_lbl = " · ".join(run_bits)
                                             if multi_proj:
                                                 run_lbl += f" [{tc['project_name']}]"
+                                            if is_multi_author:
+                                                r_aname = str(r.get("author_name") or tc.get("author_name") or "").strip()
+                                                if r_aname:
+                                                    run_lbl += f" ({r_aname})"
                                             run_sub = _build_tray_sublabel(
                                                 "run",
                                                 osltt_shots=int(r.get("osltt_shots") or 0),

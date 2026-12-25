@@ -32,6 +32,8 @@ import services
 from ui.app_compat_picker import render_app_tech_compat_picker
 from ui.colors import VENDOR_COLORS, vendor_family_for_tech
 from ui.hwinfo_picker import render_hwinfo_config_section
+from ui.identity_sync_panel import render_identity_sync_tab
+from ui.refresh_coalescer import guard_refreshable
 from ui.helpers import (
     confirm_dialog,
     current_client,
@@ -46,6 +48,7 @@ _TABS_CONFIG = [
     ("app", "Applications"),
     ("tech", "Pipeline Tech Configs"),
     ("technologies", "Technologies & DB"),
+    ("identity", "Identity & Merge"),
     ("display", "Displays"),
     ("system", "System Profiles"),
     ("os", "Operating Systems"),
@@ -210,6 +213,13 @@ def render_refs_workspace(
     state.setdefault("editing_preset_id", None)
     state.setdefault("cloning_preset", None)
 
+    modal_ref: dict[str, Callable[[], None]] = {}
+
+    def _safe_modal_refresh() -> None:
+        fn = modal_ref.get("fn")
+        if fn is not None:
+            fn()
+
     @ui.refreshable
     def modal_content() -> None:
         ref_data = services.get_reference_data()
@@ -222,7 +232,7 @@ def render_refs_workspace(
                 editing_preset_id=None,
                 cloning_preset=None,
             )
-            modal_content.refresh()
+            _safe_modal_refresh()
 
         def get_source(collection_key: str) -> dict[str, Any] | None:
             if state["editing_id"] is not None:
@@ -239,7 +249,7 @@ def render_refs_workspace(
                 if table == "application" and state["selected_app_id"] == item_id:
                     state["selected_app_id"] = None
                 ui.notify("Deleted", type="info")
-                modal_content.refresh()
+                _safe_modal_refresh()
                 on_changed()
             except Exception as exc:
                 ui.notify(f"Cannot delete (likely referenced by a test case): {exc}", type="negative")
@@ -254,7 +264,7 @@ def render_refs_workspace(
                         f"Catalog synced: {res['added']} added, {res['updated']} updated, {res['unchanged']} unchanged",
                         type="positive",
                     )
-                modal_content.refresh()
+                _safe_modal_refresh()
                 on_changed()
             except Exception as exc:
                 ui.notify(f"Catalog sync failed: {exc}", type="negative")
@@ -275,11 +285,17 @@ def render_refs_workspace(
                 )
 
             if state["tab"] == "app":
-                _render_applications_tab(ref_data, state, handle_delete, modal_content.refresh, on_changed)
+                _render_applications_tab(ref_data, state, handle_delete, _safe_modal_refresh, on_changed)
             elif state["tab"] == "tech":
-                _render_tech_tab(ref_data, get_source, state, handle_delete, modal_content.refresh, on_changed)
+                _render_tech_tab(ref_data, get_source, state, handle_delete, _safe_modal_refresh, on_changed)
             elif state["tab"] == "technologies":
-                _render_technologies_tab(ref_data, state, handle_delete, modal_content.refresh, on_changed)
+                _render_technologies_tab(ref_data, state, handle_delete, _safe_modal_refresh, on_changed)
+            elif state["tab"] == "identity":
+                render_identity_sync_tab(
+                    on_changed=on_changed,
+                    refresh_modal=_safe_modal_refresh,
+                    state=state,
+                )
             else:
                 _render_generic_ref_tab(
                     _GENERIC_TAB_SPECS[state["tab"]],
@@ -287,11 +303,12 @@ def render_refs_workspace(
                     get_source,
                     state,
                     handle_delete,
-                    modal_content.refresh,
+                    _safe_modal_refresh,
                     on_changed,
                 )
 
     modal_content()
+    modal_ref["fn"] = guard_refreshable(modal_content)
 
 
 def _form_header(title: str, state: dict[str, Any], on_cancel: Callable[[], None]) -> None:
@@ -360,23 +377,44 @@ def _render_ref_table(
     on_edit: Callable[[int], None],
     on_delete: Callable[[str, int], None],
     row_tooltip: str | None = "Click row to copy into form",
+    local_author_id: str | None = None,
+    show_owner_badges: bool = False,
 ) -> None:
+    local_aid = str(local_author_id or "").strip()
+    has_imported = any(
+        local_aid and str(it.get("author_id") or "").strip() and str(it.get("author_id") or "").strip() != local_aid
+        for it in items
+    )
+    render_owner = bool(show_owner_badges and has_imported)
     with ui.element("div").classes("w-full flex-1 min-h-0 ll-panel overflow-y-auto"):
-        with ui.row().classes("w-full ll-table-head px-3 py-1.5 sticky top-0 z-10 flex-nowrap"):
+        with ui.row().classes("w-full ll-table-head px-3 py-1.5 sticky top-0 z-10 flex-nowrap gap-2"):
             for header, width_cls, _, _ in columns:
                 ui.label(header).classes(width_cls)
+            if render_owner:
+                ui.label("Owner").classes("w-32 shrink-0")
             ui.label("Actions").classes("w-20 text-right shrink-0")
 
         for item in items:
             iid = item["id"]
             row = ui.row().classes(
-                "w-full items-center text-xs px-3 py-1.5 ll-divider-t cursor-pointer ll-row-hover flex-nowrap"
+                "w-full items-center text-xs px-3 py-1.5 ll-divider-t cursor-pointer ll-row-hover flex-nowrap gap-2"
             ).on("click", lambda _e, xid=iid: on_clone(xid))
             if row_tooltip:
                 row.tooltip(row_tooltip)
             with row:
                 for _, width_cls, getter, extra_cls in columns:
                     ui.label(getter(item)).classes(f"{width_cls} {extra_cls}".strip())
+                if render_owner:
+                    item_aid = str(item.get("author_id") or "").strip()
+                    is_remote = bool(local_aid and item_aid and item_aid != local_aid)
+                    with ui.row().classes("w-32 shrink-0 items-center"):
+                        if is_remote:
+                            owner_nm = str(item.get("author_name") or "").strip() or "Imported"
+                            ui.label(f"Imported · {owner_nm}").classes(
+                                "ll-badge ll-badge-info text-[0.625rem] truncate max-w-full"
+                            ).tooltip(f"Owned by {owner_nm} ({item_aid})")
+                        else:
+                            ui.label("Local").classes("ll-badge ll-badge-neutral text-[0.625rem]")
                 with ui.row().classes("w-20 justify-end gap-0.5 shrink-0").on("click.stop", lambda: None):
                     ui.button(icon="edit", on_click=lambda xid=iid: on_edit(xid)).props(
                         "flat round dense size=xs"
@@ -490,6 +528,8 @@ def _render_generic_ref_tab(
         on_clone=start_clone,
         on_edit=start_edit,
         on_delete=on_delete,
+        local_author_id=ref_data.get("local_author_id"),
+        show_owner_badges=True,
     )
 
 

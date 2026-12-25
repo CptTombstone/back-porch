@@ -282,6 +282,7 @@ def list_compare_candidates(
             case_rows = conn.execute(
                 f"""
                 SELECT tc.*,
+                       ha.display_name AS author_name,
                        p.name AS project_name,
                        a.title AS app_title,
                        a.executable_name AS app_executable,
@@ -294,6 +295,7 @@ def list_compare_candidates(
                        sc.route_notes AS scene_route_notes,
                        d.model AS display_model
                 FROM test_case tc
+                LEFT JOIN hub_author ha ON ha.author_id = tc.author_id
                 JOIN project p ON p.id = tc.project_id
                 JOIN application a ON a.id = tc.application_id
                 LEFT JOIN application_version av ON av.id = tc.application_version_id
@@ -318,10 +320,12 @@ def list_compare_candidates(
                     ph = ", ".join("?" for _ in chunk)
                     for rr in conn.execute(
                         f"""
-                        SELECT id, test_case_id, title, run_timestamp
-                        FROM test_run
-                        WHERE test_case_id IN ({ph})
-                        ORDER BY test_case_id ASC, id ASC;
+                        SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp,
+                               tr.author_id, rha.display_name AS author_name
+                        FROM test_run tr
+                        LEFT JOIN hub_author rha ON rha.author_id = tr.author_id
+                        WHERE tr.test_case_id IN ({ph})
+                        ORDER BY tr.test_case_id ASC, tr.id ASC;
                         """,
                         chunk,
                     ):
@@ -457,6 +461,8 @@ def list_compare_candidates(
                                 "project_name": str(tc.get("project_name") or f"Project #{tc['project_id']}"),
                                 "index": idx,
                                 "title": str(rm.get("title") or f"Run {idx}"),
+                                "author_id": rm.get("author_id"),
+                                "author_name": rm.get("author_name"),
                                 "time_str": _format_run_time_short(rm.get("run_timestamp")),
                                 "run_timestamp": str(rm.get("run_timestamp") or ""),
                                 "geomean": extra["geomean"],
@@ -476,6 +482,8 @@ def list_compare_candidates(
                     built.append(
                         {
                             "id": cid,
+                            "author_id": tc.get("author_id"),
+                            "author_name": tc.get("author_name"),
                             "project_id": int(tc["project_id"]),
                             "project_name": str(tc.get("project_name") or f"Project #{tc['project_id']}"),
                             "tested_app": tc["tested_app"],
@@ -529,6 +537,7 @@ def list_compare_candidates(
                 str(tc.get("tested_latency_reduction_tech") or ""),
                 str(tc.get("scene_name") or ""),
                 str(tc.get("display_model") or ""),
+                str(tc.get("author_name") or ""),
                 " ".join(r["title"] for r in (tc.get("runs") or [])),
             ]
         ).lower()

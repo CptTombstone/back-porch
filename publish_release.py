@@ -132,6 +132,50 @@ def _build_snapshot_db(src_db: Path, snap_db: Path, project_ids: list[int] | Non
         c.execute(
             "DELETE FROM hub_capture WHERE id NOT IN (SELECT DISTINCT capture_id FROM lnk_run_capture);"
         )
+        # Prune unreferenced Tier 2 hardware & hub_author rows belonging to unpublished projects
+        snap_tables = {
+            str(r[0])
+            for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            )
+        }
+        if "hub_author" in snap_tables:
+            c.execute(
+                "DELETE FROM system_profile WHERE id NOT IN (SELECT DISTINCT system_profile_id FROM test_case WHERE system_profile_id IS NOT NULL);"
+            )
+            c.execute(
+                "DELETE FROM operating_system WHERE id NOT IN (SELECT DISTINCT operating_system_id FROM test_case WHERE operating_system_id IS NOT NULL);"
+            )
+            c.execute(
+                "DELETE FROM display WHERE id NOT IN (SELECT DISTINCT display_id FROM test_case WHERE display_id IS NOT NULL);"
+            )
+            c.execute(
+                "DELETE FROM peripheral WHERE id NOT IN (SELECT DISTINCT peripheral_id FROM test_case WHERE peripheral_id IS NOT NULL);"
+            )
+            c.execute(
+                """
+                DELETE FROM hub_author
+                WHERE author_id NOT IN (
+                    SELECT author_id FROM project WHERE author_id IS NOT NULL
+                    UNION SELECT author_id FROM test_case WHERE author_id IS NOT NULL
+                    UNION SELECT author_id FROM test_run WHERE author_id IS NOT NULL
+                    UNION SELECT author_id FROM hub_capture WHERE author_id IS NOT NULL
+                    UNION SELECT author_id FROM operating_system WHERE author_id IS NOT NULL
+                    UNION SELECT author_id FROM system_profile WHERE author_id IS NOT NULL
+                    UNION SELECT author_id FROM display WHERE author_id IS NOT NULL
+                    UNION SELECT author_id FROM peripheral WHERE author_id IS NOT NULL
+                );
+                """
+            )
+        if "db_meta" in snap_tables:
+            c.execute(
+                "DELETE FROM db_meta WHERE key = 'local_author_id' AND value NOT IN (SELECT author_id FROM hub_author);"
+            )
+        fk_issues = c.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_issues:
+            raise RuntimeError(
+                f"Release snapshot failed PRAGMA foreign_key_check: {[tuple(r) for r in fk_issues[:5]]}"
+            )
         c.commit()
         c.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         c.execute("PRAGMA journal_mode = DELETE;")

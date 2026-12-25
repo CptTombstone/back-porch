@@ -158,6 +158,7 @@ def ensure_wb_state(
             "project_id": project_id,
             "group_by": "app-cap-tech",
             "search": "",
+            "author_filter": "all",
             "facets_open": False,
             "active_facets": {},
             "collapsed_groups": set(),
@@ -176,6 +177,7 @@ def ensure_wb_state(
     if wb.get("project_id") != project_id:
         wb["project_id"] = project_id
         wb["search"] = ""
+        wb["author_filter"] = "all"
         wb["active_facets"] = {}
         wb["collapsed_groups"] = set()
         wb["collapsed_cases"] = set()
@@ -184,6 +186,7 @@ def ensure_wb_state(
         wb["protocol_drawer_open"] = False
         wb["sel"] = {"level": 1, "group_key": None, "case_id": None, "run_id": None}
     wb.setdefault("seen_case_ids", set())
+    wb.setdefault("author_filter", "all")
     wb.setdefault("case_display_metric", default_metric)
     wb.setdefault("case_fps_source", "display")
     wb.setdefault("case_eff_metric", "energy")
@@ -1349,7 +1352,20 @@ def _case_matches_filters(
     active_facets: dict[str, set[str]],
     search_q: str,
     setting_defs_by_app: dict[int, dict[str, dict[str, Any]]] | None = None,
+    *,
+    author_filter: str = "all",
+    local_author_id: str = "",
 ) -> bool:
+    af = str(author_filter or "all").strip()
+    if af != "all":
+        tc_aid = str(tc.get("author_id") or "").strip()
+        run_aids = {str(rs.get("author_id") or "").strip() for rs in (tc.get("run_summaries") or []) if rs.get("author_id")}
+        if af == "mine":
+            if local_author_id and tc_aid != local_author_id and local_author_id not in run_aids:
+                return False
+        elif tc_aid != af and af not in run_aids:
+            return False
+
     fv = _case_facet_values(tc, setting_defs_by_app)
     for fid, sel_set in active_facets.items():
         if sel_set and not (fv.get(fid, set()) & sel_set):
@@ -1364,6 +1380,7 @@ def _case_matches_filters(
         str(tc.get("app_version_label") or tc.get("app_version") or ""),
         str(tc.get("scene_name") or ""),
         str(tc.get("scene_load_profile") or ""),
+        str(tc.get("author_name") or ""),
         fg_title(tc),
         str(tc.get("tested_latency_reduction_tech") or ""),
         format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider")),
@@ -1932,7 +1949,19 @@ def render_workbench(
 
     def get_visible_groups() -> list[dict[str, Any]]:
         sd_map = _index_setting_def_map(wb_data["ref_data"])
-        filtered = [c for c in wb_data["cases"] if _case_matches_filters(c, wb["active_facets"], wb["search"], sd_map)]
+        local_aid = str(wb_data["ref_data"].get("local_author_id") or "")
+        filtered = [
+            c
+            for c in wb_data["cases"]
+            if _case_matches_filters(
+                c,
+                wb["active_facets"],
+                wb["search"],
+                sd_map,
+                author_filter=str(wb.get("author_filter") or "all"),
+                local_author_id=local_aid,
+            )
+        ]
         return _group_cases(filtered, wb["group_by"], wb_data["ref_data"].get("application_setting_defs"))
 
     def _layout_sig(groups: list[dict[str, Any]]) -> tuple[tuple[str, tuple[int, ...], bool], ...]:
@@ -2259,8 +2288,11 @@ def render_workbench(
                 def reset_filters() -> None:
                     wb["active_facets"] = {}
                     wb["search"] = ""
+                    wb["author_filter"] = "all"
                     if search_in.value:
                         search_in.value = ""
+                    if author_sel_ref.get("sel") is not None:
+                        author_sel_ref["sel"].value = "all"
                     safe_facets_refs["toggle"]()
                     safe_facets_refs["bar"]()
                     safe_facets_refs["panel"]()
@@ -2269,10 +2301,42 @@ def render_workbench(
                     if wb["sel"]["level"] == 1:
                         _refresh_detail_safe()
 
+                # Progressive-disclosure Author filter (shown only when >1 author exists)
+                author_sel_ref: dict[str, Any] = {"sel": None}
+                wb_ref_authors: list[dict[str, Any]] = list(wb_data["ref_data"].get("authors") or [])
+                wb_case_authors = {
+                    str(c.get("author_id") or "") for c in wb_data["cases"] if c.get("author_id")
+                }
+                wb_is_multi_author = bool(wb_data["ref_data"].get("is_multi_author")) or len(wb_case_authors) > 1
+                if wb_is_multi_author:
+                    wb_auth_opts: dict[str, str] = {"all": "All Authors", "mine": "Mine Only"}
+                    for a in wb_ref_authors:
+                        aid = str(a["author_id"])
+                        wb_auth_opts[aid] = f"{a['display_name']} (You)" if a.get("is_local") else str(a["display_name"])
+                    cur_af = str(wb.get("author_filter") or "all")
+                    if cur_af not in wb_auth_opts:
+                        cur_af = "all"
+                        wb["author_filter"] = "all"
+
+                    def _on_wb_author_change(e: Any) -> None:
+                        wb["author_filter"] = str(e.value or "all")
+                        safe_facets_refs["bar"]()
+                        normalize_selection()
+                        _refresh_outliner_full()
+                        if wb["sel"]["level"] == 1:
+                            _refresh_detail_safe()
+
+                    author_sel_ref["sel"] = ui.select(
+                        wb_auth_opts,
+                        value=cur_af,
+                        label="Author",
+                        on_change=_on_wb_author_change,
+                    ).props("dense outlined options-dense").classes("w-full text-xs")
+
                 @ui.refreshable
                 def facets_bar() -> None:
                     cnt = active_facet_count()
-                    if cnt == 0 and not wb["search"].strip():
+                    if cnt == 0 and not wb["search"].strip() and str(wb.get("author_filter") or "all") == "all":
                         return
                     vis_count = sum(len(g["cases"]) for g in get_visible_groups())
                     with ui.row().classes("w-full items-center justify-between text-[0.6875rem]"):
@@ -2475,6 +2539,13 @@ def render_workbench(
                                                                         invariants=cur_inv,
                                                                         dark_mode=dark_mode,
                                                                     )
+                                                                wb_local_aid = str(wb_data["ref_data"].get("local_author_id") or "")
+                                                                tc_aid = str(tc.get("author_id") or "")
+                                                                tc_aname = str(tc.get("author_name") or "").strip()
+                                                                if wb_is_multi_author and wb_local_aid and tc_aid and tc_aid != wb_local_aid and tc_aname:
+                                                                    ui.label(tc_aname).classes(
+                                                                        "ll-tag ll-tag-neutral text-[0.6rem] shrink-0"
+                                                                    ).tooltip(f"Author: {tc_aname}")
                                                                 c_status = str(tc.get("status") or "").upper()
                                                                 if c_status == "COMPLETED":
                                                                     ui.icon("check_circle", size="14px").classes(
@@ -2610,6 +2681,17 @@ def render_workbench(
                                                                         with ui.row().classes("items-center gap-1 ll-num min-w-0 truncate flex-nowrap"):
                                                                             ui.label(f"Run {rs['index']} · {rs['time_str']} ·").classes("ll-text-muted")
                                                                             ui.label(f"{fmt(rs['geomean'], 1)} ms").classes("ll-text font-semibold")
+                                                                            rs_aid = str(rs.get("author_id") or "")
+                                                                            rs_aname = str(rs.get("author_name") or "").strip()
+                                                                            if (
+                                                                                wb_is_multi_author
+                                                                                and rs_aid
+                                                                                and rs_aname
+                                                                                and rs_aid != tc_aid
+                                                                            ):
+                                                                                ui.label(rs_aname).classes(
+                                                                                    "ll-tag ll-tag-neutral text-[0.58rem] shrink-0"
+                                                                                ).tooltip(f"Run author: {rs_aname}")
 
                                                                         with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
                                                                             r_sw = rs.get("session_warning")

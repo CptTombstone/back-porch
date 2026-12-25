@@ -22,6 +22,17 @@ from analysis.settings import (
     parse_allowed_values,
     parse_json_dict,
 )
+from identity import (
+    DEFAULT_SETTINGS_PATH,
+    default_author_name,
+    generate_uuid4,
+    generate_uuid7,
+    is_valid_uuid,
+    load_or_create_local_author,
+    resolve_settings_path,
+    save_local_author,
+    utc_now_iso as _identity_utc_now_iso,
+)
 from series_store import (
     CFX_FRAME_SERIES_DTYPE_HINTS,
     PM_FRAME_SERIES_DTYPE_HINTS,
@@ -631,12 +642,21 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
     )
     for stmt in index_stmts:
         conn.execute(stmt)
+    for tbl in PROVENANCE_TABLES:
+        cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl});")}
+        if "uid" in cols:
+            conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{tbl}_uid ON {tbl}(uid);")
+        if "author_id" in cols:
+            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl}_author ON {tbl}(author_id);")
     conn.execute("PRAGMA optimize;")
 
 
 _TEST_CASE_NEW_DDL = """
 CREATE TABLE test_case__new (
     id                            INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                           TEXT,
+    author_id                     TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id            TEXT,
     project_id                    INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
     application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
     application_version_id        INTEGER REFERENCES application_version(id) ON DELETE SET NULL,
@@ -1561,6 +1581,7 @@ def ensure_app_settings_model_schema(db_path: Path | None = None) -> dict[str, i
 _PIPELINE_TECH_CONFIG_NEW_DDL = """
 CREATE TABLE pipeline_tech_config__new (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug             TEXT,
     technology_id    INTEGER NOT NULL REFERENCES pipeline_technology(id) ON DELETE RESTRICT,
     app_version      TEXT,
     model_version    TEXT,
@@ -1575,7 +1596,8 @@ CREATE TABLE pipeline_tech_config__new (
     ),
     multiplier       REAL CHECK (multiplier IS NULL OR multiplier > 0),
     target_fps       INTEGER CHECK (target_fps IS NULL OR target_fps > 0),
-    extra_params     TEXT
+    extra_params     TEXT,
+    origin           TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('catalog', 'local'))
 );
 """
 
@@ -1621,15 +1643,18 @@ def ensure_pipeline_tech_config_mode_schema(db_path: Path | None = None) -> bool
 
 _SYSTEM_PROFILE_NEW_DDL = """
 CREATE TABLE system_profile__new (
-    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    cpu               TEXT NOT NULL,
-    gpu               TEXT NOT NULL,
-    ram               TEXT,
-    tuning_notes      TEXT,
-    gpu_driver        TEXT,
-    gpu_ref_clock_mhz REAL CHECK (gpu_ref_clock_mhz IS NULL OR gpu_ref_clock_mhz > 0),
-    gpu_idle_power_w  REAL CHECK (gpu_idle_power_w IS NULL OR gpu_idle_power_w >= 0),
-    gpu_tdp_w         REAL CHECK (gpu_tdp_w IS NULL OR gpu_tdp_w > 0)
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                TEXT,
+    author_id          TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id TEXT,
+    cpu                TEXT NOT NULL,
+    gpu                TEXT NOT NULL,
+    ram                TEXT,
+    tuning_notes       TEXT,
+    gpu_driver         TEXT,
+    gpu_ref_clock_mhz  REAL CHECK (gpu_ref_clock_mhz IS NULL OR gpu_ref_clock_mhz > 0),
+    gpu_idle_power_w   REAL CHECK (gpu_idle_power_w IS NULL OR gpu_idle_power_w >= 0),
+    gpu_tdp_w          REAL CHECK (gpu_tdp_w IS NULL OR gpu_tdp_w > 0)
 );
 """
 
@@ -2451,7 +2476,300 @@ def ensure_catalog_schema(conn: sqlite3.Connection) -> bool:
     return changed
 
 
-def migrate_db(db_path: Path | None = None) -> dict[str, Any]:
+# Tier 2 (Personal Hardware Inventory) + Tier 3 (Observational Core Hubs) tables carrying global provenance
+PROVENANCE_TABLES: tuple[str, ...] = (
+    "operating_system",
+    "system_profile",
+    "display",
+    "peripheral",
+    "project",
+    "test_case",
+    "test_run",
+    "hub_capture",
+)
+
+
+def get_db_meta(conn: sqlite3.Connection) -> dict[str, str]:
+    """Read all key/value entries from `db_meta` (empty dict if table does not exist)."""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_meta';"
+    ).fetchone()
+    if row is None:
+        return {}
+    return {
+        str(r["key"]): str(r["value"])
+        for r in conn.execute("SELECT key, value FROM db_meta;").fetchall()
+    }
+
+
+def set_db_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    """Upsert a single key/value entry into `db_meta`."""
+    conn.execute(
+        "INSERT INTO db_meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        (str(key), str(value)),
+    )
+
+
+def get_db_instance_id(conn: sqlite3.Connection) -> str | None:
+    """Return this SQLite database's persistent `instance_id` UUIDv4, or None if unset."""
+    meta = get_db_meta(conn)
+    val = str(meta.get("instance_id") or "").strip()
+    return val or None
+
+
+def get_db_local_author_id(conn: sqlite3.Connection) -> str | None:
+    """Return this SQLite database's `local_author_id`, or None if unset."""
+    meta = get_db_meta(conn)
+    val = str(meta.get("local_author_id") or "").strip()
+    return val or None
+
+
+def upsert_author(
+    conn: sqlite3.Connection,
+    author_id: str,
+    display_name: str,
+    *,
+    created_at: str | None = None,
+    updated_at: str | None = None,
+    protect_existing_name: bool = False,
+) -> bool:
+    """Insert or update a `hub_author` row. Returns True if a new row was inserted."""
+    clean_id = str(author_id or "").strip()
+    clean_name = str(display_name or "").strip() or default_author_name()
+    now = _identity_utc_now_iso()
+    c_at = str(created_at or now).strip() or now
+    u_at = str(updated_at or now).strip() or now
+
+    existing = conn.execute(
+        "SELECT author_id, display_name, updated_at FROM hub_author WHERE author_id = ?;",
+        (clean_id,),
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            """
+            INSERT INTO hub_author (author_id, display_name, created_at, updated_at)
+            VALUES (?, ?, ?, ?);
+            """,
+            (clean_id, clean_name, c_at, u_at),
+        )
+        return True
+    if not protect_existing_name and str(existing["display_name"] or "") != clean_name:
+        conn.execute(
+            "UPDATE hub_author SET display_name = ?, updated_at = ? WHERE author_id = ?;",
+            (clean_name, u_at, clean_id),
+        )
+    return False
+
+
+def ensure_provenance_schema(
+    conn: sqlite3.Connection,
+    *,
+    author_id: str | None = None,
+    author_name: str | None = None,
+    settings_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Idempotently create `db_meta`, `hub_author`, and provenance columns + deterministic backfill.
+
+    Non-destructive: keeps all local integer PKs and FKs intact, never overwrites an existing
+    `db_meta.instance_id`, and backfills any NULL `uid` / `author_id` / `origin_instance_id`
+    on Tier 2 and Tier 3 core hub tables.
+    """
+    tables = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        ).fetchall()
+    }
+    if "project" not in tables and "hub_capture" not in tables:
+        return {"changed": False, "instance_id": None, "author_id": None, "backfilled_rows": 0}
+
+    changed = False
+    if "db_meta" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS db_meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        tables.add("db_meta")
+        changed = True
+
+    if "hub_author" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hub_author (
+                author_id    TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            """
+        )
+        tables.add("hub_author")
+        changed = True
+
+    meta = get_db_meta(conn)
+
+    # 1. Persistent database instance_id (UUIDv4, generated once per DB file, never overwritten)
+    instance_id = str(meta.get("instance_id") or "").strip()
+    if not is_valid_uuid(instance_id):
+        instance_id = generate_uuid4()
+        set_db_meta(conn, "instance_id", instance_id)
+        changed = True
+
+    # 2. Resolve persona (author_id + display_name) and mirror into hub_author
+    existing_local_author = str(meta.get("local_author_id") or "").strip()
+    if author_id is not None:
+        eff_author_id = str(author_id).strip()
+        if not is_valid_uuid(eff_author_id):
+            raise ValueError(f"Invalid author_id UUID: {author_id!r}")
+        eff_author_name = str(author_name or "").strip() or default_author_name()
+        upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
+        if existing_local_author != eff_author_id:
+            set_db_meta(conn, "local_author_id", eff_author_id)
+            changed = True
+    elif settings_path is not None:
+        eff_author_id, resolved_name = load_or_create_local_author(settings_path)
+        eff_author_name = str(author_name or "").strip() or resolved_name
+        upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
+        if existing_local_author != eff_author_id:
+            set_db_meta(conn, "local_author_id", eff_author_id)
+            changed = True
+    elif is_valid_uuid(existing_local_author):
+        eff_author_id = existing_local_author
+        # Ensure mirrored row exists; sync display_name if local settings share the same author_id
+        s_id, s_name = load_or_create_local_author(persist=False)
+        existing_row = conn.execute(
+            "SELECT display_name FROM hub_author WHERE author_id = ?;",
+            (eff_author_id,),
+        ).fetchone()
+        if existing_row is None:
+            eff_author_name = str(author_name or "").strip() or (s_name if s_id == eff_author_id else default_author_name())
+            upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
+            changed = True
+        elif author_name is not None and str(author_name).strip():
+            eff_author_name = str(author_name).strip()
+            upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
+        elif s_id == eff_author_id and str(existing_row["display_name"] or "") != s_name:
+            eff_author_name = s_name
+            upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
+        else:
+            eff_author_name = str(existing_row["display_name"] or default_author_name())
+    else:
+        eff_author_id, resolved_name = load_or_create_local_author()
+        eff_author_name = str(author_name or "").strip() or resolved_name
+        upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
+        set_db_meta(conn, "local_author_id", eff_author_id)
+        changed = True
+
+    # 3. Add provenance columns & indexes + deterministically backfill NULLs on Tier 2 & Tier 3 hubs
+    backfilled_rows = 0
+    for tbl in PROVENANCE_TABLES:
+        if tbl not in tables:
+            continue
+        cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl});")}
+        if "uid" not in cols:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN uid TEXT;")
+            cols.add("uid")
+            changed = True
+        if "author_id" not in cols:
+            conn.execute(
+                f"ALTER TABLE {tbl} ADD COLUMN author_id TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL;"
+            )
+            cols.add("author_id")
+            changed = True
+        if "origin_instance_id" not in cols:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN origin_instance_id TEXT;")
+            cols.add("origin_instance_id")
+            changed = True
+
+        conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{tbl}_uid ON {tbl}(uid);")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl}_author ON {tbl}(author_id);")
+
+        missing_rows = conn.execute(
+            f"""
+            SELECT id, uid, author_id, origin_instance_id
+            FROM {tbl}
+            WHERE uid IS NULL OR TRIM(uid) = ''
+               OR author_id IS NULL OR TRIM(author_id) = ''
+               OR origin_instance_id IS NULL OR TRIM(origin_instance_id) = ''
+            ORDER BY id ASC;
+            """
+        ).fetchall()
+        for row in missing_rows:
+            cur_uid = str(row["uid"] or "").strip() or generate_uuid7()
+            cur_auth = str(row["author_id"] or "").strip() or eff_author_id
+            cur_inst = str(row["origin_instance_id"] or "").strip() or instance_id
+            conn.execute(
+                f"UPDATE {tbl} SET uid = ?, author_id = ?, origin_instance_id = ? WHERE id = ?;",
+                (cur_uid, cur_auth, cur_inst, int(row["id"])),
+            )
+            backfilled_rows += 1
+            changed = True
+
+    return {
+        "changed": changed,
+        "instance_id": instance_id,
+        "author_id": eff_author_id,
+        "author_name": eff_author_name,
+        "backfilled_rows": backfilled_rows,
+    }
+
+
+def populate_provenance_fields(
+    conn: sqlite3.Connection,
+    table: str,
+    fields: dict[str, Any],
+) -> dict[str, Any]:
+    """Ensure `uid`, `author_id`, and `origin_instance_id` are populated on INSERT for Tier 2/3 hubs."""
+    if table not in PROVENANCE_TABLES:
+        return fields
+    cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table});")}
+    if "uid" not in cols:
+        return fields
+
+    out = dict(fields)
+    if not str(out.get("uid") or "").strip():
+        out["uid"] = generate_uuid7()
+
+    meta = get_db_meta(conn)
+    if "origin_instance_id" in cols and not str(out.get("origin_instance_id") or "").strip():
+        inst_id = str(meta.get("instance_id") or "").strip()
+        if not inst_id:
+            inst_id = generate_uuid4()
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_meta';").fetchone():
+                set_db_meta(conn, "instance_id", inst_id)
+        out["origin_instance_id"] = inst_id
+
+    if "author_id" in cols:
+        explicit_auth = str(out.get("author_id") or "").strip()
+        if explicit_auth:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_author';").fetchone():
+                if conn.execute("SELECT 1 FROM hub_author WHERE author_id = ?;", (explicit_auth,)).fetchone() is None:
+                    upsert_author(conn, explicit_auth, default_author_name())
+        else:
+            auth_id = str(meta.get("local_author_id") or "").strip()
+            if not auth_id:
+                auth_id, auth_name = load_or_create_local_author()
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_author';").fetchone():
+                    upsert_author(conn, auth_id, auth_name)
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_meta';").fetchone():
+                    set_db_meta(conn, "local_author_id", auth_id)
+            out["author_id"] = auth_id
+
+    return out
+
+
+def migrate_db(
+    db_path: Path | None = None,
+    *,
+    author_id: str | None = None,
+    author_name: str | None = None,
+    settings_path: Path | str | None = None,
+) -> dict[str, Any]:
     """Run all idempotent schema migrations against an existing Back Porch SQLite database."""
     resolved = _active_db_path(db_path)
     with get_connection(resolved) as conn:
@@ -2479,12 +2797,25 @@ def migrate_db(db_path: Path | None = None) -> dict[str, Any]:
     with get_connection(resolved) as conn:
         ensure_application_scene_schema(conn)
         ensure_catalog_schema(conn)
+        prov_res = ensure_provenance_schema(
+            conn,
+            author_id=author_id,
+            author_name=author_name,
+            settings_path=settings_path,
+        )
         ensure_performance_indexes(conn)
     res["series_migration"] = series_res
+    res["provenance_migration"] = prov_res
     return res
 
 
-def init_db(db_path: Path | None = None) -> dict[str, Any]:
+def init_db(
+    db_path: Path | None = None,
+    *,
+    author_id: str | None = None,
+    author_name: str | None = None,
+    settings_path: Path | str | None = None,
+) -> dict[str, Any]:
     """Initialize a fresh Back Porch database (with WAL enabled) or migrate an existing DB cleanly."""
     resolved = _active_db_path(db_path)
     with get_connection(resolved) as conn:
@@ -2505,7 +2836,12 @@ def init_db(db_path: Path | None = None) -> dict[str, Any]:
         if not tables or user_ver < EXPECTED_SCHEMA_VERSION:
             schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
             conn.executescript(schema_sql)
-    return migrate_db(resolved)
+    return migrate_db(
+        resolved,
+        author_id=author_id,
+        author_name=author_name,
+        settings_path=settings_path,
+    )
 
 
 if __name__ == "__main__":

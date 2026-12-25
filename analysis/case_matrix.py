@@ -25,6 +25,7 @@ from analysis.settings import (
     is_reconstruction_tech,
     parse_json_dict,
 )
+from db import populate_provenance_fields
 
 
 class _MixedSentinel:
@@ -1145,16 +1146,35 @@ def _load_scenes(ref_data: dict[str, Any], parent_app_ids: Any = None) -> list[t
     return out
 
 
+def _with_hw_owner_suffix(label: str, row: dict[str, Any], ref_data: dict[str, Any]) -> str:
+    local_id = str(ref_data.get("local_author_id") or "").strip()
+    aid = str(row.get("author_id") or "").strip()
+    if local_id and aid and aid != local_id:
+        owner = str(row.get("author_name") or "").strip() or "Imported"
+        return f"{label} ({owner})"
+    return label
+
+
 def _load_displays(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
     return [
-        (int(d["id"]), f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)")
+        (
+            int(d["id"]),
+            _with_hw_owner_suffix(
+                f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
+                d,
+                ref_data,
+            ),
+        )
         for d in (ref_data.get("displays") or [])
     ]
 
 
 def _load_systems(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
     return [(None, "None")] + [
-        (int(s["id"]), format_system_profile_label(s) or f"Profile #{s['id']}")
+        (
+            int(s["id"]),
+            _with_hw_owner_suffix(format_system_profile_label(s) or f"Profile #{s['id']}", s, ref_data),
+        )
         for s in (ref_data.get("system_profiles") or [])
     ]
 
@@ -1169,14 +1189,21 @@ def _load_gpu_drivers(ref_data: dict[str, Any], _parent: Any = None) -> list[tup
 
 def _load_os(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
     return [(None, "None")] + [
-        (int(o["id"]), " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p))
+        (
+            int(o["id"]),
+            _with_hw_owner_suffix(
+                " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p),
+                o,
+                ref_data,
+            ),
+        )
         for o in (ref_data.get("operating_systems") or [])
     ]
 
 
 def _load_peripherals(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
     return [(None, "None")] + [
-        (int(p["id"]), f"{p['model']} ({p['type']})")
+        (int(p["id"]), _with_hw_owner_suffix(f"{p['model']} ({p['type']})", p, ref_data))
         for p in (ref_data.get("peripherals") or [])
     ]
 
@@ -2211,43 +2238,40 @@ def create_planned_cases(
         drv_raw = row.get("gpu_driver_version")
         drv_db = (str(drv_raw).strip() or None) if drv_raw not in (None, "") else None
 
+        tc_fields: dict[str, Any] = {
+            "project_id": pid_int,
+            "application_id": app_id,
+            "application_version_id": ver_id,
+            "application_preset_id": preset_id,
+            "scene_id": scene_id,
+            "setting_overrides_json": overrides_str,
+            "operating_system_id": row.get("operating_system_id"),
+            "system_profile_id": row.get("system_profile_id"),
+            "gpu_driver_version": drv_db,
+            "display_id": int(row["display_id"]),
+            "peripheral_id": row.get("peripheral_id"),
+            "tested_resolution_w": res_w,
+            "tested_resolution_h": res_h,
+            "tested_refresh_rate_hz": float(row["tested_refresh_rate_hz"]),
+            "tested_v_sync_condition": vsync,
+            "tested_v_sync_provider": vsync_prov,
+            "tested_vrr_condition": 1 if bool(row.get("tested_vrr_condition", True)) else 0,
+            "tested_framerate_cap": cap_val,
+            "tested_framerate_cap_provider": cap_prov,
+            "input_stimulus": stim_db,
+            "input_action": (str(row.get("input_action")).strip() or None) if row.get("input_action") is not None else None,
+            "tech_stack_key": stack_key,
+            "status": str(row.get("status") or "PLANNED"),
+        }
+        for prov_key in ("uid", "author_id", "origin_instance_id"):
+            if row.get(prov_key):
+                tc_fields[prov_key] = row[prov_key]
+        tc_fields = populate_provenance_fields(conn, "test_case", tc_fields)
+        tc_cols = list(tc_fields.keys())
+        tc_vals = [tc_fields[c] for c in tc_cols]
         cur = conn.execute(
-            """
-            INSERT INTO test_case (
-                project_id, application_id, application_version_id, application_preset_id,
-                scene_id, setting_overrides_json,
-                operating_system_id, system_profile_id, gpu_driver_version, display_id, peripheral_id,
-                tested_resolution_w, tested_resolution_h, tested_refresh_rate_hz,
-                tested_v_sync_condition, tested_v_sync_provider, tested_vrr_condition,
-                tested_framerate_cap, tested_framerate_cap_provider,
-                input_stimulus, input_action, tech_stack_key, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """,
-            (
-                pid_int,
-                app_id,
-                ver_id,
-                preset_id,
-                scene_id,
-                overrides_str,
-                row.get("operating_system_id"),
-                row.get("system_profile_id"),
-                drv_db,
-                int(row["display_id"]),
-                row.get("peripheral_id"),
-                res_w,
-                res_h,
-                float(row["tested_refresh_rate_hz"]),
-                vsync,
-                vsync_prov,
-                1 if bool(row.get("tested_vrr_condition", True)) else 0,
-                cap_val,
-                cap_prov,
-                stim_db,
-                (str(row.get("input_action")).strip() or None) if row.get("input_action") is not None else None,
-                stack_key,
-                str(row.get("status") or "PLANNED"),
-            ),
+            f"INSERT INTO test_case ({', '.join(tc_cols)}) VALUES ({', '.join('?' for _ in tc_cols)});",
+            tc_vals,
         )
         new_id = int(cur.lastrowid)
         if tech_ids:

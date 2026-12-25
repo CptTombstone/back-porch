@@ -39,15 +39,25 @@ class CoalescedRefreshable:
         *,
         use_event_loop: bool = True,
         on_complete: Callable[[], None] | None = None,
+        is_alive: Callable[[], bool] | None = None,
     ) -> None:
         self._refresh_fn = refresh_fn
         self._use_event_loop = bool(use_event_loop)
         self._on_complete = on_complete
+        self._is_alive = is_alive
         self._in_flight = False
         self._executing = False
         self._rerun_requested = False
         self._task: asyncio.Task[None] | None = None
         self.call_count = 0
+
+    def _targets_alive(self) -> bool:
+        if self._is_alive is None:
+            return True
+        try:
+            return bool(self._is_alive())
+        except Exception:
+            return True
 
     @property
     def in_flight(self) -> bool:
@@ -69,6 +79,8 @@ class CoalescedRefreshable:
     async def _run_async_loop(self) -> None:
         try:
             while True:
+                if not self._targets_alive():
+                    break
                 self._rerun_requested = False
                 self._executing = True
                 self.call_count += 1
@@ -117,6 +129,8 @@ class CoalescedRefreshable:
         self._in_flight = True
         try:
             while True:
+                if not self._targets_alive():
+                    break
                 self._rerun_requested = False
                 self._executing = True
                 self.call_count += 1
@@ -131,14 +145,32 @@ class CoalescedRefreshable:
             self._rerun_requested = False
 
 
+def _refreshable_has_live_targets(refreshable_fn: Any) -> bool:
+    """Return False when a NiceGUI `@ui.refreshable` only holds deleted target containers."""
+    targets = getattr(refreshable_fn, "targets", None)
+    if targets is None:
+        return True
+    if not targets:
+        return False
+    return any(
+        not getattr(getattr(t, "container", None), "is_deleted", False)
+        for t in targets
+    )
+
+
 def guard_refreshable(
     refreshable_fn: Any,
     *,
     on_complete: Callable[[], None] | None = None,
 ) -> CoalescedRefreshable:
-    """Wrap a NiceGUI `@ui.refreshable` function's `.refresh` method with a re-entrancy guard."""
+    """Wrap a NiceGUI `@ui.refreshable` function's `.refresh` method with a re-entrancy & liveness guard."""
     target = getattr(refreshable_fn, "refresh", refreshable_fn)
-    return CoalescedRefreshable(target, on_complete=on_complete)
+    is_alive = (
+        (lambda fn=refreshable_fn: _refreshable_has_live_targets(fn))
+        if hasattr(refreshable_fn, "targets")
+        else None
+    )
+    return CoalescedRefreshable(target, on_complete=on_complete, is_alive=is_alive)
 
 
 class PostRunRefreshCoalescer:

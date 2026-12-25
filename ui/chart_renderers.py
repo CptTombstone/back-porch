@@ -716,6 +716,9 @@ def case_label_lines(
         lines.append(format_cap(tc["tested_framerate_cap"], tc.get("tested_framerate_cap_provider")))
     if "tested_app" not in common_set:
         lines.append(str(tc["tested_app"]))
+    author_nm = str(tc.get("author_name") or "").strip()
+    if author_nm and "author" not in common_set:
+        lines.append(f"[{author_nm}]")
     return lines
 
 

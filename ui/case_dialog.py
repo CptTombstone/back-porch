@@ -136,22 +136,39 @@ def open_case_dialog(
                 lp = str(sc.get("load_profile") or "").strip()
                 opts[int(sc["id"])] = f"{sc['name']} ({lp})" if lp else str(sc["name"])
         return opts
+    local_author_id = ref_data.get("local_author_id")
     disp_opts = _opt_map(
         ref_data["displays"],
-        lambda d: f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
+        lambda d: services.format_hardware_owner_label(
+            f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
+            d,
+            local_author_id,
+        ),
         none_label=None,
     )
     sys_opts = _opt_map(
         ref_data["system_profiles"],
-        lambda s: format_system_profile_label(s) or f"Profile #{s['id']}",
+        lambda s: services.format_hardware_owner_label(
+            format_system_profile_label(s) or f"Profile #{s['id']}",
+            s,
+            local_author_id,
+        ),
     )
     os_opts = _opt_map(
         ref_data["operating_systems"],
-        lambda o: " ".join(p for p in (o["type"], o.get("distro"), o["version"]) if p),
+        lambda o: services.format_hardware_owner_label(
+            " ".join(p for p in (o["type"], o.get("distro"), o["version"]) if p),
+            o,
+            local_author_id,
+        ),
     )
     periph_opts = _opt_map(
         ref_data["peripherals"],
-        lambda p: f"{p['model']} ({p['type']}, {p['connection_method']})",
+        lambda p: services.format_hardware_owner_label(
+            f"{p['model']} ({p['type']}, {p['connection_method']})",
+            p,
+            local_author_id,
+        ),
     )
 
     tech_cfgs = ref_data["pipeline_tech_configs"]

@@ -1146,8 +1146,15 @@ def analyze_case_invariants(
     if os_val:
         core_constants.append(f"OS: {os_val}")
 
+    distinct_authors = {
+        str(tc.get("author_id") or tc.get("author_name") or "").strip()
+        for tc in cases
+        if str(tc.get("author_id") or tc.get("author_name") or "").strip()
+    }
+    author_common_set = {"author"} if len(distinct_authors) <= 1 else set()
+
     return {
-        "common_set": project_common_set | fg_common_set,
+        "common_set": project_common_set | fg_common_set | author_common_set,
         "project_common_set": project_common_set,
         "project_labels": project_labels,
         "fg_common_set": fg_common_set,

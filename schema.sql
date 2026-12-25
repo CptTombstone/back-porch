@@ -6,11 +6,30 @@ PRAGMA foreign_keys = ON;
 PRAGMA user_version = 2;
 
 -- ============================================================================
+-- 0. DATABASE METADATA & MULTI-AUTHOR PROVENANCE
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS db_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hub_author (
+    author_id    TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ============================================================================
 -- 1. EXPERIMENTAL DESIGN (Declared & Controlled Variables)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS project (
     id                            INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                           TEXT,
+    author_id                     TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id            TEXT,
     name                          TEXT NOT NULL,
     description                   TEXT,
     primary_domain                TEXT NOT NULL DEFAULT 'latency' CHECK (
@@ -29,27 +48,45 @@ CREATE TABLE IF NOT EXISTS project (
     target_game_exe               TEXT
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_project_uid ON project(uid);
+CREATE INDEX IF NOT EXISTS idx_project_author ON project(author_id);
+
 CREATE TABLE IF NOT EXISTS operating_system (
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    type     TEXT NOT NULL CHECK (type IN ('Windows', 'Linux', 'Mac')),
-    distro   TEXT,
-    version  TEXT NOT NULL
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                TEXT,
+    author_id          TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id TEXT,
+    type               TEXT NOT NULL CHECK (type IN ('Windows', 'Linux', 'Mac')),
+    distro             TEXT,
+    version            TEXT NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_operating_system_uid ON operating_system(uid);
+CREATE INDEX IF NOT EXISTS idx_operating_system_author ON operating_system(author_id);
+
 CREATE TABLE IF NOT EXISTS system_profile (
-    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    cpu               TEXT NOT NULL,
-    gpu               TEXT NOT NULL,
-    ram               TEXT,
-    tuning_notes      TEXT,
-    gpu_driver        TEXT,  -- Deprecated legacy column (nullable for backward safety; driver belongs on test_case / sat_run_environment)
-    gpu_ref_clock_mhz REAL CHECK (gpu_ref_clock_mhz IS NULL OR gpu_ref_clock_mhz > 0),
-    gpu_idle_power_w  REAL CHECK (gpu_idle_power_w IS NULL OR gpu_idle_power_w >= 0),
-    gpu_tdp_w         REAL CHECK (gpu_tdp_w IS NULL OR gpu_tdp_w > 0)
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                TEXT,
+    author_id          TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id TEXT,
+    cpu                TEXT NOT NULL,
+    gpu                TEXT NOT NULL,
+    ram                TEXT,
+    tuning_notes       TEXT,
+    gpu_driver         TEXT,  -- Deprecated legacy column (nullable for backward safety; driver belongs on test_case / sat_run_environment)
+    gpu_ref_clock_mhz  REAL CHECK (gpu_ref_clock_mhz IS NULL OR gpu_ref_clock_mhz > 0),
+    gpu_idle_power_w   REAL CHECK (gpu_idle_power_w IS NULL OR gpu_idle_power_w >= 0),
+    gpu_tdp_w          REAL CHECK (gpu_tdp_w IS NULL OR gpu_tdp_w > 0)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_system_profile_uid ON system_profile(uid);
+CREATE INDEX IF NOT EXISTS idx_system_profile_author ON system_profile(author_id);
 
 CREATE TABLE IF NOT EXISTS display (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                TEXT,
+    author_id          TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id TEXT,
     model              TEXT NOT NULL,
     display_panel_type TEXT NOT NULL CHECK (display_panel_type IN ('OLED', 'LCD', 'LCD-with-FALD', 'CRT')),
     max_refresh_rate   REAL NOT NULL CHECK (max_refresh_rate > 0),
@@ -59,13 +96,22 @@ CREATE TABLE IF NOT EXISTS display (
     vrr_min_hz         REAL CHECK (vrr_min_hz IS NULL OR vrr_min_hz > 0)
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_display_uid ON display(uid);
+CREATE INDEX IF NOT EXISTS idx_display_author ON display(author_id);
+
 CREATE TABLE IF NOT EXISTS peripheral (
-    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    model             TEXT NOT NULL,
-    type              TEXT NOT NULL CHECK (type IN ('MOUSE', 'KEYBOARD', 'CONTROLLER')),
-    polling_rate_hz   INTEGER CHECK (polling_rate_hz IS NULL OR polling_rate_hz > 0),
-    connection_method TEXT NOT NULL CHECK (connection_method IN ('WIRED', 'RADIO', 'BLUETOOTH'))
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                TEXT,
+    author_id          TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id TEXT,
+    model              TEXT NOT NULL,
+    type               TEXT NOT NULL CHECK (type IN ('MOUSE', 'KEYBOARD', 'CONTROLLER')),
+    polling_rate_hz    INTEGER CHECK (polling_rate_hz IS NULL OR polling_rate_hz > 0),
+    connection_method  TEXT NOT NULL CHECK (connection_method IN ('WIRED', 'RADIO', 'BLUETOOTH'))
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_peripheral_uid ON peripheral(uid);
+CREATE INDEX IF NOT EXISTS idx_peripheral_author ON peripheral(author_id);
 
 CREATE TABLE IF NOT EXISTS application (
     id                     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -197,6 +243,9 @@ CREATE INDEX IF NOT EXISTS idx_lnk_app_supported_tech_tech ON lnk_app_supported_
 
 CREATE TABLE IF NOT EXISTS test_case (
     id                            INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                           TEXT,
+    author_id                     TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id            TEXT,
     project_id                    INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
     application_id                INTEGER NOT NULL REFERENCES application(id) ON DELETE RESTRICT,
     application_version_id        INTEGER REFERENCES application_version(id) ON DELETE SET NULL,
@@ -232,6 +281,8 @@ CREATE TABLE IF NOT EXISTS test_case (
     )
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_test_case_uid ON test_case(uid);
+CREATE INDEX IF NOT EXISTS idx_test_case_author ON test_case(author_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);
 CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);
@@ -260,6 +311,9 @@ CREATE INDEX IF NOT EXISTS idx_lnk_case_tech_cfg ON lnk_case_tech_config(tech_co
 
 CREATE TABLE IF NOT EXISTS test_run (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                  TEXT,
+    author_id            TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id   TEXT,
     test_case_id         INTEGER NOT NULL REFERENCES test_case(id) ON DELETE CASCADE,
     title                TEXT NOT NULL,
     run_timestamp        TEXT NOT NULL,
@@ -274,6 +328,8 @@ CREATE TABLE IF NOT EXISTS test_run (
     scaler_session_key   TEXT
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_test_run_uid ON test_run(uid);
+CREATE INDEX IF NOT EXISTS idx_test_run_author ON test_run(author_id);
 CREATE INDEX IF NOT EXISTS idx_test_run_case ON test_run(test_case_id);
 CREATE INDEX IF NOT EXISTS idx_test_run_game_session ON test_run(game_session_key);
 
@@ -298,16 +354,22 @@ CREATE INDEX IF NOT EXISTS idx_project_run_queue_completed_run ON project_run_qu
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS hub_capture (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    source_system TEXT NOT NULL CHECK (source_system IN ('OSLTT', 'PRESENTMON', 'CAPFRAMEX')),
-    file_hash     TEXT NOT NULL,
-    file_name     TEXT NOT NULL,
-    ingest_method TEXT NOT NULL DEFAULT 'FILE_IMPORT' CHECK (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                TEXT,
+    author_id          TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id TEXT,
+    source_system      TEXT NOT NULL CHECK (source_system IN ('OSLTT', 'PRESENTMON', 'CAPFRAMEX')),
+    file_hash          TEXT NOT NULL,
+    file_name          TEXT NOT NULL,
+    ingest_method      TEXT NOT NULL DEFAULT 'FILE_IMPORT' CHECK (
         ingest_method IN ('FILE_IMPORT', 'FOLDER_WATCH', 'DIRECT_SERIAL', 'LEGACY_MIGRATION')
     ),
-    captured_at   TEXT NOT NULL,
+    captured_at        TEXT NOT NULL,
     UNIQUE (source_system, file_hash)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hub_capture_uid ON hub_capture(uid);
+CREATE INDEX IF NOT EXISTS idx_hub_capture_author ON hub_capture(author_id);
 
 CREATE TABLE IF NOT EXISTS lnk_run_capture (
     test_run_id INTEGER NOT NULL REFERENCES test_run(id) ON DELETE CASCADE,
