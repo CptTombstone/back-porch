@@ -386,7 +386,7 @@ class TestAppSettingsModel(unittest.TestCase):
         self.assertIn("Volumetric Fog: High", inv["group_header"]["app_settings"])
         self.assertEqual(inv["common_app_version"], "2.5.1")
         self.assertFalse(inv["app_version_varies"])
-        self.assertEqual(inv["common_upscaling"], "DLSS-SR · Quality")
+        self.assertEqual(inv["common_upscaling"], "DLSS-SR Quality")
         self.assertFalse(inv["upscaling_varies"])
 
         # Per-case diff surfaces ONLY 'Textures: <val>'
@@ -411,7 +411,7 @@ class TestAppSettingsModel(unittest.TestCase):
         )
         pill_texts = [p[0] if isinstance(p, tuple) else p for p in pills]
         self.assertTrue(any("v2.5.1" in t for t in pill_texts))
-        self.assertTrue(any("DLSS-SR · Quality" in t for t in pill_texts))
+        self.assertTrue(any("DLSS-SR Quality" in t for t in pill_texts))
         self.assertTrue(any("Shadows: Ultra" in t for t in pill_texts))
         lbl_low = case_label_lines(ordered[0], c_set, invariants=inv)
         self.assertIn("Textures: Low", lbl_low)
@@ -944,9 +944,9 @@ class TestAppSettingsModel(unittest.TestCase):
         self.assertEqual(
             labels_a,
             [
-                "DLSS-SR · Preset C (CNN)",
-                "DLSS-SR · Preset M (Transformer)",
-                "DLSS-RR · Preset F (Transformer)",
+                "DLSS-SR Preset C (CNN)",
+                "DLSS-SR Preset M (Transformer)",
+                "DLSS-RR Preset F (Transformer)",
                 "FSR 4.0.2 (INT8)",
                 "XeSS 2.0.2",
             ],
@@ -984,7 +984,7 @@ class TestAppSettingsModel(unittest.TestCase):
         rec_inv_b = inv_b["reconstruction_invariants"]
         self.assertIsNotNone(rec_inv_b)
         assert rec_inv_b is not None
-        self.assertEqual(rec_inv_b["header_summary"], "DLSS-SR 310.9.16.0 · Preset M (Transformer)")
+        self.assertEqual(rec_inv_b["header_summary"], "DLSS-SR 310.9.16.0 Preset M (Transformer)")
 
         labels_b = [
             format_upscaling_stage_label(c["tech_stack"][0], invariants=inv_b)
@@ -993,7 +993,7 @@ class TestAppSettingsModel(unittest.TestCase):
         self.assertEqual(labels_b, ["Native (100%)", "Quality (67%)", "Performance (50%)"])
         # Legacy "DLAA / Native" rows also normalize cleanly to "Native (100%)"
         legacy_case = _mk_case(13, "CIG TSR", "Generic", None, "DLAA / Native", 100.0, None, None)
-        self.assertEqual(format_upscaling_stage_label(legacy_case["tech_stack"][0]), "CIG TSR · Native (100%)")
+        self.assertEqual(format_upscaling_stage_label(legacy_case["tech_stack"][0]), "CIG TSR Native (100%)")
 
     def test_short_name_consolidation_idempotency_and_fk_integrity(self) -> None:
         with tempfile.TemporaryDirectory(prefix="llab_short_names_") as td:

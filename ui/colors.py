@@ -2,10 +2,30 @@ from __future__ import annotations
 
 import colorsys
 import hashlib
+import re
 from typing import Any
 
-from analysis.invariants import fg_stages_for_case, fg_stages_or_fallback, format_quality_preset
-from analysis.settings import format_model_preset, is_reconstruction_tech
+from analysis.invariants import (
+    denoiser_stages_for_case,
+    fg_factor_label,
+    fg_stages_for_case,
+    fg_stages_or_fallback,
+    fg_version_parts,
+    format_quality_preset,
+    format_upscaling_stage_label,
+    lat_stages_for_case,
+    scalar_extra_params,
+    stage_version_key,
+    stimulus_label,
+    tech_role_for_stage,
+    upscaling_stages_for_case,
+)
+from analysis.settings import (
+    format_model_preset,
+    format_setting_token,
+    is_reconstruction_tech,
+    parse_json_dict,
+)
 
 
 # --- Official Brand & Semantic Palettes (Single Source of Truth) ---
@@ -477,6 +497,347 @@ def resolve_tech_pill_colors(
 
 def pill_style_css(colors: dict[str, str]) -> str:
     return f"background: {colors['bg']}; border-color: {colors['border']}; color: {colors['text']};"
+
+
+# --- Centralized Overlay & Shared Tag/Status Palettes (Single Source of Truth) ---
+
+_RGBA_RE = re.compile(
+    r"^\s*rgba?\(\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)"
+    r"(?:\s*,\s*([0-9]+(?:\.[0-9]+)?))?\s*\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def css_color_to_hex(color: str, *, fallback: str = "#D4D4D8") -> str:
+    """Convert CSS `#RGB`/`#RRGGBB`/`#RRGGBBAA` or `rgba(r,g,b,a)` to canonical `#RRGGBB` or `#RRGGBBAA` hex."""
+    raw = str(color or "").strip()
+    if not raw:
+        return fallback
+    if raw.startswith("#"):
+        h = raw[1:]
+        if len(h) == 3:
+            return "#" + "".join(c * 2 for c in h).upper()
+        if len(h) in (6, 8):
+            return "#" + h.upper()
+        return fallback
+    m = _RGBA_RE.match(raw)
+    if m:
+        r = max(0, min(255, int(round(float(m.group(1))))))
+        g = max(0, min(255, int(round(float(m.group(2))))))
+        b = max(0, min(255, int(round(float(m.group(3))))))
+        if m.group(4) is None:
+            return f"#{r:02X}{g:02X}{b:02X}"
+        a = max(0, min(255, int(round(float(m.group(4)) * 255.0))))
+        return f"#{r:02X}{g:02X}{b:02X}{a:02X}"
+    return fallback
+
+
+OVERLAY_TAG_TONES_DARK: dict[str, dict[str, str]] = {
+    "ll-tag-dxgi":    {"bg": "rgba(32, 201, 151, 0.13)",  "border": "rgba(32, 201, 151, 0.38)",  "fg": "#63E6BE"},
+    "ll-tag-wgc":     {"bg": "rgba(186, 104, 200, 0.15)", "border": "rgba(186, 104, 200, 0.42)", "fg": "#CE93D8"},
+    "ll-tag-qt0":     {"bg": "rgba(41, 182, 246, 0.13)",  "border": "rgba(41, 182, 246, 0.38)",  "fg": "#81D4FA"},
+    "ll-tag-qt1":     {"bg": "rgba(245, 166, 35, 0.13)",  "border": "rgba(245, 166, 35, 0.38)",  "fg": "#FFD54F"},
+    "ll-tag-qt2":     {"bg": "rgba(239, 83, 80, 0.15)",   "border": "rgba(239, 83, 80, 0.42)",   "fg": "#EF9A9A"},
+    "ll-tag-stim":    {"bg": "rgba(121, 134, 203, 0.16)", "border": "rgba(121, 134, 203, 0.44)", "fg": "#9FA8DA"},
+    "ll-tag-neutral": {"bg": "#2D2D30",                   "border": "#45454A",                   "fg": "#D4D4D8"},
+    "ll-badge-info":  {"bg": "rgba(41, 182, 246, 0.13)",  "border": "rgba(41, 182, 246, 0.40)",  "fg": "#7DD3FC"},
+    "ll-badge-ok":    {"bg": "rgba(32, 201, 151, 0.14)",  "border": "rgba(32, 201, 151, 0.42)",  "fg": "#5EEAD4"},
+}
+
+OVERLAY_STATUS_STYLES: dict[str, dict[str, str]] = {
+    "IDLE":      {"bg": "#2D2D30EB", "border": "#45454AF2", "fg": "#A0A0A8", "dot": "#76767F"},
+    "ARMED":     {"bg": "#F5A62326", "border": "#F5A6237A", "fg": "#FCD34D", "dot": "#FFD54F"},
+    "CAPTURING": {"bg": "#EF535029", "border": "#EF535080", "fg": "#FF8A80", "dot": "#EF5350"},
+    "COOLDOWN":  {"bg": "#29B6F624", "border": "#29B6F670", "fg": "#7DD3FC", "dot": "#29B6F6"},
+    "SAVED":     {"bg": "#20C99724", "border": "#20C99770", "fg": "#5EEAD4", "dot": "#69F0AE"},
+}
+
+OVERLAY_SOURCE_COLORS: dict[str, str] = {
+    "ok":     "#69F0AE",
+    "active": "#2196F3",
+    "warn":   "#FFD54F",
+    "error":  "#FF8A80",
+    "muted":  "#76767F",
+}
+
+OVERLAY_STAT_COLORS: dict[str, str] = {
+    "primary":  "#E8E8EA",
+    "muted":    "#A0A0A8",
+    "positive": "#5EEAD4",
+    "e2e":      PIPELINE_STAGE_COLORS["e2e_total"],
+    "pc":       PIPELINE_STAGE_COLORS["pc_total"],
+    "warn":     "#FCD34D",
+}
+
+OVERLAY_WARNING_BANNER_STYLE: dict[str, str] = {
+    "bg":     "#362812EB",  # Dark Workbench warn_bg @ ~92% alpha
+    "border": "#F5A62380",  # --ll-warning-border
+    "fg":     "#FCD34D",    # warn_text
+}
+
+
+def format_stage_pill_spec(
+    stage: dict[str, Any],
+    invariants: dict[str, Any] | None = None,
+) -> tuple[str, str, list[tuple[str, str]]]:
+    """Pure single-source-of-truth formatter for one pipeline stage pill + varying extra tags.
+
+    Returns ``(pill_label, tooltip_text, varying_extra_tags)`` where each extra tag is
+    ``(label_text, tone_class)`` (e.g. ``'ll-tag-dxgi'``, ``'ll-tag-qt0'``, ``'ll-tag-neutral'``).
+    """
+    tech = str(stage.get("technology_name") or "").strip()
+    factor = fg_factor_label(stage.get("mode"), stage.get("multiplier"), stage.get("target_fps"))
+    base = f"{tech} {factor}".strip()
+    t_key = tech.upper()
+    inv = (invariants or {}).get("tech_invariants", {}).get(t_key, {}) if invariants is not None else {}
+
+    app_ver = str(stage.get("app_version") or "").strip() or None
+    model_ver = str(stage.get("model_version") or "").strip() or None
+    preset = format_quality_preset(stage.get("quality_preset"))
+    ex = scalar_extra_params(stage.get("extra_params"))
+
+    tip_parts: list[str] = [base]
+    app_lbl, model_lbl = fg_version_parts(tech, app_ver, model_ver, sep=" ")
+    if app_lbl:
+        tip_parts.append(app_lbl)
+    if model_lbl:
+        tip_parts.append(model_lbl)
+    if preset:
+        tip_parts.append(preset)
+    if ex.get("capture_api"):
+        tip_parts.append(ex["capture_api"])
+    if ex.get("queue_target") is not None:
+        tip_parts.append(f"QT={ex['queue_target']}")
+    if ex.get("flow_scale") is not None:
+        tip_parts.append(f"FS={ex['flow_scale']}%")
+    for k, v in ex.items():
+        if k not in {"capture_api", "queue_target", "flow_scale"}:
+            v_short = v[:21] + "..." if len(v) > 24 else v
+            tip_parts.append(f"{k}={v_short}")
+    tooltip = " · ".join(tip_parts)
+
+    show_app = bool(app_ver) and inv.get("app_version") is None
+    show_model = bool(model_ver) and inv.get("model_version") is None
+    show_preset = bool(preset) and inv.get("quality_preset") is None
+
+    inline_bits: list[str] = []
+    if show_app and show_model:
+        inline_bits.append(f"{app_ver} / {model_ver}")
+    elif show_app and app_ver:
+        inline_bits.append(app_ver)
+    elif show_model and model_ver:
+        inline_bits.append(model_ver)
+    if show_preset and preset:
+        inline_bits.append(preset)
+
+    pill_label = f"{base} {' '.join(inline_bits)}" if inline_bits else base
+
+    inv_ex = inv.get("extra_params") or {}
+    extra_tags: list[tuple[str, str]] = []
+    if ex.get("capture_api") and "capture_api" not in inv_ex:
+        api_val = ex["capture_api"]
+        api_cls = {"DXGI": "ll-tag-dxgi", "WGC": "ll-tag-wgc"}.get(api_val, "ll-tag-neutral")
+        extra_tags.append((api_val, api_cls))
+    if ex.get("queue_target") is not None and "queue_target" not in inv_ex:
+        try:
+            qt = int(float(ex["queue_target"]))
+            qt_cls = "ll-tag-qt0" if qt <= 0 else ("ll-tag-qt1" if qt == 1 else "ll-tag-qt2")
+        except (TypeError, ValueError):
+            qt_cls = "ll-tag-neutral"
+        extra_tags.append((f"QT={ex['queue_target']}", qt_cls))
+    if ex.get("flow_scale") is not None and "flow_scale" not in inv_ex:
+        extra_tags.append((f"FS={ex['flow_scale']}%", "ll-tag-neutral"))
+    for k, v in ex.items():
+        if k not in {"capture_api", "queue_target", "flow_scale"} and k not in inv_ex:
+            v_short = v[:21] + "..." if len(v) > 24 else v
+            extra_tags.append((f"{k}={v_short}", "ll-tag-neutral"))
+
+    return pill_label, tooltip, extra_tags
+
+
+def _stage_pill_colors_for_group(
+    stage: dict[str, Any],
+    role: str,
+    invariants: dict[str, Any] | None,
+    *,
+    dark_mode: bool,
+) -> dict[str, str]:
+    tech_name = stage.get("technology_name")
+    t_key = str(tech_name or "").strip().upper()
+    t_inv = (invariants or {}).get("tech_invariants", {}).get(t_key, {}) if invariants is not None else {}
+    distinct_vers = t_inv.get("distinct_versions") if t_inv.get("has_multiple_versions") else None
+    ver_key = stage_version_key(stage) if distinct_vers else None
+    return resolve_tech_pill_colors(
+        tech_name,
+        role,
+        vendor=stage.get("vendor"),
+        version_key=ver_key,
+        distinct_versions=distinct_vers,
+        dark_mode=dark_mode,
+    )
+
+
+def build_case_pill_specs(
+    tc: dict[str, Any],
+    *,
+    invariants: dict[str, Any] | None = None,
+    dark_mode: bool = True,
+    show_scene_tag: bool = True,
+    include_run_counter: bool = False,
+    run_count: int | None = None,
+    target_runs: int | None = None,
+) -> list[dict[str, Any]]:
+    """Build canonical Workbench case pill descriptors (text, colors, CSS classes, tooltips).
+
+    Shared single source of truth used by both Workbench (`ui/helpers.py:render_pipeline_tech_tags`)
+    and the Native DirectComposition Overlay (`capture/overlay_client.py`).
+    """
+    ups_stages = upscaling_stages_for_case(tc)
+    den_stages = denoiser_stages_for_case(tc)
+    fg_stages = fg_stages_or_fallback(tc)
+    lat_stages = lat_stages_for_case(tc)
+    stim = str(tc.get("input_stimulus") or "CLICK").upper()
+    stim_lbl = stimulus_label(stim, tc.get("input_action"))
+    common_stim = (invariants or {}).get("common_stimulus")
+    show_stim = (stim != "CLICK") and (common_stim is None or common_stim != stim_lbl)
+
+    app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
+    show_app_ver = bool(app_ver) and (invariants is None or bool(invariants.get("app_version_varies")))
+
+    scene_name = str(tc.get("scene_name") or "").strip()
+    show_scene = (
+        show_scene_tag
+        and bool(scene_name)
+        and (invariants is None or bool(invariants.get("scene_varies")))
+    )
+
+    show_ups = bool(ups_stages) and (invariants is None or bool(invariants.get("upscaling_varies")))
+    show_den = bool(den_stages) and (invariants is None or bool(invariants.get("denoiser_varies")))
+
+    setting_diff_tokens: list[str] = []
+    if invariants is not None:
+        cid = int(tc["id"]) if tc.get("id") not in (None, "") else -1
+        for entry in (invariants.get("case_setting_diffs") or {}).get(cid) or []:
+            tok = str(entry.get("token") or "").strip()
+            if tok:
+                setting_diff_tokens.append(tok)
+    else:
+        ov_dict = parse_json_dict(tc.get("setting_overrides_json"))
+        for k, v in sorted(ov_dict.items()):
+            tok = format_setting_token(k, v)
+            if tok:
+                setting_diff_tokens.append(tok)
+
+    pills: list[dict[str, Any]] = []
+
+    def _add_tone_pill(
+        text: str,
+        tone_key: str,
+        *,
+        extra_cls: str = "",
+        tooltip: str | None = None,
+    ) -> None:
+        tone = OVERLAY_TAG_TONES_DARK.get(tone_key, OVERLAY_TAG_TONES_DARK["ll-tag-neutral"])
+        cls_parts = ["ll-tag"]
+        if extra_cls:
+            cls_parts.append(extra_cls)
+        cls_parts.append(tone_key)
+        pills.append(
+            {
+                "text": text,
+                "bg": css_color_to_hex(tone["bg"]),
+                "border": css_color_to_hex(tone["border"]),
+                "fg": css_color_to_hex(tone["fg"]),
+                "css_class": " ".join(cls_parts),
+                "css_style": None,
+                "tooltip": tooltip,
+            }
+        )
+
+    def _add_color_pill(text: str, clrs: dict[str, str], *, tooltip: str | None = None) -> None:
+        pills.append(
+            {
+                "text": text,
+                "bg": css_color_to_hex(clrs["bg"]),
+                "border": css_color_to_hex(clrs["border"]),
+                "fg": css_color_to_hex(clrs["text"]),
+                "css_class": "ll-tag",
+                "css_style": pill_style_css(clrs),
+                "tooltip": tooltip,
+            }
+        )
+
+    if show_app_ver:
+        _add_tone_pill(f"v{app_ver}", "ll-tag-neutral", extra_cls="ll-num")
+
+    if show_scene:
+        sc_tip = str(tc.get("scene_load_profile") or "").strip()
+        sc_notes = str(tc.get("scene_route_notes") or "").strip()
+        full_sc_tip = " · ".join(p for p in (scene_name, sc_tip) if p)
+        if sc_notes:
+            full_sc_tip = f"{full_sc_tip}\n{sc_notes}"
+        _add_tone_pill(scene_name, "ll-badge-info", tooltip=full_sc_tip if (sc_tip or sc_notes) else None)
+
+    if show_ups:
+        for st in ups_stages:
+            role = tech_role_for_stage(st)
+            clrs = _stage_pill_colors_for_group(st, role, invariants, dark_mode=dark_mode)
+            pill_txt = format_upscaling_stage_label(st, invariants=invariants)
+            full_tip = format_upscaling_stage_label(st, invariants=None)
+            _add_color_pill(pill_txt, clrs, tooltip=full_tip or None)
+
+    if show_den:
+        for st in den_stages:
+            clrs = _stage_pill_colors_for_group(st, "denoiser", invariants, dark_mode=dark_mode)
+            pill_txt = format_upscaling_stage_label(st, invariants=invariants)
+            full_tip = format_upscaling_stage_label(st, invariants=None)
+            _add_color_pill(pill_txt, clrs, tooltip=full_tip or None)
+
+    if not fg_stages and not show_ups and not setting_diff_tokens:
+        b_clrs = resolve_tech_pill_colors(None, "baseline", dark_mode=dark_mode)
+        _add_color_pill("Baseline", b_clrs)
+
+    for st in fg_stages:
+        role = tech_role_for_stage(st)
+        clrs = _stage_pill_colors_for_group(st, role, invariants, dark_mode=dark_mode)
+        pill_txt, tip_txt, extra_tags = format_stage_pill_spec(st, invariants=invariants)
+        _add_color_pill(pill_txt, clrs, tooltip=tip_txt or None)
+        for tag_txt, tone_cls in extra_tags:
+            _add_tone_pill(tag_txt, tone_cls, extra_cls="ll-tag-mono")
+
+    if lat_stages:
+        for st in lat_stages:
+            clrs = _stage_pill_colors_for_group(st, "latency", invariants, dark_mode=dark_mode)
+            pill_txt, tip_txt, extra_tags = format_stage_pill_spec(st, invariants=invariants)
+            _add_color_pill(pill_txt, clrs, tooltip=tip_txt or None)
+            for tag_txt, tone_cls in extra_tags:
+                _add_tone_pill(tag_txt, tone_cls, extra_cls="ll-tag-mono")
+    elif tc.get("tested_latency_reduction_tech"):
+        for part in str(tc["tested_latency_reduction_tech"]).split(" + "):
+            tok = part.strip()
+            if tok:
+                clrs = resolve_tech_pill_colors(tok, "latency", dark_mode=dark_mode)
+                _add_color_pill(tok, clrs)
+
+    for s_tok in setting_diff_tokens:
+        _add_tone_pill(s_tok, "ll-tag-stim")
+
+    if show_stim:
+        _add_tone_pill(stim_lbl, "ll-tag-stim")
+
+    if include_run_counter:
+        rc = run_count if run_count is not None else tc.get("run_count")
+        tr = target_runs if target_runs is not None else tc.get("target_runs_per_case")
+        if rc is not None:
+            rc_i = max(0, int(rc))
+            tr_i = max(0, int(tr)) if tr not in (None, "") else 0
+            if tr_i > 0:
+                tone = "ll-badge-ok" if rc_i >= tr_i else "ll-tag-neutral"
+                _add_tone_pill(f"Run {rc_i}/{tr_i}", tone, extra_cls="ll-num")
+            else:
+                _add_tone_pill(f"{rc_i} runs", "ll-tag-neutral", extra_cls="ll-num")
+
+    return pills
 
 
 # --- Procedural HSL Shifts (Chart Studio Bars / Range) ---

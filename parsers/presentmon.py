@@ -225,6 +225,7 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
         "file_hash": file_hash,
         "hw_telemetry": hw_telemetry,
         "frametime": frametime,
+        "present_mode_counts": dict(mode_counts),
         "frametime_series": {
             "frame_count": max(total_frames, len(buckets["presents"]), len(buckets["disp_change"])),
             "presents_ms": buckets["presents"],
@@ -232,3 +233,26 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
         },
         "latency_samples": latency_samples,
     }
+
+
+def extract_present_mode_counts_from_csv(content: bytes) -> dict[str, int]:
+    """Fast scan of only the PresentMode column from PresentMon CSV bytes for MPO fallback ratios."""
+    text = decode_text_bytes(content)
+    reader = csv.reader(io.StringIO(text))
+    try:
+        headers = next(reader)
+    except StopIteration:
+        return {}
+    pm_idx: int | None = None
+    for idx, h in enumerate(headers):
+        if str(h or "").strip().lower() == "presentmode":
+            pm_idx = idx
+            break
+    if pm_idx is None:
+        return {}
+    counts: Counter[str] = Counter()
+    for row in reader:
+        if pm_idx < len(row):
+            if pm_val := normalize_present_mode(row[pm_idx]):
+                counts[pm_val] += 1
+    return dict(counts)

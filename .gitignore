@@ -14,3 +14,6 @@ dist/
 sample_data/
 .agents/
 lab_settings.json
+native/overlay/build/
+native/overlay/**/*.obj
+native/overlay/**/*.pdb

@@ -41,7 +41,9 @@ import services
 from ui.colors import (
     VENDOR_COLORS,
     bar_color_for_case,
+    build_case_pill_specs,
     contrast_vendor_color,
+    format_stage_pill_spec,
     hex_to_rgb01,
     pill_style_css,
     resolve_tech_pill_colors,
@@ -306,72 +308,8 @@ def format_stage_pill(
 
     Returns ``(pill_label, tooltip_text, varying_extra_tags)``.
     """
-    base = tech_stage_short(stage)
-    tech = str(stage.get("technology_name") or "").strip()
-    t_key = tech.upper()
-    inv = (invariants or {}).get("tech_invariants", {}).get(t_key, {}) if invariants is not None else {}
-
-    app_ver = str(stage.get("app_version") or "").strip() or None
-    model_ver = str(stage.get("model_version") or "").strip() or None
-    preset = format_quality_preset(stage.get("quality_preset"))
-    ex = scalar_extra_params(stage.get("extra_params"))
-
-    tip_parts: list[str] = [base]
-    app_lbl, model_lbl = fg_version_parts(tech, app_ver, model_ver, sep=" ")
-    if app_lbl:
-        tip_parts.append(app_lbl)
-    if model_lbl:
-        tip_parts.append(model_lbl)
-    if preset:
-        tip_parts.append(preset)
-    if ex.get("capture_api"):
-        tip_parts.append(ex["capture_api"])
-    if ex.get("queue_target") is not None:
-        tip_parts.append(f"QT={ex['queue_target']}")
-    if ex.get("flow_scale") is not None:
-        tip_parts.append(f"FS={ex['flow_scale']}%")
-    for k, v in ex.items():
-        if k not in {"capture_api", "queue_target", "flow_scale"}:
-            v_short = v[:21] + "..." if len(v) > 24 else v
-            tip_parts.append(f"{k}={v_short}")
-    tooltip = " · ".join(tip_parts)
-
-    show_app = bool(app_ver) and inv.get("app_version") is None
-    show_model = bool(model_ver) and inv.get("model_version") is None
-    show_preset = bool(preset) and inv.get("quality_preset") is None
-
-    inline_bits: list[str] = []
-    if show_app and show_model:
-        inline_bits.append(f"{app_ver} / {model_ver}")
-    elif show_app and app_ver:
-        inline_bits.append(app_ver)
-    elif show_model and model_ver:
-        inline_bits.append(model_ver)
-    if show_preset and preset:
-        inline_bits.append(preset)
-
-    pill_label = f"{base} · {' · '.join(inline_bits)}" if inline_bits else base
-
-    inv_ex = inv.get("extra_params") or {}
-    extra_tags: list[tuple[str, str]] = []
-    if ex.get("capture_api") and "capture_api" not in inv_ex:
-        api_val = ex["capture_api"]
-        api_cls = {"DXGI": "ll-tag-dxgi", "WGC": "ll-tag-wgc"}.get(api_val, "ll-tag-neutral")
-        extra_tags.append((api_val, f"ll-tag ll-tag-mono {api_cls}"))
-    if ex.get("queue_target") is not None and "queue_target" not in inv_ex:
-        try:
-            qt = int(float(ex["queue_target"]))
-            qt_cls = "ll-tag-qt0" if qt <= 0 else ("ll-tag-qt1" if qt == 1 else "ll-tag-qt2")
-        except (TypeError, ValueError):
-            qt_cls = "ll-tag-neutral"
-        extra_tags.append((f"QT={ex['queue_target']}", f"ll-tag ll-tag-mono {qt_cls}"))
-    if ex.get("flow_scale") is not None and "flow_scale" not in inv_ex:
-        extra_tags.append((f"FS={ex['flow_scale']}%", "ll-tag ll-tag-mono ll-tag-neutral"))
-    for k, v in ex.items():
-        if k not in {"capture_api", "queue_target", "flow_scale"} and k not in inv_ex:
-            v_short = v[:21] + "..." if len(v) > 24 else v
-            extra_tags.append((f"{k}={v_short}", "ll-tag ll-tag-mono ll-tag-neutral"))
-
+    pill_label, tooltip, raw_extra = format_stage_pill_spec(stage, invariants=invariants)
+    extra_tags = [(txt, f"ll-tag ll-tag-mono {tone_cls}") for txt, tone_cls in raw_extra]
     return pill_label, tooltip, extra_tags
 
 
@@ -469,28 +407,6 @@ def latency_source_pill(source_info: dict[str, Any] | None) -> None:
         )
 
 
-def _stage_pill_colors_for_group(
-    stage: dict[str, Any],
-    role: str,
-    invariants: dict[str, Any] | None,
-    *,
-    dark_mode: bool,
-) -> dict[str, str]:
-    tech_name = stage.get("technology_name")
-    t_key = str(tech_name or "").strip().upper()
-    t_inv = (invariants or {}).get("tech_invariants", {}).get(t_key, {}) if invariants is not None else {}
-    distinct_vers = t_inv.get("distinct_versions") if t_inv.get("has_multiple_versions") else None
-    ver_key = stage_version_key(stage) if distinct_vers else None
-    return resolve_tech_pill_colors(
-        tech_name,
-        role,
-        vendor=stage.get("vendor"),
-        version_key=ver_key,
-        distinct_versions=distinct_vers,
-        dark_mode=dark_mode,
-    )
-
-
 def render_pipeline_tech_tags(
     tc: dict[str, Any],
     *,
@@ -499,118 +415,20 @@ def render_pipeline_tech_tags(
     show_scene_tag: bool = True,
 ) -> None:
     """Render compact, flat vendor-colored tags with group invariant collapsing and version shading."""
-    ups_stages = upscaling_stages_for_case(tc)
-    den_stages = denoiser_stages_for_case(tc)
-    fg_stages = fg_stages_or_fallback(tc)
-    lat_stages = lat_stages_for_case(tc)
-    stim = str(tc.get("input_stimulus") or "CLICK").upper()
-    stim_lbl = stimulus_label(stim, tc.get("input_action"))
-    common_stim = (invariants or {}).get("common_stimulus")
-    show_stim = (stim != "CLICK") and (common_stim is None or common_stim != stim_lbl)
-
-    # Determine whether app_version, scene, upscaling, denoiser, and setting overrides should show on this case
-    app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
-    show_app_ver = bool(app_ver) and (
-        invariants is None or bool(invariants.get("app_version_varies"))
+    pills = build_case_pill_specs(
+        tc,
+        invariants=invariants,
+        dark_mode=dark_mode,
+        show_scene_tag=show_scene_tag,
+        include_run_counter=False,
     )
-
-    scene_name = str(tc.get("scene_name") or "").strip()
-    show_scene = (
-        show_scene_tag
-        and bool(scene_name)
-        and (invariants is None or bool(invariants.get("scene_varies")))
-    )
-
-    show_ups = bool(ups_stages) and (
-        invariants is None or bool(invariants.get("upscaling_varies"))
-    )
-    show_den = bool(den_stages) and (
-        invariants is None or bool(invariants.get("denoiser_varies"))
-    )
-
-    # Varying tracked setting diffs (collapsed invariant keys omitted)
-    setting_diff_tokens: list[str] = []
-    if invariants is not None:
-        cid = int(tc["id"]) if tc.get("id") not in (None, "") else -1
-        for entry in (invariants.get("case_setting_diffs") or {}).get(cid) or []:
-            tok = str(entry.get("token") or "").strip()
-            if tok:
-                setting_diff_tokens.append(tok)
-    else:
-        ov_dict = parse_json_dict(tc.get("setting_overrides_json"))
-        for k, v in sorted(ov_dict.items()):
-            tok = format_setting_token(k, v)
-            if tok:
-                setting_diff_tokens.append(tok)
-
     with ui.row().classes("w-full min-w-0 gap-1 flex-wrap items-center"):
-        if show_app_ver:
-            ui.label(f"v{app_ver}").classes("ll-tag ll-tag-neutral ll-num")
-
-        if show_scene:
-            sc_tip = str(tc.get("scene_load_profile") or "").strip()
-            sc_notes = str(tc.get("scene_route_notes") or "").strip()
-            full_sc_tip = " · ".join(p for p in (scene_name, sc_tip) if p)
-            if sc_notes:
-                full_sc_tip = f"{full_sc_tip}\n{sc_notes}"
-            sc_lbl = ui.label(scene_name).classes("ll-tag ll-badge-info")
-            if sc_tip or sc_notes:
-                sc_lbl.tooltip(full_sc_tip)
-
-        if show_ups:
-            for st in ups_stages:
-                role = tech_role_for_stage(st)
-                clrs = _stage_pill_colors_for_group(st, role, invariants, dark_mode=dark_mode)
-                pill_txt = format_upscaling_stage_label(st, invariants=invariants)
-                full_tip = format_upscaling_stage_label(st, invariants=None)
-                lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
-                if full_tip:
-                    lbl.tooltip(full_tip)
-
-        if show_den:
-            for st in den_stages:
-                clrs = _stage_pill_colors_for_group(st, "denoiser", invariants, dark_mode=dark_mode)
-                pill_txt = format_upscaling_stage_label(st, invariants=invariants)
-                full_tip = format_upscaling_stage_label(st, invariants=None)
-                lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
-                if full_tip:
-                    lbl.tooltip(full_tip)
-
-        if not fg_stages and not show_ups and not setting_diff_tokens:
-            b_clrs = resolve_tech_pill_colors(None, "baseline", dark_mode=dark_mode)
-            ui.label("Baseline").classes("ll-tag").style(pill_style_css(b_clrs))
-
-        for st in fg_stages:
-            role = tech_role_for_stage(st)
-            clrs = _stage_pill_colors_for_group(st, role, invariants, dark_mode=dark_mode)
-            pill_txt, tip_txt, extra_tags = format_stage_pill(st, invariants=invariants)
-            lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
-            if tip_txt:
-                lbl.tooltip(tip_txt)
-            for tag_txt, tag_cls in extra_tags:
-                ui.label(tag_txt).classes(tag_cls)
-
-        if lat_stages:
-            for st in lat_stages:
-                clrs = _stage_pill_colors_for_group(st, "latency", invariants, dark_mode=dark_mode)
-                pill_txt, tip_txt, extra_tags = format_stage_pill(st, invariants=invariants)
-                lbl = ui.label(pill_txt).classes("ll-tag").style(pill_style_css(clrs))
-                if tip_txt:
-                    lbl.tooltip(tip_txt)
-                for tag_txt, tag_cls in extra_tags:
-                    ui.label(tag_txt).classes(tag_cls)
-        elif tc.get("tested_latency_reduction_tech"):
-            for part in str(tc["tested_latency_reduction_tech"]).split(" + "):
-                tok = part.strip()
-                if tok:
-                    clrs = resolve_tech_pill_colors(tok, "latency", dark_mode=dark_mode)
-                    ui.label(tok).classes("ll-tag").style(pill_style_css(clrs))
-
-        for s_tok in setting_diff_tokens:
-            ui.label(s_tok).classes("ll-tag ll-tag-stim")
-
-        if show_stim:
-            ui.label(stim_lbl).classes("ll-tag ll-tag-stim")
+        for pill in pills:
+            lbl = ui.label(pill["text"]).classes(pill["css_class"])
+            if pill.get("css_style"):
+                lbl.style(pill["css_style"])
+            if pill.get("tooltip"):
+                lbl.tooltip(pill["tooltip"])
 
 
 async def _read_upload_bytes(e: Any) -> tuple[bytes, str]:

@@ -106,7 +106,7 @@ class TestOutlinerSmartPills(unittest.TestCase):
         self.assertNotIn("queue_target", inv["tech_invariants"]["LSFG"]["extra_params"])
 
         lbl_new, tip_new, ex_new = format_stage_pill(st_new, invariants=inv)
-        self.assertEqual(lbl_new, "LSFG X2 · 3.3.0")
+        self.assertEqual(lbl_new, "LSFG X2 3.3.0")
         self.assertIn("LS 3.3.0", tip_new)
         self.assertIn("LSFG 4.0", tip_new)
         self.assertIn("WGC", tip_new)
@@ -140,7 +140,7 @@ class TestOutlinerSmartPills(unittest.TestCase):
 
         # Without invariants (e.g. Level 2 single-case header), version & preset remain inline
         full_lbl, _, _ = format_stage_pill(single_st, invariants=None)
-        self.assertEqual(full_lbl, "DLSS-FG X4 · 310.9.16.0 · Preset C")
+        self.assertEqual(full_lbl, "DLSS-FG X4 310.9.16.0 Preset C")
 
     def test_deterministic_vendor_role_colors(self) -> None:
         for dark in (True, False):

@@ -32,6 +32,7 @@ Repository: <https://github.com/CptTombstone/back-porch>
 * **Watch Folders (Passive Auto-Ingest)**: Watches **PresentMon**, **CapFrameX**, and **OSLTT** export folders (`watchdog` OS events with a built-in polling fallback) using Windows exclusive file-lock checks and configurable auto-pairing windows.
 * **Automatic Host Environment Snapshotting (`sat_run_environment`)**: Captures observed runtime metadata (`gpu_driver_version`, `os_build`, `display_refresh_hz`, `display_resolution`) on live runs without blocking arming, enabling automatic cross-run confound detection separate from planned `system_profile` hardware identity.
 * **HWiNFO64 REST API Telemetry (`hwinfo_client.py` + `sat_hwinfo_series`)**: Optional, strictly **read-only** integration with HWiNFO64's built-in REST API (v8.70+, default `http://127.0.0.1:8085` to avoid colliding with Back Porch on port `8080`). Calls only `GET /api/ping`, `GET /api/sensors/sdb`, and `GET /api/sensors/read` (never mutating HWiNFO's Sensor Status window), syncs clocks via minimum-RTT ping, records a client-side watchlist (with 1-click **Auto-Select Recommended**) into compressed `sat_hwinfo_series` BLOBs + instant `summary_json` cards, and exposes opt-in zoom-linked dual-grid hardware strips (up to 2 simultaneous units) under Workbench `Overlays ▾` (all OFF by default).
+* **Native DirectComposition HUD Overlay (`native/overlay/` + `capture/overlay_client.py`)**: Optional standalone C++20 Win32 + D3D11 + DirectComposition + Direct2D/DirectWrite overlay with zero DLL injection, zero runtime dependencies, and verified `Hardware Composed: Independent Flip` (MPO) preservation. Driven strictly by event-based JSON over `stdin` (`config` / `state` / `quit`) with shared Workbench case pills, live OSLTT shot progress & PresentMon capture indicators, post-run `SAVED` stats, configurable monitor/corner/scale, optional global Show/Hide hotkey, and **Auto-Cloak During Capture** via `DWMWA_CLOAK`.
 
 ### Master-Detail Workbench (`2. Workbench`) & Chart Studio (`4. Chart Studio`)
 
@@ -93,6 +94,19 @@ cd back-porch
 2. In Back Porch (**Live Capture -> Settings** or **5. Library & DB -> HWiNFO64 REST API**), enable **HWiNFO64 Hardware Telemetry**, verify `http://127.0.0.1:8085` with **Test Connection**, and open **Configure Sensors** -> **Auto-Select Recommended** (or customize your watchlist).
 3. Back Porch is strictly **read-only** against HWiNFO (`GET /api/ping`, `/api/sensors/sdb`, `/api/sensors/read` only) — your watchlist is stored client-side in `lab_settings.json` and never alters HWiNFO's desktop Sensor Status window. Note that HWiNFO's free-tier REST server stops automatically after 12 hours; if offline, Back Porch logs a non-fatal warning and completes captures normally.
 
+### Native DirectComposition Overlay Setup (Optional, Windows)
+
+1. Build the standalone overlay binary (requires Visual Studio C++ Build Tools):
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\native\overlay\build.ps1
+   ```
+
+2. Open **Live Capture -> Settings** in Back Porch and configure **Native Overlay (DirectComposition)**:
+   - Toggle **Enable Native DirectComposition HUD Overlay**.
+   - Choose **Monitor**, **Corner** (`TL`/`TR`/`BL`/`BR`), **UI Scale** (`0.85x`–`1.5x`), **Visibility Mode** (`Always On` or `Auto-Cloak During Capture`), and an optional global **Show/Hide Hotkey**.
+3. See [native/overlay/README.md](native/overlay/README.md) for the newline-delimited JSON IPC protocol and MPO verification steps.
+
 ### Environment Variables
 
 All `BACK_PORCH_*` variables automatically fall back to their legacy `LATENCY_LAB_*` counterparts if unset:
@@ -132,6 +146,7 @@ back-porch/
 ├── analysis/                # Shared domain math: metrics, invariants, settings, pareto, patterns, compare, waveform, environment
 ├── capture/                 # PresentMon Bridge, Folder Watcher, Auto-Converge, Global Hotkey & Host Env Snapshot
 ├── drivers/                 # OSLTT 2.0 serial controller + edge-detection processor & Star Citizen telemetry
+├── native/overlay/          # Standalone C++20 DirectComposition MPO-safe HUD overlay & build script
 ├── parsers/                 # PresentMon, CapFrameX, and OSLTT file parsers
 ├── scripts/                 # ER diagram generator (render_er_diagram.py) & proto helper
 ├── tests/                   # Pytest regression & compatibility test suite

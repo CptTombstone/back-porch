@@ -6691,7 +6691,8 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
                    p.ci_target_pct AS project_ci_target_pct,
                    p.require_restart_between_cases,
                    p.block_queue_by_scene,
-                   p.target_game_exe
+                   p.target_game_exe,
+                   (SELECT COUNT(*) FROM test_run tr WHERE tr.test_case_id = tc.id) AS run_count
             FROM test_case tc
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_version av ON av.id = tc.application_version_id

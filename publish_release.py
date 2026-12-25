@@ -561,6 +561,9 @@ def publish_release(
                 sub = "presentmon" if src_sys == "PRESENTMON" else "capframex"
                 arc_to_src.setdefault(f"raw/{sub}/{fname}", matches[0])
 
+        overlay_exe = BASE_DIR / "native" / "overlay" / "build" / "backporch-overlay.exe"
+        has_overlay_exe = overlay_exe.is_file()
+
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         pub_names = sorted({c["project_name"] for c in case_summaries})
         md_lines = [
@@ -583,6 +586,12 @@ def publish_release(
             "- `csv/test_runs.csv` — Per-run latency stats, frame times, and GPU/CPU telemetry.",
             "- `csv/latency_samples.csv` — Individual non-excluded latency samples across OSLTT, PresentMon, and CapFrameX.",
             "- `raw/presentmon/` & `raw/capframex/` — Matching watch-folder capture files found on disk at publish time (when available).",
+        ]
+        if has_overlay_exe:
+            md_lines.append(
+                "- `native/overlay/build/backporch-overlay.exe` — Standalone MPO-safe DirectComposition HUD overlay binary."
+            )
+        md_lines += [
             "",
             "## Summary by Test Case",
             "",
@@ -612,6 +621,8 @@ def publish_release(
             zf.writestr("csv/latency_samples.csv", samples_csv)
             for arc, src_file in sorted(arc_to_src.items()):
                 zf.write(src_file, arcname=arc)
+            if has_overlay_exe:
+                zf.write(overlay_exe, arcname="native/overlay/build/backporch-overlay.exe")
 
     return out_path
 

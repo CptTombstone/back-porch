@@ -9,7 +9,9 @@ param(
     [switch]$RecreateVenv,
     [switch]$FetchLatestDb,
     [switch]$Force,
-    [switch]$NoPause
+    [switch]$NoPause,
+    [switch]$BuildOverlay,
+    [switch]$SkipOverlay
 )
 
 $ErrorActionPreference = "Stop"
@@ -314,6 +316,185 @@ else:
         }
     }
 }
+
+function Test-MsvcBuildToolsAvailable {
+    if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
+        return $true
+    }
+    foreach ($vswhere in @(
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\Installer\vswhere.exe"
+    )) {
+        if ($vswhere -and (Test-Path -LiteralPath $vswhere)) {
+            $found = @(& $vswhere -latest -prerelease -products * `
+                -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                -property installationPath 2>$null)
+            foreach ($p in $found) {
+                $t = ([string]$p).Trim()
+                if ($t -and (Test-Path -LiteralPath (Join-Path $t 'VC\Auxiliary\Build\vcvars64.bat'))) {
+                    return $true
+                }
+            }
+        }
+    }
+    foreach ($root in @("${env:ProgramFiles(x86)}", "${env:ProgramFiles}") | Where-Object { $_ }) {
+        $vsBase = Join-Path $root 'Microsoft Visual Studio'
+        if (-not (Test-Path -LiteralPath $vsBase)) { continue }
+        foreach ($verDir in (Get-ChildItem -LiteralPath $vsBase -Directory -ErrorAction SilentlyContinue)) {
+            foreach ($edDir in (Get-ChildItem -LiteralPath $verDir.FullName -Directory -ErrorAction SilentlyContinue)) {
+                if (Test-Path -LiteralPath (Join-Path $edDir.FullName 'VC\Auxiliary\Build\vcvars64.bat')) {
+                    return $true
+                }
+            }
+        }
+    }
+    return $false
+}
+
+function Invoke-InstallNativeOverlay {
+    param(
+        [switch]$ForceLocalBuild,
+        [switch]$Skip
+    )
+
+    if ($Skip) {
+        Write-Step "Skipping Native DirectComposition Overlay (-SkipOverlay)"
+        return
+    }
+
+    $manifestPath = Join-Path $PSScriptRoot "native\overlay\release.json"
+    $buildScript  = Join-Path $PSScriptRoot "native\overlay\build.ps1"
+    $buildDir     = Join-Path $PSScriptRoot "native\overlay\build"
+    $targetExe    = Join-Path $buildDir "backporch-overlay.exe"
+
+    if (-not (Test-Path -LiteralPath $manifestPath)) {
+        Write-Host "WARNING: Native overlay manifest not found ($manifestPath); Back Porch will run normally without it." -ForegroundColor Yellow
+        return
+    }
+
+    try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        Write-Host "WARNING: Failed reading native overlay manifest: $_ — Back Porch will run normally without it." -ForegroundColor Yellow
+        return
+    }
+
+    $repo          = ([string]$manifest.repo).Trim()
+    $tag           = ([string]$manifest.tag).Trim()
+    $assetName     = ([string]$manifest.asset).Trim()
+    $checksumAsset = ([string]$manifest.checksum_asset).Trim()
+    if (-not $repo -or -not $tag -or -not $assetName -or -not $checksumAsset) {
+        Write-Host "WARNING: Incomplete native overlay manifest; Back Porch will run normally without it." -ForegroundColor Yellow
+        return
+    }
+
+    if ($ForceLocalBuild) {
+        Write-Step "Building Native DirectComposition Overlay locally (-BuildOverlay, $tag)"
+        try {
+            & $buildScript -Version $tag
+        } catch {
+            Write-Host "WARNING: Local overlay build failed: $_" -ForegroundColor Yellow
+            Write-Host "Native overlay unavailable; Back Porch will run normally without it." -ForegroundColor Yellow
+        }
+        return
+    }
+
+    Write-Step "Checking Native DirectComposition Overlay ($tag)"
+    if (Test-Path -LiteralPath $targetExe) {
+        try {
+            $installedVer = (& $targetExe --version 2>$null | Select-Object -First 1)
+            if ($LASTEXITCODE -eq 0 -and $installedVer -and $installedVer.Trim() -eq $tag) {
+                Write-Host "Native overlay already up to date ($tag)" -ForegroundColor Green
+                return
+            }
+        } catch {}
+    }
+
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("back_porch_overlay_dl_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    $downloaded = $false
+
+    try {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        } catch {}
+
+        $tmpExe = Join-Path $tmpDir $assetName
+        $tmpSha = Join-Path $tmpDir $checksumAsset
+        $baseUrl = "https://github.com/$repo/releases/download/$tag"
+        $headers = @{ "User-Agent" = "BackPorch-Installer" }
+        $token = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } elseif ($env:GH_TOKEN) { $env:GH_TOKEN } else { "" }
+        if ($token) {
+            $headers["Authorization"] = "Bearer $token"
+        }
+
+        try {
+            Write-Host "Downloading $assetName ($tag) from GitHub Releases..." -ForegroundColor Cyan
+            Invoke-WebRequest -Uri "$baseUrl/$assetName" -Headers $headers -OutFile $tmpExe -UseBasicParsing
+            Invoke-WebRequest -Uri "$baseUrl/$checksumAsset" -Headers $headers -OutFile $tmpSha -UseBasicParsing
+            $downloaded = (Test-Path -LiteralPath $tmpExe) -and (Test-Path -LiteralPath $tmpSha)
+        } catch {
+            $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+            if ($ghCmd) {
+                Write-Host "Direct download unavailable ($($_.Exception.Message)); trying GitHub CLI (gh)..." -ForegroundColor Yellow
+                & $ghCmd.Source release download $tag --repo $repo --pattern $assetName --pattern $checksumAsset --dir $tmpDir --clobber 2>$null
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpExe) -and (Test-Path -LiteralPath $tmpSha)) {
+                    $downloaded = $true
+                }
+            }
+        }
+
+        if ($downloaded) {
+            $shaRaw = (Get-Content -LiteralPath $tmpSha -Raw -Encoding UTF8).Trim()
+            if ($shaRaw -notmatch '^([0-9a-fA-F]{64})\b') {
+                throw "Checksum file '$checksumAsset' does not contain a valid SHA-256 hash."
+            }
+            $expectedHash = $Matches[1].ToLowerInvariant()
+            $actualHash = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+                throw "SHA-256 mismatch for $assetName (expected $expectedHash, got $actualHash). Aborting placement."
+            }
+
+            if (-not (Test-Path -LiteralPath $buildDir)) {
+                New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+            }
+            if (Test-Path -LiteralPath $targetExe) {
+                try {
+                    $fs = [System.IO.File]::Open($targetExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                    $fs.Close()
+                } catch {
+                    $swapped = "$targetExe.old.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))"
+                    Move-Item -LiteralPath $targetExe -Destination $swapped -Force
+                }
+            }
+            Move-Item -LiteralPath $tmpExe -Destination $targetExe -Force
+            Write-Host "Installed native overlay $tag (SHA-256 verified) -> $targetExe" -ForegroundColor Green
+            return
+        }
+    } catch {
+        Write-Host "WARNING: Native overlay download/verification failed: $_" -ForegroundColor Yellow
+    } finally {
+        if (Test-Path -LiteralPath $tmpDir) {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Fail-soft fallback: build locally only if MSVC Build Tools are present
+    if ((Test-Path -LiteralPath $buildScript) -and (Test-MsvcBuildToolsAvailable)) {
+        Write-Host "Release download unavailable; MSVC detected — building native overlay locally..." -ForegroundColor Cyan
+        try {
+            & $buildScript -Version $tag
+            return
+        } catch {
+            Write-Host "WARNING: Local fallback overlay build failed: $_" -ForegroundColor Yellow
+        }
+    }
+
+    Write-Host "WARNING: Native overlay unavailable; Back Porch will run normally without it." -ForegroundColor Yellow
+}
+
+# 6. Install or verify pre-built Native DirectComposition Overlay
+Invoke-InstallNativeOverlay -ForceLocalBuild:$BuildOverlay -Skip:$SkipOverlay
 
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Green

@@ -772,7 +772,7 @@ def build_grouped_subtitle_pills(
         if "input_stimulus" in proj_set:
             parts.append(f"Input: {stimulus_label(first.get('input_stimulus'), first.get('input_action'))}")
         if parts:
-            pills.append(" · ".join(parts))
+            pills.append(" ".join(parts))
 
     # 2. display_sync: Display name/res/Hz + VRR + V-Sync + FPS Cap
     if "display_sync" in enabled:
@@ -800,13 +800,13 @@ def build_grouped_subtitle_pills(
             )
             parts.append(f"Cap: {cap_txt}")
         if parts:
-            pills.append(" · ".join(parts))
+            pills.append(" ".join(parts))
 
     # 3. app_settings: Flattened shared Application.settings_json entries (from shared invariant engine)
     if "app_settings" in enabled:
         setting_tokens = inv["group_header"]["app_settings"]
         if setting_tokens:
-            pills.append("Settings: " + " · ".join(setting_tokens))
+            pills.append("Settings: " + " ".join(setting_tokens))
 
     # 4. system_os: System Profile + OS
     if "system_os" in enabled:
@@ -822,7 +822,7 @@ def build_grouped_subtitle_pills(
                 if os_str:
                     parts.append(os_str if parts else f"OS: {os_str}")
         if parts:
-            pills.append(" · ".join(parts))
+            pills.append(" ".join(parts))
 
     # 5. tech_versions: Single unified Tech pill (single vendor color, or smooth multi-vendor gradient)
     if "tech_versions" in enabled:
@@ -885,7 +885,7 @@ def build_grouped_subtitle_pills(
 
         if ordered_tokens:
             families = list(dict.fromkeys(fam for fam, _ in ordered_tokens))
-            pill_text = "Tech: " + " · ".join(tok for _, tok in ordered_tokens)
+            pill_text = "Tech: " + " ".join(tok for _, tok in ordered_tokens)
             if len(families) == 1:
                 style = _vendor_pill_style(families[0], dark_mode=cfg.dark_mode)
             else:
@@ -1014,7 +1014,7 @@ def build_telemetry_omnibus_pills(
     if src_labels:
         src_txt = " + ".join(src_labels)
         src_style = warn_style if len(src_labels) > 1 else info_style
-        pills.append((f"Source: {src_txt} · {n_clause}", src_style))
+        pills.append((f"Source: {src_txt} {n_clause}", src_style))
         n_in_source = True
 
     ci_moe_summary = summarize_ci_moe(
@@ -1035,7 +1035,7 @@ def build_telemetry_omnibus_pills(
         return pills
 
     if om["cases_with_multi_runs"] < 2:
-        kw_lbl = f"{prefix}: n/a (need ≥2 runs/case)" if n_in_source else f"{prefix}: n/a (need ≥2 runs/case) · {n_clause}"
+        kw_lbl = f"{prefix}: n/a (need ≥2 runs/case)" if n_in_source else f"{prefix}: n/a (need ≥2 runs/case) {n_clause}"
         pills.append((kw_lbl, neutral_style))
         _append_tel_ci_pill()
         return pills
@@ -1048,7 +1048,7 @@ def build_telemetry_omnibus_pills(
     else:
         style = warn_style
 
-    kw_lbl = f"{prefix}: {_fmt_p_clause(p_val)}" if n_in_source else f"{prefix}: {_fmt_p_clause(p_val)} · {n_clause}"
+    kw_lbl = f"{prefix}: {_fmt_p_clause(p_val)}" if n_in_source else f"{prefix}: {_fmt_p_clause(p_val)} {n_clause}"
     pills.append((kw_lbl, style))
     _append_tel_ci_pill()
     return pills
@@ -1094,7 +1094,7 @@ def build_omnibus_pills(
             "max_runs_per_case": int(fallback_omnibus.get("max_runs_per_case") or 0),
         }
     runs_clause = _format_runs_clause(run_summary)
-    size_clause = " · ".join(part for part in (n_clause, runs_clause) if part)
+    size_clause = " ".join(part for part in (n_clause, runs_clause) if part)
 
     ci_moe_summary = summarize_ci_moe(
         [ci[2] if (ci := active_latency_ci95(c, metric, latency_stage)) else None for c in chosen]
@@ -1108,12 +1108,12 @@ def build_omnibus_pills(
     mixed_hw_sw = False
     n_in_source = False
     if latency_stage == "END_TO_END":
-        lbl = f"Source: Hardware E2E (OSLTT) · {size_clause}" if size_clause else "Source: Hardware E2E (OSLTT)"
+        lbl = f"Source: Hardware E2E (OSLTT) {size_clause}" if size_clause else "Source: Hardware E2E (OSLTT)"
         pills.append((lbl, ok_style))
         n_in_source = bool(size_clause)
     elif latency_stage == "END_TO_END_CENTROID":
         lbl = (
-            f"Source: Effective / Centroid (OSLTT) · {size_clause}"
+            f"Source: Effective / Centroid (OSLTT) {size_clause}"
             if size_clause
             else "Source: Effective / Centroid (OSLTT)"
         )
@@ -1121,22 +1121,22 @@ def build_omnibus_pills(
         n_in_source = bool(size_clause)
     elif latency_stage == "END_TO_END_T50":
         lbl = (
-            f"Source: Hardware E2E · 50% Rise (t50) · {size_clause}"
+            f"Source: Hardware E2E 50% Rise (t50) {size_clause}"
             if size_clause
-            else "Source: Hardware E2E · 50% Rise (t50)"
+            else "Source: Hardware E2E 50% Rise (t50)"
         )
         pills.append((lbl, ok_style))
         n_in_source = bool(size_clause)
     elif latency_stage == "END_TO_END_T90":
         lbl = (
-            f"Source: Hardware E2E · 90% Complete (t90) · {size_clause}"
+            f"Source: Hardware E2E 90% Complete (t90) {size_clause}"
             if size_clause
-            else "Source: Hardware E2E · 90% Complete (t90)"
+            else "Source: Hardware E2E 90% Complete (t90)"
         )
         pills.append((lbl, ok_style))
         n_in_source = bool(size_clause)
     elif latency_stage == "PC_LATENCY":
-        lbl = f"Source: PC Latency (Software) · {size_clause}" if size_clause else "Source: PC Latency (Software)"
+        lbl = f"Source: PC Latency (Software) {size_clause}" if size_clause else "Source: PC Latency (Software)"
         pills.append((lbl, info_style))
         n_in_source = bool(size_clause)
     else:
@@ -1148,15 +1148,15 @@ def build_omnibus_pills(
         if len(classes) > 1:
             mixed_hw_sw = True
             pills.append(("Source: Mixed HW E2E + SW PC Latency", warn_style))
-            kw_na = f"KW: N/A (mixed HW/SW) · {size_clause}" if size_clause else "KW: N/A (mixed HW/SW)"
+            kw_na = f"KW: N/A (mixed HW/SW) {size_clause}" if size_clause else "KW: N/A (mixed HW/SW)"
             pills.append((kw_na, warn_style))
             return pills
         if classes == {"HARDWARE_MEASUREMENT"}:
-            lbl = f"Source: Hardware E2E (OSLTT) · {size_clause}" if size_clause else "Source: Hardware E2E (OSLTT)"
+            lbl = f"Source: Hardware E2E (OSLTT) {size_clause}" if size_clause else "Source: Hardware E2E (OSLTT)"
             pills.append((lbl, ok_style))
             n_in_source = bool(size_clause)
         elif classes == {"SOFTWARE_ESTIMATE"}:
-            lbl = f"Source: PC Latency (Software) · {size_clause}" if size_clause else "Source: PC Latency (Software)"
+            lbl = f"Source: PC Latency (Software) {size_clause}" if size_clause else "Source: PC Latency (Software)"
             pills.append((lbl, info_style))
             n_in_source = bool(size_clause)
 
@@ -1206,7 +1206,7 @@ def build_omnibus_pills(
     else:
         kw_style = warn_style
 
-    pills.append((f"{prefix}: " + " · ".join(clauses), kw_style))
+    pills.append((f"{prefix}: " + " ".join(clauses), kw_style))
     _append_ci_pill()
     return pills
 
@@ -1315,14 +1315,17 @@ def _draw_empty_message(fig: Figure, title: str, message: str, pal: dict[str, st
 
 
 def _wrap_pill_text(text: str, max_chars: int) -> str:
-    """Wrap a long compound ' · '-delimited pill onto clean multi-line breaks without mid-token splits."""
-    if len(text) <= max_chars or " · " not in text:
+    """Wrap a long compound pill onto clean multi-line breaks without mid-word splits."""
+    if len(text) <= max_chars:
         return text
-    tokens = text.split(" · ")
+    sep = " · " if " · " in text else " "
+    tokens = text.split(sep)
+    if len(tokens) <= 1:
+        return text
     lines: list[str] = []
     cur = tokens[0]
     for tok in tokens[1:]:
-        candidate = f"{cur} · {tok}"
+        candidate = f"{cur}{sep}{tok}"
         if len(candidate) <= max_chars:
             cur = candidate
         else:

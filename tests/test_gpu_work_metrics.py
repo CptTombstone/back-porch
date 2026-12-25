@@ -482,7 +482,7 @@ class TestGpuWorkMetrics(unittest.TestCase):
                 c_set, pills = build_grouped_subtitle_pills(cases, {}, cfg, fallback_omnibus=om)
                 pill_texts = [p[0] if isinstance(p, tuple) else p for p in pills]
                 self.assertTrue(
-                    any("Source: PresentMon · n = 8 runs" == t for t in pill_texts),
+                    any("Source: PresentMon n = 8 runs" == t for t in pill_texts),
                     f"Expected PresentMon source pill for GPU Work Index, got {pill_texts}",
                 )
                 self.assertTrue(
@@ -511,7 +511,7 @@ class TestGpuWorkMetrics(unittest.TestCase):
                 _, p_pills = build_grouped_subtitle_pills(cases, {}, pareto_cfg, fallback_omnibus=om)
                 p_texts = [p[0] if isinstance(p, tuple) else p for p in p_pills]
                 self.assertTrue(
-                    any("Source: PresentMon · n = 8 runs" == t for t in p_texts),
+                    any("Source: PresentMon n = 8 runs" == t for t in p_texts),
                     f"Expected PresentMon source pill for non-latency Pareto, got {p_texts}",
                 )
                 self.assertTrue(
@@ -535,14 +535,14 @@ class TestGpuWorkMetrics(unittest.TestCase):
                 cfx_texts = [
                     p[0] for p in build_telemetry_omnibus_pills(cfx_cases, "gpu_work_index_pct", total_measured=2)
                 ]
-                self.assertTrue(any("Source: CapFrameX · n = 8 runs" == t for t in cfx_texts), cfx_texts)
+                self.assertTrue(any("Source: CapFrameX n = 8 runs" == t for t in cfx_texts), cfx_texts)
 
                 mixed_cases = [by_id[c1], cfx_cases[1]]
                 mixed_texts = [
                     p[0] for p in build_telemetry_omnibus_pills(mixed_cases, "gpu_work_index_pct", total_measured=2)
                 ]
                 self.assertTrue(
-                    any("Source: PresentMon + CapFrameX · n = 8 runs" == t for t in mixed_texts), mixed_texts
+                    any("Source: PresentMon + CapFrameX n = 8 runs" == t for t in mixed_texts), mixed_texts
                 )
 
 

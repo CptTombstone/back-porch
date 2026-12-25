@@ -301,4 +301,4 @@ def build_sc_chart_studio_pill(cases: Sequence[dict[str, Any]]) -> str | None:
         if not any(sn in p for p in parts):
             parts.append(f"Shard {sn}")
 
-    return "SC: " + " · ".join(parts)
+    return "SC: " + " ".join(parts)
