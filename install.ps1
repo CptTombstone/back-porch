@@ -11,7 +11,8 @@ param(
     [switch]$Force,
     [switch]$NoPause,
     [switch]$BuildOverlay,
-    [switch]$SkipOverlay
+    [switch]$SkipOverlay,
+    [switch]$SkipBridge
 )
 
 $ErrorActionPreference = "Stop"
@@ -508,8 +509,212 @@ function Invoke-InstallNativeOverlay {
     Write-Host "WARNING: Native overlay unavailable; Back Porch will run normally without it." -ForegroundColor Yellow
 }
 
+function Test-BridgeVersionMatch {
+    param(
+        [string]$RawOutput,
+        [string]$ExpectedTag
+    )
+
+    if (-not $RawOutput -or -not $ExpectedTag) {
+        return $false
+    }
+    $firstLine = ($RawOutput -split "`r?`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -First 1)
+    if (-not $firstLine) {
+        return $false
+    }
+    $ver = $firstLine.Trim()
+    if ($ver -eq $ExpectedTag) {
+        return $true
+    }
+    $normExpected = $ExpectedTag.TrimStart('v', 'V')
+    if ($ver -match '(?:^|\s)v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)$') {
+        return ($Matches[1] -eq $normExpected)
+    }
+    return $false
+}
+
+function Invoke-InstallPresentMonBridge {
+    param(
+        [switch]$Skip
+    )
+
+    if ($Skip) {
+        Write-Step "Skipping PresentMon Bridge (-SkipBridge)"
+        return
+    }
+
+    $targetDir    = Join-Path $PSScriptRoot "native\presentmon-bridge"
+    $manifestPath = Join-Path $targetDir "release.json"
+
+    if (-not (Test-Path -LiteralPath $manifestPath)) {
+        Write-Host "WARNING: PresentMon Bridge manifest not found ($manifestPath); Back Porch will run normally without it." -ForegroundColor Yellow
+        return
+    }
+
+    try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        Write-Host "WARNING: Failed reading PresentMon Bridge manifest: $_ - Back Porch will run normally without it." -ForegroundColor Yellow
+        return
+    }
+
+    $repo          = ([string]$manifest.repo).Trim()
+    $tag           = ([string]$manifest.tag).Trim()
+    $assetName     = ([string]$manifest.asset).Trim()
+    $checksumAsset = ([string]$manifest.checksum_asset).Trim()
+    $exeName       = if ($manifest.exe_name) { ([string]$manifest.exe_name).Trim() } else { "presentmon-bridge.exe" }
+    $requiredFiles = @()
+    if ($manifest.required_files) {
+        foreach ($rf in @($manifest.required_files)) {
+            $t = ([string]$rf).Trim()
+            if ($t) { $requiredFiles += $t }
+        }
+    }
+    if ($requiredFiles.Count -eq 0) {
+        $requiredFiles = @($exeName, "PresentMonAPI2Loader.dll")
+    }
+    if (-not $repo -or -not $tag -or -not $assetName -or -not $checksumAsset) {
+        Write-Host "WARNING: Incomplete PresentMon Bridge manifest; Back Porch will run normally without it." -ForegroundColor Yellow
+        return
+    }
+
+    $targetExe = Join-Path $targetDir $exeName
+
+    Write-Step "Checking PresentMon Bridge ($tag)"
+    $allRequiredPresent = $true
+    foreach ($rf in $requiredFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $targetDir $rf))) {
+            $allRequiredPresent = $false
+            break
+        }
+    }
+
+    if ($allRequiredPresent -and (Test-Path -LiteralPath $targetExe)) {
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $targetExe
+            $psi.Arguments = "--version"
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            if ($proc.WaitForExit(10000)) {
+                $installedOut = $outTask.GetAwaiter().GetResult()
+                $null = $errTask.GetAwaiter().GetResult()
+                if ($proc.ExitCode -eq 0 -and (Test-BridgeVersionMatch -RawOutput $installedOut -ExpectedTag $tag)) {
+                    Write-Host "[OK] PresentMon Bridge already up to date ($tag)" -ForegroundColor Green
+                    return
+                }
+            } else {
+                try { $proc.Kill() } catch {}
+            }
+        } catch {}
+    }
+
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("back_porch_bridge_dl_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    $downloaded = $false
+
+    try {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        } catch {}
+
+        $tmpZip  = Join-Path $tmpDir $assetName
+        $tmpSha  = Join-Path $tmpDir $checksumAsset
+        $baseUrl = "https://github.com/$repo/releases/download/$tag"
+        $headers = @{ "User-Agent" = "BackPorch-Installer" }
+        $token = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } elseif ($env:GH_TOKEN) { $env:GH_TOKEN } else { "" }
+        if ($token) {
+            $headers["Authorization"] = "Bearer $token"
+        }
+
+        try {
+            Write-Host "Downloading $assetName ($tag) from GitHub Releases..." -ForegroundColor Cyan
+            Invoke-WebRequest -Uri "$baseUrl/$assetName" -Headers $headers -OutFile $tmpZip -UseBasicParsing
+            Invoke-WebRequest -Uri "$baseUrl/$checksumAsset" -Headers $headers -OutFile $tmpSha -UseBasicParsing
+            $downloaded = (Test-Path -LiteralPath $tmpZip) -and (Test-Path -LiteralPath $tmpSha)
+        } catch {
+            $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+            if ($ghCmd) {
+                Write-Host "Direct download unavailable ($($_.Exception.Message)); trying GitHub CLI (gh)..." -ForegroundColor Yellow
+                & $ghCmd.Source release download $tag --repo $repo --pattern $assetName --pattern $checksumAsset --dir $tmpDir --clobber 2>$null
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpZip) -and (Test-Path -LiteralPath $tmpSha)) {
+                    $downloaded = $true
+                }
+            }
+        }
+
+        if ($downloaded) {
+            $shaRaw = (Get-Content -LiteralPath $tmpSha -Raw -Encoding UTF8).Trim()
+            if ($shaRaw -notmatch '^([0-9a-fA-F]{64})\b') {
+                throw "Checksum file '$checksumAsset' does not contain a valid SHA-256 hash."
+            }
+            $expectedHash = $Matches[1].ToLowerInvariant()
+            $actualHash = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+                throw "SHA-256 mismatch for $assetName (expected $expectedHash, got $actualHash). Aborting placement."
+            }
+
+            $extractDir = Join-Path $tmpDir "extracted"
+            Expand-Archive -LiteralPath $tmpZip -DestinationPath $extractDir -Force
+
+            $extractedFiles = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File)
+            $stagedFiles = @()
+            foreach ($rf in $requiredFiles) {
+                $match = $extractedFiles | Where-Object { $_.Name -ieq $rf } | Select-Object -First 1
+                if (-not $match) {
+                    throw "Archive '$assetName' is missing required file '$rf'. Aborting placement."
+                }
+                $stagedFiles += @{ Name = $rf; Source = $match.FullName }
+            }
+            foreach ($optName in @("THIRD_PARTY_NOTICES.txt")) {
+                $optMatch = $extractedFiles | Where-Object { $_.Name -ieq $optName } | Select-Object -First 1
+                if ($optMatch) {
+                    $stagedFiles += @{ Name = $optName; Source = $optMatch.FullName }
+                }
+            }
+
+            if (-not (Test-Path -LiteralPath $targetDir)) {
+                New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+            }
+
+            foreach ($item in $stagedFiles) {
+                $destPath = Join-Path $targetDir $item.Name
+                if (Test-Path -LiteralPath $destPath) {
+                    try {
+                        $fs = [System.IO.File]::Open($destPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                        $fs.Close()
+                    } catch {
+                        $swapped = "$destPath.old.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))"
+                        Move-Item -LiteralPath $destPath -Destination $swapped -Force
+                    }
+                }
+                Move-Item -LiteralPath $item.Source -Destination $destPath -Force
+            }
+
+            Write-Host "[OK] Installed PresentMon Bridge $tag (SHA-256 verified) -> $targetDir" -ForegroundColor Green
+            return
+        }
+    } catch {
+        Write-Host "WARNING: PresentMon Bridge download/verification failed: $_" -ForegroundColor Yellow
+    } finally {
+        if (Test-Path -LiteralPath $tmpDir) {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Write-Host "WARNING: PresentMon Bridge unavailable; Back Porch will run normally without it." -ForegroundColor Yellow
+}
+
 # 6. Install or verify pre-built Native DirectComposition Overlay
 Invoke-InstallNativeOverlay -ForceLocalBuild:$BuildOverlay -Skip:$SkipOverlay
+
+# 7. Install or verify pre-built PresentMon Bridge
+Invoke-InstallPresentMonBridge -Skip:$SkipBridge
 
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Green

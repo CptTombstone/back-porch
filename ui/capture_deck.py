@@ -234,24 +234,54 @@ def open_watcher_settings_dialog(
                     ).classes("ll-btn-secondary text-xs px-2.5 shrink-0")
 
             with ui.column().classes("w-full pt-3 ll-divider-t gap-2.5"):
-                ui.label("PresentMon Bridge (Managed SDK Backend)").classes("ll-section-label")
+                init_avail = check_bridge_availability((s.presentmon_bridge_path or "").strip())
+
+                def _bridge_badge_state(avail: dict[str, Any]) -> tuple[str, str]:
+                    if not avail["available"]:
+                        return str(avail["reason"]), "ll-badge-warn"
+                    if avail.get("version_status") == "outdated":
+                        return str(avail["reason"]), "ll-badge-warn"
+                    return str(avail["reason"]), "ll-badge-ok"
+
+                init_b_txt, init_b_cls = _bridge_badge_state(init_avail)
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    ui.label("PresentMon Bridge (Managed SDK Backend)").classes("ll-section-label")
+                    bridge_status_badge = ui.label(init_b_txt).classes(f"ll-badge {init_b_cls} text-[0.66rem]")
+
                 bridge_in = ui.input(
-                    "presentmon-bridge.exe Path (blank = auto-detect sibling repo build)",
+                    "Custom presentmon-bridge.exe Path (blank = bundled native/presentmon-bridge/)",
                     value=s.presentmon_bridge_path,
-                    placeholder=r"e.g. D:\Development\presentmon-bridge\build\Release\presentmon-bridge.exe",
+                    placeholder=r"Leave blank for bundled default, or enter custom path to presentmon-bridge.exe",
                 ).props("dense outlined").classes("w-full ll-num")
                 bridge_status_lbl = ui.label("").classes("text-[0.6875rem] ll-num ll-text-muted")
 
-                async def _refresh_bridge_probe(run_inspect: bool = False) -> None:
-                    path_val = (bridge_in.value or "").strip()
-                    avail = check_bridge_availability(path_val)
+                def _apply_bridge_avail_ui(avail: dict[str, Any]) -> None:
+                    b_txt, b_cls = _bridge_badge_state(avail)
+                    if not bridge_status_badge.is_deleted:
+                        bridge_status_badge.set_text(b_txt)
+                        bridge_status_badge.classes(replace=f"ll-badge {b_cls} text-[0.66rem]")
+                    if bridge_status_lbl.is_deleted:
+                        return
                     if not avail["available"]:
                         bridge_status_lbl.set_text(f"Unavailable: {avail['reason']}")
                         bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-warning")
                         return
-                    if not run_inspect:
-                        bridge_status_lbl.set_text(f"Ready: {avail['exe_path']} (PresentMonAPI2Loader.dll verified)")
-                        bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-positive")
+                    src_lbl = "Custom" if avail.get("source") == "custom" else "Bundled"
+                    bridge_status_lbl.set_text(
+                        f"{src_lbl}: {avail['exe_path']} (PresentMonAPI2Loader.dll verified)"
+                    )
+                    lbl_cls = (
+                        "text-[0.6875rem] ll-num ll-text-warning"
+                        if avail.get("version_status") == "outdated"
+                        else "text-[0.6875rem] ll-num ll-text-positive"
+                    )
+                    bridge_status_lbl.classes(replace=lbl_cls)
+
+                async def _refresh_bridge_probe(run_inspect: bool = False) -> None:
+                    path_val = (bridge_in.value or "").strip()
+                    avail = await run.io_bound(check_bridge_availability, path_val)
+                    _apply_bridge_avail_ui(avail)
+                    if not avail["available"] or not run_inspect:
                         return
                     try:
                         info = await run.io_bound(inspect_bridge, path_val)
@@ -268,14 +298,7 @@ def open_watcher_settings_dialog(
                         bridge_status_lbl.set_text(f"Inspect failed: {exc}")
                         bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-danger")
 
-                # Sync initial probe (no subprocess)
-                init_avail = check_bridge_availability((bridge_in.value or "").strip())
-                if init_avail["available"]:
-                    bridge_status_lbl.set_text(f"Ready: {init_avail['exe_path']} (PresentMonAPI2Loader.dll verified)")
-                    bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-positive")
-                else:
-                    bridge_status_lbl.set_text(f"Unavailable: {init_avail['reason']}")
-                    bridge_status_lbl.classes(replace="text-[0.6875rem] ll-num ll-text-warning")
+                _apply_bridge_avail_ui(init_avail)
 
                 with ui.grid(columns=2).classes("w-full gap-2.5"):
                     bridge_dur_in = ui.number(
@@ -1418,13 +1441,19 @@ def create_capture_drawer(
 
                     with ui.row().classes("w-full items-center justify-between gap-1 text-[0.6875rem]"):
                         with ui.row().classes("items-center gap-1.5 min-w-0 flex-1"):
-                            ui.element("span").classes("ll-dot").style(
-                                "background-color: var(--ll-positive);"
-                                if b_avail["available"]
-                                else "background-color: var(--ll-danger);"
+                            dot_color = (
+                                "var(--ll-warning)"
+                                if (b_avail["available"] and b_avail.get("version_status") == "outdated")
+                                else ("var(--ll-positive)" if b_avail["available"] else "var(--ll-danger)")
+                            )
+                            ui.element("span").classes("ll-dot").style(f"background-color: {dot_color};")
+                            default_bridge_status = (
+                                b_avail["reason"]
+                                if b_avail.get("version_status") in ("matching", "outdated", "dev")
+                                else "Bridge Ready (SDK)"
                             )
                             status_txt = (
-                                deck_state.get("bridge_inspect_text") or "Bridge Ready (SDK)"
+                                deck_state.get("bridge_inspect_text") or default_bridge_status
                                 if b_avail["available"]
                                 else b_avail["reason"]
                             )

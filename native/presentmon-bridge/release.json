@@ -1,0 +1,11 @@
+{
+  "repo": "CptTombstone/presentmon-bridge",
+  "tag": "v0.2.0",
+  "asset": "presentmon-bridge-win64.zip",
+  "checksum_asset": "presentmon-bridge-win64.zip.sha256",
+  "exe_name": "presentmon-bridge.exe",
+  "required_files": [
+    "presentmon-bridge.exe",
+    "PresentMonAPI2Loader.dll"
+  ]
+}

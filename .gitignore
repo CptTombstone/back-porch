@@ -17,3 +17,6 @@ lab_settings.json
 native/overlay/build/
 native/overlay/**/*.obj
 native/overlay/**/*.pdb
+native/presentmon-bridge/*.exe
+native/presentmon-bridge/*.dll
+native/presentmon-bridge/THIRD_PARTY_NOTICES.txt

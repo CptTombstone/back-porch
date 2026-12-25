@@ -564,6 +564,23 @@ def publish_release(
         overlay_exe = BASE_DIR / "native" / "overlay" / "build" / "backporch-overlay.exe"
         has_overlay_exe = overlay_exe.is_file()
 
+        bridge_dir = BASE_DIR / "native" / "presentmon-bridge"
+        has_bridge_bundle = (
+            (bridge_dir / "presentmon-bridge.exe").is_file()
+            and (bridge_dir / "PresentMonAPI2Loader.dll").is_file()
+        )
+        bridge_bundle_files: list[tuple[str, Path]] = []
+        if has_bridge_bundle:
+            for fname in (
+                "presentmon-bridge.exe",
+                "PresentMonAPI2Loader.dll",
+                "THIRD_PARTY_NOTICES.txt",
+                "release.json",
+            ):
+                cand = bridge_dir / fname
+                if cand.is_file():
+                    bridge_bundle_files.append((f"native/presentmon-bridge/{fname}", cand))
+
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         pub_names = sorted({c["project_name"] for c in case_summaries})
         md_lines = [
@@ -590,6 +607,10 @@ def publish_release(
         if has_overlay_exe:
             md_lines.append(
                 "- `native/overlay/build/backporch-overlay.exe` — Standalone MPO-safe DirectComposition HUD overlay binary."
+            )
+        if has_bridge_bundle:
+            md_lines.append(
+                "- `native/presentmon-bridge/` — Bundled PresentMon Bridge SDK executable, loader DLL, and third-party notices."
             )
         md_lines += [
             "",
@@ -623,6 +644,8 @@ def publish_release(
                 zf.write(src_file, arcname=arc)
             if has_overlay_exe:
                 zf.write(overlay_exe, arcname="native/overlay/build/backporch-overlay.exe")
+            for arc, src_file in bridge_bundle_files:
+                zf.write(src_file, arcname=arc)
 
     return out_path
 

@@ -314,6 +314,40 @@ class PublishReleaseTests(unittest.TestCase):
                 self.assertIsNotNone(priv_row)
                 self.assertEqual(priv_row["status"], "COMPLETED-PRIVATE")
 
+    def test_publish_release_includes_bundled_presentmon_bridge_when_present(self) -> None:
+        from unittest.mock import patch
+        import publish_release as pr_mod
+
+        with tempfile.TemporaryDirectory(prefix="llab_test_pub_bridge_") as tmp_dir:
+            root = Path(tmp_dir)
+            src_db = root / "source.db"
+            out_zip = root / "release_bridge.zip"
+            self._seed_sample_db(src_db)
+
+            bridge_dir = root / "native" / "presentmon-bridge"
+            bridge_dir.mkdir(parents=True, exist_ok=True)
+            (bridge_dir / "presentmon-bridge.exe").write_bytes(b"MZ-BRIDGE")
+            (bridge_dir / "PresentMonAPI2Loader.dll").write_bytes(b"MZ-DLL")
+            (bridge_dir / "THIRD_PARTY_NOTICES.txt").write_text("MIT License", encoding="utf-8")
+            (bridge_dir / "release.json").write_text('{"tag": "v0.2.0"}', encoding="utf-8")
+
+            with patch.object(pr_mod, "BASE_DIR", root):
+                publish_release(
+                    "bridge-bundle-v1",
+                    db_path=src_db,
+                    settings_path=root / "missing_settings.json",
+                    out_zip=out_zip,
+                    include_raw_captures=False,
+                )
+
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("native/presentmon-bridge/presentmon-bridge.exe", names)
+                self.assertIn("native/presentmon-bridge/PresentMonAPI2Loader.dll", names)
+                self.assertIn("native/presentmon-bridge/THIRD_PARTY_NOTICES.txt", names)
+                self.assertIn("native/presentmon-bridge/release.json", names)
+                self.assertIn("native/presentmon-bridge/", zf.read("README.md").decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

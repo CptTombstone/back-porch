@@ -14,8 +14,14 @@ from capture.presentmon_bridge import (
     BridgeSnapshot,
     PresentMonBridgeController,
     check_bridge_availability,
+    compare_bridge_version,
+    default_bridge_exe_path,
+    expected_bridge_version,
     infer_target_process_from_case,
     is_lossless_scaling_case,
+    load_bridge_release_manifest,
+    query_bridge_version,
+    resolve_bridge_exe_path,
 )
 from capture.watcher import CaptureManager, CaptureSettings, EventBus
 from db import get_connection, init_db
@@ -497,6 +503,153 @@ class TestPresentMonBridgeIntegration(unittest.TestCase):
         dot, lbl = resolve_capture_header_status(idle_osltt, bridge_snap=BridgeSnapshot(state="ERROR", last_error="boom"))
         self.assertEqual(dot, HEADER_STATUS_DOT_COLORS["error"])
         self.assertEqual(lbl, "Capture Error")
+
+    def test_release_manifest_parsing_and_expected_version(self) -> None:
+        manifest = load_bridge_release_manifest()
+        self.assertIsNotNone(manifest)
+        assert manifest is not None
+        self.assertEqual(manifest["repo"], "CptTombstone/presentmon-bridge")
+        self.assertEqual(manifest["tag"], "v0.2.0")
+        self.assertEqual(manifest["asset"], "presentmon-bridge-win64.zip")
+        self.assertEqual(manifest["checksum_asset"], "presentmon-bridge-win64.zip.sha256")
+        self.assertEqual(manifest["exe_name"], "presentmon-bridge.exe")
+        self.assertEqual(
+            manifest["required_files"],
+            ["presentmon-bridge.exe", "PresentMonAPI2Loader.dll"],
+        )
+        self.assertEqual(expected_bridge_version(), "v0.2.0")
+
+        with tempfile.TemporaryDirectory(prefix="llab_bridge_nomani_") as td:
+            root = Path(td)
+            self.assertIsNone(load_bridge_release_manifest(root))
+            self.assertIsNone(expected_bridge_version(root))
+
+            bad_dir = root / "native" / "presentmon-bridge"
+            bad_dir.mkdir(parents=True, exist_ok=True)
+            (bad_dir / "release.json").write_text("{not-json", encoding="utf-8")
+            self.assertIsNone(load_bridge_release_manifest(root))
+
+    def test_path_resolution_precedence_custom_over_bundled_and_settings_load(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="llab_bridge_prec_") as td:
+            root = Path(td)
+            bundled_dir = root / "native" / "presentmon-bridge"
+            bundled_dir.mkdir(parents=True, exist_ok=True)
+            (bundled_dir / "release.json").write_text(
+                json.dumps(
+                    {
+                        "repo": "CptTombstone/presentmon-bridge",
+                        "tag": "v0.2.0",
+                        "asset": "presentmon-bridge-win64.zip",
+                        "checksum_asset": "presentmon-bridge-win64.zip.sha256",
+                        "exe_name": "presentmon-bridge.exe",
+                        "required_files": ["presentmon-bridge.exe", "PresentMonAPI2Loader.dll"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Neither bundled binary exists -> unresolved & Not installed
+            self.assertEqual(default_bridge_exe_path(root), "")
+            self.assertIsNone(resolve_bridge_exe_path("", repo_root=root))
+            avail_missing = check_bridge_availability("", repo_root=root)
+            self.assertFalse(avail_missing["available"])
+            self.assertEqual(avail_missing["version_status"], "missing")
+            self.assertEqual(avail_missing["source"], "none")
+            self.assertIn("install.ps1", avail_missing["reason"])
+
+            # Exe alone (missing DLL) -> bundled default NOT returned
+            bundled_exe = bundled_dir / "presentmon-bridge.exe"
+            bundled_exe.write_bytes(b"MZ" + b"\x00" * 2048)
+            self.assertEqual(default_bridge_exe_path(root), "")
+            self.assertIsNone(resolve_bridge_exe_path("", repo_root=root))
+
+            # Both exe and DLL present -> Priority 2 bundled default resolves
+            bundled_dll = bundled_dir / "PresentMonAPI2Loader.dll"
+            bundled_dll.write_bytes(b"MZ" + b"\x00" * 2048)
+            self.assertEqual(Path(default_bridge_exe_path(root)), bundled_exe.resolve())
+            self.assertEqual(resolve_bridge_exe_path("", repo_root=root), bundled_exe.resolve())
+
+            with patch("capture.presentmon_bridge.query_bridge_version", return_value="v0.2.0"):
+                avail_bundled = check_bridge_availability("", repo_root=root)
+            self.assertTrue(avail_bundled["available"])
+            self.assertEqual(avail_bundled["source"], "bundled")
+            self.assertEqual(Path(avail_bundled["exe_path"]), bundled_exe.resolve())
+            self.assertEqual(avail_bundled["version_status"], "matching")
+            self.assertEqual(avail_bundled["reason"], "Ready (v0.2.0)")
+
+            # Priority 1: explicit custom path always wins over bundled default
+            custom_dir = root / "dev_bridge"
+            custom_dir.mkdir(parents=True, exist_ok=True)
+            custom_exe = custom_dir / "presentmon-bridge.exe"
+            custom_dll = custom_dir / "PresentMonAPI2Loader.dll"
+            custom_exe.write_bytes(b"MZ" + b"\x00" * 2048)
+            custom_dll.write_bytes(b"MZ" + b"\x00" * 2048)
+
+            self.assertEqual(resolve_bridge_exe_path(str(custom_exe), repo_root=root), custom_exe)
+            with patch("capture.presentmon_bridge.query_bridge_version", return_value="v0.2.0"):
+                avail_custom = check_bridge_availability(str(custom_exe), repo_root=root)
+            self.assertTrue(avail_custom["available"])
+            self.assertEqual(avail_custom["source"], "custom")
+            self.assertEqual(Path(avail_custom["exe_path"]), custom_exe)
+
+            # CaptureSettings.load() keeps blank path blank (dynamic bundled lookup) and preserves custom path
+            settings_blank = root / "blank_settings.json"
+            settings_blank.write_text(json.dumps({"presentmon_bridge_path": ""}), encoding="utf-8")
+            self.assertEqual(CaptureSettings.load(settings_blank).presentmon_bridge_path, "")
+
+            settings_custom = root / "custom_settings.json"
+            settings_custom.write_text(json.dumps({"presentmon_bridge_path": str(custom_exe)}), encoding="utf-8")
+            self.assertEqual(CaptureSettings.load(settings_custom).presentmon_bridge_path, str(custom_exe))
+
+    def test_version_comparison_and_cached_subprocess_query(self) -> None:
+        # Missing
+        missing = compare_bridge_version(None, "v0.2.0", exists=False)
+        self.assertEqual(missing["status"], "missing")
+        self.assertIn("install.ps1", missing["summary"])
+
+        # Matching exact and common CLI output formats
+        for raw in ("v0.2.0", "0.2.0", "presentmon-bridge v0.2.0", "presentmon-bridge 0.2.0"):
+            m = compare_bridge_version(raw, "v0.2.0", exists=True)
+            self.assertEqual(m["status"], "matching", raw)
+            self.assertEqual(m["installed_version"], "v0.2.0")
+            self.assertEqual(m["summary"], "Ready (v0.2.0)")
+
+        # Outdated
+        out = compare_bridge_version("v0.1.0", "v0.2.0", exists=True)
+        self.assertEqual(out["status"], "outdated")
+        self.assertIn("v0.1.0 -> v0.2.0", out["summary"])
+        self.assertIn("install.ps1", out["summary"])
+
+        # Dev
+        dev = compare_bridge_version("dev", "v0.2.0", exists=True)
+        self.assertEqual(dev["status"], "dev")
+        self.assertIn("dev", dev["summary"])
+
+        # Unknown
+        unk = compare_bridge_version(None, "v0.2.0", exists=True)
+        self.assertEqual(unk["status"], "unknown")
+        self.assertEqual(unk["summary"], "Ready")
+
+        # Subprocess caching by (path, mtime_ns, size)
+        with tempfile.TemporaryDirectory(prefix="llab_bridge_vercache_") as td:
+            exe = Path(td) / "presentmon-bridge.exe"
+            exe.write_bytes(b"MZ" + b"\x00" * 2048)
+
+            fake_proc = type("_Proc", (), {"returncode": 0, "stdout": "presentmon-bridge v0.2.0\n", "stderr": ""})()
+            with patch("capture.presentmon_bridge.subprocess.run", return_value=fake_proc) as run_mock:
+                v1 = query_bridge_version(exe)
+                v2 = query_bridge_version(exe)
+                self.assertEqual(v1, "v0.2.0")
+                self.assertEqual(v2, "v0.2.0")
+                self.assertEqual(run_mock.call_count, 1)
+
+            # Updating file size invalidates cache entry
+            exe.write_bytes(b"MZ" + b"\x00" * 4096)
+            fake_proc2 = type("_Proc", (), {"returncode": 0, "stdout": "v0.3.0\n", "stderr": ""})()
+            with patch("capture.presentmon_bridge.subprocess.run", return_value=fake_proc2) as run_mock2:
+                v3 = query_bridge_version(exe)
+                self.assertEqual(v3, "v0.3.0")
+                self.assertEqual(run_mock2.call_count, 1)
 
 
 if __name__ == "__main__":

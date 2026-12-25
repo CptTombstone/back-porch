@@ -43,7 +43,6 @@ from capture.presentmon_bridge import (
     BridgeSnapshot,
     PresentMonBridgeController,
     check_bridge_availability,
-    default_bridge_exe_path,
     infer_target_process_from_case,
     is_lossless_scaling_process,
     play_audio_cue,
@@ -181,7 +180,7 @@ class CaptureSettings:
     hotkey_combo: str = "Shift+PageDown"
     hotkey_mode: str = "START_ONLY"  # 'START_ONLY' | 'TOGGLE'
     capture_source: str = "WATCH_FOLDERS"  # 'WATCH_FOLDERS' | 'PRESENTMON_BRIDGE'
-    presentmon_bridge_path: str = ""  # blank -> auto-detect ../presentmon-bridge/build/Release/presentmon-bridge.exe
+    presentmon_bridge_path: str = ""  # blank -> bundled native/presentmon-bridge/presentmon-bridge.exe
     bridge_audio_cues: bool = True
     bridge_poll_ms: int = 250
     bridge_auto_stop_idle_ms: int = 2000
@@ -333,13 +332,10 @@ class CaptureSettings:
                     elif "target_precision_ms" not in merged:
                         merged["target_precision_ms"] = merged["ci_target_latency_ms"]
                     valid_fields = set(cls.__dataclass_fields__)
-                    loaded = cls(**{k: v for k, v in merged.items() if k in valid_fields})
-                    if not (loaded.presentmon_bridge_path or "").strip():
-                        loaded.presentmon_bridge_path = default_bridge_exe_path()
-                    return loaded
+                    return cls(**{k: v for k, v in merged.items() if k in valid_fields})
             except Exception:
                 pass
-        return cls(presentmon_bridge_path=default_bridge_exe_path())
+        return cls()
 
     def save(self, path: Path = SETTINGS_PATH) -> None:
         path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
@@ -1795,8 +1791,8 @@ class CaptureManager:
 
     # --- Managed PresentMon Bridge Backend ---
 
-    def bridge_availability(self) -> dict[str, Any]:
-        return check_bridge_availability(self.settings.presentmon_bridge_path)
+    def bridge_availability(self, *, query_version: bool = True) -> dict[str, Any]:
+        return check_bridge_availability(self.settings.presentmon_bridge_path, query_version=query_version)
 
     def configure_bridge_target(self, process_name: str, *, require_fullscreen: bool | None = None) -> None:
         with self._lock:

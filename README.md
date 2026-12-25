@@ -56,7 +56,8 @@ git clone https://github.com/CptTombstone/back-porch.git
 cd back-porch
 ```
 
-1. Double-click **`install.bat`** (or run `.\install.ps1` in PowerShell). This verifies Python 3.11+, creates `.venv`, installs `requirements.txt`, verifies package imports, and initializes `back_porch.db` (or automatically migrates an existing `latency_lab.db`).
+1. Double-click **`install.bat`** (or run `.\install.ps1` in PowerShell). This verifies Python 3.11+, creates `.venv`, installs `requirements.txt`, verifies package imports, initializes `back_porch.db` (or automatically migrates an existing `latency_lab.db`), and automatically downloads + SHA-256 verifies both **`presentmon-bridge`** (`native/presentmon-bridge/`) and **`backporch-overlay`** (`native/overlay/build/`) from GitHub Releases (pass `-SkipBridge` or `-SkipOverlay` to skip either binary).
+   * **Intel PresentMon Service prerequisite:** `install.ps1` handles `presentmon-bridge` and `backporch-overlay` automatically, but you still need the **Intel PresentMon Service** installed once on Windows for PresentMon Bridge live captures. Any custom `presentmon-bridge.exe` path set in `lab_settings.json` (Live Capture -> Settings) always takes priority over the bundled default.
    * **Fetch latest public dataset:** Run `.\install.ps1 -FetchLatestDb` (or answer `y` when prompted on a fresh install) to download the latest release dataset ZIP from GitHub Releases, extract the database, and run automatic schema migration. Add `-Force` to overwrite an existing local DB (the previous DB is always backed up to `.bak` first).
    * *(To perform a clean rebuild of `.venv` later, run `.\install.ps1 -RecreateVenv`.)*
 2. Double-click **`run.bat`** to start Back Porch (it will run `install.bat` automatically if `.venv` does not exist yet).
@@ -146,7 +147,9 @@ back-porch/
 ├── analysis/                # Shared domain math: metrics, invariants, settings, pareto, patterns, compare, waveform, environment
 ├── capture/                 # PresentMon Bridge, Folder Watcher, Auto-Converge, Global Hotkey & Host Env Snapshot
 ├── drivers/                 # OSLTT 2.0 serial controller + edge-detection processor & Star Citizen telemetry
-├── native/overlay/          # Standalone C++20 DirectComposition MPO-safe HUD overlay & build script
+├── native/
+│   ├── overlay/             # Standalone C++20 DirectComposition MPO-safe HUD overlay, manifest & build script
+│   └── presentmon-bridge/   # Pinned release manifest & auto-fetched PresentMon Bridge binaries
 ├── parsers/                 # PresentMon, CapFrameX, and OSLTT file parsers
 ├── scripts/                 # ER diagram generator (render_er_diagram.py) & proto helper
 ├── tests/                   # Pytest regression & compatibility test suite

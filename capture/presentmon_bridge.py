@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,16 +23,178 @@ _CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if 
 EARLY_STOP_REASONS = frozenset({"idle_timeout", "fullscreen_lost"})
 _EARLY_STOP_REASONS = EARLY_STOP_REASONS
 _LOSSLESS_EXE = "LosslessScaling.exe"
+_DEFAULT_BRIDGE_EXE = "presentmon-bridge.exe"
+_DEFAULT_BRIDGE_REQUIRED_FILES = ("presentmon-bridge.exe", "PresentMonAPI2Loader.dll")
+
+_BRIDGE_VERSION_CACHE_LOCK = threading.Lock()
+_BRIDGE_VERSION_CACHE: dict[tuple[str, int, int], str | None] = {}
+
+
+def bundled_bridge_dir(repo_root: Path = BASE_DIR) -> Path:
+    """Return the repository directory for bundled PresentMon Bridge binaries."""
+    return Path(repo_root).resolve() / "native" / "presentmon-bridge"
+
+
+def load_bridge_release_manifest(repo_root: Path = BASE_DIR) -> dict[str, Any] | None:
+    """Read pinned PresentMon Bridge release metadata from `native/presentmon-bridge/release.json`."""
+    manifest_path = bundled_bridge_dir(repo_root) / "release.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        exe_name = str(raw.get("exe_name") or _DEFAULT_BRIDGE_EXE).strip() or _DEFAULT_BRIDGE_EXE
+        raw_req = raw.get("required_files")
+        if isinstance(raw_req, list):
+            req_files = [str(x).strip() for x in raw_req if str(x).strip()]
+        else:
+            req_files = []
+        if not req_files:
+            req_files = [exe_name, "PresentMonAPI2Loader.dll"]
+        return {
+            "repo": str(raw.get("repo") or "").strip(),
+            "tag": str(raw.get("tag") or "").strip(),
+            "asset": str(raw.get("asset") or "").strip(),
+            "checksum_asset": str(raw.get("checksum_asset") or "").strip(),
+            "exe_name": exe_name,
+            "required_files": req_files,
+        }
+    except Exception:
+        return None
+
+
+def expected_bridge_version(repo_root: Path = BASE_DIR) -> str | None:
+    """Return expected release tag pinned in `native/presentmon-bridge/release.json`, or None."""
+    manifest = load_bridge_release_manifest(repo_root)
+    if not manifest:
+        return None
+    tag = str(manifest.get("tag") or "").strip()
+    return tag or None
+
+
+def _normalize_bridge_version_token(raw: str | None) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    if not first_line:
+        return None
+    if first_line.startswith("{"):
+        try:
+            obj = json.loads(first_line)
+            if isinstance(obj, dict) and obj.get("version"):
+                first_line = str(obj["version"]).strip()
+        except json.JSONDecodeError:
+            pass
+    if first_line.lower() == "dev":
+        return "dev"
+    m = re.search(r"(?:^|\s)(v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", first_line)
+    if m:
+        tok = m.group(1)
+        return tok if tok.lower().startswith("v") else f"v{tok}"
+    return first_line
+
+
+def query_bridge_version(exe_path: Path, *, timeout_s: float = 1.5) -> str | None:
+    """Query `presentmon-bridge.exe --version`, cached by `(path, mtime_ns, size)`."""
+    try:
+        resolved = Path(exe_path).resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    if st.st_size < 1024:
+        return None
+
+    cache_key = (str(resolved), int(st.st_mtime_ns), int(st.st_size))
+    with _BRIDGE_VERSION_CACHE_LOCK:
+        if cache_key in _BRIDGE_VERSION_CACHE:
+            return _BRIDGE_VERSION_CACHE[cache_key]
+
+    ver: str | None = None
+    try:
+        proc = subprocess.run(
+            [str(resolved), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_s,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if proc.returncode == 0:
+            ver = _normalize_bridge_version_token(proc.stdout)
+    except Exception:
+        ver = None
+
+    with _BRIDGE_VERSION_CACHE_LOCK:
+        if len(_BRIDGE_VERSION_CACHE) > 32:
+            _BRIDGE_VERSION_CACHE.clear()
+        _BRIDGE_VERSION_CACHE[cache_key] = ver
+    return ver
+
+
+def compare_bridge_version(
+    installed: str | None,
+    expected: str | None,
+    *,
+    exists: bool,
+) -> dict[str, Any]:
+    """Compare installed PresentMon Bridge version against expected manifest tag."""
+    exp = _normalize_bridge_version_token(expected)
+    if not exists:
+        return {
+            "status": "missing",
+            "installed_version": None,
+            "expected_version": exp,
+            "summary": "Not installed — run install.ps1",
+        }
+    inst = _normalize_bridge_version_token(installed)
+    if inst is None:
+        return {
+            "status": "unknown",
+            "installed_version": None,
+            "expected_version": exp,
+            "summary": "Ready",
+        }
+    if inst.lower() == "dev":
+        return {
+            "status": "dev",
+            "installed_version": inst,
+            "expected_version": exp,
+            "summary": f"Ready (dev; release {exp})" if exp else "Ready (dev)",
+        }
+    if exp and inst != exp:
+        return {
+            "status": "outdated",
+            "installed_version": inst,
+            "expected_version": exp,
+            "summary": f"Outdated ({inst} -> {exp}) — re-run install.ps1",
+        }
+    return {
+        "status": "matching",
+        "installed_version": inst,
+        "expected_version": exp,
+        "summary": f"Ready ({inst})",
+    }
 
 
 def default_bridge_exe_path(repo_root: Path = BASE_DIR) -> str:
-    """Auto-detect sibling ../presentmon-bridge/build/Release/presentmon-bridge.exe if present."""
-    candidate = (repo_root.resolve().parent / "presentmon-bridge" / "build" / "Release" / "presentmon-bridge.exe")
-    return str(candidate) if candidate.is_file() else ""
+    """Return bundled `native/presentmon-bridge/presentmon-bridge.exe` when all required files exist."""
+    manifest = load_bridge_release_manifest(repo_root)
+    exe_name = (manifest or {}).get("exe_name") or _DEFAULT_BRIDGE_EXE
+    req_files = (manifest or {}).get("required_files") or list(_DEFAULT_BRIDGE_REQUIRED_FILES)
+    b_dir = bundled_bridge_dir(repo_root)
+    candidate = b_dir / exe_name
+    if not candidate.is_file():
+        return ""
+    for req in req_files:
+        if not (b_dir / req).is_file():
+            return ""
+    return str(candidate)
 
 
 def resolve_bridge_exe_path(configured_path: str | None = None, repo_root: Path = BASE_DIR) -> Path | None:
-    """Resolve explicit configured path or auto-detected sibling executable."""
+    """Resolve bridge executable with precedence: explicit custom path > bundled `native/presentmon-bridge/`."""
     raw = (configured_path or "").strip()
     if raw:
         return Path(raw).expanduser()
@@ -42,15 +205,25 @@ def resolve_bridge_exe_path(configured_path: str | None = None, repo_root: Path 
 def check_bridge_availability(
     configured_path: str | None = None,
     repo_root: Path = BASE_DIR,
+    *,
+    query_version: bool = True,
 ) -> dict[str, Any]:
-    """Verify presentmon-bridge.exe and PresentMonAPI2Loader.dll exist side by side."""
-    exe = resolve_bridge_exe_path(configured_path, repo_root=repo_root)
+    """Verify presentmon-bridge.exe, PresentMonAPI2Loader.dll, and release version status."""
+    raw = (configured_path or "").strip()
+    expected = expected_bridge_version(repo_root)
+    exe = resolve_bridge_exe_path(raw, repo_root=repo_root)
+    source = "custom" if raw else ("bundled" if exe is not None else "none")
     if exe is None:
+        cmp_res = compare_bridge_version(None, expected, exists=False)
         return {
             "available": False,
             "exe_path": "",
             "dll_present": False,
-            "reason": "presentmon-bridge.exe not configured and not found in ../presentmon-bridge/build/Release/",
+            "reason": cmp_res["summary"],
+            "installed_version": None,
+            "expected_version": cmp_res["expected_version"],
+            "version_status": cmp_res["status"],
+            "source": "none",
         }
     if not exe.is_file():
         return {
@@ -58,6 +231,10 @@ def check_bridge_availability(
             "exe_path": str(exe),
             "dll_present": False,
             "reason": f"Executable not found: {exe}",
+            "installed_version": None,
+            "expected_version": expected,
+            "version_status": "missing",
+            "source": source,
         }
     dll = exe.parent / "PresentMonAPI2Loader.dll"
     if not dll.is_file():
@@ -66,12 +243,22 @@ def check_bridge_availability(
             "exe_path": str(exe),
             "dll_present": False,
             "reason": f"Missing PresentMonAPI2Loader.dll beside {exe.name}",
+            "installed_version": None,
+            "expected_version": expected,
+            "version_status": "missing",
+            "source": source,
         }
+    installed = query_bridge_version(exe) if query_version else None
+    cmp_res = compare_bridge_version(installed, expected, exists=True)
     return {
         "available": True,
         "exe_path": str(exe),
         "dll_present": True,
-        "reason": "Ready",
+        "reason": cmp_res["summary"],
+        "installed_version": cmp_res["installed_version"],
+        "expected_version": cmp_res["expected_version"],
+        "version_status": cmp_res["status"],
+        "source": source,
     }
 
 
@@ -341,7 +528,7 @@ class PresentMonBridgeController:
 
         exe = Path(exe_path)
         if self._popen_factory is subprocess.Popen:
-            avail = check_bridge_availability(str(exe))
+            avail = check_bridge_availability(str(exe), query_version=False)
             if not avail["available"]:
                 raise RuntimeError(avail["reason"])
 
