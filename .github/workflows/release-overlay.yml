@@ -66,25 +66,48 @@ jobs:
 
       - name: Smoke test binary (--version & --help)
         run: |
-          $exe = '.\native\overlay\build\backporch-overlay.exe'
-          if (-not (Test-Path -LiteralPath $exe)) {
-            throw "Expected binary not found: $exe"
+          $exe = (Resolve-Path '.\native\overlay\build\backporch-overlay.exe').Path
+
+          function Invoke-OverlayCli([string]$ExePath, [string]$Arguments) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $ExePath
+            $psi.Arguments = $Arguments
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(10000)) {
+              try { $proc.Kill() } catch {}
+              throw "$ExePath $Arguments timed out after 10s"
+            }
+            return [PSCustomObject]@{
+              ExitCode = $proc.ExitCode
+              StdOut   = $stdoutTask.GetAwaiter().GetResult()
+              StdErr   = $stderrTask.GetAwaiter().GetResult()
+            }
           }
 
-          $actualVersion = (& $exe --version | Select-Object -First 1).Trim()
-          if ($LASTEXITCODE -ne 0) {
-            throw "--version failed with exit code $LASTEXITCODE"
+          $verRes = Invoke-OverlayCli -ExePath $exe -Arguments '--version'
+          if ($verRes.ExitCode -ne 0) {
+            throw "--version failed with exit code $($verRes.ExitCode): $($verRes.StdErr)"
           }
+          $actualVersion = $verRes.StdOut.Trim()
           if ($actualVersion -ne '${{ steps.meta.outputs.tag }}') {
             throw "Version mismatch: binary reported '$actualVersion', expected '${{ steps.meta.outputs.tag }}'"
           }
           Write-Host "Verified --version: $actualVersion"
 
-          & $exe --help | Out-Null
-          if ($LASTEXITCODE -ne 0) {
-            throw "--help failed with exit code $LASTEXITCODE"
+          $helpRes = Invoke-OverlayCli -ExePath $exe -Arguments '--help'
+          if ($helpRes.ExitCode -ne 0) {
+            throw "--help failed with exit code $($helpRes.ExitCode): $($helpRes.StdErr)"
           }
-          Write-Host "Verified --help exit code 0"
+          if ([string]::IsNullOrWhiteSpace($helpRes.StdOut)) {
+            throw "--help produced empty stdout"
+          }
+          Write-Host "Verified --help exit code 0 ($($helpRes.StdOut.Trim().Split("`n").Count) lines)"
 
       - name: Generate SHA-256 checksum sidecar
         id: hash

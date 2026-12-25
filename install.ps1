@@ -402,10 +402,25 @@ function Invoke-InstallNativeOverlay {
     Write-Step "Checking Native DirectComposition Overlay ($tag)"
     if (Test-Path -LiteralPath $targetExe) {
         try {
-            $installedVer = (& $targetExe --version 2>$null | Select-Object -First 1)
-            if ($LASTEXITCODE -eq 0 -and $installedVer -and $installedVer.Trim() -eq $tag) {
-                Write-Host "Native overlay already up to date ($tag)" -ForegroundColor Green
-                return
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $targetExe
+            $psi.Arguments = "--version"
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            if ($proc.WaitForExit(10000)) {
+                $installedVer = $outTask.GetAwaiter().GetResult().Trim()
+                $null = $errTask.GetAwaiter().GetResult()
+                if ($proc.ExitCode -eq 0 -and $installedVer -eq $tag) {
+                    Write-Host "Native overlay already up to date ($tag)" -ForegroundColor Green
+                    return
+                }
+            } else {
+                try { $proc.Kill() } catch {}
             }
         } catch {}
     }

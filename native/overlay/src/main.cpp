@@ -399,6 +399,19 @@ std::vector<MonitorEntry> EnumerateMonitors() {
     return monitors;
 }
 
+void WriteStdoutUtf8(const std::string& text) {
+    if (text.empty()) return;
+    if (std::fwrite(text.data(), 1, text.size(), stdout) == text.size()) {
+        std::fflush(stdout);
+        return;
+    }
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut && hOut != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hOut, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    }
+}
+
 void PrintMonitorsJson() {
     const auto monitors = EnumerateMonitors();
     json arr = json::array();
@@ -413,37 +426,34 @@ void PrintMonitorsJson() {
             {"primary", m.isPrimary},
         });
     }
-    const std::string dumped = arr.dump();
-    std::fwrite(dumped.data(), 1, dumped.size(), stdout);
-    std::fputc('\n', stdout);
-    std::fflush(stdout);
+    WriteStdoutUtf8(arr.dump() + "\n");
 }
 
 void PrintUsage() {
-    std::wprintf(
-        L"Back Porch Native DirectComposition Overlay (Phase 2 JSON IPC)\n"
-        L"\n"
-        L"Usage:\n"
-        L"  backporch-overlay.exe [options]\n"
-        L"\n"
-        L"Options:\n"
-        L"  --list-monitors         Print connected monitors as JSON array and exit\n"
-        L"  --monitor <int>         Monitor index (0 = primary, default: 0)\n"
-        L"  --corner <tl|tr|bl|br>  Screen corner with 16 DIP margin (default: tl)\n"
-        L"  --scale <float>         UI scale factor 0.75..1.75 (default: 1.0)\n"
-        L"  --demo                  Run standalone Workbench demo card (for MPO tests)\n"
-        L"  --demo-warning          Preview demo card with amber MPO fallback warning\n"
-        L"  --tick-hz <float>       Demo update rate in Hz (implies --demo; 0 = static)\n"
-        L"  --cloak-toggle <float>  Auto-toggle DWMWA_CLOAK every N seconds (default: off)\n"
-        L"  --no-layered            Omit WS_EX_LAYERED for MPO A/B diagnostics\n"
-        L"  --version               Print overlay release version and exit\n"
-        L"  --help, -h              Show this usage message and exit\n"
-        L"\n"
-        L"Stdin IPC (newline-delimited JSON; auto-exits on EOF):\n"
-        L"  {\"type\":\"config\",\"monitor\":0,\"corner\":\"tl\",\"scale\":1.15,\"visible\":true}\n"
-        L"  {\"type\":\"state\",\"visible\":true,\"header\":{...},\"pills\":[...],\"sources\":[...],\"progress\":{...},\"stats\":[...]}\n"
-        L"  {\"type\":\"quit\"}\n"
-        L"  (Plain commands: show | hide | quit)\n");
+    WriteStdoutUtf8(
+        "Back Porch Native DirectComposition Overlay (Phase 2 JSON IPC)\n"
+        "\n"
+        "Usage:\n"
+        "  backporch-overlay.exe [options]\n"
+        "\n"
+        "Options:\n"
+        "  --list-monitors         Print connected monitors as JSON array and exit\n"
+        "  --monitor <int>         Monitor index (0 = primary, default: 0)\n"
+        "  --corner <tl|tr|bl|br>  Screen corner with 16 DIP margin (default: tl)\n"
+        "  --scale <float>         UI scale factor 0.75..1.75 (default: 1.0)\n"
+        "  --demo                  Run standalone Workbench demo card (for MPO tests)\n"
+        "  --demo-warning          Preview demo card with amber MPO fallback warning\n"
+        "  --tick-hz <float>       Demo update rate in Hz (implies --demo; 0 = static)\n"
+        "  --cloak-toggle <float>  Auto-toggle DWMWA_CLOAK every N seconds (default: off)\n"
+        "  --no-layered            Omit WS_EX_LAYERED for MPO A/B diagnostics\n"
+        "  --version               Print overlay release version and exit\n"
+        "  --help, -h              Show this usage message and exit\n"
+        "\n"
+        "Stdin IPC (newline-delimited JSON; auto-exits on EOF):\n"
+        "  {\"type\":\"config\",\"monitor\":0,\"corner\":\"tl\",\"scale\":1.15,\"visible\":true}\n"
+        "  {\"type\":\"state\",\"visible\":true,\"header\":{...},\"pills\":[...],\"sources\":[...],\"progress\":{...},\"stats\":[...]}\n"
+        "  {\"type\":\"quit\"}\n"
+        "  (Plain commands: show | hide | quit)\n");
 }
 
 bool ParseDoubleArg(const wchar_t* text, double& outVal) {
@@ -1996,10 +2006,7 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     if (config.showVersion) {
-        const std::string ver = GetOverlayVersion();
-        std::fwrite(ver.data(), 1, ver.size(), stdout);
-        std::fputc('\n', stdout);
-        std::fflush(stdout);
+        WriteStdoutUtf8(GetOverlayVersion() + "\n");
         return 0;
     }
     if (config.listMonitors) {
