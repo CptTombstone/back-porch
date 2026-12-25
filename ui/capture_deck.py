@@ -331,7 +331,7 @@ def open_watcher_settings_dialog(
                         value=bool(getattr(s, "sc_telemetry_enabled", False)),
                     ).props("dense").classes("text-xs ll-text")
                     sc_auto_chk = ui.checkbox(
-                        "Auto-attach only when StarCitizen.exe is detected",
+                        "Auto-connect only when StarCitizen.exe is detected",
                         value=bool(getattr(s, "sc_telemetry_auto_star_citizen_only", True)),
                     ).props("dense").classes("text-xs ll-text-muted")
 
@@ -390,7 +390,7 @@ def open_watcher_settings_dialog(
                             bits.append(loc)
                         elif st.game_mode:
                             bits.append(st.game_mode)
-                        sc_status_pill.set_text(" · ".join(bits))
+                        sc_status_pill.set_text(" ".join(bits))
                         sc_status_pill.classes(replace="ll-badge ll-badge-ok ll-num text-[0.6875rem]")
                     elif st.connected:
                         sc_status_pill.set_text(
@@ -1363,7 +1363,7 @@ def create_capture_drawer(
                         elif cur_source == "OSLTT_COMPANION":
                             ui.label("Standby").classes("ll-badge ll-badge-neutral text-[0.625rem]")
                         else:
-                            ui.label("Optional · Collapsed" if not osltt_open else "Optional").classes(
+                            ui.label("Optional Collapsed" if not osltt_open else "Optional").classes(
                                 "ll-badge ll-badge-neutral text-[0.625rem]"
                             )
 
@@ -1560,11 +1560,11 @@ def create_capture_drawer(
                                     hk_st.status_detail
                                 )
                             elif hk_st.backend_mode == "register_hotkey":
-                                ui.label("● Listening").classes("ll-badge ll-badge-ok text-[0.625rem]").tooltip(
+                                ui.label("Listening").classes("ll-badge ll-badge-ok text-[0.625rem]").tooltip(
                                     hk_st.status_detail
                                 )
                             elif hk_st.backend_mode == "raw_input_fallback":
-                                ui.label("● Listening (Raw Input)").classes("ll-badge ll-badge-info text-[0.625rem]").tooltip(
+                                ui.label("Listening (Raw Input)").classes("ll-badge ll-badge-info text-[0.625rem]").tooltip(
                                     hk_st.status_detail
                                 )
                             elif hk_st.backend_mode == "error":

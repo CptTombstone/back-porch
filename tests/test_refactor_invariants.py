@@ -817,8 +817,8 @@ class RefactorInvariantTests(unittest.TestCase):
         c_set, pills = build_grouped_subtitle_pills([base_case, case_b], ref_data, cfg_all, total_measured=2)
         texts = [p[0] if isinstance(p, tuple) else p for p in pills]
 
-        self.assertTrue(any(t.startswith("App: Cyberpunk 2077 (RT Overdrive) · Input: (L) Small Move") for t in texts))
-        self.assertTrue(any("Display: LG 45GX950 5120x2160 165Hz · VRR ON · V-Sync: TRIPLE_BUFFER (DRIVER) · Cap: 158 FPS (DRIVER)" == t for t in texts))
+        self.assertTrue(any(t.startswith("App: Cyberpunk 2077 (RT Overdrive) Input: (L) Small Move") for t in texts))
+        self.assertTrue(any("Display: LG 45GX950 5120x2160 165Hz VRR ON V-Sync: TRIPLE_BUFFER (DRIVER) Cap: 158 FPS (DRIVER)" == t for t in texts))
         settings_pill = next(t for t in texts if t.startswith("Settings: "))
         self.assertIn("Path Tracing", settings_pill)
         self.assertNotIn("Path Tracing: True", settings_pill)
@@ -828,7 +828,7 @@ class RefactorInvariantTests(unittest.TestCase):
         self.assertIn("Window Mode: Borderless", settings_pill)
         self.assertNotIn("BorderlessWindowed", settings_pill)
         self.assertNotIn("group_name", settings_pill)
-        self.assertTrue(any(t == "System: RTX 5090 / Ryzen 7 9800X3D · Windows 11 Pro 26300" for t in texts))
+        self.assertTrue(any(t == "System: RTX 5090 / Ryzen 7 9800X3D Windows 11 Pro 26300" for t in texts))
         nv_item = next(
             p
             for p in pills
@@ -836,7 +836,7 @@ class RefactorInvariantTests(unittest.TestCase):
         )
         self.assertEqual(nv_item[1]["ec"], "#76B900")  # Official NVIDIA green RGB(118, 185, 0)
         src_item = next(p for p in pills if isinstance(p, tuple) and p[0].startswith("Source: Hardware E2E (OSLTT)"))
-        self.assertIn("n = 60 · 6 runs (3/case)", src_item[0])
+        self.assertIn("n = 60 6 runs (3/case)", src_item[0])
         kw_item = next(p for p in pills if isinstance(p, tuple) and p[0].startswith("KW: Samples p"))
         self.assertIn("Run Medians", kw_item[0])
 
@@ -853,7 +853,7 @@ class RefactorInvariantTests(unittest.TestCase):
         }
         _, sub_pills = build_grouped_subtitle_pills([base_case, case_c], ref_data, cfg_all, total_measured=3)
         sub_src = next(p for p in sub_pills if isinstance(p, tuple) and p[0].startswith("Source: Hardware E2E (OSLTT)"))
-        self.assertIn("n = 80 · 8 runs (3–5/case)", sub_src[0])
+        self.assertIn("n = 80 8 runs (3–5/case)", sub_src[0])
         self.assertTrue(any(isinstance(p, tuple) and p[0].startswith("Subset KW: Samples p") for p in sub_pills))
 
         # Single-case 1-run chart uses singular "1 run" without redundant per-case suffix
@@ -865,7 +865,7 @@ class RefactorInvariantTests(unittest.TestCase):
         }
         _, solo_pills = build_grouped_subtitle_pills([single_run_case], ref_data, cfg_all, total_measured=1)
         solo_src = next(p for p in solo_pills if isinstance(p, tuple) and p[0].startswith("Source: Hardware E2E (OSLTT)"))
-        self.assertTrue(solo_src[0].endswith("n = 15 · 1 run"), solo_src[0])
+        self.assertTrue(solo_src[0].endswith("n = 15 1 run"), solo_src[0])
 
         # Disabling app_settings and stats removes only those pills while preserving common_set
         cfg_sub = ChartConfig(

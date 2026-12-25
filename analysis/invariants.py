@@ -253,7 +253,7 @@ def evaluate_run_present_mode(
             "status": "warn",
             "short_label": lbl,
             "fallback_ratio": fallback_ratio,
-            "warning_text": f"MPO FALLBACK · {lbl} — check bpc / background apps",
+            "warning_text": f"MPO FALLBACK: {lbl} — check bpc / background apps",
         }
 
     if is_mixed_fallback:
@@ -264,7 +264,7 @@ def evaluate_run_present_mode(
             "status": "warn",
             "short_label": f"Mixed ({pct}%)",
             "fallback_ratio": fallback_ratio,
-            "warning_text": f"MPO FALLBACK · Mixed MPO ({pct}% {warn_tag}) — check bpc / background apps",
+            "warning_text": f"MPO FALLBACK: Mixed MPO ({pct}% {warn_tag}) — check bpc / background apps",
         }
 
     return {
@@ -542,7 +542,7 @@ def format_upscaling_stage_label(
             bits.append(sc_txt)
         if pv_txt:
             bits.append(pv_txt)
-        return " · ".join(bits)
+        return " ".join(bits)
 
     const_tech = bool(rec_inv.get("const_tech")) if rec_inv else ("recon_tech" in cset)
     const_ver = bool(rec_inv.get("const_model_version")) if rec_inv else ("recon_model_version" in cset)
@@ -565,7 +565,7 @@ def format_upscaling_stage_label(
             rem_pv = format_preset_variant_clause(show_mp, show_mv, show_ins)
             if rem_pv:
                 parts.append(rem_pv)
-        return " · ".join(parts) if parts else (sc_txt or short)
+        return " ".join(parts) if parts else (sc_txt or short)
 
     # Case 2: Multiple reconstruction technologies in the group (e.g. DLSS-SR vs DLSS-RR vs FSR vs XeSS)
     t_key = str(stage.get("technology_name") or "").strip().upper()
@@ -581,7 +581,7 @@ def format_upscaling_stage_label(
 
     show_mv = mv if not const_variant else None
     show_ins = instr if not const_instr else None
-    meta_no_preset = " · ".join(p for p in (show_mv, show_ins) if p)
+    meta_no_preset = " ".join(p for p in (show_mv, show_ins) if p)
 
     if not mp and meta_no_preset:
         head = f"{head} ({meta_no_preset})"
@@ -600,7 +600,7 @@ def format_upscaling_stage_label(
         bits.append(sc_txt)
     if pv_rem:
         bits.append(pv_rem)
-    return " · ".join(bits)
+    return " ".join(bits)
 
 
 def scalar_extra_params(raw_extra: Any) -> dict[str, str]:
@@ -841,7 +841,7 @@ def analyze_case_invariants(
             "const_model_preset": const_mp_val,
             "const_model_variant": const_mv_val,
             "const_instruction": const_ins_val,
-            "header_summary": " · ".join(rec_hdr_bits) if rec_hdr_bits else None,
+            "header_summary": " ".join(rec_hdr_bits) if rec_hdr_bits else None,
         }
         if const_scaling:
             project_common_set.add("recon_scaling")
@@ -976,7 +976,7 @@ def analyze_case_invariants(
                     "tech_name": disp_name,
                     "role": role,
                     "vendor": str(vendor or ""),
-                    "label": f"{short_tech_pill_name(disp_name)}: {' · '.join(summary_bits)}",
+                    "label": f"{short_tech_pill_name(disp_name)}: {' '.join(summary_bits)}",
                 }
             )
 

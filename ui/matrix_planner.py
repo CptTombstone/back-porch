@@ -777,12 +777,12 @@ def render_matrix_planner_workspace(
                             cross_part = ""
                             if multi_axes and len(populated_counts) >= 2 and sum(1 for a in axes if a["config_ids"]) >= 2:
                                 cross_part = f" ({' × '.join(str(n) for n in populated_counts)})"
-                            lbl_st = f"Sweeping {len(composed)}{cross_part}" + (f" · {len(pinned)} Pinned" if pinned else "")
+                            lbl_st = f"Sweeping {len(composed)}{cross_part}" + (f" {len(pinned)} Pinned" if pinned else "")
                             ui.label(lbl_st).classes("ll-badge ll-badge-info ll-num")
                         elif len(composed) == 1 and pinned:
-                            ui.label(f"Const · {len(pinned)} Pinned").classes("ll-badge ll-badge-warn ll-num")
+                            ui.label(f"Const {len(pinned)} Pinned").classes("ll-badge ll-badge-warn ll-num")
                         elif len(composed) == 1:
-                            ui.label("Const · 1 Stack").classes("ll-badge ll-badge-neutral ll-num")
+                            ui.label("Const 1 Stack").classes("ll-badge ll-badge-neutral ll-num")
                         else:
                             ui.label("None Selected").classes("ll-badge ll-badge-warn")
 

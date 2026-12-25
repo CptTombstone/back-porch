@@ -519,7 +519,7 @@ HudPayload MakeDemoPayload(int shots, bool capturing, double gmMs, double p99Ms,
 
     p.pills = {
         {L"Orison Rooftop", Palette::FromHex(0x29B6F6, 0.14f), Palette::FromHex(0x29B6F6, 0.42f), Palette::FromHex(0x7DD3FC)},
-        {L"DLSS-SR \u00B7 Quality", Palette::NvidiaBg(), Palette::NvidiaBorder(), Palette::NvidiaText()},
+        {L"DLSS-SR Quality", Palette::NvidiaBg(), Palette::NvidiaBorder(), Palette::NvidiaText()},
         {L"Run 2/4", Palette::NeutralBg(), Palette::NeutralBorder(), Palette::NeutralText()},
     };
 
@@ -531,7 +531,7 @@ HudPayload MakeDemoPayload(int shots, bool capturing, double gmMs, double p99Ms,
     wchar_t shotLbl[64]{};
     std::swprintf(shotLbl, std::size(shotLbl), L"%d / 50 shots", shots);
     wchar_t subLbl[96]{};
-    std::swprintf(subLbl, std::size(subLbl), L"Last E2E: %.1f ms \u00B7 0 rejected", e2eMs);
+    std::swprintf(subLbl, std::size(subLbl), L"Last E2E: %.1f ms (0 rejected)", e2eMs);
 
     p.progress.mode = L"osltt";
     p.progress.current = shots;
@@ -543,7 +543,7 @@ HudPayload MakeDemoPayload(int shots, bool capturing, double gmMs, double p99Ms,
 
     if (withWarning) {
         WarningSpec w{};
-        w.text = L"MPO FALLBACK \u00B7 Composed: Flip \u2014 check bpc / background apps";
+        w.text = L"MPO FALLBACK: Composed: Flip \u2014 check bpc / background apps";
         p.warning = std::move(w);
     }
 
@@ -1363,7 +1363,7 @@ private:
                 const std::wstring prefix = src.label.empty() ? L"" : (src.label + L": ");
                 const float wPrefix = MeasureTextWidth(prefix, m_fmtSource.Get());
                 const float wState = MeasureTextWidth(src.state, m_fmtSourceState.Get());
-                const float itemW = 10.0f + std::ceil(wPrefix + wState);
+                const float itemW = std::ceil(wPrefix + wState);
 
                 if (x > kCardPadXDip && (x + itemW) > (kCardPadXDip + kInnerW + 0.5f)) {
                     x = kCardPadXDip;
@@ -1488,7 +1488,7 @@ private:
         float titleRight = kInnerRight;
         if (!m_payload.status.empty()) {
             const float stTextW = std::ceil(MeasureTextWidth(m_payload.status, m_fmtStatePill.Get()));
-            const float stPillW = 7.0f + 9.0f + stTextW + 7.0f;
+            const float stPillW = 7.5f + stTextW + 7.5f;
             const float stPillX = kInnerRight - stPillW;
             DrawPill(
                 stPillX,
@@ -1499,10 +1499,10 @@ private:
                 m_payload.statusBg,
                 m_payload.statusBorder,
                 m_payload.statusFg,
-                true,
+                false,
                 m_payload.statusDot,
                 m_fmtStatePill.Get(),
-                7.0f);
+                7.5f);
             titleRight = stPillX - 8.0f;
         }
 
@@ -1545,12 +1545,7 @@ private:
             }
 
             for (const auto& item : plan.sources) {
-                const float dotCx = item.x + 3.0f;
-                const float dotCy = item.y + 8.0f;
-                m_brush->SetColor(item.spec.color);
-                m_d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotCx, dotCy), 2.6f, 2.6f), m_brush.Get());
-
-                float tx = item.x + 9.5f;
+                float tx = item.x;
                 if (!item.spec.label.empty()) {
                     const std::wstring prefix = item.spec.label + L": ";
                     const float pw = std::ceil(MeasureTextWidth(prefix, m_fmtSource.Get()));
@@ -1564,7 +1559,7 @@ private:
                     tx += pw;
                 }
                 if (!item.spec.state.empty()) {
-                    m_brush->SetColor(Palette::TextPrimary());
+                    m_brush->SetColor(item.spec.color);
                     m_d2dContext->DrawTextW(
                         item.spec.state.c_str(),
                         static_cast<UINT32>(item.spec.state.size()),

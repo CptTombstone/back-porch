@@ -1276,7 +1276,7 @@ class CaptureManager:
                 vals = [sh.total_system_input_lag_ms for sh in o_snap.shots]
                 if osltt_capturing:
                     last_part = f"Last E2E: {vals[-1]:.1f} ms" if vals else "Waiting for trigger"
-                    sub_lbl = f"{last_part} · {int(o_snap.failed_shots)} rejected"
+                    sub_lbl = f"{last_part} ({int(o_snap.failed_shots)} rejected)"
                     lbl = f"{n_valid} / {total_shots} shots"
                 else:
                     lbl = f"0 / {total_shots} shots"
@@ -1309,10 +1309,10 @@ class CaptureManager:
                     dur = 0.0
                 if dur > 0.0:
                     frac = min(1.0, elapsed / dur)
-                    lbl = f"Capturing · {int(round(elapsed))} / {int(round(dur))} s · {frames:,} frames"
+                    lbl = f"Capturing {int(round(elapsed))}/{int(round(dur))}s {frames:,} frames"
                 else:
                     frac = 1.0 if frames > 0 else 0.0
-                    lbl = f"Capturing · {int(round(elapsed))} s · {frames:,} frames"
+                    lbl = f"Capturing {int(round(elapsed))}s {frames:,} frames"
                 sub_bits: list[str] = []
                 if b_snap.lock_fps and float(b_snap.lock_fps) > 0:
                     sub_bits.append(f"{float(b_snap.lock_fps):.0f} FPS")
@@ -1324,7 +1324,7 @@ class CaptureManager:
                     "total": int(round(dur)),
                     "fraction": round(frac, 4),
                     "label": lbl,
-                    "sublabel": " · ".join(sub_bits),
+                    "sublabel": " ".join(sub_bits),
                 }
             elif is_cooldown:
                 if st_snap.active and st_snap.phase == "COUNTDOWN":
@@ -1335,7 +1335,7 @@ class CaptureManager:
                         "current": int(round(tot - rem)),
                         "total": int(round(tot)),
                         "fraction": round(min(1.0, max(0.0, (tot - rem) / tot)), 4),
-                        "label": f"Lead-in countdown · {rem:.1f} s",
+                        "label": f"Lead-in countdown {rem:.1f}s",
                         "sublabel": "Press hotkey to cancel",
                     }
                 else:

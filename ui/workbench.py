@@ -525,7 +525,7 @@ def _render_telemetry_lower_5050_row(
         eng_shard = _sc_short_shard(engine_telemetry.get("shard_id"), engine_telemetry.get("shard_name"), max_len=14)
         src_name = str(engine_telemetry.get("source") or "Engine").upper()
         r_cnt = int(engine_telemetry.get("run_count") or 0)
-        eng_badge = f"{src_name} · {r_cnt}R" if r_cnt > 0 else src_name
+        eng_badge = f"{src_name} {r_cnt}R" if r_cnt > 0 else src_name
 
     with ui.row().classes("w-full items-stretch gap-2.5 px-2.5 py-2 ll-border-t flex-nowrap shrink-0"):
         # Left Half (~54%): Tall Compact 12V-2x6 Pin Balance + GPU Power Widget (only when 6 pin currents exist)
@@ -1159,7 +1159,7 @@ def _render_pattern_badge(pat: dict[str, Any] | None) -> None:
         return
     cls, icon_name, short_lbl = _PATTERN_BADGE_SPEC[code]
     metric = str(pat.get("short_metric") or "").strip()
-    text = f"{short_lbl} · {metric}" if metric else short_lbl
+    text = f"{short_lbl} ({metric})" if metric else short_lbl
     with ui.row().classes(f"ll-badge {cls} ll-num items-center gap-1").tooltip(pat.get("tooltip") or text):
         ui.icon(icon_name, size="13px")
         ui.label(text)

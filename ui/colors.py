@@ -630,7 +630,7 @@ def format_stage_pill_spec(
     if show_preset and preset:
         inline_bits.append(preset)
 
-    pill_label = f"{base} · {' · '.join(inline_bits)}" if inline_bits else base
+    pill_label = f"{base} {' '.join(inline_bits)}" if inline_bits else base
 
     inv_ex = inv.get("extra_params") or {}
     extra_tags: list[tuple[str, str]] = []
