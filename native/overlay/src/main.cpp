@@ -26,7 +26,22 @@
 using Microsoft::WRL::ComPtr;
 using nlohmann::json;
 
+#define BACKPORCH_STR_IMPL(x) #x
+#define BACKPORCH_STR(x) BACKPORCH_STR_IMPL(x)
+
 namespace {
+
+std::string GetOverlayVersion() {
+#ifdef OVERLAY_VERSION
+    std::string raw = BACKPORCH_STR(OVERLAY_VERSION);
+    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+        raw = raw.substr(1, raw.size() - 2);
+    }
+    return raw.empty() ? std::string("dev") : raw;
+#else
+    return std::string("dev");
+#endif
+}
 
 // Base logical HUD geometry (DIPs prior to scale & monitor DPI)
 constexpr float kBaseCardWidthDip = 420.0f;
@@ -113,6 +128,7 @@ struct Config {
     double cloakToggleSec = 0.0;
     bool noLayered = false;
     bool listMonitors = false;
+    bool showVersion = false;
     bool showHelp = false;
 };
 
@@ -420,6 +436,7 @@ void PrintUsage() {
         L"  --tick-hz <float>       Demo update rate in Hz (implies --demo; 0 = static)\n"
         L"  --cloak-toggle <float>  Auto-toggle DWMWA_CLOAK every N seconds (default: off)\n"
         L"  --no-layered            Omit WS_EX_LAYERED for MPO A/B diagnostics\n"
+        L"  --version               Print overlay release version and exit\n"
         L"  --help, -h              Show this usage message and exit\n"
         L"\n"
         L"Stdin IPC (newline-delimited JSON; auto-exits on EOF):\n"
@@ -456,6 +473,9 @@ bool ParseArgs(int argc, wchar_t** argv, Config& cfg) {
             return true;
         } else if (arg == L"--list-monitors") {
             cfg.listMonitors = true;
+            return true;
+        } else if (arg == L"--version") {
+            cfg.showVersion = true;
             return true;
         } else if (arg == L"--demo") {
             cfg.demoMode = true;
@@ -1973,6 +1993,13 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (config.showHelp) {
         PrintUsage();
+        return 0;
+    }
+    if (config.showVersion) {
+        const std::string ver = GetOverlayVersion();
+        std::fwrite(ver.data(), 1, ver.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
         return 0;
     }
     if (config.listMonitors) {

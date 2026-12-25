@@ -2,7 +2,13 @@
 
 Self-contained C++20 Win32 + D3D11 + DirectComposition + Direct2D + DirectWrite HUD overlay designed for **zero DLL injection**, **zero third-party runtime dependencies**, and **MPO (`Hardware Composed: Independent Flip`) preservation**.
 
-## Build
+## Install & Build
+
+### End Users (Pre-built Release Binary)
+
+Running Back Porch's root installer (`install.ps1` / `install.bat`) automatically downloads the pinned `backporch-overlay.exe` from GitHub Releases (using [release.json](release.json)), verifies its SHA-256 checksum (`backporch-overlay.exe.sha256`), and skips downloading if already up to date. Pass `-BuildOverlay` to compile locally instead, or `-SkipOverlay` to skip overlay setup.
+
+### Local Build (Developers)
 
 Requires Visual Studio / MSVC Build Tools (Desktop development with C++ and Windows 10/11 SDK). Uses vendored `nlohmann/json` v3.12.0 ([third_party/json.hpp](third_party/json.hpp), MIT license).
 
@@ -10,11 +16,15 @@ Requires Visual Studio / MSVC Build Tools (Desktop development with C++ and Wind
 powershell -ExecutionPolicy Bypass -File .\native\overlay\build.ps1
 ```
 
-Outputs a single static-CRT executable at:
+Outputs a single static-CRT (`/MT`) executable at `native/overlay/build/backporch-overlay.exe` tagged with the version from [release.json](release.json) (or pass `-Version <tag>` to override).
 
-```text
-native/overlay/build/backporch-overlay.exe
-```
+### Publishing a New Overlay Release (GitHub Actions)
+
+1. Bump `"tag"` in [release.json](release.json) (e.g., `"overlay-v1.1.0"`) and commit.
+2. Push the matching tag to trigger [.github/workflows/release-overlay.yml](../../.github/workflows/release-overlay.yml) (publishes with `--latest=false` so it never hijacks the main dataset "Latest" release):
+   ```bash
+   git tag overlay-v1.1.0 && git push origin overlay-v1.1.0
+   ```
 
 ## CLI Flags
 
@@ -29,6 +39,7 @@ native/overlay/build/backporch-overlay.exe
 | `--tick-hz <float>` | `0` | Demo update frequency in Hz (implies `--demo`; `0` = render once and stay completely idle). |
 | `--cloak-toggle <float>` | off | Auto-toggle `DWMWA_CLOAK` every `N` seconds to test hide/show behavior over a live game. |
 | `--no-layered` | off | Omit `WS_EX_LAYERED` (retains `WS_EX_NOREDIRECTIONBITMAP` + `WM_NCHITTEST -> HTTRANSPARENT`) for MPO A/B diagnostics. |
+| `--version` | — | Print compiled overlay release version (from `release.json` or `dev`) and exit `0`. |
 | `--help`, `-h` | — | Print usage and exit cleanly (`0`). |
 
 ## Event-Driven JSON IPC Protocol (`stdin`)

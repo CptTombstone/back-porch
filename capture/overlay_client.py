@@ -64,6 +64,120 @@ _MAX_SCALE = 1.75
 _MAX_AUTO_RESTARTS = 3
 _HEALTHY_UPTIME_RESET_S = 15.0
 
+_VERSION_CACHE_LOCK = threading.Lock()
+_VERSION_CACHE: dict[tuple[str, int, int], str | None] = {}
+
+
+def load_overlay_release_manifest(repo_root: Path = BASE_DIR) -> dict[str, str] | None:
+    """Read pinned native overlay release metadata from `native/overlay/release.json`."""
+    manifest_path = Path(repo_root).resolve() / "native" / "overlay" / "release.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        return {
+            "repo": str(raw.get("repo") or "").strip(),
+            "tag": str(raw.get("tag") or "").strip(),
+            "asset": str(raw.get("asset") or "").strip(),
+            "checksum_asset": str(raw.get("checksum_asset") or "").strip(),
+        }
+    except Exception:
+        return None
+
+
+def expected_overlay_version(repo_root: Path = BASE_DIR) -> str | None:
+    """Return expected release tag pinned in `native/overlay/release.json`, or None."""
+    manifest = load_overlay_release_manifest(repo_root)
+    if not manifest:
+        return None
+    tag = str(manifest.get("tag") or "").strip()
+    return tag or None
+
+
+def query_overlay_version(exe_path: Path, *, timeout_s: float = 1.5) -> str | None:
+    """Query `backporch-overlay.exe --version`, cached by `(path, mtime_ns, size)`."""
+    try:
+        resolved = Path(exe_path).resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    if st.st_size < 1024:
+        return None
+
+    cache_key = (str(resolved), int(st.st_mtime_ns), int(st.st_size))
+    with _VERSION_CACHE_LOCK:
+        if cache_key in _VERSION_CACHE:
+            return _VERSION_CACHE[cache_key]
+
+    ver: str | None = None
+    try:
+        proc = subprocess.run(
+            [str(resolved), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_s,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if proc.returncode == 0:
+            line = ((proc.stdout or "").splitlines() or [""])[0].strip()
+            ver = line or None
+    except Exception:
+        ver = None
+
+    with _VERSION_CACHE_LOCK:
+        if len(_VERSION_CACHE) > 32:
+            _VERSION_CACHE.clear()
+        _VERSION_CACHE[cache_key] = ver
+    return ver
+
+
+def compare_overlay_version(
+    installed: str | None,
+    expected: str | None,
+    *,
+    exists: bool,
+) -> dict[str, Any]:
+    """Compare installed overlay binary version against expected manifest tag."""
+    if not exists:
+        return {
+            "status": "missing",
+            "installed_version": None,
+            "expected_version": expected,
+            "summary": "Not installed — run install.ps1",
+        }
+    inst = str(installed or "").strip() or None
+    exp = str(expected or "").strip() or None
+    if inst is None:
+        return {
+            "status": "unknown",
+            "installed_version": None,
+            "expected_version": exp,
+            "summary": "Ready",
+        }
+    if inst.lower() == "dev":
+        return {
+            "status": "dev",
+            "installed_version": inst,
+            "expected_version": exp,
+            "summary": f"Ready (dev; release {exp})" if exp else "Ready (dev)",
+        }
+    if exp and inst != exp:
+        return {
+            "status": "outdated",
+            "installed_version": inst,
+            "expected_version": exp,
+            "summary": f"Outdated ({inst} -> {exp}) — re-run install.ps1",
+        }
+    return {
+        "status": "matching",
+        "installed_version": inst,
+        "expected_version": exp,
+        "summary": f"Ready ({inst})",
+    }
+
 
 def clamp_overlay_scale(value: Any, *, default: float = 1.15) -> float:
     try:
@@ -97,19 +211,33 @@ def resolve_overlay_exe_path(repo_root: Path = BASE_DIR) -> Path | None:
     return None
 
 
-def check_overlay_availability(repo_root: Path = BASE_DIR) -> dict[str, Any]:
-    """Return availability status and path for `backporch-overlay.exe`."""
+def check_overlay_availability(
+    repo_root: Path = BASE_DIR,
+    *,
+    query_version: bool = True,
+) -> dict[str, Any]:
+    """Return availability, version status, and path for `backporch-overlay.exe`."""
+    expected = expected_overlay_version(repo_root)
     exe = resolve_overlay_exe_path(repo_root)
     if exe is None:
+        cmp_res = compare_overlay_version(None, expected, exists=False)
         return {
             "available": False,
             "exe_path": "",
-            "reason": "Binary missing — run native/overlay/build.ps1",
+            "reason": cmp_res["summary"],
+            "installed_version": None,
+            "expected_version": expected,
+            "version_status": cmp_res["status"],
         }
+    installed = query_overlay_version(exe) if query_version else None
+    cmp_res = compare_overlay_version(installed, expected, exists=True)
     return {
         "available": True,
         "exe_path": str(exe),
-        "reason": "Ready",
+        "reason": cmp_res["summary"],
+        "installed_version": cmp_res["installed_version"],
+        "expected_version": cmp_res["expected_version"],
+        "version_status": cmp_res["status"],
     }
 
 
@@ -199,6 +327,9 @@ class OverlayStatus:
     manual_hidden: bool = False
     exe_path: str = ""
     reason: str = ""
+    installed_version: str | None = None
+    expected_version: str | None = None
+    version_status: str = "missing"
     restart_count: int = 0
     last_error: str | None = None
 
@@ -572,7 +703,7 @@ class NativeOverlayClient:
             return False
 
     def _spawn_locked(self) -> bool:
-        avail = check_overlay_availability(self._repo_root)
+        avail = check_overlay_availability(self._repo_root, query_version=False)
         if not avail["available"]:
             self._last_error = str(avail["reason"])
             return False
@@ -821,6 +952,9 @@ class NativeOverlayClient:
             manual_hidden=bool(self._manual_hidden),
             exe_path=str(avail["exe_path"]),
             reason=str(avail["reason"]),
+            installed_version=avail.get("installed_version"),
+            expected_version=avail.get("expected_version"),
+            version_status=str(avail.get("version_status") or "missing"),
             restart_count=int(self._restart_count),
             last_error=self._last_error,
         )

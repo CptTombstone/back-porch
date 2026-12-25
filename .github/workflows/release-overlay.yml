@@ -1,0 +1,126 @@
+name: Release Native Overlay
+
+on:
+  push:
+    tags:
+      - 'overlay-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag override (defaults to tag in native/overlay/release.json)'
+        required: false
+        default: ''
+        type: string
+      publish:
+        description: 'Create/publish GitHub Release (false = build & smoke-test dry run only)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve version & verify manifest consistency
+        id: meta
+        run: |
+          $manifestPath = 'native/overlay/release.json'
+          if (-not (Test-Path -LiteralPath $manifestPath)) {
+            throw "Release manifest not found: $manifestPath"
+          }
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          $manifestTag = ([string]$manifest.tag).Trim()
+          if (-not $manifestTag) {
+            throw "Manifest '$manifestPath' is missing a non-empty 'tag' field."
+          }
+
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $pushedTag = '${{ github.ref_name }}'
+            if ($pushedTag -ne $manifestTag) {
+              throw "Tag/manifest mismatch: pushed tag '$pushedTag' does not match native/overlay/release.json tag '$manifestTag'. Bump native/overlay/release.json before tagging."
+            }
+            $resolvedTag = $pushedTag
+            $shouldPublish = 'true'
+          } else {
+            $inputTag = '${{ inputs.tag }}'.Trim()
+            $resolvedTag = if ($inputTag) { $inputTag } else { $manifestTag }
+            $shouldPublish = if ('${{ inputs.publish }}' -eq 'true') { 'true' } else { 'false' }
+          }
+
+          Write-Host "Resolved overlay tag: $resolvedTag (publish=$shouldPublish)"
+          "tag=$resolvedTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          "publish=$shouldPublish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+
+      - name: Build native DirectComposition overlay
+        run: |
+          & .\native\overlay\build.ps1 -Version '${{ steps.meta.outputs.tag }}'
+
+      - name: Smoke test binary (--version & --help)
+        run: |
+          $exe = '.\native\overlay\build\backporch-overlay.exe'
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Expected binary not found: $exe"
+          }
+
+          $actualVersion = (& $exe --version | Select-Object -First 1).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "--version failed with exit code $LASTEXITCODE"
+          }
+          if ($actualVersion -ne '${{ steps.meta.outputs.tag }}') {
+            throw "Version mismatch: binary reported '$actualVersion', expected '${{ steps.meta.outputs.tag }}'"
+          }
+          Write-Host "Verified --version: $actualVersion"
+
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "--help failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Verified --help exit code 0"
+
+      - name: Generate SHA-256 checksum sidecar
+        id: hash
+        run: |
+          $exe = 'native/overlay/build/backporch-overlay.exe'
+          $shaFile = 'native/overlay/build/backporch-overlay.exe.sha256'
+          $sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha256  backporch-overlay.exe" | Set-Content -LiteralPath $shaFile -NoNewline -Encoding ASCII
+          Add-Content -LiteralPath $shaFile -Value "`n" -NoNewline -Encoding ASCII
+          Write-Host "SHA-256: $sha256"
+          "sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $sha256 = '${{ steps.hash.outputs.sha256 }}'
+          $notesLines = @(
+            'Pre-built native DirectComposition HUD overlay binary (`backporch-overlay.exe`) for Back Porch.',
+            '',
+            '- Zero DLL injection, static CRT (`/MT`), MPO (`Hardware Composed: Independent Flip`) safe.',
+            '- Installed automatically by `install.ps1` (pinned via `native/overlay/release.json`).',
+            '',
+            '### Verification',
+            '```text',
+            "$sha256  backporch-overlay.exe",
+            '```'
+          )
+          $notes = $notesLines -join "`n"
+
+          gh release create "$tag" `
+            "native/overlay/build/backporch-overlay.exe" `
+            "native/overlay/build/backporch-overlay.exe.sha256" `
+            --title "Native Overlay $tag" `
+            --latest=false `
+            --generate-notes `
+            --notes "$notes"

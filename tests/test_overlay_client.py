@@ -21,7 +21,12 @@ from capture.overlay_client import (
     build_overlay_state_payload,
     build_overlay_stats_and_warning_from_run,
     build_overlay_stats_from_run,
+    check_overlay_availability,
+    compare_overlay_version,
+    expected_overlay_version,
     list_overlay_monitors,
+    load_overlay_release_manifest,
+    query_overlay_version,
     resolve_overlay_exe_path,
     resolve_overlay_visibility,
 )
@@ -457,9 +462,62 @@ class TestOverlayClientLifecycleAndVisibility:
         assert loaded.overlay_visibility_mode == "auto_cloak_capture"
         assert loaded.overlay_toggle_hotkey == "Ctrl+Shift+O"
 
+    def test_release_manifest_schema_and_version_comparison(self, tmp_path: Path) -> None:
+        manifest = load_overlay_release_manifest()
+        assert manifest is not None
+        assert manifest["repo"] == "CptTombstone/back-porch"
+        assert manifest["tag"].startswith("overlay-v")
+        assert manifest["asset"] == "backporch-overlay.exe"
+        assert manifest["checksum_asset"] == "backporch-overlay.exe.sha256"
+        assert expected_overlay_version() == manifest["tag"]
+
+        # Missing binary
+        missing = compare_overlay_version(None, "overlay-v1.0.0", exists=False)
+        assert missing["status"] == "missing"
+        assert "install.ps1" in missing["summary"]
+
+        # Matching binary
+        matching = compare_overlay_version("overlay-v1.0.0", "overlay-v1.0.0", exists=True)
+        assert matching["status"] == "matching"
+        assert matching["summary"] == "Ready (overlay-v1.0.0)"
+
+        # Outdated binary
+        outdated = compare_overlay_version("overlay-v1.0.0", "overlay-v1.1.0", exists=True)
+        assert outdated["status"] == "outdated"
+        assert "overlay-v1.0.0 -> overlay-v1.1.0" in outdated["summary"]
+        assert "install.ps1" in outdated["summary"]
+
+        # Dev binary
+        dev = compare_overlay_version("dev", "overlay-v1.0.0", exists=True)
+        assert dev["status"] == "dev"
+
+        # Availability against empty repo root reports missing cleanly
+        empty_avail = check_overlay_availability(tmp_path)
+        assert empty_avail["available"] is False
+        assert empty_avail["version_status"] == "missing"
+        assert "install.ps1" in empty_avail["reason"]
+
 
 @pytest.mark.skipif(sys.platform != "win32" or resolve_overlay_exe_path() is None, reason="Native overlay binary not built")
 class TestOverlayBinaryIntegration:
+    def test_version_flag_matches_release_manifest(self) -> None:
+        exe = resolve_overlay_exe_path()
+        assert exe is not None
+        expected = expected_overlay_version()
+        assert expected is not None
+
+        proc = subprocess.run(
+            [str(exe), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=5.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == expected
+        assert query_overlay_version(exe) == expected
+
     def test_list_monitors_returns_valid_json(self) -> None:
         monitors = list_overlay_monitors()
         assert isinstance(monitors, list) and len(monitors) >= 1

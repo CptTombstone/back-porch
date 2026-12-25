@@ -414,16 +414,20 @@ def open_watcher_settings_dialog(
             with ui.column().classes("w-full pt-3 ll-divider-t gap-2.5"):
                 ov_avail = check_overlay_availability()
                 ov_st_now = manager.overlay_status()
+                ov_ver = ov_avail.get("installed_version")
+                ov_ver_suffix = f" ({ov_ver})" if ov_ver else ""
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     ui.label("Native Overlay (DirectComposition)").classes("ll-section-label")
                     if not ov_avail["available"]:
-                        ov_badge_txt, ov_badge_cls = "Binary missing — run native/overlay/build.ps1", "ll-badge-warn"
+                        ov_badge_txt, ov_badge_cls = str(ov_avail["reason"]), "ll-badge-warn"
+                    elif ov_avail.get("version_status") == "outdated":
+                        ov_badge_txt, ov_badge_cls = str(ov_avail["reason"]), "ll-badge-warn"
                     elif ov_st_now.running and ov_st_now.visible:
-                        ov_badge_txt, ov_badge_cls = "Active", "ll-badge-ok"
+                        ov_badge_txt, ov_badge_cls = f"Active{ov_ver_suffix}", "ll-badge-ok"
                     elif ov_st_now.running and ov_st_now.cloaked:
-                        ov_badge_txt, ov_badge_cls = "Cloaked", "ll-badge-info"
+                        ov_badge_txt, ov_badge_cls = f"Cloaked{ov_ver_suffix}", "ll-badge-info"
                     else:
-                        ov_badge_txt, ov_badge_cls = "Stopped", "ll-badge-neutral"
+                        ov_badge_txt, ov_badge_cls = str(ov_avail["reason"]), "ll-badge-neutral"
                     ov_status_badge = ui.label(ov_badge_txt).classes(f"ll-badge {ov_badge_cls} text-[0.66rem]")
 
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
@@ -438,10 +442,13 @@ def open_watcher_settings_dialog(
                             return
                         now_vis = manager.toggle_overlay_visibility()
                         if not ov_status_badge.is_deleted:
-                            ov_status_badge.set_text("Active" if now_vis else "Cloaked")
-                            ov_status_badge.classes(
-                                replace=f"ll-badge {'ll-badge-ok' if now_vis else 'll-badge-info'} text-[0.66rem]"
-                            )
+                            if ov_avail.get("version_status") != "outdated":
+                                ov_status_badge.set_text(
+                                    f"Active{ov_ver_suffix}" if now_vis else f"Cloaked{ov_ver_suffix}"
+                                )
+                                ov_status_badge.classes(
+                                    replace=f"ll-badge {'ll-badge-ok' if now_vis else 'll-badge-info'} text-[0.66rem]"
+                                )
                         on_saved()
 
                     ui.button(
@@ -1813,17 +1820,29 @@ def create_capture_drawer(
                     )
                     with ui.row().classes("items-center gap-1 flex-nowrap shrink-0"):
                         if not ov_st.available:
-                            ui.label("Missing").classes("ll-badge ll-badge-warn text-[0.625rem]").tooltip(
+                            ui.label("Not installed").classes("ll-badge ll-badge-warn text-[0.625rem]").tooltip(
+                                ov_st.reason
+                            )
+                        elif ov_st.version_status == "outdated":
+                            ui.label("Outdated").classes("ll-badge ll-badge-warn text-[0.625rem]").tooltip(
                                 ov_st.reason
                             )
                         elif not s.overlay_enabled:
-                            ui.label("Off").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+                            ui.label("Off").classes("ll-badge ll-badge-neutral text-[0.625rem]").tooltip(
+                                ov_st.reason
+                            )
                         elif ov_st.running and ov_st.visible:
-                            ui.label("Active").classes("ll-badge ll-badge-ok text-[0.625rem]")
+                            ui.label("Active").classes("ll-badge ll-badge-ok text-[0.625rem]").tooltip(
+                                ov_st.reason
+                            )
                         elif ov_st.running and ov_st.cloaked:
-                            ui.label("Cloaked").classes("ll-badge ll-badge-info text-[0.625rem]")
+                            ui.label("Cloaked").classes("ll-badge ll-badge-info text-[0.625rem]").tooltip(
+                                ov_st.reason
+                            )
                         else:
-                            ui.label("Stopped").classes("ll-badge ll-badge-neutral text-[0.625rem]")
+                            ui.label("Stopped").classes("ll-badge ll-badge-neutral text-[0.625rem]").tooltip(
+                                ov_st.reason
+                            )
 
                         if s.overlay_enabled and ov_st.available:
                             ui.button(

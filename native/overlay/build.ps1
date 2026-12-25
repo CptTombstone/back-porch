@@ -1,14 +1,32 @@
 [CmdletBinding()]
-param()
+param(
+    [string]$Version = ''
+)
 
 $ErrorActionPreference = 'Stop'
 
 $ScriptDir     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SrcFile       = Join-Path $ScriptDir 'src\main.cpp'
 $ThirdPartyDir = Join-Path $ScriptDir 'third_party'
+$ManifestFile  = Join-Path $ScriptDir 'release.json'
 $BuildDir      = Join-Path $ScriptDir 'build'
 $ObjDir        = Join-Path $BuildDir 'obj\'
 $OutExe        = Join-Path $BuildDir 'backporch-overlay.exe'
+
+$ResolvedVersion = $Version.Trim()
+if (-not $ResolvedVersion -and (Test-Path -LiteralPath $ManifestFile)) {
+    try {
+        $manifest = Get-Content -LiteralPath $ManifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($manifest -and $manifest.tag) {
+            $ResolvedVersion = ([string]$manifest.tag).Trim()
+        }
+    } catch {
+        Write-Warning "Failed reading $ManifestFile`: $_"
+    }
+}
+if (-not $ResolvedVersion) {
+    $ResolvedVersion = 'dev'
+}
 
 function Find-VcVars64 {
     $vswhereCandidates = @(
@@ -17,29 +35,33 @@ function Find-VcVars64 {
     )
 
     foreach ($vswhere in $vswhereCandidates) {
-        if ($vswhere -and (Test-Path $vswhere)) {
-            $installPath = & $vswhere -latest -prerelease -products * `
+        if ($vswhere -and (Test-Path -LiteralPath $vswhere)) {
+            $installPaths = @(& $vswhere -latest -prerelease -products * `
                 -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-                -property installationPath 2>$null
-            if ($installPath) {
-                $candidate = Join-Path ($installPath | Select-Object -First 1).Trim() 'VC\Auxiliary\Build\vcvars64.bat'
-                if (Test-Path $candidate) {
+                -property installationPath 2>$null)
+            foreach ($installPath in $installPaths) {
+                $trimmed = ([string]$installPath).Trim()
+                if (-not $trimmed) { continue }
+                $candidate = Join-Path $trimmed 'VC\Auxiliary\Build\vcvars64.bat'
+                if (Test-Path -LiteralPath $candidate) {
                     return $candidate
                 }
             }
         }
     }
 
-    # Fallback scan for standard VS 2026 (18) / 2022 / 2019 installations
+    # Dynamic fallback scan under Visual Studio install roots (supports VS 2026 / 18, 2022, 2019, BuildTools, Enterprise, etc.)
     $roots = @("${env:ProgramFiles(x86)}", "${env:ProgramFiles}") | Where-Object { $_ }
-    $versions = @('18', '2026', '2022', '2019')
-    $editions = @('BuildTools', 'Community', 'Professional', 'Enterprise')
-
     foreach ($root in $roots) {
-        foreach ($ver in $versions) {
-            foreach ($ed in $editions) {
-                $candidate = Join-Path $root "Microsoft Visual Studio\$ver\$ed\VC\Auxiliary\Build\vcvars64.bat"
-                if (Test-Path $candidate) {
+        $vsBase = Join-Path $root 'Microsoft Visual Studio'
+        if (-not (Test-Path -LiteralPath $vsBase)) { continue }
+        $verDirs = Get-ChildItem -LiteralPath $vsBase -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending
+        foreach ($verDir in $verDirs) {
+            $edDirs = Get-ChildItem -LiteralPath $verDir.FullName -Directory -ErrorAction SilentlyContinue
+            foreach ($edDir in $edDirs) {
+                $candidate = Join-Path $edDir.FullName 'VC\Auxiliary\Build\vcvars64.bat'
+                if (Test-Path -LiteralPath $candidate) {
                     return $candidate
                 }
             }
@@ -68,10 +90,10 @@ function Import-VcVars64 {
     }
 }
 
-if (-not (Test-Path $SrcFile)) {
+if (-not (Test-Path -LiteralPath $SrcFile)) {
     throw "Source file not found: $SrcFile"
 }
-if (-not (Test-Path (Join-Path $ThirdPartyDir 'json.hpp'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $ThirdPartyDir 'json.hpp'))) {
     throw "Vendored nlohmann/json header not found: $(Join-Path $ThirdPartyDir 'json.hpp')"
 }
 
@@ -85,10 +107,10 @@ if (-not $clCmd) {
     $clCmd = Get-Command cl.exe -ErrorAction Stop
 }
 
-if (-not (Test-Path $BuildDir)) {
+if (-not (Test-Path -LiteralPath $BuildDir)) {
     New-Item -ItemType Directory -Path $BuildDir | Out-Null
 }
-if (-not (Test-Path $ObjDir)) {
+if (-not (Test-Path -LiteralPath $ObjDir)) {
     New-Item -ItemType Directory -Path $ObjDir | Out-Null
 }
 
@@ -98,7 +120,7 @@ Get-ChildItem -Path $BuildDir -Filter 'backporch-overlay.exe.old*' -ErrorAction 
 }
 
 # If backporch-overlay.exe is currently running, Windows locks overwrite-in-place but allows rename-aside
-if (Test-Path $OutExe) {
+if (Test-Path -LiteralPath $OutExe) {
     $isLocked = $false
     try {
         $fs = [System.IO.File]::Open($OutExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
@@ -114,6 +136,7 @@ if (Test-Path $OutExe) {
 }
 
 Write-Host "Compiler: $($clCmd.Source)"
+Write-Host "Version:  $ResolvedVersion"
 Write-Host "Building: $OutExe"
 
 $compileArgs = @(
@@ -128,6 +151,7 @@ $compileArgs = @(
     '/D_UNICODE'
     '/DWIN32_LEAN_AND_MEAN'
     '/DNOMINMAX'
+    "/DOVERLAY_VERSION=$ResolvedVersion"
     '/external:I'
     $ThirdPartyDir
     '/external:W0'
@@ -150,6 +174,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "cl.exe failed with exit code $LASTEXITCODE"
 }
 
-$exeInfo = Get-Item $OutExe
+$exeInfo = Get-Item -LiteralPath $OutExe
 $sizeKb = [Math]::Round($exeInfo.Length / 1024.0, 1)
 Write-Host ("Build succeeded: {0} ({1} KB / {2:N0} bytes)" -f $exeInfo.FullName, $sizeKb, $exeInfo.Length)
