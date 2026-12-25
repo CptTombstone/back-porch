@@ -375,7 +375,7 @@ function Invoke-InstallNativeOverlay {
     try {
         $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch {
-        Write-Host "WARNING: Failed reading native overlay manifest: $_ — Back Porch will run normally without it." -ForegroundColor Yellow
+        Write-Host "WARNING: Failed reading native overlay manifest: $_ - Back Porch will run normally without it." -ForegroundColor Yellow
         return
     }
 
@@ -496,7 +496,7 @@ function Invoke-InstallNativeOverlay {
 
     # Fail-soft fallback: build locally only if MSVC Build Tools are present
     if ((Test-Path -LiteralPath $buildScript) -and (Test-MsvcBuildToolsAvailable)) {
-        Write-Host "Release download unavailable; MSVC detected — building native overlay locally..." -ForegroundColor Cyan
+        Write-Host "Release download unavailable; MSVC detected - building native overlay locally..." -ForegroundColor Cyan
         try {
             & $buildScript -Version $tag
             return
