@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import json
-import math
 import sqlite3
 from typing import Any
 
@@ -84,8 +83,13 @@ def _compute_valid_count(columns: Mapping[str, np.ndarray | Sequence[Any]], fram
     if frame_count <= 0:
         return 0
     excl = columns.get("is_excluded")
-    not_excl = (np.asarray(excl, dtype=np.int8) == 0) if excl is not None else np.ones(frame_count, dtype=bool)
-    has_pipeline_cols = any(col in columns for col in ("ms_gpu_busy", "ms_gpu_wait", "ms_cpu_busy", "ms_cpu_wait"))
+    if excl is None:
+        not_excl = np.ones(frame_count, dtype=bool)
+    elif isinstance(excl, np.ndarray) and excl.dtype != object:
+        not_excl = excl.astype(np.int8, copy=False) == 0
+    else:
+        not_excl = np.asarray([0 if v is None else int(v) for v in excl], dtype=np.int8) == 0
+    has_pipeline_cols = any(col in columns for col in _PM_PIPELINE_STAGE_COLS)
     if has_pipeline_cols:
         # When full-frame pipeline timings are stored alongside sparse latency columns,
         # keep valid_count scoped to valid latency-bearing frames so status counters stay accurate.
@@ -248,15 +252,51 @@ def _update_frame_exclusions(
         else np.zeros(n, dtype="<i1")
     )
     new_val = np.int8(1 if is_excluded else 0)
-    matched = np.isin(fidx_arr, np.fromiter(targets, dtype=fidx_arr.dtype))
+    matched = np.isin(fidx_arr.astype(np.int64, copy=False), np.fromiter(targets, dtype=np.int64))
     updated = int(np.count_nonzero(matched))
     if updated == 0:
         return 0
+
+    # Skip re-encoding/recompressing the BLOB when all matched rows already hold new_val
+    if np.all(excl_arr[matched] == new_val):
+        return updated
 
     excl_arr[matched] = new_val
     series["is_excluded"] = excl_arr
     _write_frame_series(conn, table, default_hints, int(capture_id), series)
     return updated
+
+
+def read_pm_frame_series_columns_meta(
+    conn: sqlite3.Connection,
+    capture_ids: Sequence[int],
+) -> dict[int, list[str]]:
+    """Read available column names from `sat_pm_frame_series.columns_json` without decoding BLOBs."""
+    uniq = sorted({int(c) for c in capture_ids if c is not None})
+    if not uniq:
+        return {}
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sat_pm_frame_series';"
+    ).fetchone()
+    if exists is None:
+        return {}
+    out: dict[int, list[str]] = {}
+    cur = conn.cursor()
+    cur.row_factory = None
+    for i in range(0, len(uniq), 500):
+        chunk = uniq[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+        for cap_id, cols_json in cur.execute(
+            f"SELECT capture_id, columns_json FROM sat_pm_frame_series WHERE capture_id IN ({ph});",
+            chunk,
+        ):
+            try:
+                parsed = json.loads(str(cols_json or "[]"))
+                names = [str(item["name"]) for item in parsed if isinstance(item, dict) and item.get("name")]
+            except Exception:
+                names = []
+            out[int(cap_id)] = names
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -653,12 +693,23 @@ def _decode_hwinfo_row(
     }
 
 
+def _has_hwinfo_table(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = 'sat_hwinfo_series';"
+        ).fetchone()
+        is not None
+    )
+
+
 def read_hwinfo_series(
     conn: sqlite3.Connection,
     capture_id: int,
     columns: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     """Decode one capture's compressed HWiNFO telemetry series (or None if absent)."""
+    if not _has_hwinfo_table(conn):
+        return None
     row = conn.execute(
         """
         SELECT sample_count, columns_json, summary_json, payload
@@ -686,7 +737,7 @@ def read_hwinfo_series_bulk(
 ) -> dict[int, dict[str, Any]]:
     """Decode multiple captures' compressed HWiNFO series in chunked batches."""
     uniq = sorted({int(c) for c in capture_ids if c is not None})
-    if not uniq:
+    if not uniq or not _has_hwinfo_table(conn):
         return {}
     out: dict[int, dict[str, Any]] = {}
     cur = conn.cursor()
@@ -821,19 +872,17 @@ def get_compressed_storage_summary(conn: sqlite3.Connection) -> dict[str, Any]:
         if "sat_frametime_series" in tables
         else (0, 0, 0)
     )
-    wf_caps, wf_samples, wf_bytes = (
-        _agg(
-            "SELECT COUNT(DISTINCT capture_id), COALESCE(SUM(sample_count), 0), "
+    if "sat_osltt_waveform" in tables:
+        wf_row = conn.execute(
+            "SELECT COUNT(DISTINCT capture_id), COUNT(*), COALESCE(SUM(sample_count), 0), "
             "COALESCE(SUM(LENGTH(adc_blob)), 0) FROM sat_osltt_waveform;"
-        )
-        if "sat_osltt_waveform" in tables
-        else (0, 0, 0)
-    )
-    wf_shots = (
-        int(conn.execute("SELECT COUNT(*) FROM sat_osltt_waveform;").fetchone()[0] or 0)
-        if "sat_osltt_waveform" in tables
-        else 0
-    )
+        ).fetchone()
+        wf_caps = int(wf_row[0] or 0) if wf_row else 0
+        wf_shots = int(wf_row[1] or 0) if wf_row else 0
+        wf_samples = int(wf_row[2] or 0) if wf_row else 0
+        wf_bytes = int(wf_row[3] or 0) if wf_row else 0
+    else:
+        wf_caps = wf_shots = wf_samples = wf_bytes = 0
     sc_caps, sc_ticks, sc_bytes = (
         _agg(
             "SELECT COUNT(*), COALESCE(SUM(tick_count), 0), COALESCE(SUM(LENGTH(series_blob)), 0) "

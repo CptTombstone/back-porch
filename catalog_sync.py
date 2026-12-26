@@ -14,15 +14,14 @@ remain strictly local to `back_porch.db`.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
-import re
 import sqlite3
 from typing import Any
 
 from analysis.settings import (
+    canonical_json_str as _canonical_json_str,
     default_render_scale_for_mode,
     format_model_preset,
     normalize_legacy_model_variant,
@@ -33,13 +32,15 @@ from analysis.settings import (
 from db import (
     BASE_DIR,
     build_pipeline_config_slug,
-    deduplicate_catalog_slug as deduplicate_slug,
     ensure_catalog_schema,
     get_connection,
+    get_kv_meta,
     init_db,
     resolve_db_path,
+    set_kv_meta,
     slugify_catalog_key as slugify_key,
 )
+from identity import utc_now_iso as _utc_now_iso
 
 CATALOG_SCHEMA_VERSION = 1
 DEFAULT_CATALOG_DIR = BASE_DIR / "catalog"
@@ -52,36 +53,11 @@ def _clean_json_number(value: float | int | None) -> float | int | None:
     return int(f) if f.is_integer() else f
 
 
-def _canonical_json_str(value: Any) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:
-            return None
-        try:
-            parsed = json.loads(s)
-        except json.JSONDecodeError:
-            return s
-        if isinstance(parsed, dict) and not parsed:
-            return None
-        return json.dumps(parsed, sort_keys=True, ensure_ascii=False)
-    if isinstance(value, dict):
-        if not value:
-            return None
-        return json.dumps(value, sort_keys=True, ensure_ascii=False)
-    return json.dumps(value, sort_keys=True, ensure_ascii=False)
-
-
 def _write_json_deterministic(path: Path, payload: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     path.write_text(text, encoding="utf-8", newline="\n")
     return path
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def compute_catalog_hash(catalog_dir: Path = DEFAULT_CATALOG_DIR) -> str:
@@ -109,26 +85,11 @@ def compute_catalog_hash(catalog_dir: Path = DEFAULT_CATALOG_DIR) -> str:
 
 def get_catalog_meta(conn: sqlite3.Connection) -> dict[str, str]:
     """Read key/value metadata from `catalog_meta` (empty dict if table is absent)."""
-    tables = {
-        str(r[0])
-        for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='catalog_meta';"
-        ).fetchall()
-    }
-    if "catalog_meta" not in tables:
-        return {}
-    return {
-        str(r["key"]): str(r["value"])
-        for r in conn.execute("SELECT key, value FROM catalog_meta;").fetchall()
-    }
+    return get_kv_meta(conn, "catalog_meta")
 
 
 def _set_catalog_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
-    conn.execute(
-        "INSERT INTO catalog_meta (key, value) VALUES (?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
-        (str(key), str(value)),
-    )
+    set_kv_meta(conn, "catalog_meta", key, value)
 
 
 def get_catalog_status(
@@ -224,11 +185,15 @@ def _export_technologies_file(
     if merge_existing and tech_file.is_file():
         try:
             existing = json.loads(tech_file.read_text(encoding="utf-8"))
-            for item in existing.get("technologies") or []:
-                if isinstance(item, dict) and item.get("slug"):
-                    by_slug[str(item["slug"]).strip()] = item
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"Cannot merge into existing catalog file '{tech_file}': {exc}"
+            ) from exc
+        if not isinstance(existing, dict):
+            raise ValueError(f"Expected JSON object in '{tech_file}'.")
+        for item in existing.get("technologies") or []:
+            if isinstance(item, dict) and item.get("slug"):
+                by_slug[str(item["slug"]).strip()] = item
 
     for row in rows:
         if only_tech_ids is not None and int(row["id"]) not in only_tech_ids:
@@ -558,8 +523,10 @@ def _sync_technologies(
             by_name[name.lower()] = new_row
             _tally(totals, "added")
         else:
+            old_slug = str(existing.get("slug") or "").strip()
+            old_name_key = str(existing.get("name") or "").strip().lower()
             changed = (
-                str(existing.get("slug") or "") != slug
+                old_slug != slug
                 or str(existing.get("name") or "") != name
                 or str(existing.get("vendor") or "") != vendor
                 or str(existing.get("integration_layer") or "") != layer
@@ -569,6 +536,7 @@ def _sync_technologies(
                 or int(existing.get("generates_frames") or 0) != gen_fr
                 or int(existing.get("upscales_frames") or 0) != ups_fr
                 or int(existing.get("denoises_frames") or 0) != den_fr
+                or str(existing.get("origin") or "") != "catalog"
             )
             if changed:
                 conn.execute(
@@ -593,6 +561,10 @@ def _sync_technologies(
                         int(existing["id"]),
                     ),
                 )
+                if old_slug and old_slug != slug and by_slug.get(old_slug) is existing:
+                    del by_slug[old_slug]
+                if old_name_key and old_name_key != name.lower() and by_name.get(old_name_key) is existing:
+                    del by_name[old_name_key]
                 existing.update(
                     {
                         "slug": slug,
@@ -727,7 +699,13 @@ def _sync_pipeline_configs(
             by_tuple[cand_tup] = new_row
             _tally(totals, "added")
         else:
-            changed = str(existing.get("slug") or "") != slug or _cfg_identity_tuple(existing) != cand_tup
+            old_slug = str(existing.get("slug") or "").strip()
+            old_tup = _cfg_identity_tuple(existing)
+            changed = (
+                old_slug != slug
+                or old_tup != cand_tup
+                or str(existing.get("origin") or "") != "catalog"
+            )
             if changed:
                 conn.execute(
                     """
@@ -756,6 +734,10 @@ def _sync_pipeline_configs(
                         int(existing["id"]),
                     ),
                 )
+                if old_slug and old_slug != slug and by_slug.get(old_slug) is existing:
+                    del by_slug[old_slug]
+                if old_tup != cand_tup and by_tuple.get(old_tup) is existing:
+                    del by_tuple[old_tup]
                 existing.update({"slug": slug, "origin": "catalog", **cand})
                 by_slug[slug] = existing
                 by_tuple[cand_tup] = existing
@@ -806,13 +788,16 @@ def _sync_app_file(
     else:
         ex_app = dict(app_row)
         app_id = int(ex_app["id"])
-        # Preserve an already-configured local compat profile if catalog leaves it unconfigured
+        # Preserve an already-configured local compat profile or executable if catalog omits them
         eff_compat = 1 if (compat_cfg == 1 or int(ex_app.get("tech_compat_configured") or 0) == 1) else 0
+        ex_exe = str(ex_app.get("executable_name") or "").strip() or None
+        eff_exe = exe_name if exe_name is not None else ex_exe
         changed = (
             str(ex_app.get("slug") or "") != app_slug
             or str(ex_app.get("title") or "") != title
-            or (str(ex_app.get("executable_name") or "").strip() or None) != exe_name
+            or ex_exe != eff_exe
             or int(ex_app.get("tech_compat_configured") or 0) != eff_compat
+            or str(ex_app.get("origin") or "") != "catalog"
         )
         if changed:
             conn.execute(
@@ -821,7 +806,7 @@ def _sync_app_file(
                 SET slug = ?, title = ?, executable_name = ?, tech_compat_configured = ?, origin = 'catalog'
                 WHERE id = ?;
                 """,
-                (app_slug, title, exe_name, eff_compat, app_id),
+                (app_slug, title, eff_exe, eff_compat, app_id),
             )
             _tally(totals, "updated")
         else:
@@ -858,12 +843,14 @@ def _sync_app_file(
                 "id": int(cur.lastrowid),
                 "version_label": v_label,
                 "release_notes": r_notes,
+                "origin": "catalog",
             }
             _tally(totals, "added")
         else:
             changed = (
                 str(ex_v.get("version_label") or "") != v_label
                 or (str(ex_v.get("release_notes") or "").strip() or None) != r_notes
+                or str(ex_v.get("origin") or "") != "catalog"
             )
             if changed:
                 conn.execute(
@@ -874,6 +861,7 @@ def _sync_app_file(
                     """,
                     (v_label, r_notes, int(ex_v["id"])),
                 )
+                ex_v.update({"version_label": v_label, "release_notes": r_notes, "origin": "catalog"})
                 _tally(totals, "updated")
             else:
                 _tally(totals, "unchanged")
@@ -912,16 +900,20 @@ def _sync_app_file(
                 "name": sc_name,
                 "load_profile": lp,
                 "route_notes": rn,
+                "origin": "catalog",
             }
             sc_by_slug[sc_slug] = new_sc
             sc_by_name[sc_name.lower()] = new_sc
             _tally(totals, "added")
         else:
+            old_sc_slug = str(ex_sc.get("slug") or "").strip()
+            old_sc_name_key = str(ex_sc.get("name") or "").strip().lower()
             changed = (
-                str(ex_sc.get("slug") or "") != sc_slug
+                old_sc_slug != sc_slug
                 or str(ex_sc.get("name") or "") != sc_name
                 or (str(ex_sc.get("load_profile") or "").strip() or None) != lp
                 or (str(ex_sc.get("route_notes") or "").strip() or None) != rn
+                or str(ex_sc.get("origin") or "") != "catalog"
             )
             if changed:
                 conn.execute(
@@ -932,6 +924,13 @@ def _sync_app_file(
                     """,
                     (sc_slug, sc_name, lp, rn, int(ex_sc["id"])),
                 )
+                if old_sc_slug and old_sc_slug != sc_slug and sc_by_slug.get(old_sc_slug) is ex_sc:
+                    del sc_by_slug[old_sc_slug]
+                if old_sc_name_key and old_sc_name_key != sc_name.lower() and sc_by_name.get(old_sc_name_key) is ex_sc:
+                    del sc_by_name[old_sc_name_key]
+                ex_sc.update({"slug": sc_slug, "name": sc_name, "load_profile": lp, "route_notes": rn, "origin": "catalog"})
+                sc_by_slug[sc_slug] = ex_sc
+                sc_by_name[sc_name.lower()] = ex_sc
                 _tally(totals, "updated")
             else:
                 _tally(totals, "unchanged")
@@ -977,7 +976,7 @@ def _sync_app_file(
         if s_type not in ("choice", "boolean", "number", "text"):
             s_type = "choice"
         allowed_vals = (
-            [str(v).strip() for v in (sd_item.get("allowed_values") or []) if str(v).strip()]
+            [str(v).strip() for v in (sd_item.get("allowed_values") or []) if v is not None and str(v).strip()]
             if s_type == "choice"
             else []
         )
@@ -1000,6 +999,7 @@ def _sync_app_file(
                 "value_type": s_type,
                 "allowed_values_json": allowed_json,
                 "sort_order": sort_idx,
+                "origin": "catalog",
             }
             _tally(totals, "added")
         else:
@@ -1008,6 +1008,7 @@ def _sync_app_file(
                 or str(ex_sd.get("value_type") or "") != s_type
                 or parse_allowed_values(ex_sd.get("allowed_values_json")) != allowed_vals
                 or int(ex_sd.get("sort_order") or 0) != sort_idx
+                or str(ex_sd.get("origin") or "") != "catalog"
             )
             if changed:
                 conn.execute(
@@ -1018,6 +1019,15 @@ def _sync_app_file(
                     WHERE id = ?;
                     """,
                     (s_label, s_type, allowed_json, sort_idx, int(ex_sd["id"])),
+                )
+                ex_sd.update(
+                    {
+                        "display_label": s_label,
+                        "value_type": s_type,
+                        "allowed_values_json": allowed_json,
+                        "sort_order": sort_idx,
+                        "origin": "catalog",
+                    }
                 )
                 _tally(totals, "updated")
             else:
@@ -1055,15 +1065,19 @@ def _sync_app_file(
                 "slug": p_slug,
                 "name": p_name,
                 "settings_json": p_settings_str,
+                "origin": "catalog",
             }
             pr_by_slug[p_slug] = new_pr
             pr_by_name[p_name.lower()] = new_pr
             _tally(totals, "added")
         else:
+            old_p_slug = str(ex_pr.get("slug") or "").strip()
+            old_p_name_key = str(ex_pr.get("name") or "").strip().lower()
             changed = (
-                str(ex_pr.get("slug") or "") != p_slug
+                old_p_slug != p_slug
                 or str(ex_pr.get("name") or "") != p_name
                 or _canonical_json_str(ex_pr.get("settings_json")) != p_settings_str
+                or str(ex_pr.get("origin") or "") != "catalog"
             )
             if changed:
                 conn.execute(
@@ -1074,6 +1088,13 @@ def _sync_app_file(
                     """,
                     (p_slug, p_name, p_settings_str, int(ex_pr["id"])),
                 )
+                if old_p_slug and old_p_slug != p_slug and pr_by_slug.get(old_p_slug) is ex_pr:
+                    del pr_by_slug[old_p_slug]
+                if old_p_name_key and old_p_name_key != p_name.lower() and pr_by_name.get(old_p_name_key) is ex_pr:
+                    del pr_by_name[old_p_name_key]
+                ex_pr.update({"slug": p_slug, "name": p_name, "settings_json": p_settings_str, "origin": "catalog"})
+                pr_by_slug[p_slug] = ex_pr
+                pr_by_name[p_name.lower()] = ex_pr
                 _tally(totals, "updated")
             else:
                 _tally(totals, "unchanged")

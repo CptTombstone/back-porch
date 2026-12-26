@@ -21,27 +21,33 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 from typing import Any
 
-from catalog_sync import _canonical_json_str, _cfg_identity_tuple
+from analysis.settings import canonical_json_str
+from catalog_sync import _cfg_identity_tuple
 from db import (
     EXPECTED_SCHEMA_VERSION,
     PROVENANCE_TABLES,
     SCHEMA_PATH,
+    backup_sqlite_db,
     build_pipeline_config_slug,
     bump_db_mutation_version,
     deduplicate_catalog_slug,
     get_db_instance_id,
     get_db_local_author_id,
     init_db,
+    iter_id_chunks,
     resolve_db_path,
     set_db_meta,
     slugify_catalog_key,
+    table_columns as _table_columns,
+    table_names as _table_names,
 )
-from identity import generate_uuid4, utc_now_iso
+from identity import generate_uuid4, parse_timestamp_utc, utc_now_iso
 
 
 class MergeCompatibilityError(RuntimeError):
@@ -154,28 +160,20 @@ def _sqlite_rw_uri(path: Path) -> str:
     return path.resolve().as_uri()
 
 
-def _table_names(conn: sqlite3.Connection, schema: str = "main") -> set[str]:
-    return {
-        str(r[0])
-        for r in conn.execute(
-            f"SELECT name FROM {schema}.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
-        ).fetchall()
-    }
-
-
-def _table_columns(conn: sqlite3.Connection, table: str, schema: str = "main") -> list[str]:
-    return [str(r[1]) for r in conn.execute(f"PRAGMA {schema}.table_info({table});").fetchall()]
-
-
 def _schema_needs_migration(conn: sqlite3.Connection) -> tuple[bool, str]:
     """Inspect an open DB connection and return `(needs_migration, reason)`."""
     tables = _table_names(conn, "main")
     if not tables:
         raise MergeCompatibilityError("Database contains no tables.")
-    if "hub_capture" not in tables and "latency_measurement" in tables:
-        ver = int(conn.execute("PRAGMA user_version;").fetchone()[0] or 0)
+    user_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0] or 0)
+    if user_ver > EXPECTED_SCHEMA_VERSION:
         raise MergeCompatibilityError(
-            f"Unsupported legacy Latency Lab v1 schema (user_version={ver})."
+            f"Unsupported newer schema version (user_version={user_ver} > {EXPECTED_SCHEMA_VERSION}). "
+            "Please update Back Porch before importing this database."
+        )
+    if "hub_capture" not in tables and "latency_measurement" in tables:
+        raise MergeCompatibilityError(
+            f"Unsupported legacy Latency Lab v1 schema (user_version={user_ver})."
         )
     missing_core = sorted(_REQUIRED_CORE_TABLES - tables)
     if missing_core:
@@ -248,9 +246,13 @@ def _prepare_source_db(
 
         # Non-destructive migration of a temporary copy (original source_path is untouched)
         tmp_dir = tempfile.TemporaryDirectory(prefix="bp_merge_src_")
-        tmp_copy = Path(tmp_dir.name) / "source_migrated.db"
-        with closing(sqlite3.connect(tmp_copy, timeout=30.0)) as dst_conn:
-            ro_conn.backup(dst_conn)
+        try:
+            tmp_copy = Path(tmp_dir.name) / "source_migrated.db"
+            with closing(sqlite3.connect(tmp_copy, timeout=30.0)) as dst_conn:
+                ro_conn.backup(dst_conn)
+        except Exception:
+            tmp_dir.cleanup()
+            raise
 
     try:
         init_db(tmp_copy)
@@ -279,9 +281,19 @@ def _target_needs_init(target_path: Path) -> bool:
         return True
 
 
-def _in_clause(ids: Sequence[int]) -> tuple[str, list[int]]:
-    clean = sorted({int(x) for x in ids})
-    return ", ".join("?" for _ in clean), clean
+def _fetch_chunked_rows(
+    conn: sqlite3.Connection,
+    sql_template: str,
+    values: Iterable[Any],
+    *,
+    chunk_size: int = 500,
+) -> list[sqlite3.Row]:
+    """Execute ``sql_template.format(ph=...)`` in safe chunks to stay well under SQLite's bind limit."""
+    out: list[sqlite3.Row] = []
+    for chunk in iter_id_chunks(values, chunk_size=chunk_size):
+        ph = ", ".join("?" for _ in chunk)
+        out.extend(conn.execute(sql_template.format(ph=ph), chunk).fetchall())
+    return out
 
 
 def _compute_selected_scope(
@@ -317,11 +329,11 @@ def _compute_selected_scope(
             "author_ids": set(),
         }
 
-    ph = ", ".join("?" for _ in wanted_uids)
-    proj_rows = conn.execute(
-        f"SELECT id, uid, author_id FROM src.project WHERE uid IN ({ph});",
+    proj_rows = _fetch_chunked_rows(
+        conn,
+        "SELECT id, uid, author_id FROM src.project WHERE uid IN ({ph});",
         wanted_uids,
-    ).fetchall()
+    )
     found_uids = {str(r["uid"]) for r in proj_rows}
     for u in wanted_uids:
         if u not in found_uids:
@@ -350,16 +362,16 @@ def _compute_selected_scope(
             "author_ids": author_ids,
         }
 
-    ph_p, p_list = _in_clause(list(project_ids))
-    tc_rows = conn.execute(
-        f"""
+    tc_rows = _fetch_chunked_rows(
+        conn,
+        """
         SELECT id, author_id, application_id, application_version_id, application_preset_id,
                scene_id, operating_system_id, system_profile_id, display_id, peripheral_id
         FROM src.test_case
-        WHERE project_id IN ({ph_p});
+        WHERE project_id IN ({ph});
         """,
-        p_list,
-    ).fetchall()
+        sorted(project_ids),
+    )
 
     case_ids = {int(r["id"]) for r in tc_rows}
     app_ids: set[int] = set()
@@ -397,52 +409,54 @@ def _compute_selected_scope(
     capture_ids: set[int] = set()
 
     if case_ids:
-        ph_c, c_list = _in_clause(list(case_ids))
-        for r in conn.execute(
-            f"SELECT tech_config_id FROM src.lnk_case_tech_config WHERE test_case_id IN ({ph_c});",
-            c_list,
-        ).fetchall():
+        sorted_case_ids = sorted(case_ids)
+        for r in _fetch_chunked_rows(
+            conn,
+            "SELECT tech_config_id FROM src.lnk_case_tech_config WHERE test_case_id IN ({ph});",
+            sorted_case_ids,
+        ):
             tech_cfg_ids.add(int(r["tech_config_id"]))
 
-        for r in conn.execute(
-            f"SELECT id, author_id FROM src.test_run WHERE test_case_id IN ({ph_c});",
-            c_list,
-        ).fetchall():
+        for r in _fetch_chunked_rows(
+            conn,
+            "SELECT id, author_id FROM src.test_run WHERE test_case_id IN ({ph});",
+            sorted_case_ids,
+        ):
             run_ids.add(int(r["id"]))
             if r["author_id"]:
                 author_ids.add(str(r["author_id"]))
 
     if run_ids:
-        ph_r, r_list = _in_clause(list(run_ids))
-        for r in conn.execute(
-            f"SELECT capture_id FROM src.lnk_run_capture WHERE test_run_id IN ({ph_r});",
-            r_list,
-        ).fetchall():
+        for r in _fetch_chunked_rows(
+            conn,
+            "SELECT capture_id FROM src.lnk_run_capture WHERE test_run_id IN ({ph});",
+            sorted(run_ids),
+        ):
             capture_ids.add(int(r["capture_id"]))
 
     if capture_ids:
-        ph_cap, cap_list = _in_clause(list(capture_ids))
-        for r in conn.execute(
-            f"SELECT author_id FROM src.hub_capture WHERE id IN ({ph_cap});",
-            cap_list,
-        ).fetchall():
+        for r in _fetch_chunked_rows(
+            conn,
+            "SELECT author_id FROM src.hub_capture WHERE id IN ({ph});",
+            sorted(capture_ids),
+        ):
             if r["author_id"]:
                 author_ids.add(str(r["author_id"]))
 
     if tech_cfg_ids:
-        ph_cfg, cfg_list = _in_clause(list(tech_cfg_ids))
-        for r in conn.execute(
-            f"SELECT technology_id FROM src.pipeline_tech_config WHERE id IN ({ph_cfg});",
-            cfg_list,
-        ).fetchall():
+        for r in _fetch_chunked_rows(
+            conn,
+            "SELECT technology_id FROM src.pipeline_tech_config WHERE id IN ({ph});",
+            sorted(tech_cfg_ids),
+        ):
             tech_ids.add(int(r["technology_id"]))
 
     if app_ids:
-        ph_a, a_list = _in_clause(list(app_ids))
-        for r in conn.execute(
-            f"SELECT technology_id FROM src.lnk_app_supported_tech WHERE application_id IN ({ph_a});",
-            a_list,
-        ).fetchall():
+        for r in _fetch_chunked_rows(
+            conn,
+            "SELECT technology_id FROM src.lnk_app_supported_tech WHERE application_id IN ({ph});",
+            sorted(app_ids),
+        ):
             tech_ids.add(int(r["technology_id"]))
 
     # Collect authors referenced by selected Tier 2 hardware rows
@@ -453,11 +467,11 @@ def _compute_selected_scope(
         ("peripheral", periph_ids),
     ):
         if id_set:
-            ph_hw, hw_list = _in_clause(list(id_set))
-            for r in conn.execute(
-                f"SELECT author_id FROM src.{tbl} WHERE id IN ({ph_hw});",
-                hw_list,
-            ).fetchall():
+            for r in _fetch_chunked_rows(
+                conn,
+                f"SELECT author_id FROM src.{tbl} WHERE id IN ({{ph}});",
+                sorted(id_set),
+            ):
                 if r["author_id"]:
                     author_ids.add(str(r["author_id"]))
 
@@ -492,14 +506,16 @@ def _select_src_rows(
         return [dict(r) for r in conn.execute(f"SELECT * FROM src.{table} ORDER BY {order_by};").fetchall()]
     if not id_filter:
         return []
-    ph, id_list = _in_clause(list(id_filter))
-    return [
+    rows = [
         dict(r)
-        for r in conn.execute(
-            f"SELECT * FROM src.{table} WHERE id IN ({ph}) ORDER BY {order_by};",
-            id_list,
-        ).fetchall()
+        for r in _fetch_chunked_rows(
+            conn,
+            f"SELECT * FROM src.{table} WHERE id IN ({{ph}});",
+            sorted(int(x) for x in id_filter),
+        )
     ]
+    rows.sort(key=lambda r: int(r["id"]))
+    return rows
 
 
 def _ensure_author_present(
@@ -559,14 +575,15 @@ def _merge_authors(
         wanted: set[str] = set(scope.get("author_ids") or set())
         if not wanted:
             return known_authors
-        ph = ", ".join("?" for _ in wanted)
         src_authors = [
             dict(r)
-            for r in conn.execute(
-                f"SELECT * FROM src.hub_author WHERE author_id IN ({ph}) ORDER BY author_id ASC;",
+            for r in _fetch_chunked_rows(
+                conn,
+                "SELECT * FROM src.hub_author WHERE author_id IN ({ph});",
                 sorted(wanted),
-            ).fetchall()
+            )
         ]
+        src_authors.sort(key=lambda r: str(r["author_id"]))
 
     for row in src_authors:
         aid = str(row["author_id"]).strip()
@@ -588,8 +605,13 @@ def _merge_authors(
             existing[aid] = {"author_id": aid, "display_name": disp, "updated_at": u_at}
             report.authors_added += 1
         elif aid != local_author_id:
-            # Never overwrite local user's own display name; for remote authors update only if newer
-            if u_at > str(ex.get("updated_at") or "") and disp != str(ex.get("display_name") or ""):
+            # Never overwrite local user's own display name; for remote authors compare UTC timestamps
+            in_ts = parse_timestamp_utc(u_at)
+            ex_ts = parse_timestamp_utc(ex.get("updated_at"))
+            is_newer = (in_ts is not None and (ex_ts is None or in_ts > ex_ts)) or (
+                in_ts is None and ex_ts is None and u_at > str(ex.get("updated_at") or "")
+            )
+            if is_newer and disp != str(ex.get("display_name") or ""):
                 conn.execute(
                     "UPDATE main.hub_author SET display_name = ?, updated_at = ? WHERE author_id = ?;",
                     (disp, u_at, aid),
@@ -662,7 +684,7 @@ def _merge_tier1_catalog(
         for r in conn.execute("SELECT id, slug, name FROM main.pipeline_technology;").fetchall()
     }
 
-    # 2. pipeline_tech_config (match by slug, fallback canonical config tuple with remapped technology_id)
+    # 2. pipeline_tech_config (match by canonical parameter tuple first to avoid slug collisions mis-mapping configs)
     ex_cfgs = [dict(r) for r in conn.execute("SELECT * FROM main.pipeline_tech_config;").fetchall()]
     cfg_by_slug = {str(r["slug"]).strip(): int(r["id"]) for r in ex_cfgs if str(r.get("slug") or "").strip()}
     cfg_by_tup = {_cfg_identity_tuple(r): int(r["id"]) for r in ex_cfgs}
@@ -689,17 +711,20 @@ def _merge_tier1_catalog(
             "mode": row.get("mode") or "ON",
             "multiplier": row.get("multiplier"),
             "target_fps": row.get("target_fps"),
-            "extra_params": _canonical_json_str(row.get("extra_params")),
+            "extra_params": canonical_json_str(row.get("extra_params")),
         }
         slug = str(row.get("slug") or "").strip()
         cand_tup = _cfg_identity_tuple(remapped)
 
-        local_id = cfg_by_slug.get(slug) if slug else None
-        if local_id is None:
-            local_id = cfg_by_tup.get(cand_tup)
+        local_id = cfg_by_tup.get(cand_tup)
         if local_id is None:
             t_slug = local_tech_slug_by_id.get(local_tech_id, f"tech_{local_tech_id}")
             base_slug = slug or build_pipeline_config_slug(t_slug, remapped)
+            if base_slug in used_cfg_slugs:
+                report.warnings.append(
+                    f"Pipeline config slug '{base_slug}' collided with a different local config; "
+                    "inserted with a disambiguated slug to preserve exact pipeline parameters."
+                )
             ins_slug = deduplicate_catalog_slug(base_slug, used_cfg_slugs)
             local_id = _insert_row_returning_id(
                 conn,
@@ -847,14 +872,15 @@ def _merge_tier1_catalog(
     if not is_filtered:
         src_defs = [dict(r) for r in conn.execute("SELECT * FROM src.application_setting_def ORDER BY id ASC;").fetchall()]
     elif maps["application"]:
-        ph_a, a_list = _in_clause(list(maps["application"].keys()))
         src_defs = [
             dict(r)
-            for r in conn.execute(
-                f"SELECT * FROM src.application_setting_def WHERE application_id IN ({ph_a}) ORDER BY sort_order ASC, id ASC;",
-                a_list,
-            ).fetchall()
+            for r in _fetch_chunked_rows(
+                conn,
+                "SELECT * FROM src.application_setting_def WHERE application_id IN ({ph});",
+                sorted(maps["application"].keys()),
+            )
         ]
+        src_defs.sort(key=lambda r: (int(r.get("sort_order") or 0), int(r["id"])))
     else:
         src_defs = []
 
@@ -881,20 +907,34 @@ def _merge_tier1_catalog(
             report.catalog_added += 1
         maps["application_setting_def"][src_id] = local_id
 
-    # 7. application_presets (match by (application_id, slug), fallback (application_id, LOWER(TRIM(name))))
-    ex_presets = [dict(r) for r in conn.execute("SELECT id, application_id, slug, name FROM main.application_presets;").fetchall()]
-    pr_by_slug = {
-        (int(r["application_id"]), str(r["slug"]).strip()): int(r["id"])
+    # 7. application_presets (match by (application_id, slug/name) when settings are compatible; disambiguate conflicting local presets)
+    ex_presets = [
+        dict(r)
+        for r in conn.execute("SELECT id, application_id, slug, name, settings_json FROM main.application_presets;").fetchall()
+    ]
+    pr_by_slug: dict[tuple[int, str], dict[str, Any]] = {
+        (int(r["application_id"]), str(r["slug"]).strip()): r
         for r in ex_presets
         if str(r.get("slug") or "").strip()
     }
-    pr_by_name = {
-        (int(r["application_id"]), str(r["name"]).strip().lower()): int(r["id"])
+    pr_by_name: dict[tuple[int, str], dict[str, Any]] = {
+        (int(r["application_id"]), str(r["name"]).strip().lower()): r
         for r in ex_presets
     }
+    pr_by_app_settings: dict[tuple[int, str], int] = {}
     used_pr_slugs_by_app: dict[int, set[str]] = {}
-    for aid, sl in pr_by_slug:
-        used_pr_slugs_by_app.setdefault(aid, set()).add(sl)
+    used_pr_names_by_app: dict[int, set[str]] = {}
+    for r in ex_presets:
+        aid = int(r["application_id"])
+        sl = str(r.get("slug") or "").strip()
+        if sl:
+            used_pr_slugs_by_app.setdefault(aid, set()).add(sl)
+        nm_low = str(r.get("name") or "").strip().lower()
+        if nm_low:
+            used_pr_names_by_app.setdefault(aid, set()).add(nm_low)
+        c_json = canonical_json_str(r.get("settings_json"))
+        if c_json is not None:
+            pr_by_app_settings.setdefault((aid, c_json), int(r["id"]))
 
     src_presets = _select_src_rows(
         conn,
@@ -909,25 +949,62 @@ def _merge_tier1_catalog(
         local_app_id = maps["application"][src_app_id]
         slug = str(row.get("slug") or "").strip()
         name = str(row["name"]).strip()
-        local_id = pr_by_slug.get((local_app_id, slug)) if slug else None
-        if local_id is None:
-            local_id = pr_by_name.get((local_app_id, name.lower()))
+        src_settings = canonical_json_str(row.get("settings_json"))
+
+        matched_row = pr_by_slug.get((local_app_id, slug)) if slug else None
+        if matched_row is None:
+            matched_row = pr_by_name.get((local_app_id, name.lower()))
+
+        local_id: int | None = None
+        ins_name = name
+        if matched_row is not None:
+            ex_settings = canonical_json_str(matched_row.get("settings_json"))
+            if src_settings == ex_settings or src_settings is None or ex_settings is None:
+                local_id = int(matched_row["id"])
+            else:
+                # Re-use an already-imported preset with identical settings if present (preserves idempotency!)
+                existing_same = pr_by_app_settings.get((local_app_id, src_settings))
+                if existing_same is not None:
+                    local_id = existing_same
+                else:
+                    used_names = used_pr_names_by_app.setdefault(local_app_id, set())
+                    cand_name = f"{name} (imported)"
+                    n_idx = 2
+                    while cand_name.lower() in used_names:
+                        cand_name = f"{name} (imported {n_idx})"
+                        n_idx += 1
+                    ins_name = cand_name
+                    report.warnings.append(
+                        f"Preset '{name}' had different settings_json than the local preset; "
+                        f"saved as '{ins_name}' to avoid conflating baseline settings."
+                    )
+
         if local_id is None:
             used_set = used_pr_slugs_by_app.setdefault(local_app_id, set())
-            ins_slug = deduplicate_catalog_slug(slug or slugify_catalog_key(name, fallback="preset"), used_set)
+            ins_slug = deduplicate_catalog_slug(slug or slugify_catalog_key(ins_name, fallback="preset"), used_set)
             local_id = _insert_row_returning_id(
                 conn,
                 "application_presets",
                 {
                     "application_id": local_app_id,
                     "slug": ins_slug,
-                    "name": name,
-                    "settings_json": _canonical_json_str(row.get("settings_json")),
+                    "name": ins_name,
+                    "settings_json": src_settings,
                     "origin": row.get("origin") or "local",
                 },
             )
-            pr_by_slug[(local_app_id, ins_slug)] = local_id
-            pr_by_name[(local_app_id, name.lower())] = local_id
+            inserted_row = {
+                "id": local_id,
+                "application_id": local_app_id,
+                "slug": ins_slug,
+                "name": ins_name,
+                "settings_json": src_settings,
+            }
+            pr_by_slug[(local_app_id, ins_slug)] = inserted_row
+            pr_by_name[(local_app_id, ins_name.lower())] = inserted_row
+            used_pr_names_by_app.setdefault(local_app_id, set()).add(ins_name.lower())
+            if src_settings is not None:
+                pr_by_app_settings.setdefault((local_app_id, src_settings), local_id)
             report.catalog_added += 1
         maps["application_presets"][src_id] = local_id
 
@@ -937,11 +1014,11 @@ def _merge_tier1_catalog(
             "SELECT application_id, technology_id FROM src.lnk_app_supported_tech;"
         ).fetchall()
     elif maps["application"]:
-        ph_a, a_list = _in_clause(list(maps["application"].keys()))
-        src_links = conn.execute(
-            f"SELECT application_id, technology_id FROM src.lnk_app_supported_tech WHERE application_id IN ({ph_a});",
-            a_list,
-        ).fetchall()
+        src_links = _fetch_chunked_rows(
+            conn,
+            "SELECT application_id, technology_id FROM src.lnk_app_supported_tech WHERE application_id IN ({ph});",
+            sorted(maps["application"].keys()),
+        )
     else:
         src_links = []
 
@@ -1105,16 +1182,15 @@ def _merge_tier3_observational(
     src_case_links: dict[int, list[tuple[int, int]]] = {}
     if src_cases:
         if is_filtered:
-            ph_c, c_list = _in_clause([int(r["id"]) for r in src_cases])
-            link_rows = conn.execute(
-                f"""
+            link_rows = _fetch_chunked_rows(
+                conn,
+                """
                 SELECT test_case_id, tech_config_id, pipeline_order
                 FROM src.lnk_case_tech_config
-                WHERE test_case_id IN ({ph_c})
-                ORDER BY test_case_id ASC, pipeline_order ASC;
+                WHERE test_case_id IN ({ph});
                 """,
-                c_list,
-            ).fetchall()
+                [int(r["id"]) for r in src_cases],
+            )
         else:
             link_rows = conn.execute(
                 """
@@ -1127,6 +1203,8 @@ def _merge_tier3_observational(
             src_case_links.setdefault(int(lr["test_case_id"]), []).append(
                 (int(lr["pipeline_order"]), int(lr["tech_config_id"]))
             )
+        for links in src_case_links.values():
+            links.sort(key=lambda pair: pair[0])
 
     def _remap_opt(mapping: dict[int, int], raw_val: Any) -> int | None:
         if raw_val is None:
@@ -1300,11 +1378,11 @@ def _merge_tier3_observational(
     # Link runs <-> captures
     if run_map:
         if is_filtered:
-            ph_r, r_list = _in_clause(list(run_map.keys()))
-            lrc_rows = conn.execute(
-                f"SELECT test_run_id, capture_id, linked_at FROM src.lnk_run_capture WHERE test_run_id IN ({ph_r});",
-                r_list,
-            ).fetchall()
+            lrc_rows = _fetch_chunked_rows(
+                conn,
+                "SELECT test_run_id, capture_id, linked_at FROM src.lnk_run_capture WHERE test_run_id IN ({ph});",
+                sorted(run_map.keys()),
+            )
         else:
             lrc_rows = conn.execute(
                 "SELECT test_run_id, capture_id, linked_at FROM src.lnk_run_capture;"
@@ -1324,16 +1402,23 @@ def _merge_tier3_observational(
     # --- 5. Project Run Queue (idempotent, remapped) ---
     if "project_run_queue" in main_tables and "project_run_queue" in src_tables and proj_map:
         if is_filtered:
-            ph_p, p_list = _in_clause(list(proj_map.keys()))
-            q_rows = conn.execute(
-                f"""
-                SELECT project_id, block_index, position, test_case_id, status, completed_run_id, created_at
+            q_rows = _fetch_chunked_rows(
+                conn,
+                """
+                SELECT id, project_id, block_index, position, test_case_id, status, completed_run_id, created_at
                 FROM src.project_run_queue
-                WHERE project_id IN ({ph_p})
-                ORDER BY project_id ASC, block_index ASC, position ASC, id ASC;
+                WHERE project_id IN ({ph});
                 """,
-                p_list,
-            ).fetchall()
+                sorted(proj_map.keys()),
+            )
+            q_rows.sort(
+                key=lambda r: (
+                    int(r["project_id"]),
+                    int(r["block_index"]),
+                    int(r["position"]),
+                    int(r["id"]),
+                )
+            )
         else:
             q_rows = conn.execute(
                 """
@@ -1380,6 +1465,82 @@ def _merge_tier3_observational(
             existing_q.add(key)
 
 
+def _merge_prepared_source(
+    target_path: Path,
+    attach_path: Path,
+    report: MergeReport,
+    uid_list: list[str] | None,
+    *,
+    dry_run: bool,
+    skip_target_init: bool = False,
+) -> MergeReport:
+    """Execute the atomic ATTACH merge against an already-prepared `attach_path`."""
+    if not skip_target_init:
+        if not dry_run:
+            if _target_needs_init(target_path):
+                init_db(target_path)
+        else:
+            if not target_path.is_file():
+                raise FileNotFoundError(f"Target database does not exist for dry-run: {target_path}")
+            if _target_needs_init(target_path):
+                raise MergeCompatibilityError(
+                    f"Target database '{target_path.name}' requires schema migration before dry-run merge."
+                )
+
+    src_attach_uri = _sqlite_ro_uri(attach_path)
+
+    conn = sqlite3.connect(_sqlite_rw_uri(target_path), uri=True, timeout=30.0, isolation_level=None)
+    attached = False
+    in_tx = False
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("ATTACH DATABASE ? AS src;", (src_attach_uri,))
+        attached = True
+
+        conn.execute("BEGIN IMMEDIATE;")
+        in_tx = True
+
+        scope = _compute_selected_scope(conn, uid_list, report.warnings)
+        known_authors = _merge_authors(conn, scope, report)
+        cat_maps = _merge_tier1_catalog(conn, scope, report)
+        hw_maps = _merge_tier2_hardware(conn, scope, known_authors, report)
+        _merge_tier3_observational(conn, scope, cat_maps, hw_maps, known_authors, report)
+
+        fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_issues:
+            sample = [tuple(r) for r in fk_issues[:5]]
+            raise MergeIntegrityError(
+                f"PRAGMA foreign_key_check failed with {len(fk_issues)} violation(s): {sample}"
+            )
+
+        if dry_run:
+            conn.execute("ROLLBACK;")
+            in_tx = False
+        else:
+            conn.execute("COMMIT;")
+            in_tx = False
+    except Exception:
+        if in_tx:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+        raise
+    finally:
+        if attached:
+            try:
+                conn.execute("DETACH DATABASE src;")
+            except sqlite3.Error:
+                pass
+        conn.close()
+
+    if not dry_run:
+        bump_db_mutation_version(target_path)
+    return report
+
+
 def merge_database(
     target_db: Path | str,
     source_db: Path | str,
@@ -1405,71 +1566,14 @@ def merge_database(
 
     attach_path, tmp_dir, _src_inst = _prepare_source_db(source_path, report.warnings)
     try:
-        # Ensure target DB has current schema (avoid mutating target on dry_run if already up to date)
-        if not dry_run:
-            if _target_needs_init(target_path):
-                init_db(target_path)
-        else:
-            if not target_path.is_file():
-                raise FileNotFoundError(f"Target database does not exist for dry-run: {target_path}")
-            if _target_needs_init(target_path):
-                raise MergeCompatibilityError(
-                    f"Target database '{target_path.name}' requires schema migration before dry-run merge."
-                )
-
         uid_list = list(project_uids) if project_uids is not None else None
-        src_attach_uri = _sqlite_ro_uri(attach_path)
-
-        conn = sqlite3.connect(_sqlite_rw_uri(target_path), uri=True, timeout=30.0, isolation_level=None)
-        attached = False
-        in_tx = False
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute("PRAGMA busy_timeout = 5000;")
-            conn.execute("ATTACH DATABASE ? AS src;", (src_attach_uri,))
-            attached = True
-
-            conn.execute("BEGIN IMMEDIATE;")
-            in_tx = True
-
-            scope = _compute_selected_scope(conn, uid_list, report.warnings)
-            known_authors = _merge_authors(conn, scope, report)
-            cat_maps = _merge_tier1_catalog(conn, scope, report)
-            hw_maps = _merge_tier2_hardware(conn, scope, known_authors, report)
-            _merge_tier3_observational(conn, scope, cat_maps, hw_maps, known_authors, report)
-
-            fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
-            if fk_issues:
-                sample = [tuple(r) for r in fk_issues[:5]]
-                raise MergeIntegrityError(
-                    f"PRAGMA foreign_key_check failed with {len(fk_issues)} violation(s): {sample}"
-                )
-
-            if dry_run:
-                conn.execute("ROLLBACK;")
-                in_tx = False
-            else:
-                conn.execute("COMMIT;")
-                in_tx = False
-        except Exception:
-            if in_tx:
-                try:
-                    conn.execute("ROLLBACK;")
-                except sqlite3.Error:
-                    pass
-            raise
-        finally:
-            if attached:
-                try:
-                    conn.execute("DETACH DATABASE src;")
-                except sqlite3.Error:
-                    pass
-            conn.close()
-
-        if not dry_run:
-            bump_db_mutation_version(target_path)
-        return report
+        return _merge_prepared_source(
+            target_path,
+            attach_path,
+            report,
+            uid_list,
+            dry_run=bool(dry_run),
+        )
     finally:
         if tmp_dir is not None:
             tmp_dir.cleanup()
@@ -1508,7 +1612,8 @@ def export_project_bundle(
 
     Includes only selected projects, their test cases, runs, captures, links, satellites,
     referenced Tier 2 hardware profiles, referenced Tier 1 catalog entities, and referenced
-    `hub_author` rows. Runs `PRAGMA foreign_key_check` and `VACUUM` on the exported bundle.
+    `hub_author` rows. Runs `PRAGMA foreign_key_check` and `VACUUM` on the exported bundle,
+    and writes atomically via a temporary sibling file.
     """
     source_path = Path(source_db)
     output_path = Path(output_db)
@@ -1524,32 +1629,36 @@ def export_project_bundle(
 
     warnings: list[str] = []
     attach_path, tmp_dir, src_instance_id = _prepare_source_db(source_path, warnings)
+    tmp_out = output_path.with_name(f".{output_path.name}.tmp_{os.getpid()}_{generate_uuid4()[:8]}")
     try:
         # Verify at least one requested project UID exists before creating output_db
         with closing(sqlite3.connect(_sqlite_ro_uri(attach_path), uri=True, timeout=30.0)) as chk:
             chk.row_factory = sqlite3.Row
-            ph = ", ".join("?" for _ in clean_uids)
             found = {
                 str(r["uid"])
-                for r in chk.execute(
-                    f"SELECT uid FROM project WHERE uid IN ({ph});",
+                for r in _fetch_chunked_rows(
+                    chk,
+                    "SELECT uid FROM project WHERE uid IN ({ph});",
                     clean_uids,
-                ).fetchall()
+                )
             }
         if not found:
             raise ValueError(f"None of the requested project UIDs were found in '{source_path.name}': {clean_uids}")
 
-        _init_empty_bundle_db(output_path, src_instance_id)
-        merge_res = merge_database(
-            output_path,
+        _init_empty_bundle_db(tmp_out, src_instance_id)
+        merge_res = MergeReport(source_db=str(source_path), target_db=str(output_path), dry_run=False)
+        _merge_prepared_source(
+            tmp_out,
             attach_path,
-            project_uids=clean_uids,
+            merge_res,
+            clean_uids,
             dry_run=False,
+            skip_target_init=True,
         )
         warnings.extend(merge_res.warnings)
 
         # Final integrity verification, switch to single-file journal mode, and VACUUM
-        with closing(sqlite3.connect(output_path, timeout=30.0, isolation_level=None)) as conn:
+        with closing(sqlite3.connect(tmp_out, timeout=30.0, isolation_level=None)) as conn:
             conn.execute("PRAGMA foreign_keys = ON;")
             fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
             if fk_issues:
@@ -1558,6 +1667,14 @@ def export_project_bundle(
                 )
             conn.execute("PRAGMA journal_mode = DELETE;")
             conn.execute("VACUUM;")
+
+        for sidecar in (Path(f"{output_path}-wal"), Path(f"{output_path}-shm")):
+            try:
+                if sidecar.exists():
+                    sidecar.unlink()
+            except OSError:
+                pass
+        os.replace(tmp_out, output_path)
 
         out_bytes = int(output_path.stat().st_size) if output_path.exists() else 0
         return ExportReport(
@@ -1575,6 +1692,14 @@ def export_project_bundle(
             output_bytes=out_bytes,
             warnings=warnings,
         )
+    except Exception:
+        for leftover in (tmp_out, Path(f"{tmp_out}-wal"), Path(f"{tmp_out}-shm")):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
+        raise
     finally:
         if tmp_dir is not None:
             tmp_dir.cleanup()
@@ -1613,10 +1738,7 @@ def create_pre_merge_backup(
     while backup_path.exists():
         backup_path = resolved.with_name(f"{resolved.name}.pre_merge_{ts}_{suffix}.bak")
         suffix += 1
-    with closing(sqlite3.connect(resolved, timeout=30.0)) as src_conn:
-        with closing(sqlite3.connect(backup_path, timeout=30.0)) as dst_conn:
-            src_conn.backup(dst_conn)
-    return backup_path
+    return backup_sqlite_db(resolved, backup_path)
 
 
 def format_merge_report_lines(report: MergeReport) -> list[str]:

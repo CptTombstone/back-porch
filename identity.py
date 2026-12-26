@@ -1,19 +1,23 @@
 """Local author persona, instance identity, and RFC 9562 UUIDv7 generation helpers."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import getpass
 import json
 import os
 from pathlib import Path
+import tempfile
 import threading
 import time
+from typing import Any
 import uuid
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_SETTINGS_PATH = BASE_DIR / "lab_settings.json"
 
 _UUID7_LOCK = threading.Lock()
+_SETTINGS_LOCK = threading.Lock()
 _LAST_TS_MS: int = -1
 _LAST_RAND_A: int = 0
 
@@ -21,6 +25,22 @@ _LAST_RAND_A: int = 0
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format (second precision)."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def parse_timestamp_utc(value: str | None) -> datetime | None:
+    """Parse ISO-8601 or SQLite `YYYY-MM-DD HH:MM:SS` timestamps into timezone-aware UTC datetime."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def generate_uuid7() -> str:
@@ -67,16 +87,49 @@ def generate_uuid4() -> str:
     return str(uuid.uuid4())
 
 
-def is_valid_uuid(value: str | None) -> bool:
-    """Return True if `value` parses as a valid UUID string."""
+def canonicalize_uuid(value: str | None) -> str | None:
+    """Parse and return a canonical lowercase hyphenated UUID string, or None if invalid."""
     raw = str(value or "").strip()
     if not raw:
-        return False
+        return None
     try:
-        uuid.UUID(raw)
-        return True
+        return str(uuid.UUID(raw))
     except (ValueError, AttributeError, TypeError):
-        return False
+        return None
+
+
+def is_valid_uuid(value: str | None) -> bool:
+    """Return True if `value` parses as a valid UUID string."""
+    return canonicalize_uuid(value) is not None
+
+
+def sort_hardware_local_first(
+    items: Sequence[Mapping[str, Any]],
+    local_author_id: str | None,
+) -> list[dict[str, Any]]:
+    """Sort Tier 2 hardware rows with local-owner rows first (preserving descending ID within each group)."""
+    local_id = str(local_author_id or "").strip()
+
+    def _key(row: Mapping[str, Any]) -> tuple[int, int]:
+        aid = str(row.get("author_id") or "").strip()
+        is_remote = 1 if (local_id and aid and aid != local_id) else 0
+        return (is_remote, -int(row.get("id") or 0))
+
+    return sorted([dict(r) for r in items], key=_key)
+
+
+def format_hardware_owner_label(
+    base_label: str,
+    item: Mapping[str, Any],
+    local_author_id: str | None,
+) -> str:
+    """Append `(<Author Name>)` to hardware dropdown labels when owned by a remote author."""
+    local_id = str(local_author_id or "").strip()
+    aid = str(item.get("author_id") or "").strip()
+    if local_id and aid and aid != local_id:
+        owner = str(item.get("author_name") or "").strip() or "Imported"
+        return f"{base_label} ({owner})"
+    return base_label
 
 
 def default_author_name() -> str:
@@ -110,20 +163,69 @@ def resolve_settings_path(settings_path: Path | str | None = None) -> Path:
     return DEFAULT_SETTINGS_PATH
 
 
-def _read_settings_dict(path: Path) -> dict[str, object]:
+def _read_settings_dict_strict(path: Path) -> tuple[dict[str, Any], bool]:
+    """Read settings JSON dict; returns `(data, parse_ok)` so corrupt non-empty files are never wiped."""
     if not path.is_file():
-        return {}
+        return {}, True
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-        return dict(parsed) if isinstance(parsed, dict) else {}
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}, False
+    if not raw_text.strip():
+        return {}, True
+    try:
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, dict):
+            return dict(parsed), True
+        return {}, False
     except Exception:
-        return {}
+        return {}, False
 
 
-def _write_settings_dict(path: Path, data: dict[str, object]) -> None:
+def read_settings_file(settings_path: Path | str | None = None) -> dict[str, Any]:
+    """Safely read `lab_settings.json` as a dict (empty dict if missing or unreadable)."""
+    path = resolve_settings_path(settings_path)
+    with _SETTINGS_LOCK:
+        data, _ok = _read_settings_dict_strict(path)
+        return data
+
+
+def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
+    """Write JSON atomically via temp file in `path.parent` + `os.replace()`."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2, ensure_ascii=False)
-    path.write_text(text, encoding="utf-8")
+    text = json.dumps(dict(data), indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def update_settings_file(
+    updates: Mapping[str, Any] | Callable[[dict[str, Any]], Mapping[str, Any]],
+    settings_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Thread-safe atomic read-merge-write update to `lab_settings.json`, preserving unknown keys."""
+    path = resolve_settings_path(settings_path)
+    with _SETTINGS_LOCK:
+        existing, parse_ok = _read_settings_dict_strict(path)
+        if not parse_ok:
+            raise ValueError(f"Refusing to overwrite unreadable/corrupt settings file: {path}")
+        if callable(updates):
+            merged = dict(updates(dict(existing)))
+        else:
+            merged = {**existing, **dict(updates)}
+        _atomic_write_json(path, merged)
+        return merged
 
 
 def load_or_create_local_author(
@@ -133,31 +235,37 @@ def load_or_create_local_author(
 ) -> tuple[str, str]:
     """Load `(author_id, author_name)` from `lab_settings.json`, generating defaults once if missing.
 
-    Non-destructive: preserves all existing keys in `lab_settings.json`.
+    Non-destructive: preserves all existing keys in `lab_settings.json` and refuses to overwrite
+    a corrupt non-empty settings file.
     """
     path = resolve_settings_path(settings_path)
-    data = _read_settings_dict(path)
-    dirty = False
+    with _SETTINGS_LOCK:
+        data, parse_ok = _read_settings_dict_strict(path)
+        dirty = False
 
-    raw_id = str(data.get("author_id") or "").strip()
-    if not is_valid_uuid(raw_id):
-        raw_id = generate_uuid4()
-        data["author_id"] = raw_id
-        dirty = True
+        raw_id_orig = str(data.get("author_id") or "").strip()
+        canon_id = canonicalize_uuid(raw_id_orig)
+        if canon_id is None:
+            canon_id = generate_uuid4()
+            data["author_id"] = canon_id
+            dirty = True
+        elif canon_id != raw_id_orig:
+            data["author_id"] = canon_id
+            dirty = True
 
-    raw_name = str(data.get("author_name") or "").strip()
-    if not raw_name:
-        raw_name = default_author_name()
-        data["author_name"] = raw_name
-        dirty = True
+        raw_name = str(data.get("author_name") or "").strip()
+        if not raw_name:
+            raw_name = default_author_name()
+            data["author_name"] = raw_name
+            dirty = True
 
-    if dirty and persist:
-        try:
-            _write_settings_dict(path, data)
-        except OSError:
-            pass
+        if dirty and persist and parse_ok:
+            try:
+                _atomic_write_json(path, data)
+            except OSError:
+                pass
 
-    return raw_id, raw_name
+        return canon_id, raw_name
 
 
 def save_local_author(
@@ -168,18 +276,21 @@ def save_local_author(
 ) -> tuple[str, str]:
     """Persist updated `author_name` (and existing or explicit `author_id`) to `lab_settings.json`."""
     path = resolve_settings_path(settings_path)
-    data = _read_settings_dict(path)
+    with _SETTINGS_LOCK:
+        data, parse_ok = _read_settings_dict_strict(path)
+        if not parse_ok:
+            raise ValueError(f"Refusing to overwrite unreadable/corrupt settings file: {path}")
 
-    if author_id is not None:
-        clean_id = str(author_id).strip()
-        if not is_valid_uuid(clean_id):
-            raise ValueError(f"Invalid author_id UUID: {author_id!r}")
-    else:
-        existing_id = str(data.get("author_id") or "").strip()
-        clean_id = existing_id if is_valid_uuid(existing_id) else generate_uuid4()
+        if author_id is not None:
+            clean_id = canonicalize_uuid(author_id)
+            if clean_id is None:
+                raise ValueError(f"Invalid author_id UUID: {author_id!r}")
+        else:
+            existing_id = canonicalize_uuid(str(data.get("author_id") or ""))
+            clean_id = existing_id if existing_id is not None else generate_uuid4()
 
-    clean_name = str(author_name or "").strip() or default_author_name()
-    data["author_id"] = clean_id
-    data["author_name"] = clean_name
-    _write_settings_dict(path, data)
-    return clean_id, clean_name
+        clean_name = str(author_name or "").strip() or default_author_name()
+        data["author_id"] = clean_id
+        data["author_name"] = clean_name
+        _atomic_write_json(path, data)
+        return clean_id, clean_name

@@ -153,15 +153,28 @@ def _encode_categorical_column(values: np.ndarray | Sequence[Any]) -> tuple[list
 def _encode_numeric_column(values: np.ndarray | Sequence[Any], dtype_str: str) -> np.ndarray:
     np_dtype = np.dtype(dtype_str)
     if isinstance(values, np.ndarray) and values.dtype != object:
-        arr = np.ascontiguousarray(values, dtype=np_dtype)
+        if np_dtype.kind in ("i", "u") and values.dtype.kind == "f":
+            # Guard NaN/Inf in float ndarrays before integer cast (avoids undefined -2^31 sentinel)
+            clean_f = np.where(np.isfinite(values), values, 0.0)
+            arr = np.ascontiguousarray(clean_f, dtype=np_dtype)
+        else:
+            arr = np.ascontiguousarray(values, dtype=np_dtype)
     elif np_dtype.kind == "f":
         seq = values.tolist() if isinstance(values, np.ndarray) else values
         cleaned = [np.nan if v is None else float(v) for v in seq]
         arr = np.ascontiguousarray(cleaned, dtype=np_dtype)
     else:
         seq = values.tolist() if isinstance(values, np.ndarray) else values
-        cleaned = [0 if v is None else int(v) for v in seq]
-        arr = np.ascontiguousarray(cleaned, dtype=np_dtype)
+        cleaned_i: list[int] = []
+        for v in seq:
+            if v is None:
+                cleaned_i.append(0)
+            elif isinstance(v, (float, np.floating)):
+                fv = float(v)
+                cleaned_i.append(0 if not np.isfinite(fv) else int(fv))
+            else:
+                cleaned_i.append(int(v))
+        arr = np.ascontiguousarray(cleaned_i, dtype=np_dtype)
     if arr.ndim != 1:
         raise ValueError(f"Column array must be 1-D, got shape {arr.shape}.")
     return arr
@@ -248,11 +261,15 @@ def decode_series(
         raise ValueError("columns_json must decode to a JSON list of column descriptors.")
 
     col_specs: list[tuple[str, np.dtype[Any], list[str] | None, int]] = []
+    seen_names: set[str] = set()
     offset = 0
     for entry in schema:
         if not isinstance(entry, dict) or "name" not in entry or "dtype" not in entry:
             raise ValueError(f"Invalid column descriptor in columns_json: {entry!r}")
         name = str(entry["name"])
+        if name in seen_names:
+            raise ValueError(f"Duplicate column name {name!r} in columns_json.")
+        seen_names.add(name)
         dtype_tok = _normalize_dtype_token(str(entry["dtype"]))
         if dtype_tok == "category":
             raise ValueError(f"Column {name!r} schema must store explicit index dtype '<i2', not 'category'.")
@@ -262,6 +279,8 @@ def decode_series(
         if cats_raw is not None:
             if not isinstance(cats_raw, list):
                 raise ValueError(f"Column {name!r} categories must be a list.")
+            if np_dtype.kind not in ("i", "u"):
+                raise ValueError(f"Column {name!r} with categories must use integer index dtype, got {dtype_tok!r}.")
             cats = [str(c) for c in cats_raw]
         col_specs.append((name, np_dtype, cats, offset))
         offset += int(np_dtype.itemsize) * n
@@ -295,17 +314,18 @@ def decode_series(
         sliced = np.frombuffer(raw, dtype=np_dtype, count=n, offset=col_offset)
         if cats is not None:
             n_cats = len(cats)
-            arr_obj = np.empty(n, dtype=object)
-            for idx_pos, code in enumerate(sliced.tolist()):
-                if code == -1:
-                    arr_obj[idx_pos] = None
-                elif 0 <= code < n_cats:
-                    arr_obj[idx_pos] = cats[code]
-                else:
-                    raise ValueError(
-                        f"Category index {code} out of range for column {name!r} (len={n_cats})."
-                    )
-            result[name] = arr_obj
+            codes = sliced.astype(np.int64, copy=False)
+            bad = (codes < -1) | (codes >= n_cats)
+            if np.any(bad):
+                bad_code = int(codes[np.flatnonzero(bad)[0]])
+                raise ValueError(
+                    f"Category index {bad_code} out of range for column {name!r} (len={n_cats})."
+                )
+            lut = np.empty(n_cats + 1, dtype=object)
+            lut[0] = None
+            for ci, label in enumerate(cats, start=1):
+                lut[ci] = label
+            result[name] = lut[codes + 1]
         else:
             result[name] = np.array(sliced, dtype=np_dtype, copy=True)
 

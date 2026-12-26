@@ -4,9 +4,10 @@ import argparse
 from contextlib import closing
 import csv
 from datetime import datetime, timezone
+import hashlib
 import io
-import json
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 from typing import Any
@@ -15,7 +16,6 @@ import zipfile
 import numpy as np
 
 from analysis.case_matrix import format_tech_config_chip_label, utc_now_iso
-from analysis.pareto import extract_effective_fps
 from db import (
     BASE_DIR,
     ensure_project_published_column,
@@ -25,11 +25,14 @@ from db import (
     read_cfx_frame_series_bulk,
     read_pm_frame_series_bulk,
     resolve_db_path,
+    table_names,
 )
+from identity import read_settings_file, resolve_settings_path
 from services import _load_hw_and_ft_for_runs, aggregate_case_run_metrics
 
 
-_DEFAULT_SETTINGS_PATH = BASE_DIR / "lab_settings.json"
+_DEFAULT_SETTINGS_PATH = resolve_settings_path()
+_SHA256_HEX_RX = re.compile(r"^[0-9a-f]{64}$")
 
 
 def set_project_published(project_id: int, published: bool = True, db_path: Path | None = None) -> str:
@@ -71,14 +74,41 @@ def list_projects_summary(db_path: Path | None = None) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-def _load_watch_settings(settings_path: Path) -> dict[str, str]:
-    if not settings_path.exists():
-        return {}
-    try:
-        data = json.loads(settings_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+def _load_watch_settings(settings_path: Path) -> dict[str, Any]:
+    return read_settings_file(settings_path)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pick_matching_raw_file(
+    matches: list[Path],
+    expected_hash: str,
+    hash_cache: dict[Path, str],
+) -> Path | None:
+    """Resolve the watch-folder file matching `expected_hash` when a SHA-256 digest is recorded."""
+    if not matches:
+        return None
+    norm_hash = str(expected_hash or "").strip().lower()
+    is_sha256 = bool(_SHA256_HEX_RX.match(norm_hash))
+    if not is_sha256:
+        return matches[0]
+    for cand in matches:
+        digest = hash_cache.get(cand)
+        if digest is None:
+            try:
+                digest = _sha256_file(cand)
+            except OSError:
+                continue
+            hash_cache[cand] = digest
+        if digest == norm_hash:
+            return cand
+    return None
 
 
 def _index_watch_files(watch_dirs: list[tuple[str, Path]]) -> dict[tuple[str, str], list[Path]]:
@@ -133,25 +163,24 @@ def _build_snapshot_db(src_db: Path, snap_db: Path, project_ids: list[int] | Non
             "DELETE FROM hub_capture WHERE id NOT IN (SELECT DISTINCT capture_id FROM lnk_run_capture);"
         )
         # Prune unreferenced Tier 2 hardware & hub_author rows belonging to unpublished projects
-        snap_tables = {
-            str(r[0])
-            for r in c.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
-            )
-        }
-        if "hub_author" in snap_tables:
+        snap_tables = table_names(c)
+        if "system_profile" in snap_tables:
             c.execute(
                 "DELETE FROM system_profile WHERE id NOT IN (SELECT DISTINCT system_profile_id FROM test_case WHERE system_profile_id IS NOT NULL);"
             )
+        if "operating_system" in snap_tables:
             c.execute(
                 "DELETE FROM operating_system WHERE id NOT IN (SELECT DISTINCT operating_system_id FROM test_case WHERE operating_system_id IS NOT NULL);"
             )
+        if "display" in snap_tables:
             c.execute(
                 "DELETE FROM display WHERE id NOT IN (SELECT DISTINCT display_id FROM test_case WHERE display_id IS NOT NULL);"
             )
+        if "peripheral" in snap_tables:
             c.execute(
                 "DELETE FROM peripheral WHERE id NOT IN (SELECT DISTINCT peripheral_id FROM test_case WHERE peripheral_id IS NOT NULL);"
             )
+        if "hub_author" in snap_tables:
             c.execute(
                 """
                 DELETE FROM hub_author
@@ -204,12 +233,20 @@ def _collect_exports(
             """
             SELECT l.test_case_id,
                    t.name AS technology_name,
+                   t.stage_category,
+                   t.upscales_frames,
+                   t.denoises_frames,
                    cfg.mode,
                    cfg.multiplier,
                    cfg.target_fps,
                    cfg.app_version,
                    cfg.model_version,
                    cfg.quality_preset,
+                   cfg.scaling_mode,
+                   cfg.render_scale_pct,
+                   cfg.model_preset,
+                   cfg.model_variant,
+                   cfg.instruction,
                    cfg.extra_params
             FROM lnk_case_tech_config l
             JOIN pipeline_tech_config cfg ON cfg.id = l.tech_config_id
@@ -229,7 +266,7 @@ def _collect_exports(
                    source_system, source_metric, latency_stage, latency_ms
             FROM vw_run_latency_samples
             WHERE is_excluded = 0
-              AND latency_stage IN ('END_TO_END', 'PC_LATENCY', 'GAME_RENDER_LATENCY')
+              AND latency_stage = 'END_TO_END'
             ORDER BY test_run_id ASC, sample_index ASC;
             """
         ):
@@ -410,21 +447,20 @@ def _collect_exports(
 
         chosen_metric = case_agg["case_primary_metric"] or ""
         st = case_agg["aggregate_stats"]
-        fps_vals = [
-            f
-            for rr in c_runs
-            if (
-                f := extract_effective_fps(
-                    {
-                        "avg_disp_ms": rr.get("avg_ms_between_display_change"),
-                        "avg_present_ms": rr.get("avg_ms_between_presents"),
-                    }
-                )
+        # Harmonic FPS invariant: 1000.0 / mean(frametime_ms) (never arithmetic mean of per-run FPS)
+        ft_ms_vals: list[float] = []
+        for rr in c_runs:
+            disp_ms = rr.get("avg_ms_between_display_change")
+            pres_ms = rr.get("avg_ms_between_presents")
+            ms_val = (
+                float(disp_ms)
+                if disp_ms is not None and float(disp_ms) > 0
+                else (float(pres_ms) if pres_ms is not None and float(pres_ms) > 0 else None)
             )
-            is not None
-        ]
+            if ms_val is not None:
+                ft_ms_vals.append(ms_val)
         pwr_vals = [float(rr["avg_gpu_power_w"]) for rr in c_runs if rr["avg_gpu_power_w"] is not None and float(rr["avg_gpu_power_w"]) > 0]
-        avg_fps = round(float(np.mean(fps_vals)), 1) if fps_vals else None
+        avg_fps = round(1000.0 / float(np.mean(ft_ms_vals)), 1) if ft_ms_vals else None
         avg_pwr = round(float(np.mean(pwr_vals)), 1) if pwr_vals else None
         stack_str = stack_map.get(cid) or "Baseline"
         res_str = f"{c['tested_resolution_w']}x{c['tested_resolution_h']}" if c["tested_resolution_w"] and c["tested_resolution_h"] else ""
@@ -591,6 +627,7 @@ def publish_release(
         missing_raw: list[tuple[str, str]] = []
 
         if include_raw_captures:
+            hash_cache: dict[Path, str] = {}
             for cp in cap_items:
                 src_sys = str(cp["source_system"] or "").upper()
                 if src_sys not in ("PRESENTMON", "CAPFRAMEX"):
@@ -599,11 +636,12 @@ def publish_release(
                 if not fname:
                     continue
                 matches = file_index.get((src_sys, fname.lower()), [])
-                if not matches:
+                chosen = _pick_matching_raw_file(matches, str(cp.get("file_hash") or ""), hash_cache)
+                if chosen is None:
                     missing_raw.append((src_sys, fname))
                     continue
                 sub = "presentmon" if src_sys == "PRESENTMON" else "capframex"
-                arc_to_src.setdefault(f"raw/{sub}/{fname}", matches[0])
+                arc_to_src.setdefault(f"raw/{sub}/{fname}", chosen)
 
         overlay_exe = BASE_DIR / "native" / "overlay" / "build" / "backporch-overlay.exe"
         has_overlay_exe = overlay_exe.is_file()

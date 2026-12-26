@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import closing, contextmanager
 import json
 import logging
@@ -24,13 +25,19 @@ from analysis.settings import (
 )
 from identity import (
     DEFAULT_SETTINGS_PATH,
+    canonicalize_uuid,
     default_author_name,
+    format_hardware_owner_label,
     generate_uuid4,
     generate_uuid7,
     is_valid_uuid,
     load_or_create_local_author,
+    parse_timestamp_utc,
+    read_settings_file,
     resolve_settings_path,
     save_local_author,
+    sort_hardware_local_first,
+    update_settings_file,
     utc_now_iso as _identity_utc_now_iso,
 )
 from series_store import (
@@ -48,6 +55,7 @@ from series_store import (
     read_hwinfo_summaries,
     read_pm_frame_series,
     read_pm_frame_series_bulk,
+    read_pm_frame_series_columns_meta,
     split_frame_sample_id,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
@@ -193,24 +201,127 @@ def get_db_cache_token(conn: sqlite3.Connection) -> tuple[str, int, tuple[int, i
     return (key, mut_ver, db_stat, wal_stat)
 
 
+_KV_META_TABLES: frozenset[str] = frozenset({"db_meta", "catalog_meta"})
+_SQL_IDENT_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _check_sql_ident(name: str, label: str = "identifier") -> str:
+    clean = str(name or "").strip()
+    if not _SQL_IDENT_RX.match(clean):
+        raise ValueError(f"Invalid SQL {label}: {name!r}")
+    return clean
+
+
+def table_names(conn: sqlite3.Connection, schema: str = "main") -> set[str]:
+    """Return all user table names in ``schema`` (excluding internal ``sqlite_*`` tables)."""
+    sch = _check_sql_ident(schema, "schema")
+    return {
+        str(r[0])
+        for r in conn.execute(
+            f"SELECT name FROM {sch}.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        ).fetchall()
+    }
+
+
+def table_columns(conn: sqlite3.Connection, table: str, schema: str = "main") -> list[str]:
+    """Return ordered column names for ``schema.table`` (empty list if table is missing)."""
+    sch = _check_sql_ident(schema, "schema")
+    tbl = _check_sql_ident(table, "table")
+    return [str(r[1]) for r in conn.execute(f"PRAGMA {sch}.table_info({tbl});").fetchall()]
+
+
+def schema_has_author_provenance(conn: sqlite3.Connection, table: str = "project") -> bool:
+    """Return True if ``hub_author`` exists and ``table`` carries an ``author_id`` column."""
+    tables = table_names(conn)
+    if "hub_author" not in tables or table not in tables:
+        return False
+    return "author_id" in table_columns(conn, table)
+
+
+def iter_id_chunks(ids: Iterable[Any], chunk_size: int = 500) -> Iterator[list[Any]]:
+    """Yield deduplicated chunks of at most ``chunk_size`` items (safe for SQLite's bind parameter limit)."""
+    size = max(1, int(chunk_size))
+    items = list(dict.fromkeys(ids))
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def get_kv_meta(conn: sqlite3.Connection, table: str) -> dict[str, str]:
+    """Read all key/value rows from an allowlisted metadata table (``db_meta`` or ``catalog_meta``)."""
+    if table not in _KV_META_TABLES:
+        raise ValueError(f"Unsupported metadata table: {table!r}")
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?;",
+        (table,),
+    ).fetchone()
+    if row is None:
+        return {}
+    return {
+        str(r["key"]): str(r["value"])
+        for r in conn.execute(f"SELECT key, value FROM {table};").fetchall()
+    }
+
+
+def set_kv_meta(conn: sqlite3.Connection, table: str, key: str, value: str) -> None:
+    """Upsert a key/value entry into an allowlisted metadata table (``db_meta`` or ``catalog_meta``)."""
+    if table not in _KV_META_TABLES:
+        raise ValueError(f"Unsupported metadata table: {table!r}")
+    conn.execute(
+        f"INSERT INTO {table} (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        (str(key), str(value)),
+    )
+
+
+def backup_sqlite_db(src_path: Path | str, dst_path: Path | str) -> Path:
+    """Atomically back up ``src_path`` to ``dst_path`` using SQLite's online backup API.
+
+    Writes to a sibling temporary file, closes all handles cleanly (Windows-safe), and
+    atomically swaps via ``os.replace`` so an interrupted backup never leaves a corrupt file.
+    """
+    src = Path(src_path)
+    dst = Path(dst_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Cannot back up missing SQLite database: {src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.with_name(f".{dst.name}.tmp_{os.getpid()}_{generate_uuid4()[:8]}")
+    try:
+        with closing(sqlite3.connect(src, timeout=30.0)) as src_conn:
+            with closing(sqlite3.connect(tmp_path, timeout=30.0)) as dst_conn:
+                src_conn.backup(dst_conn)
+        os.replace(tmp_path, dst)
+    except Exception:
+        for leftover in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
+        raise
+    return dst
+
+
 @contextmanager
 def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
     resolved = _active_db_path(db_path)
     conn = sqlite3.connect(resolved, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
-    conn.execute("PRAGMA busy_timeout = 5000;")
-    conn.execute("PRAGMA temp_store = MEMORY;")
-    conn.execute("PRAGMA cache_size = -64000;")
     try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        conn.execute("PRAGMA cache_size = -64000;")
         yield conn
         mutated = conn.total_changes > 0
         conn.commit()
         if mutated:
             bump_db_mutation_version(resolved)
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
         raise
     finally:
         conn.close()
@@ -219,7 +330,9 @@ def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connec
 
 def ensure_project_published_column(conn: sqlite3.Connection) -> None:
     """Idempotently add `is_published` to `project` if missing."""
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
+    cols = set(table_columns(conn, "project"))
+    if not cols:
+        return
     if "is_published" not in cols:
         conn.execute("ALTER TABLE project ADD COLUMN is_published INTEGER NOT NULL DEFAULT 0;")
 
@@ -327,7 +440,29 @@ _CFX_V192_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 
 
 def _refresh_curated_views(conn: sqlite3.Connection) -> None:
-    """Drop and recreate the curated concept views from schema.sql."""
+    """Drop and recreate the curated concept views from schema.sql inside the caller's transaction."""
+    schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    marker = "-- 5. CURATED CONCEPT VIEWS"
+    end_marker = "-- 6. SEED DATA"
+    start_idx = schema_sql.find(marker)
+    end_idx = schema_sql.find(end_marker)
+    if start_idx == -1 or end_idx == -1 or end_idx <= start_idx:
+        raise RuntimeError(
+            f"Unable to locate curated view markers ({marker!r} .. {end_marker!r}) in {SCHEMA_PATH.name}."
+        )
+
+    # Split into individual statements so we never invoke conn.executescript() (which implicitly COMMITs).
+    statements: list[str] = []
+    buf: list[str] = []
+    for line in schema_sql[start_idx:end_idx].splitlines():
+        buf.append(line)
+        candidate = "\n".join(buf).strip()
+        if candidate and sqlite3.complete_statement(candidate):
+            statements.append(candidate)
+            buf = []
+    if not statements:
+        raise RuntimeError(f"No curated view SQL statements parsed from {SCHEMA_PATH.name}.")
+
     for view_name in (
         "vw_run_hw_telemetry_coalesced",
         "vw_run_hw_telemetry",
@@ -335,13 +470,8 @@ def _refresh_curated_views(conn: sqlite3.Connection) -> None:
         "vw_run_latency_samples",
     ):
         conn.execute(f"DROP VIEW IF EXISTS {view_name};")
-    schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-    marker = "-- 5. CURATED CONCEPT VIEWS"
-    end_marker = "-- 6. SEED DATA"
-    start_idx = schema_sql.find(marker)
-    end_idx = schema_sql.find(end_marker)
-    if start_idx != -1 and end_idx != -1:
-        conn.executescript(schema_sql[start_idx:end_idx])
+    for stmt in statements:
+        conn.execute(stmt)
 
 
 def ensure_capframex_v192_schema(conn: sqlite3.Connection) -> None:
@@ -350,14 +480,14 @@ def ensure_capframex_v192_schema(conn: sqlite3.Connection) -> None:
     cols_cache: dict[str, set[str]] = {}
     for table, col_name, col_type in _CFX_V192_COLUMN_MIGRATIONS:
         if table not in cols_cache:
-            cols_cache[table] = {r["name"] for r in conn.execute(f"PRAGMA table_info({table});")}
+            cols_cache[table] = set(table_columns(conn, table))
         if cols_cache[table] and col_name not in cols_cache[table]:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type};")
             cols_cache[table].add(col_name)
             changed = True
 
-    ft_view_cols = {r["name"] for r in conn.execute("PRAGMA table_info(vw_run_frame_time);")}
-    if changed or "avg_ms_until_displayed" not in ft_view_cols or "avg_ms_cpu_busy" not in ft_view_cols:
+    ft_view_cols = set(table_columns(conn, "vw_run_frame_time"))
+    if changed or (ft_view_cols and ("avg_ms_until_displayed" not in ft_view_cols or "avg_ms_cpu_busy" not in ft_view_cols)):
         _refresh_curated_views(conn)
 
 
@@ -368,42 +498,38 @@ def _create_pre_presets_backup(db_path: Path) -> Path | None:
     backup_path = db_path.with_name(f"{db_path.name}.pre_presets.bak")
     if backup_path.exists():
         return backup_path
-    with closing(sqlite3.connect(db_path, timeout=30.0)) as src_conn:
-        with closing(sqlite3.connect(backup_path)) as dst_conn:
-            src_conn.backup(dst_conn)
-    return backup_path
+    return backup_sqlite_db(db_path, backup_path)
 
 
 def _needs_application_presets_migration(conn: sqlite3.Connection) -> bool:
     """Return True if application_presets / test_case.application_preset_id are missing or legacy app rows remain."""
-    tables = {
-        r["name"]
-        for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
-        )
-    }
+    tables = table_names(conn)
     if "application" not in tables or "test_case" not in tables:
         return False
     if "application_presets" not in tables:
         return True
-    tc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(test_case);")}
+    tc_cols = set(table_columns(conn, "test_case"))
     if "application_preset_id" not in tc_cols:
         return True
 
-    app_cols = {r["name"] for r in conn.execute("PRAGMA table_info(application);")}
+    app_cols = set(table_columns(conn, "application"))
     has_legacy_preset = "preset_name" in app_cols
     has_legacy_settings = "settings_json" in app_cols
-    if has_legacy_preset or has_legacy_settings:
-        conds: list[str] = []
-        if has_legacy_preset:
-            conds.append("TRIM(COALESCE(preset_name, '')) != ''")
-        if has_legacy_settings:
-            conds.append("TRIM(COALESCE(settings_json, '')) != ''")
-        row = conn.execute(f"SELECT 1 FROM application WHERE {' OR '.join(conds)} LIMIT 1;").fetchone()
-        if row is not None:
-            return True
+    if not (has_legacy_preset or has_legacy_settings):
+        # Modern v3.0+ schema without legacy application preset columns:
+        # never trigger legacy preset deduplication (ensure_app_settings_model_schema handles child-safe merges).
+        return False
 
-    # Also catch remaining duplicate (title, executable_name, version) rows
+    conds: list[str] = []
+    if has_legacy_preset:
+        conds.append("TRIM(COALESCE(preset_name, '')) != ''")
+    if has_legacy_settings:
+        conds.append("TRIM(COALESCE(settings_json, '')) != ''")
+    row = conn.execute(f"SELECT 1 FROM application WHERE {' OR '.join(conds)} LIMIT 1;").fetchone()
+    if row is not None:
+        return True
+
+    # Also catch remaining duplicate legacy (title, executable_name, version) rows
     dup_row = conn.execute(
         """
         SELECT 1
@@ -706,37 +832,24 @@ def ensure_test_case_status_schema(db_path: Path | None = None) -> bool:
         if "COMPLETED-PRIVATE" in str(row["sql"]):
             return False
 
-        existing_cols = [str(r["name"]) for r in conn.execute("PRAGMA table_info(test_case);")]
-        # Commit any implicit read state so PRAGMA foreign_keys = OFF takes effect cleanly
-        conn.commit()
-        conn.execute("PRAGMA foreign_keys = OFF;")
-        try:
-            conn.execute("BEGIN IMMEDIATE;")
-            conn.execute("DROP TABLE IF EXISTS test_case__new;")
-            conn.execute(_TEST_CASE_NEW_DDL)
-            target_cols = [str(r["name"]) for r in conn.execute("PRAGMA table_info(test_case__new);")]
-            copy_cols = [c for c in target_cols if c in existing_cols]
-            col_list = ", ".join(copy_cols)
-            conn.execute(f"INSERT INTO test_case__new ({col_list}) SELECT {col_list} FROM test_case;")
-            conn.execute("DROP TABLE test_case;")
-            conn.execute("ALTER TABLE test_case__new RENAME TO test_case;")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);")
-            fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
-            if fk_issues:
-                raise RuntimeError(f"Foreign key check failed during test_case status migration: {fk_issues[:3]}")
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.execute("PRAGMA foreign_keys = ON;")
+        _rebuild_table_preserve_data(
+            conn,
+            "test_case",
+            "test_case__new",
+            _TEST_CASE_NEW_DDL,
+            post_indexes=(
+                "CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_scene ON test_case(scene_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);",
+            ),
+        )
     bump_db_mutation_version(resolved)
     return True
 
@@ -1353,32 +1466,60 @@ def ensure_app_settings_model_schema(db_path: Path | None = None) -> dict[str, i
             )
             groups[g_key].append(row)
 
-        def _get_or_create_version(app_id: int, v_label: str) -> int:
+        def _get_or_create_version(app_id: int, v_label: str, release_notes: str | None = None) -> int:
             nonlocal mutated
             existing = conn.execute(
-                "SELECT id FROM application_version WHERE application_id = ? AND version_label = ?;",
+                "SELECT id, release_notes FROM application_version WHERE application_id = ? AND version_label = ?;",
                 (app_id, v_label),
             ).fetchone()
             if existing:
+                if release_notes and not str(existing["release_notes"] or "").strip():
+                    conn.execute(
+                        "UPDATE application_version SET release_notes = ? WHERE id = ?;",
+                        (release_notes, int(existing["id"])),
+                    )
+                    mutated = True
                 return int(existing["id"])
             cur = conn.execute(
-                "INSERT INTO application_version (application_id, version_label) VALUES (?, ?);",
-                (app_id, v_label),
+                "INSERT INTO application_version (application_id, version_label, release_notes) VALUES (?, ?, ?);",
+                (app_id, v_label, release_notes),
             )
             summary["versions_created"] += 1
             mutated = True
             return int(cur.lastrowid)
 
+        preset_cols = set(table_columns(conn, "application_presets"))
+        has_preset_slug = "slug" in preset_cols
+        scene_cols = set(table_columns(conn, "application_scene")) if "application_scene" in tables else set()
+        has_scene_slug = "slug" in scene_cols
+
         for grp in groups.values():
             canon_id = int(grp[0]["id"])
-            # Track existing preset names on canon_id (case-insensitive) to avoid collisions without deleting presets
+            # Track existing preset names & slugs on canon_id to avoid collisions without deleting presets
+            canon_preset_rows = conn.execute(
+                f"SELECT name{', slug' if has_preset_slug else ''} FROM application_presets WHERE application_id = ?;",
+                (canon_id,),
+            ).fetchall()
             existing_preset_names = {
-                str(r["name"] or "").strip().lower()
-                for r in conn.execute(
-                    "SELECT name FROM application_presets WHERE application_id = ?;",
-                    (canon_id,),
-                ).fetchall()
+                str(r["name"] or "").strip().lower() for r in canon_preset_rows
             }
+            existing_preset_slugs = (
+                {str(r["slug"]).strip() for r in canon_preset_rows if str(r["slug"] or "").strip()}
+                if has_preset_slug
+                else set()
+            )
+            existing_scene_slugs = (
+                {
+                    str(r["slug"]).strip()
+                    for r in conn.execute(
+                        "SELECT slug FROM application_scene WHERE application_id = ? AND slug IS NOT NULL;",
+                        (canon_id,),
+                    ).fetchall()
+                    if str(r["slug"] or "").strip()
+                }
+                if has_scene_slug
+                else set()
+            )
 
             for row in grp:
                 rid = int(row["id"])
@@ -1413,16 +1554,16 @@ def ensure_app_settings_model_schema(db_path: Path | None = None) -> dict[str, i
                 for dv in dup_vers:
                     dv_id = int(dv["id"])
                     dv_lbl = str(dv["version_label"]).strip()
-                    target_vid = _get_or_create_version(canon_id, dv_lbl)
+                    target_vid = _get_or_create_version(canon_id, dv_lbl, dv["release_notes"])
                     conn.execute(
                         "UPDATE test_case SET application_version_id = ? WHERE application_version_id = ?;",
                         (target_vid, dv_id),
                     )
                     conn.execute("DELETE FROM application_version WHERE id = ?;", (dv_id,))
 
-                # Repoint application_presets without deleting any user presets
+                # Repoint application_presets without deleting any user presets or violating UNIQUE(application_id, slug)
                 dup_presets = conn.execute(
-                    "SELECT id, name FROM application_presets WHERE application_id = ? ORDER BY id ASC;",
+                    f"SELECT id, name{', slug' if has_preset_slug else ''} FROM application_presets WHERE application_id = ? ORDER BY id ASC;",
                     (rid,),
                 ).fetchall()
                 for dp in dup_presets:
@@ -1436,24 +1577,42 @@ def ensure_app_settings_model_schema(db_path: Path | None = None) -> dict[str, i
                             candidate = f"{dp_name} (#{dp_id})"
                         new_name = candidate
                     existing_preset_names.add(new_name.lower())
-                    conn.execute(
-                        "UPDATE application_presets SET application_id = ?, name = ? WHERE id = ?;",
-                        (canon_id, new_name, dp_id),
-                    )
+                    if has_preset_slug:
+                        cur_slug = str(dp["slug"] or "").strip()
+                        base_slug = cur_slug or slugify_catalog_key(new_name, fallback="preset")
+                        new_slug = deduplicate_catalog_slug(base_slug, existing_preset_slugs)
+                        conn.execute(
+                            "UPDATE application_presets SET application_id = ?, name = ?, slug = ? WHERE id = ?;",
+                            (canon_id, new_name, new_slug, dp_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE application_presets SET application_id = ?, name = ? WHERE id = ?;",
+                            (canon_id, new_name, dp_id),
+                        )
 
                 # Repoint / merge application_scene rows if any exist on dup app
                 if "application_scene" in tables:
                     dup_scenes = conn.execute(
-                        "SELECT id, name, load_profile, route_notes FROM application_scene WHERE application_id = ? ORDER BY id ASC;",
+                        f"SELECT id, name{', slug' if has_scene_slug else ''}, load_profile, route_notes "
+                        "FROM application_scene WHERE application_id = ? ORDER BY id ASC;",
                         (rid,),
                     ).fetchall()
                     for dsc in dup_scenes:
                         dsc_id = int(dsc["id"])
                         dsc_name = str(dsc["name"] or "").strip()
-                        ex_sc = conn.execute(
-                            "SELECT id FROM application_scene WHERE application_id = ? AND name = ?;",
-                            (canon_id, dsc_name),
-                        ).fetchone()
+                        dsc_slug = str(dsc["slug"] or "").strip() if has_scene_slug else ""
+                        ex_sc = None
+                        if dsc_slug:
+                            ex_sc = conn.execute(
+                                "SELECT id FROM application_scene WHERE application_id = ? AND slug = ?;",
+                                (canon_id, dsc_slug),
+                            ).fetchone()
+                        if ex_sc is None:
+                            ex_sc = conn.execute(
+                                "SELECT id FROM application_scene WHERE application_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?));",
+                                (canon_id, dsc_name),
+                            ).fetchone()
                         if ex_sc:
                             if "scene_id" in tc_cols:
                                 conn.execute(
@@ -1461,6 +1620,13 @@ def ensure_app_settings_model_schema(db_path: Path | None = None) -> dict[str, i
                                     (int(ex_sc["id"]), dsc_id),
                                 )
                             conn.execute("DELETE FROM application_scene WHERE id = ?;", (dsc_id,))
+                        elif has_scene_slug:
+                            base_sc_slug = dsc_slug or slugify_catalog_key(dsc_name, fallback="scene")
+                            new_sc_slug = deduplicate_catalog_slug(base_sc_slug, existing_scene_slugs)
+                            conn.execute(
+                                "UPDATE application_scene SET application_id = ?, slug = ? WHERE id = ?;",
+                                (canon_id, new_sc_slug, dsc_id),
+                            )
                         else:
                             conn.execute(
                                 "UPDATE application_scene SET application_id = ? WHERE id = ?;",
@@ -1546,9 +1712,10 @@ def ensure_app_settings_model_schema(db_path: Path | None = None) -> dict[str, i
                 next_order = int(max_order_row["m"]) + 1 if max_order_row else 0
 
                 for skey, observed_vals in key_map.items():
-                    if skey in existing_keys:
-                        continue
                     inferred = infer_setting_def_from_values(skey, observed_vals)
+                    norm_key = str(inferred["setting_key"])
+                    if norm_key in existing_keys:
+                        continue
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO application_setting_def (
@@ -1557,14 +1724,14 @@ def ensure_app_settings_model_schema(db_path: Path | None = None) -> dict[str, i
                         """,
                         (
                             aid,
-                            inferred["setting_key"],
+                            norm_key,
                             inferred["display_label"],
                             inferred["value_type"],
                             json.dumps(inferred["allowed_values"]),
                             next_order,
                         ),
                     )
-                    existing_keys.add(skey)
+                    existing_keys.add(norm_key)
                     next_order += 1
                     summary["setting_defs_harvested"] += 1
                     mutated = True
@@ -1614,29 +1781,15 @@ def ensure_pipeline_tech_config_mode_schema(db_path: Path | None = None) -> bool
         if "'OFF'" in str(row["sql"]):
             return False
 
-        existing_cols = [str(r["name"]) for r in conn.execute("PRAGMA table_info(pipeline_tech_config);")]
-        conn.commit()
-        conn.execute("PRAGMA foreign_keys = OFF;")
-        try:
-            conn.execute("BEGIN IMMEDIATE;")
-            conn.execute("DROP TABLE IF EXISTS pipeline_tech_config__new;")
-            conn.execute(_PIPELINE_TECH_CONFIG_NEW_DDL)
-            target_cols = [str(r["name"]) for r in conn.execute("PRAGMA table_info(pipeline_tech_config__new);")]
-            copy_cols = [c for c in target_cols if c in existing_cols]
-            col_list = ", ".join(copy_cols)
-            conn.execute(f"INSERT INTO pipeline_tech_config__new ({col_list}) SELECT {col_list} FROM pipeline_tech_config;")
-            conn.execute("DROP TABLE pipeline_tech_config;")
-            conn.execute("ALTER TABLE pipeline_tech_config__new RENAME TO pipeline_tech_config;")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_pipeline_tech_config_tech ON pipeline_tech_config(technology_id);")
-            fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
-            if fk_issues:
-                raise RuntimeError(f"Foreign key check failed during pipeline_tech_config migration: {fk_issues[:3]}")
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.execute("PRAGMA foreign_keys = ON;")
+        _rebuild_table_preserve_data(
+            conn,
+            "pipeline_tech_config",
+            "pipeline_tech_config__new",
+            _PIPELINE_TECH_CONFIG_NEW_DDL,
+            post_indexes=(
+                "CREATE INDEX IF NOT EXISTS idx_pipeline_tech_config_tech ON pipeline_tech_config(technology_id);",
+            ),
+        )
     bump_db_mutation_version(resolved)
     return True
 
@@ -2068,7 +2221,7 @@ def migrate_cold_series_storage(db_path: Path | None = None) -> dict[str, Any]:
             ]
             expected_pm_caps = len(pm_cap_ids)
             expected_pm_frames, expected_pm_valid = cur.execute(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_excluded = 0 THEN 1 ELSE 0 END), 0) "
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN COALESCE(is_excluded, 0) = 0 THEN 1 ELSE 0 END), 0) "
                 "FROM sat_pm_latency;"
             ).fetchone()
             expected_pm_frames = int(expected_pm_frames or 0)
@@ -2160,7 +2313,7 @@ def migrate_cold_series_storage(db_path: Path | None = None) -> dict[str, Any]:
             ]
             expected_cfx_caps = len(cfx_cap_ids)
             expected_cfx_frames, expected_cfx_valid = cur.execute(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_excluded = 0 THEN 1 ELSE 0 END), 0) "
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN COALESCE(is_excluded, 0) = 0 THEN 1 ELSE 0 END), 0) "
                 "FROM sat_cfx_latency;"
             ).fetchone()
             expected_cfx_frames = int(expected_cfx_frames or 0)
@@ -2491,24 +2644,12 @@ PROVENANCE_TABLES: tuple[str, ...] = (
 
 def get_db_meta(conn: sqlite3.Connection) -> dict[str, str]:
     """Read all key/value entries from `db_meta` (empty dict if table does not exist)."""
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_meta';"
-    ).fetchone()
-    if row is None:
-        return {}
-    return {
-        str(r["key"]): str(r["value"])
-        for r in conn.execute("SELECT key, value FROM db_meta;").fetchall()
-    }
+    return get_kv_meta(conn, "db_meta")
 
 
 def set_db_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     """Upsert a single key/value entry into `db_meta`."""
-    conn.execute(
-        "INSERT INTO db_meta (key, value) VALUES (?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
-        (str(key), str(value)),
-    )
+    set_kv_meta(conn, "db_meta", key, value)
 
 
 def get_db_instance_id(conn: sqlite3.Connection) -> str | None:
@@ -2535,7 +2676,7 @@ def upsert_author(
     protect_existing_name: bool = False,
 ) -> bool:
     """Insert or update a `hub_author` row. Returns True if a new row was inserted."""
-    clean_id = str(author_id or "").strip()
+    clean_id = canonicalize_uuid(author_id) or str(author_id or "").strip()
     clean_name = str(display_name or "").strip() or default_author_name()
     now = _identity_utc_now_iso()
     c_at = str(created_at or now).strip() or now
@@ -2575,12 +2716,7 @@ def ensure_provenance_schema(
     `db_meta.instance_id`, and backfills any NULL `uid` / `author_id` / `origin_instance_id`
     on Tier 2 and Tier 3 core hub tables.
     """
-    tables = {
-        str(r[0])
-        for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
-        ).fetchall()
-    }
+    tables = table_names(conn)
     if "project" not in tables and "hub_capture" not in tables:
         return {"changed": False, "instance_id": None, "author_id": None, "backfilled_rows": 0}
 
@@ -2614,32 +2750,53 @@ def ensure_provenance_schema(
     meta = get_db_meta(conn)
 
     # 1. Persistent database instance_id (UUIDv4, generated once per DB file, never overwritten)
-    instance_id = str(meta.get("instance_id") or "").strip()
-    if not is_valid_uuid(instance_id):
+    raw_instance_id = str(meta.get("instance_id") or "").strip()
+    instance_id = canonicalize_uuid(raw_instance_id) or ""
+    if not instance_id:
         instance_id = generate_uuid4()
+        set_db_meta(conn, "instance_id", instance_id)
+        changed = True
+    elif instance_id != raw_instance_id:
         set_db_meta(conn, "instance_id", instance_id)
         changed = True
 
     # 2. Resolve persona (author_id + display_name) and mirror into hub_author
-    existing_local_author = str(meta.get("local_author_id") or "").strip()
+    existing_local_author = canonicalize_uuid(meta.get("local_author_id")) or ""
     if author_id is not None:
-        eff_author_id = str(author_id).strip()
-        if not is_valid_uuid(eff_author_id):
+        eff_author_id = canonicalize_uuid(author_id) or ""
+        if not eff_author_id:
             raise ValueError(f"Invalid author_id UUID: {author_id!r}")
         eff_author_name = str(author_name or "").strip() or default_author_name()
-        upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
-        if existing_local_author != eff_author_id:
+        prev_row = conn.execute(
+            "SELECT display_name FROM hub_author WHERE author_id = ?;",
+            (eff_author_id,),
+        ).fetchone()
+        if upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False) or (
+            prev_row is not None and str(prev_row["display_name"] or "") != eff_author_name
+        ):
+            changed = True
+        if str(meta.get("local_author_id") or "").strip() != eff_author_id:
             set_db_meta(conn, "local_author_id", eff_author_id)
             changed = True
     elif settings_path is not None:
         eff_author_id, resolved_name = load_or_create_local_author(settings_path)
         eff_author_name = str(author_name or "").strip() or resolved_name
-        upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
-        if existing_local_author != eff_author_id:
+        prev_row = conn.execute(
+            "SELECT display_name FROM hub_author WHERE author_id = ?;",
+            (eff_author_id,),
+        ).fetchone()
+        if upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False) or (
+            prev_row is not None and str(prev_row["display_name"] or "") != eff_author_name
+        ):
+            changed = True
+        if str(meta.get("local_author_id") or "").strip() != eff_author_id:
             set_db_meta(conn, "local_author_id", eff_author_id)
             changed = True
-    elif is_valid_uuid(existing_local_author):
+    elif existing_local_author:
         eff_author_id = existing_local_author
+        if str(meta.get("local_author_id") or "").strip() != eff_author_id:
+            set_db_meta(conn, "local_author_id", eff_author_id)
+            changed = True
         # Ensure mirrored row exists; sync display_name if local settings share the same author_id
         s_id, s_name = load_or_create_local_author(persist=False)
         existing_row = conn.execute(
@@ -2652,10 +2809,13 @@ def ensure_provenance_schema(
             changed = True
         elif author_name is not None and str(author_name).strip():
             eff_author_name = str(author_name).strip()
-            upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
+            if str(existing_row["display_name"] or "") != eff_author_name:
+                upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
+                changed = True
         elif s_id == eff_author_id and str(existing_row["display_name"] or "") != s_name:
             eff_author_name = s_name
             upsert_author(conn, eff_author_id, eff_author_name, protect_existing_name=False)
+            changed = True
         else:
             eff_author_name = str(existing_row["display_name"] or default_author_name())
     else:
@@ -2665,12 +2825,16 @@ def ensure_provenance_schema(
         set_db_meta(conn, "local_author_id", eff_author_id)
         changed = True
 
+    known_authors = {
+        str(r[0]) for r in conn.execute("SELECT author_id FROM hub_author;").fetchall()
+    }
+
     # 3. Add provenance columns & indexes + deterministically backfill NULLs on Tier 2 & Tier 3 hubs
     backfilled_rows = 0
     for tbl in PROVENANCE_TABLES:
         if tbl not in tables:
             continue
-        cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl});")}
+        cols = set(table_columns(conn, tbl))
         if "uid" not in cols:
             conn.execute(f"ALTER TABLE {tbl} ADD COLUMN uid TEXT;")
             cols.add("uid")
@@ -2702,6 +2866,9 @@ def ensure_provenance_schema(
         for row in missing_rows:
             cur_uid = str(row["uid"] or "").strip() or generate_uuid7()
             cur_auth = str(row["author_id"] or "").strip() or eff_author_id
+            if cur_auth not in known_authors:
+                upsert_author(conn, cur_auth, default_author_name())
+                known_authors.add(cur_auth)
             cur_inst = str(row["origin_instance_id"] or "").strip() or instance_id
             conn.execute(
                 f"UPDATE {tbl} SET uid = ?, author_id = ?, origin_instance_id = ? WHERE id = ?;",
@@ -2727,7 +2894,7 @@ def populate_provenance_fields(
     """Ensure `uid`, `author_id`, and `origin_instance_id` are populated on INSERT for Tier 2/3 hubs."""
     if table not in PROVENANCE_TABLES:
         return fields
-    cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table});")}
+    cols = set(table_columns(conn, table))
     if "uid" not in cols:
         return fields
 
@@ -2736,28 +2903,36 @@ def populate_provenance_fields(
         out["uid"] = generate_uuid7()
 
     meta = get_db_meta(conn)
+    tables = table_names(conn)
+    has_db_meta = "db_meta" in tables
+    has_hub_author = "hub_author" in tables
+
     if "origin_instance_id" in cols and not str(out.get("origin_instance_id") or "").strip():
         inst_id = str(meta.get("instance_id") or "").strip()
         if not inst_id:
             inst_id = generate_uuid4()
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_meta';").fetchone():
+            if has_db_meta:
                 set_db_meta(conn, "instance_id", inst_id)
         out["origin_instance_id"] = inst_id
 
     if "author_id" in cols:
         explicit_auth = str(out.get("author_id") or "").strip()
         if explicit_auth:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_author';").fetchone():
+            if has_hub_author:
                 if conn.execute("SELECT 1 FROM hub_author WHERE author_id = ?;", (explicit_auth,)).fetchone() is None:
                     upsert_author(conn, explicit_auth, default_author_name())
         else:
             auth_id = str(meta.get("local_author_id") or "").strip()
             if not auth_id:
                 auth_id, auth_name = load_or_create_local_author()
-                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_author';").fetchone():
+                if has_hub_author:
                     upsert_author(conn, auth_id, auth_name)
-                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_meta';").fetchone():
+                if has_db_meta:
                     set_db_meta(conn, "local_author_id", auth_id)
+            elif has_hub_author:
+                if conn.execute("SELECT 1 FROM hub_author WHERE author_id = ?;", (auth_id,)).fetchone() is None:
+                    s_id, s_name = load_or_create_local_author(persist=False)
+                    upsert_author(conn, auth_id, s_name if s_id == auth_id else default_author_name())
             out["author_id"] = auth_id
 
     return out
@@ -2795,7 +2970,6 @@ def migrate_db(
     ensure_system_profile_and_case_env_schema(resolved)
     series_res = migrate_cold_series_storage(resolved)
     with get_connection(resolved) as conn:
-        ensure_application_scene_schema(conn)
         ensure_catalog_schema(conn)
         prov_res = ensure_provenance_schema(
             conn,
