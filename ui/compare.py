@@ -23,7 +23,7 @@ from analysis.sc_telemetry import leaf_location, short_shard_id
 from analysis.settings import format_setting_token, parse_json_dict
 import services
 from ui.colors import (
-    VENDOR_COLORS,
+    COMPARE_SWATCH_PRESETS,
     assign_compare_tray_colors,
 )
 from ui.echart_helpers import (
@@ -36,7 +36,17 @@ from ui.echart_helpers import (
     build_compare_waveforms_overlaid_option,
     echart_palette,
 )
-from ui.helpers import current_client, fg_title, fmt, render_pipeline_tech_tags, safe_notify, segmented_toggle
+from ui.helpers import (
+    build_author_filter_options,
+    current_client,
+    fg_title,
+    fmt,
+    format_compact_count,
+    matches_author_filter,
+    render_pipeline_tech_tags,
+    safe_notify,
+    segmented_toggle,
+)
 from ui.refresh_coalescer import guard_refreshable
 from ui.sc_telemetry_views import format_sc_meta_tooltip, open_sc_series_dialog
 
@@ -51,18 +61,7 @@ _COMPARE_SUBTABS: tuple[tuple[str, str, str], ...] = (
     ("waveforms", "Waveforms", "waves"),
 )
 
-_SWATCH_PRESETS: tuple[str, ...] = (
-    VENDOR_COLORS["NVIDIA"],
-    VENDOR_COLORS["AMD"],
-    VENDOR_COLORS["INTEL"],
-    "#F97316",
-    "#FACC15",
-    "#38BDF8",
-    "#20C997",
-    "#A78BFA",
-    "#F43F5E",
-    "#90A4AE",
-)
+_SWATCH_PRESETS: tuple[str, ...] = COMPARE_SWATCH_PRESETS
 
 
 def ensure_compare_state(ui_state: dict[str, Any], active_project_id: int | None) -> dict[str, Any]:
@@ -105,11 +104,7 @@ def ensure_compare_state(ui_state: dict[str, Any], active_project_id: int | None
 
 
 def _format_count_short(n: int) -> str:
-    if n >= 1_000_000:
-        return f"{n / 1_000_000.0:.2f}M"
-    if n >= 1_000:
-        return f"{n / 1_000.0:.1f}k"
-    return str(n)
+    return format_compact_count(n)
 
 
 def _build_case_label(
@@ -624,10 +619,7 @@ def render_compare_tab(
                         )
 
                     if is_multi_author:
-                        c_auth_opts: dict[str, str] = {"all": "All Authors", "mine": "Mine Only"}
-                        for a in ref_authors:
-                            aid = str(a["author_id"])
-                            c_auth_opts[aid] = f"{a['display_name']} (You)" if a.get("is_local") else str(a["display_name"])
+                        c_auth_opts = build_author_filter_options(ref_authors)
                         cur_ca = str(cs.get("picker_author") or "all")
                         if cur_ca not in c_auth_opts:
                             cur_ca = "all"
@@ -649,20 +641,16 @@ def render_compare_tab(
                     cands: list[dict[str, Any]] = list(view_state["candidates"])
                     ca_filter = str(cs.get("picker_author") or "all")
                     if is_multi_author and ca_filter != "all":
-                        if ca_filter == "mine":
-                            cands = [
-                                c
-                                for c in cands
-                                if str(c.get("author_id") or "") == local_author_id
-                                or any(str(r.get("author_id") or "") == local_author_id for r in (c.get("runs") or []))
-                            ]
-                        else:
-                            cands = [
-                                c
-                                for c in cands
-                                if str(c.get("author_id") or "") == ca_filter
-                                or any(str(r.get("author_id") or "") == ca_filter for r in (c.get("runs") or []))
-                            ]
+                        cands = [
+                            c
+                            for c in cands
+                            if matches_author_filter(
+                                c.get("author_id"),
+                                ca_filter,
+                                local_author_id,
+                                child_author_ids=(r.get("author_id") for r in (c.get("runs") or ())),
+                            )
+                        ]
                     if not cands:
                         with ui.column().classes("w-full items-center py-8 gap-1 text-center"):
                             ui.label("No measured cases or runs found.").classes("text-xs ll-text-muted")
@@ -852,7 +840,11 @@ def render_compare_tab(
                                 if cs["subtab"] == target:
                                     return
                                 cs["subtab"] = target
-                                # Default Line/Variances/Distribution cleanly to current domain
+                                # Clear stale payload from previous sub-tab before repainting stage
+                                view_state["chart_payload"] = None
+                                view_state["chart_loading"] = bool(
+                                    any(it.get("visible", True) for it in cs["tray"])
+                                )
                                 _refresh_stage()
                                 _trigger_chart_reload()
 

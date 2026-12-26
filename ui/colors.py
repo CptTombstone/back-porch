@@ -43,6 +43,20 @@ BASELINE_COLORS: dict[str, str] = {
     "with_lat_tech": "#90A4AE",
 }
 
+# Swatch presets for the Compare tab color picker (vendor brand anchors + color-blind-friendly accents)
+COMPARE_SWATCH_PRESETS: tuple[str, ...] = (
+    VENDOR_COLORS["NVIDIA"],
+    VENDOR_COLORS["AMD"],
+    VENDOR_COLORS["INTEL"],
+    "#F97316",
+    "#FACC15",
+    "#38BDF8",
+    "#20C997",
+    "#A78BFA",
+    "#F43F5E",
+    BASELINE_COLORS["with_lat_tech"],
+)
+
 INK_ON_DARK = "#FFFFFF"
 INK_ON_LIGHT = "#111827"
 INK_ON_WARN = "#1A1A1C"

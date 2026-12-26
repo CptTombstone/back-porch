@@ -11,7 +11,14 @@ from analysis.metrics import classify_delta, compute_energy_per_frame_mj, get_me
 from analysis.pareto import compute_pareto_frontier
 from pipeline_analysis import compute_smoothed_fps
 from stats import HARD_MIN_LATENCY_MS, classify_run_pooled_anomalies, compute_series_ci95, detect_total_latency_outliers
-from ui.colors import VARIANCE_BUCKET_COLORS, contrast_vendor_color, waveform_trace_palette
+from ui.colors import (
+    HWINFO_STRIP_COLORS,
+    INK_ON_DARK,
+    PIPELINE_OVERLAY_COLORS,
+    VARIANCE_BUCKET_COLORS,
+    contrast_vendor_color,
+    waveform_trace_palette,
+)
 from ui.helpers import short_run_label
 from ui.theme import DEFAULT_UI_DENSITY, FONT_SANS, chart_font_sizes, get_chart_palette
 
@@ -35,6 +42,38 @@ def _fonts(pal: dict[str, Any]) -> dict[str, int]:
 def echart_renderer_for_points(point_count: int, *, svg_threshold: int = 800) -> str:
     """Use crisp SVG rendering for standard charts; fall back to Canvas only for huge traces."""
     return "svg" if int(point_count) <= int(svg_threshold) else "canvas"
+
+
+def _echart_slider_datazoom(
+    pal: dict[str, Any],
+    *,
+    x_axis_index: int | list[int] = 0,
+    height: int = 18,
+    bottom: int = 6,
+    start: float | None = None,
+    end: float | None = None,
+    show_detail: bool = True,
+) -> dict[str, Any]:
+    """Build a consistent themed ECharts slider dataZoom control."""
+    cfg: dict[str, Any] = {
+        "type": "slider",
+        "xAxisIndex": x_axis_index,
+        "height": height,
+        "bottom": bottom,
+        "borderColor": pal["grid"],
+        "backgroundColor": pal["bg"],
+        "fillerColor": pal.get("datazoom_fill", "rgba(33, 150, 243, 0.16)"),
+        "filterMode": "none",
+    }
+    if start is not None:
+        cfg["start"] = start
+    if end is not None:
+        cfg["end"] = end
+    if show_detail:
+        cfg["textStyle"] = {"color": pal["text_muted"], "fontFamily": MONO_FONT, "fontSize": 10}
+    else:
+        cfg["showDetail"] = False
+    return cfg
 
 
 def echart_tooltip(
@@ -1730,7 +1769,7 @@ def _build_overlay_echart_series(
             continue
         is_hf = bool(ov.get("is_high_frequency", True))
         lstyle = str(ov.get("line_style") or "solid")
-        clr = str(ov.get("color") or "#F59E0B")
+        clr = str(ov.get("color") or PIPELINE_OVERLAY_COLORS["pm.gpu_busy"])
         out.append(
             {
                 "name": str(ov.get("label") or ov.get("id") or "Overlay"),
@@ -1996,7 +2035,7 @@ def _apply_telemetry_strip_dual_grid(
         legend_names.append(s_name)
 
         is_flag = (u_tok == "Flag") or bool(tr.get("is_flag"))
-        clr = str(tr.get("color") or "#FB923C")
+        clr = str(tr.get("color") or HWINFO_STRIP_COLORS[0])
         series_meta[s_name] = {
             "unit": "" if is_flag else str(tr.get("unit") or ""),
             "isFlag": is_flag,
@@ -2036,17 +2075,7 @@ def _apply_telemetry_strip_dual_grid(
             "xAxisIndex": [0, 1],
             "filterMode": "none",
         },
-        {
-            "type": "slider",
-            "xAxisIndex": [0, 1],
-            "height": 14,
-            "bottom": 4,
-            "borderColor": pal["grid"],
-            "backgroundColor": pal["bg"],
-            "fillerColor": "rgba(33, 150, 243, 0.16)",
-            "showDetail": False,
-            "filterMode": "none",
-        },
+        _echart_slider_datazoom(pal, x_axis_index=[0, 1], height=14, bottom=4, show_detail=False),
     ]
 
     # 7. Unified axis tooltip displaying native units + Yes/No flags
@@ -2861,7 +2890,7 @@ def build_efficiency_runs_chart(
             hi_p = round(pwr_mean + pwr_ci_hw, 1)
             pwr_mark_areas.append(
                 [
-                    {"yAxis": lo_p, "itemStyle": {"color": "rgba(245, 166, 35, 0.14)"}},
+                    {"yAxis": lo_p, "itemStyle": {"color": pal.get("warn_band_bg", "rgba(245, 166, 35, 0.14)")}},
                     {"yAxis": hi_p},
                 ]
             )
@@ -3894,19 +3923,7 @@ def build_waveform_overlay_option(
         ),
         "dataZoom": [
             {"type": "inside", "xAxisIndex": 0, "start": 0, "end": round(end_pct, 2), "filterMode": "none"},
-            {
-                "type": "slider",
-                "xAxisIndex": 0,
-                "start": 0,
-                "end": round(end_pct, 2),
-                "height": 18,
-                "bottom": 8,
-                "borderColor": pal["grid"],
-                "backgroundColor": pal["bg"],
-                "fillerColor": "rgba(33, 150, 243, 0.16)",
-                "textStyle": {"color": pal["text_muted"], "fontFamily": MONO_FONT, "fontSize": 10},
-                "filterMode": "none",
-            },
+            _echart_slider_datazoom(pal, x_axis_index=0, start=0, end=round(end_pct, 2), height=18, bottom=8),
         ],
         "xAxis": echart_value_axis(
             pal,
@@ -4123,21 +4140,11 @@ def build_compare_lines_option(
     y_lo, y_hi = compute_y_bounds(all_y, pad_lo=0.08, pad_hi=0.10)
     data_zoom: list[dict[str, Any]] = [{"type": "inside", "xAxisIndex": 0, "filterMode": "none"}]
     if show_slider:
-        data_zoom.append(
-            {
-                "type": "slider",
-                "xAxisIndex": 0,
-                "height": 18,
-                "bottom": 6,
-                "borderColor": pal["grid"],
-                "backgroundColor": pal["bg"],
-                "fillerColor": "rgba(33, 150, 243, 0.16)",
-                "textStyle": {"color": pal["text_muted"], "fontFamily": MONO_FONT, "fontSize": 10},
-                "filterMode": "none",
-            }
-        )
+        data_zoom.append(_echart_slider_datazoom(pal, x_axis_index=0, height=18, bottom=6))
 
     is_shot_x = "shot" in str(line_data.get("x_label") or "").lower()
+    y_unit = str(line_data.get("unit") or "ms").strip()
+    y_suffix = f" {y_unit}" if y_unit else ""
     return {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
@@ -4154,7 +4161,7 @@ def build_compare_lines_option(
             x_prefix="Shot #" if is_shot_x else "",
             x_suffix="" if is_shot_x else " s",
             x_decimals=0 if is_shot_x else 2,
-            y_suffix=" ms",
+            y_suffix=y_suffix,
             y_decimals=2,
         ),
         "dataZoom": data_zoom,
@@ -4222,6 +4229,8 @@ def build_compare_lshape_option(
     pos_clr = pal["positive"]
     neg_clr = pal["danger"]
     mut_clr = pal["text_muted"]
+    y_unit = str(line_data.get("unit") or "ms").strip()
+    unit_suffix = f" {y_unit}" if y_unit else ""
     render_one_js = (
         "function(p) {"
         "  if (!p) return '';"
@@ -4230,10 +4239,10 @@ def build_compare_lshape_option(
         "  const dp = Number(d.deltaPct || 0);"
         "  const dm = Number(d.deltaMs || 0);"
         f"  const dClr = dm < -0.005 ? '{pos_clr}' : (dm > 0.005 ? '{neg_clr}' : '{mut_clr}');"
-        "  const deltaTxt = Math.abs(dm) > 0.005 ? (' <span style=\"color:' + dClr + '\">(' + (dm >= 0 ? '+' : '') + dm.toFixed(2) + ' ms / ' + (dp >= 0 ? '+' : '') + dp.toFixed(1) + '%)</span>') : ' <span style=\"opacity:0.7\">(ref)</span>';"
+        f"  const deltaTxt = Math.abs(dm) > 0.005 ? (' <span style=\"color:' + dClr + '\">(' + (dm >= 0 ? '+' : '') + dm.toFixed(2) + '{unit_suffix} / ' + (dp >= 0 ? '+' : '') + dp.toFixed(1) + '%)</span>') : ' <span style=\"opacity:0.7\">(ref)</span>';"
         f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px;line-height:1.45\">'"
         "    + p.marker + ' <b>' + p.seriesName + '</b><br/>'"
-        f"    + '<span style=\"color:{pal['text_muted']}\">' + p.axisValue + '</span>: <b>' + val + ' ms</b>' + deltaTxt + '</div>';"
+        f"    + '<span style=\"color:{pal['text_muted']}\">' + p.axisValue + '</span>: <b>' + val + '{unit_suffix}</b>' + deltaTxt + '</div>';"
         "}"
     )
 
@@ -4308,7 +4317,7 @@ def build_compare_variances_option(
                     "position": "insideRight",
                     "distance": 6,
                     ":formatter": "function(p) { return Number(p.value).toFixed(2) + '%'; }",
-                    "color": "#FFFFFF",
+                    "color": INK_ON_DARK,
                     "fontFamily": MONO_FONT,
                     "fontWeight": 600,
                     "fontSize": fs["data_label"] - 1,
@@ -4426,19 +4435,7 @@ def build_compare_distribution_option(
 
     data_zoom: list[dict[str, Any]] = [{"type": "inside", "xAxisIndex": 0, "filterMode": "none"}]
     if show_slider:
-        data_zoom.append(
-            {
-                "type": "slider",
-                "xAxisIndex": 0,
-                "height": 18,
-                "bottom": 6,
-                "borderColor": pal["grid"],
-                "backgroundColor": pal["bg"],
-                "fillerColor": "rgba(33, 150, 243, 0.16)",
-                "textStyle": {"color": pal["text_muted"], "fontFamily": MONO_FONT, "fontSize": 10},
-                "filterMode": "none",
-            }
-        )
+        data_zoom.append(_echart_slider_datazoom(pal, x_axis_index=0, height=18, bottom=6))
 
     return {
         "backgroundColor": pal["surface"],
@@ -4657,19 +4654,7 @@ def build_compare_waveforms_overlaid_option(
         ),
         "dataZoom": [
             {"type": "inside", "xAxisIndex": 0, "start": 0, "end": round(end_pct, 2), "filterMode": "none"},
-            {
-                "type": "slider",
-                "xAxisIndex": 0,
-                "start": 0,
-                "end": round(end_pct, 2),
-                "height": 18,
-                "bottom": 6,
-                "borderColor": pal["grid"],
-                "backgroundColor": pal["bg"],
-                "fillerColor": "rgba(33, 150, 243, 0.16)",
-                "textStyle": {"color": pal["text_muted"], "fontFamily": MONO_FONT, "fontSize": 10},
-                "filterMode": "none",
-            },
+            _echart_slider_datazoom(pal, x_axis_index=0, start=0, end=round(end_pct, 2), height=18, bottom=6),
         ],
         "xAxis": echart_value_axis(
             pal,

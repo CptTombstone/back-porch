@@ -28,6 +28,13 @@ from ui.case_matrix_dialogs import (
     open_inline_new_scene_dialog,
     open_inline_new_version_dialog,
 )
+from ui.helpers import (
+    build_author_filter_options,
+    current_client,
+    format_bytes,
+    matches_author_filter,
+    safe_notify,
+)
 from ui.identity_sync_panel import trigger_single_project_bundle_export
 from ui.matrix_planner import (
     build_matrix_planner_state,
@@ -453,7 +460,15 @@ def open_new_project_wizard(
                         dlg_card.style(replace=_step1_style)
 
                     with ui.row().classes("w-full justify-between items-center gap-2 pt-3 mt-1 ll-divider-t"):
-                        ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes(
+                        ui.button(
+                            "Cancel",
+                            on_click=lambda: (
+                                dlg.close(),
+                                on_created(int(wiz["created_project_id"]))
+                                if wiz["created_project_id"] is not None
+                                else None,
+                            ),
+                        ).props("flat dense no-caps").classes(
                             "ll-btn-ghost px-3"
                         )
                         with ui.row().classes("items-center gap-2"):
@@ -1097,9 +1112,10 @@ def open_publish_release_dialog(projects: list[dict[str, Any]]) -> None:
         status_lbl.set_visibility(False)
 
         async def generate_zip() -> None:
+            client = current_client()
             tag_val = (tag_in.value or "").strip()
             if not tag_val:
-                ui.notify("Release tag is required", type="warning")
+                safe_notify("Release tag is required", client=client, type="warning")
                 return
             gen_btn.disable()
             status_lbl.text = "Building compacted SQLite snapshot, CSVs, and ZIP archive..."
@@ -1111,15 +1127,19 @@ def open_publish_release_dialog(projects: list[dict[str, Any]]) -> None:
                     include_raw_captures=bool(raw_chk.value),
                     notes=(notes_in.value or "").strip(),
                 )
-                ui.notify(
-                    f"Exported {out_path.name} ({out_path.stat().st_size / (1024 * 1024):.1f} MB)",
+                safe_notify(
+                    f"Exported {out_path.name} ({format_bytes(out_path.stat().st_size)})",
+                    client=client,
                     type="positive",
                 )
-                dlg.close()
+                if not dlg.is_deleted:
+                    dlg.close()
             except Exception as exc:
-                ui.notify(f"Release export failed: {exc}", type="negative")
-                status_lbl.text = f"Error: {exc}"
-                gen_btn.enable()
+                safe_notify(f"Release export failed: {exc}", client=client, type="negative")
+                if not status_lbl.is_deleted:
+                    status_lbl.text = f"Error: {exc}"
+                if not gen_btn.is_deleted:
+                    gen_btn.enable()
 
         with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
             ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
@@ -1164,24 +1184,16 @@ def render_projects_tab(
         all_projs = state["projects"]
         author_filter = str(state.get("projects_author_filter") or "all")
         if is_multi_author and author_filter != "all":
-            if author_filter == "mine":
-                projects = [
-                    p
-                    for p in all_projs
-                    if (
-                        str(p.get("author_id") or "") == local_author_id
-                        or local_author_id in (p.get("contributor_ids") or [])
-                    )
-                ]
-            else:
-                projects = [
-                    p
-                    for p in all_projs
-                    if (
-                        str(p.get("author_id") or "") == author_filter
-                        or author_filter in (p.get("contributor_ids") or [])
-                    )
-                ]
+            projects = [
+                p
+                for p in all_projs
+                if matches_author_filter(
+                    p.get("author_id"),
+                    author_filter,
+                    local_author_id,
+                    child_author_ids=p.get("contributor_ids") or (),
+                )
+            ]
         else:
             projects = all_projs
 
@@ -1200,11 +1212,7 @@ def render_projects_tab(
                         )
                         ui.label(cnt_txt).classes("text-xs ll-text-subtle ll-num")
                     if is_multi_author:
-                        auth_opts: dict[str, str] = {"all": "All Authors", "mine": "Mine Only"}
-                        for a in authors_list:
-                            aid = str(a["author_id"])
-                            lbl = f"{a['display_name']} (You)" if a.get("is_local") else str(a["display_name"])
-                            auth_opts[aid] = lbl
+                        auth_opts = build_author_filter_options(authors_list)
                         if author_filter not in auth_opts:
                             author_filter = "all"
                             state["projects_author_filter"] = "all"
@@ -1373,7 +1381,7 @@ def render_projects_tab(
                                     fill_color = "var(--ll-info)"
                                 else:
                                     ci_badge_cls = "ll-badge ll-badge-neutral"
-                                    fill_color = "var(--ll-border-strong)"
+                                    fill_color = "var(--ll-border)"
                                 with ui.row().classes("items-center gap-1.5 flex-nowrap"):
                                     ui.label(f"{ci_pct_int}% ({ci_conv}/{ci_total})").classes(
                                         f"{ci_badge_cls} ll-num whitespace-nowrap"

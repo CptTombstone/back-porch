@@ -57,7 +57,6 @@ from ui.colors import (
     contrasting_ink,
     resolve_scaling_series_colors,
     resolve_vendor_colors as _resolve_vendor_colors_core,
-    scaling_palette,
     vendor_family_for_tech,
     vendor_pill_style,
 )

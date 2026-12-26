@@ -28,7 +28,6 @@ from capture.watcher import (
     CAPTURE_SOURCE_DESCRIPTIONS,
     CAPTURE_SOURCE_OPTIONS,
     CaptureManager,
-    CaptureSettings,
     HAS_WATCHDOG,
     HOTKEY_MODE_OPTIONS,
 )
@@ -1164,7 +1163,7 @@ def create_capture_drawer(
 
         if st_now.active and st_now.phase == "COUNTDOWN":
             def _cancel_cd() -> None:
-                manager._cancel_standalone_timer_and_reset()
+                manager.cancel_standalone_countdown()
                 _refresh_all_capture(force_body=True)
 
             ui.button(
@@ -1206,7 +1205,11 @@ def create_capture_drawer(
                 start_b_btn.disable()
         else:
             async def _do_stop_bridge(ingest: bool) -> None:
-                await run.io_bound(lambda: manager.stop_bridge(ingest=ingest))
+                client = current_client()
+                try:
+                    await run.io_bound(lambda: manager.stop_bridge(ingest=ingest))
+                except Exception as exc:
+                    safe_notify(f"Failed stopping PresentMon Bridge: {exc}", client=client, type="negative")
                 _refresh_all_capture(force_body=True)
 
             if st_now.active and st_now.phase == "RECORDING":

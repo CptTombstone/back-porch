@@ -34,7 +34,7 @@ from ui.chart_renderers import (
     pareto_uses_latency,
     pick_waterfall_case,
 )
-from ui.helpers import bar_color_for_case, fg_title
+from ui.helpers import bar_color_for_case, current_client, fg_title, is_case_measured, safe_notify
 
 
 _FACET_SPECS = [
@@ -408,8 +408,9 @@ def render_chart_studio_workspace(
     initial_chart_type: str | None = None,
     session_store: dict[str, Any] | None = None,
 ) -> bool:
-    """Render the full 3-column Matplotlib Chart Studio workspace inline (Tab 3 or modal)."""
-    measured = [c for c in cases if c["stats"].get("geomean") is not None]
+    """Render the full 3-column Matplotlib Chart Studio workspace inline (Tab 4 or modal)."""
+    studio_client = current_client()
+    measured = [c for c in cases if is_case_measured(c)]
     if not measured:
         with ui.column().classes("w-full items-center justify-center py-20 gap-2"):
             ui.icon("bar_chart", size="36px").classes("ll-text-subtle")
@@ -567,7 +568,7 @@ def render_chart_studio_workspace(
         except Exception as exc:
             if seq == preview_state["seq"] and spinner is not None and not spinner.is_deleted:
                 spinner.set_visibility(False)
-            ui.notify(f"Chart render failed: {exc}", type="negative")
+            safe_notify(f"Chart render failed: {exc}", client=studio_client, type="negative")
             return
         # Latest-wins guard: discard stale renders if user changed another control
         if seq != preview_state["seq"] or host.is_deleted:
@@ -1297,23 +1298,30 @@ def render_chart_studio_workspace(
                 subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
 
                 async def _export_chart(fmt: str) -> None:
+                    client = current_client() or studio_client
                     chosen = get_ordered_cases()
                     if not chosen:
-                        ui.notify("Select at least one test case.", type="warning")
+                        safe_notify("Select at least one test case.", client=client, type="warning")
                         return
                     cfg_snap = _snapshot_cfg(cfg)
                     props_cases = _props_cases_for_mode(chosen)
-                    payload = await run.io_bound(
-                        _export_chart_bytes_sync,
-                        fmt,
-                        cfg_snap,
-                        list(chosen),
-                        list(props_cases),
-                        ref_data,
-                        len(measured),
-                        target_runs_per_case,
-                        omnibus,
-                    )
+                    try:
+                        payload = await run.io_bound(
+                            _export_chart_bytes_sync,
+                            fmt,
+                            cfg_snap,
+                            list(chosen),
+                            list(props_cases),
+                            ref_data,
+                            len(measured),
+                            target_runs_per_case,
+                            omnibus,
+                        )
+                    except Exception as exc:
+                        safe_notify(f"Chart export failed: {exc}", client=client, type="negative")
+                        return
+                    if client is not None and getattr(client, "is_deleted", False):
+                        return
                     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", proj["name"]).strip("_") or "chart"
                     if cfg_snap.chart_type == "waterfall":
                         suffix = f"waterfall_{cfg_snap.waterfall_layout}"
@@ -1325,7 +1333,14 @@ def render_chart_studio_workspace(
                         suffix = f"pareto_{cfg_snap.pareto_x_metric}_vs_{cfg_snap.pareto_y_metric}"
                     else:
                         suffix = cfg_snap.chart_type
-                    ui.download(payload, filename=f"back_porch_{safe_name}_{suffix}.{fmt}")
+                    try:
+                        if client is not None:
+                            with client:
+                                ui.download(payload, filename=f"back_porch_{safe_name}_{suffix}.{fmt}")
+                        else:
+                            ui.download(payload, filename=f"back_porch_{safe_name}_{suffix}.{fmt}")
+                    except RuntimeError:
+                        pass
 
                 with ui.row().classes("w-full gap-1.5 flex-nowrap"):
                     ui.button(

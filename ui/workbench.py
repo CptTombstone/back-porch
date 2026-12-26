@@ -20,11 +20,9 @@ from analysis.settings import (
     diff_case_settings,
     format_setting_token,
     parse_json_dict,
-    setting_value_sort_key,
     sort_cases_by_setting_order,
 )
 from analysis.metrics import (
-    DEFAULT_CI_TARGET_MODE,
     DEFAULT_CI_TARGET_PCT,
     DEFAULT_PROJECT_DOMAIN,
     PRECISION_TIERS,
@@ -97,6 +95,7 @@ from ui.echart_helpers import (
     y_scale_presets_for_kind,
 )
 from ui.helpers import (
+    build_author_filter_options,
     build_osltt_label,
     confirm_dialog,
     copy_to_clipboard,
@@ -109,7 +108,9 @@ from ui.helpers import (
     fmt_p,
     format_cap,
     has_reprojection_warp,
+    is_case_measured,
     latency_source_pill,
+    matches_author_filter,
     render_matching_sources_banner,
     render_pipeline_tech_tags,
     safe_notify,
@@ -121,7 +122,6 @@ from ui.sc_telemetry_views import (
     open_sc_series_dialog,
     render_sc_case_confounds_banner,
     render_sc_run_badges,
-    render_sc_run_telemetry_panel,
 )
 from ui.waveform_inspector import (
     render_case_waveform_pane,
@@ -243,7 +243,7 @@ _BOTTLENECK_BADGE_CLS: dict[str, str] = {
     "positive": "ll-badge-ok",
     "warning": "ll-badge-warn",
     "info": "ll-badge-info",
-    "danger": "ll-badge-err",
+    "danger": "ll-badge-danger",
     "neutral": "ll-badge-neutral",
 }
 
@@ -948,6 +948,8 @@ def _render_y_axis_menu_button(
     unit_lbl = "ms" if is_ft else "FPS"
     presets = y_scale_presets_for_kind(kind)
 
+    safe_y_pill: dict[str, Callable[[], None]] = {}
+
     @ui.refreshable
     def _y_axis_pill() -> None:
         cur_pref = _get_y_scale_pref(prefs, kind=kind)
@@ -959,7 +961,8 @@ def _render_y_axis_menu_button(
         def _commit(new_pref: dict[str, Any]) -> None:
             _set_y_scale_pref(prefs, new_pref, kind=kind)
             on_changed()
-            _y_axis_pill.refresh()
+            if "fn" in safe_y_pill:
+                safe_y_pill["fn"]()
 
         with ui.button(btn_lbl, icon="unfold_more", color=None).props(
             "dense no-caps icon-right=arrow_drop_down"
@@ -1103,6 +1106,7 @@ def _render_y_axis_menu_button(
                     ).props("dense no-caps").classes("ll-btn-primary text-xs px-2.5")
 
     _y_axis_pill()
+    safe_y_pill["fn"] = guard_refreshable(_y_axis_pill)
 
 
 def sync_default_case_collapse(wb: dict[str, Any], cases: list[dict[str, Any]]) -> None:
@@ -1358,13 +1362,10 @@ def _case_matches_filters(
 ) -> bool:
     af = str(author_filter or "all").strip()
     if af != "all":
-        tc_aid = str(tc.get("author_id") or "").strip()
-        run_aids = {str(rs.get("author_id") or "").strip() for rs in (tc.get("run_summaries") or []) if rs.get("author_id")}
-        if af == "mine":
-            if local_author_id and tc_aid != local_author_id and local_author_id not in run_aids:
+        run_aids = [rs.get("author_id") for rs in (tc.get("run_summaries") or []) if rs.get("author_id")]
+        if not (af == "mine" and not str(local_author_id or "").strip()):
+            if not matches_author_filter(tc.get("author_id"), af, local_author_id, child_author_ids=run_aids):
                 return False
-        elif tc_aid != af and af not in run_aids:
-            return False
 
     fv = _case_facet_values(tc, setting_defs_by_app)
     for fid, sel_set in active_facets.items():
@@ -1607,11 +1608,6 @@ def _telemetry_tooltips_from_run(
         tips["Disp / Mode"] = " · ".join(pipe_bits)
 
     return tips
-
-
-def _short_present_mode(mode: str | None) -> str:
-    from analysis.invariants import short_present_mode
-    return short_present_mode(mode)
 
 
 def _telemetry_cells_from_run(
@@ -2007,9 +2003,11 @@ def render_workbench(
     safe_protocol_ref: dict[str, Callable[[], None]] = {}
     safe_facets_refs: dict[str, Callable[[], None]] = {}
     active_l2_ref: dict[str, Any] = {"cid": None, "update": None}
+    wb_client = current_client()
 
     def _restore_tree_scroll() -> None:
-        ui.run_javascript(f"window.__llRestoreOlScroll && window.__llRestoreOlScroll({pid_int});")
+        if wb_client is not None and not getattr(wb_client, "is_deleted", False):
+            wb_client.run_javascript(f"window.__llRestoreOlScroll && window.__llRestoreOlScroll({pid_int});")
 
     def _refresh_outliner_full() -> None:
         fn = safe_tree_ref.get("fn")
@@ -2093,8 +2091,14 @@ def render_workbench(
         finally:
             pending_mutations.discard(m_key)
 
+        if client is not None and getattr(client, "is_deleted", False):
+            return
         if conflict is None:
-            on_smart_arm(cid_target)
+            if client is not None:
+                with client:
+                    on_smart_arm(cid_target)
+            else:
+                on_smart_arm(cid_target)
             if focus_after:
                 select_level2(cid_target)
             return
@@ -2106,34 +2110,38 @@ def render_workbench(
             if conflict.kind == "same_case"
             else "Game Not Restarted Between Cases"
         )
-        with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-md p-5 gap-3"):
-            with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
-                with ui.row().classes("items-center gap-2"):
-                    ui.icon("warning_amber", size="20px").classes("ll-text-warning")
-                    ui.label(title_txt).classes("text-base font-semibold ll-text")
-                ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+        target_ctx = client if client is not None else wb_client
+        if target_ctx is None or getattr(target_ctx, "is_deleted", False):
+            return
+        with target_ctx:
+            with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-md p-5 gap-3"):
+                with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+                    with ui.row().classes("items-center gap-2"):
+                        ui.icon("warning_amber", size="20px").classes("ll-text-warning")
+                        ui.label(title_txt).classes("text-base font-semibold ll-text")
+                    ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
 
-            with ui.column().classes("w-full ll-callout ll-callout-warn gap-1"):
-                ui.label(proc_line).classes("ll-num text-xs font-semibold ll-text")
-                ui.label(conflict.summary).classes("text-xs ll-text-warning font-medium")
+                with ui.column().classes("w-full ll-callout ll-callout-warn gap-1"):
+                    ui.label(proc_line).classes("ll-num text-xs font-semibold ll-text")
+                    ui.label(conflict.summary).classes("text-xs ll-text-warning font-medium")
 
-            ui.label(conflict.detail).classes("text-xs ll-text-muted leading-snug")
+                ui.label(conflict.detail).classes("text-xs ll-text-muted leading-snug")
 
-            def _arm_anyway() -> None:
-                dlg.close()
-                on_smart_arm(cid_target)
-                if focus_after:
-                    select_level2(cid_target)
+                def _arm_anyway() -> None:
+                    dlg.close()
+                    on_smart_arm(cid_target)
+                    if focus_after:
+                        select_level2(cid_target)
 
-            with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
-                ui.button("Arm Anyway", color=None, on_click=_arm_anyway).props("dense no-caps").classes(
-                    "ll-btn-warn text-xs px-3"
-                )
-                ui.button("Cancel (Restart Game First)", on_click=dlg.close).props("dense no-caps").classes(
-                    "ll-btn-primary text-xs px-3"
-                )
+                with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
+                    ui.button("Arm Anyway", color=None, on_click=_arm_anyway).props("dense no-caps").classes(
+                        "ll-btn-warn text-xs px-3"
+                    )
+                    ui.button("Cancel (Restart Game First)", on_click=dlg.close).props("dense no-caps").classes(
+                        "ll-btn-primary text-xs px-3"
+                    )
 
-        dlg.open()
+            dlg.open()
 
     async def discard_run(case_id: int, run_id: int, *, rearm: bool, btn: Any = None) -> None:
         m_key = f"discard_run:{int(run_id)}"
@@ -2158,7 +2166,11 @@ def render_workbench(
         capture_mgr.forget_run(int(run_id))
         wb["sel"] = {"level": 2, "group_key": wb["sel"].get("group_key"), "case_id": int(case_id), "run_id": None}
         if rearm:
-            on_smart_arm(case_id)
+            if client is not None and not getattr(client, "is_deleted", False):
+                with client:
+                    on_smart_arm(case_id)
+            else:
+                on_smart_arm(case_id)
             safe_notify(f"Discarded run & kept Case #{case_id} armed", client=client, type="info")
         else:
             safe_notify(f"Discarded run from Case #{case_id}", client=client, type="info")
@@ -2259,8 +2271,8 @@ def render_workbench(
 
                         def toggle_facets() -> None:
                             wb["facets_open"] = not wb["facets_open"]
-                            facets_toggle_btn.refresh()
-                            facets_panel.refresh()
+                            safe_facets_refs["toggle"]()
+                            safe_facets_refs["panel"]()
 
                         ui.button(lbl, on_click=toggle_facets, color=None).props("dense no-caps").classes(
                             f"{cls} text-[0.6875rem] px-2 shrink-0"
@@ -2309,10 +2321,7 @@ def render_workbench(
                 }
                 wb_is_multi_author = bool(wb_data["ref_data"].get("is_multi_author")) or len(wb_case_authors) > 1
                 if wb_is_multi_author:
-                    wb_auth_opts: dict[str, str] = {"all": "All Authors", "mine": "Mine Only"}
-                    for a in wb_ref_authors:
-                        aid = str(a["author_id"])
-                        wb_auth_opts[aid] = f"{a['display_name']} (You)" if a.get("is_local") else str(a["display_name"])
+                    wb_auth_opts = build_author_filter_options(wb_ref_authors)
                     cur_af = str(wb.get("author_filter") or "all")
                     if cur_af not in wb_auth_opts:
                         cur_af = "all"
@@ -2434,7 +2443,6 @@ def render_workbench(
                                         sel_now = wb["sel"]
                                         g_selected = sel_now["level"] == 1 and sel_now.get("group_key") == gk
                                         g_cls = "ll-ol-group ll-ol-group--selected" if g_selected else "ll-ol-group"
-                                        cur_cases = [wb_data["cases_by_id"][i] for i in gc_ids if i in wb_data["cases_by_id"]]
                                         with ui.element("div").classes(g_cls).on("click", lambda _e, xgk=gk: select_level1(xgk)):
                                             with ui.row().classes("items-center gap-1 min-w-0 flex-1 flex-nowrap"):
                                                 def _toggle_grp(xgk: str = gk) -> None:
@@ -2574,6 +2582,12 @@ def render_workbench(
                                                                         ui.label(f"±{fmt(tc['stats']['stddev'], 1)}").classes("ll-text-muted")
                                                                         if fps:
                                                                             ui.label(f"· {fps} FPS").classes("ll-text-subtle")
+                                                                    elif is_case_measured(tc):
+                                                                        ui.label("·").classes("ll-text-subtle")
+                                                                        if fps:
+                                                                            ui.label(f"{fps} FPS").classes("ll-text font-semibold")
+                                                                        else:
+                                                                            ui.label("MEASURED").classes("ll-text-muted font-semibold")
                                                                     else:
                                                                         ui.label("· PLANNED").classes("ll-text-subtle")
 
@@ -3069,7 +3083,7 @@ def render_workbench(
                                                 target_game_exe=val or None,
                                             )
                                             wb_data["queue"]["target_game_exe"] = res["target_game_exe"]
-                                            if override is not None:
+                                            if override is not None and not getattr(exe_in, "is_deleted", False):
                                                 exe_in.set_value(res["target_game_exe"] or "")
                                             safe_notify(
                                                 f"Target game executable set to {res['target_game_exe']}"
@@ -3090,31 +3104,35 @@ def render_workbench(
                                         except Exception as exc:
                                             safe_notify(f"Process scan failed: {exc}", client=client, type="negative")
                                             return
-                                        with ui.dialog() as pdlg, ui.card().classes("ll-dialog w-full max-w-md p-4 gap-2.5"):
-                                            with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
-                                                ui.label("Select Running Game Process").classes("text-sm font-semibold ll-text")
-                                                ui.button(icon="close", on_click=pdlg.close).props(
-                                                    "flat round dense size=xs"
-                                                ).classes("ll-btn-ghost")
-                                            if not procs:
-                                                ui.label("No candidate game windows detected right now.").classes(
-                                                    "text-xs ll-text-muted py-2"
-                                                )
-                                            else:
-                                                with ui.column().classes("w-full max-h-64 overflow-y-auto gap-1"):
-                                                    for pr in procs:
-                                                        async def _pick(exe_name: str = pr.exe) -> None:
-                                                            pdlg.close()
-                                                            await _save_target_exe(exe_name)
+                                        target_ctx = client if client is not None else wb_client
+                                        if target_ctx is None or getattr(target_ctx, "is_deleted", False):
+                                            return
+                                        with target_ctx:
+                                            with ui.dialog() as pdlg, ui.card().classes("ll-dialog w-full max-w-md p-4 gap-2.5"):
+                                                with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+                                                    ui.label("Select Running Game Process").classes("text-sm font-semibold ll-text")
+                                                    ui.button(icon="close", on_click=pdlg.close).props(
+                                                        "flat round dense size=xs"
+                                                    ).classes("ll-btn-ghost")
+                                                if not procs:
+                                                    ui.label("No candidate game windows detected right now.").classes(
+                                                        "text-xs ll-text-muted py-2"
+                                                    )
+                                                else:
+                                                    with ui.column().classes("w-full max-h-64 overflow-y-auto gap-1"):
+                                                        for pr in procs:
+                                                            async def _pick(exe_name: str = pr.exe) -> None:
+                                                                pdlg.close()
+                                                                await _save_target_exe(exe_name)
 
-                                                        with ui.row().classes(
-                                                            "w-full ll-flat-row items-center justify-between px-2.5 py-1.5 cursor-pointer text-xs"
-                                                        ).on("click", _pick):
-                                                            ui.label(pr.exe).classes("ll-num font-semibold ll-text")
-                                                            ui.label(f"PID {pr.pid} · {pr.start_time_str}").classes(
-                                                                "ll-num text-[0.6875rem] ll-text-muted"
-                                                            )
-                                        pdlg.open()
+                                                            with ui.row().classes(
+                                                                "w-full ll-flat-row items-center justify-between px-2.5 py-1.5 cursor-pointer text-xs"
+                                                            ).on("click", _pick):
+                                                                ui.label(pr.exe).classes("ll-num font-semibold ll-text")
+                                                                ui.label(f"PID {pr.pid} · {pr.start_time_str}").classes(
+                                                                    "ll-num text-[0.6875rem] ll-text-muted"
+                                                                )
+                                            pdlg.open()
 
                                     ui.button("Save", color=None, on_click=lambda: _save_target_exe()).props(
                                         "dense no-caps"
@@ -3186,10 +3204,15 @@ def render_workbench(
             grp = next((g for g in groups if g["key"] == wb["sel"].get("group_key")), None) or (groups[0] if groups else None)
             visible_cases = grp["cases"] if grp else []
             measured = sorted(
-                [c for c in visible_cases if c["stats"]["geomean"] is not None],
-                key=lambda c: float(c["stats"]["geomean"]),
+                [c for c in visible_cases if is_case_measured(c)],
+                key=lambda c: (
+                    c["stats"].get("geomean") is None,
+                    float(c["stats"]["geomean"]) if c["stats"].get("geomean") is not None else float("inf"),
+                    int(c["id"]),
+                ),
             )
-            planned = [c for c in visible_cases if c["stats"]["geomean"] is None]
+            planned = [c for c in visible_cases if not is_case_measured(c)]
+            latency_measured = [c for c in measured if c["stats"].get("geomean") is not None]
             is_filtered = active_facet_count() > 0 or bool(wb["search"].strip())
 
             # Detect mixed HW E2E + SW PC before computing group omnibus KW
@@ -3371,7 +3394,14 @@ def render_workbench(
                 group_mode = "range"
 
             with ui.element("div").classes("ll-upper-chart relative"):
-                if group_mode == "range":
+                if not latency_measured:
+                    with ui.column().classes("w-full h-full items-center justify-center gap-1.5 p-6 text-center"):
+                        ui.icon("speed", size="28px").classes("ll-text-subtle")
+                        ui.label("Framerate / Telemetry-Only Group").classes("text-sm font-semibold ll-text")
+                        ui.label(
+                            "No latency samples recorded for this group yet. Select a case below to inspect FPS, frametime, and telemetry, or send to Chart Studio."
+                        ).classes("text-xs ll-text-muted max-w-lg")
+                elif group_mode == "range":
                     range_opt = build_group_range_option(
                         rev,
                         labels,
@@ -3402,15 +3432,27 @@ def render_workbench(
                     ui.echart(bars_opt, on_point_click=on_bar_click, renderer="svg").classes("ll-echart-box")
 
             # Lower 2-Column Split (~53%): Left Comparison Table (65%) + Right Group Diagnostics (35%)
-            baseline = next((c for c in measured if not c.get("has_frame_gen")), measured[0])
-            base_gm = float(baseline["stats"]["geomean"])
+            baseline = next(
+                (c for c in latency_measured if not c.get("has_frame_gen")),
+                latency_measured[0] if latency_measured else measured[0],
+            )
+            base_gm: float | None = (
+                float(baseline["stats"]["geomean"])
+                if baseline["stats"].get("geomean") is not None
+                else None
+            )
 
             with ui.element("div").classes("ll-lower-split"):
                 # Left 65%: Group Comparison Table
                 with ui.element("div").classes("ll-lower-col ll-lower-col-left").style("flex: 0 0 65%;"):
                     with ui.row().classes("w-full items-center justify-between ll-col-head"):
                         ui.label("Group Comparison Table (click row to inspect case)").classes("ll-section-label")
-                        ui.label(f"Baseline: #{baseline['id']} ({fmt(base_gm)} ms)").classes("ll-num text-[0.6875rem] ll-text-subtle")
+                        base_lbl = (
+                            f"Baseline: #{baseline['id']} ({fmt(base_gm)} ms)"
+                            if base_gm is not None
+                            else f"Baseline: #{baseline['id']}"
+                        )
+                        ui.label(base_lbl).classes("ll-num text-[0.6875rem] ll-text-subtle")
 
                     with ui.element("div").classes("ll-col-scroll"):
                         with ui.row().classes("w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"):
@@ -3425,11 +3467,12 @@ def render_workbench(
 
                         for c in measured:
                             cid = int(c["id"])
-                            gm = float(c["stats"]["geomean"])
-                            delta = gm - base_gm
-                            if cid == int(baseline["id"]) or mixed_cls:
+                            raw_gm = c["stats"].get("geomean")
+                            gm = float(raw_gm) if raw_gm is not None else None
+                            if gm is None or base_gm is None or cid == int(baseline["id"]) or mixed_cls:
                                 d_txt, d_cls = "—", "ll-text-muted"
                             else:
+                                delta = gm - base_gm
                                 d_txt = f"{delta:+.2f} ms"
                                 d_cls = "ll-text-positive" if delta < -0.5 else ("ll-text-danger" if delta > 0.5 else "ll-text-muted")
                             fps = _fps_for_case(c)
@@ -3453,11 +3496,12 @@ def render_workbench(
                                             ui.icon("warning_amber", size="12px")
                                             ui.label(str(c_sw.get("summary_label") or "Same launch"))
                                 ui.label(str(c["run_count"])).classes("w-11 text-right shrink-0 ll-num")
-                                ui.label(f"{fmt(gm)} ms").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
+                                ui.label(f"{fmt(gm)} ms" if gm is not None else "—").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
                                 d_lbl = ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
                                 if mixed_cls and cid != int(baseline["id"]):
                                     d_lbl.tooltip("N/A (mixed HW/SW)")
-                                ui.label(f"±{fmt(c['stats']['stddev'])}").classes("w-14 text-right shrink-0 ll-num ll-text-muted")
+                                sd_val = c["stats"].get("stddev")
+                                ui.label(f"±{fmt(sd_val)}" if sd_val is not None else "—").classes("w-14 text-right shrink-0 ll-num ll-text-muted")
                                 ui.label(str(fps) if fps else "—").classes("w-12 text-right shrink-0 ll-num")
                                 ui.label(gpu_w).classes("w-14 text-right shrink-0 ll-num ll-text-muted")
 
@@ -4158,7 +4202,6 @@ def render_workbench(
                 agg = cur_data["aggregate_stats"]
                 consistency = cur_data["run_consistency"]
                 matching_sources = [s for s in (cur_data.get("matching_sources") or []) if s.get("new_runs", 0) > 0]
-                p_mode_now, p_pct_now, p_abs_now = _project_precision_cfg()
 
                 async def _apply_project_precision(
                     new_mode: str,
@@ -4187,6 +4230,8 @@ def render_workbench(
                     wb_data["proj"]["ci_target_mode"] = updated_p["ci_target_mode"]
                     wb_data["proj"]["ci_target_pct"] = updated_p["ci_target_pct"]
                     wb_data["proj"]["target_ci_moe_ms"] = updated_p["target_ci_moe_ms"]
+                    if client is not None and getattr(client, "is_deleted", False):
+                        return
                     if not _update_l2_in_place():
                         _refresh_detail_safe()
                     safe_notify("Updated project precision target", client=client, type="positive")
@@ -4853,6 +4898,10 @@ def render_workbench(
             safe_l2_lower = guard_refreshable(l2_lower_split)
 
             def _update_l2_in_place() -> bool:
+                if getattr(l2_summary_lbl, "is_deleted", False) or getattr(status_sel, "is_deleted", False):
+                    return False
+                if l2_chart_state["chart"] is not None and getattr(l2_chart_state["chart"], "is_deleted", False):
+                    return False
                 fresh_tc = wb_data["cases_by_id"].get(cid)
                 if not fresh_tc:
                     return False
@@ -5772,9 +5821,12 @@ def render_workbench(
                                 "text-xs ll-text-subtle py-4"
                             )
                         else:
+                            safe_sensors_ref: dict[str, Callable[[], None]] = {}
+
                             def _on_flt(e: Any) -> None:
                                 sys_drawer_state["filter"] = str(e.value or "")
-                                _sensors_table.refresh()
+                                if "fn" in safe_sensors_ref:
+                                    safe_sensors_ref["fn"]()
 
                             ui.input(
                                 value=str(sys_drawer_state.get("filter") or ""),
@@ -5850,6 +5902,7 @@ def render_workbench(
                                         ui.label("No sensors match that filter.").classes("text-xs ll-text-subtle py-3")
 
                             _sensors_table()
+                            safe_sensors_ref["fn"] = guard_refreshable(_sensors_table)
 
         with detail_shell:
             detail_pane()
@@ -5867,7 +5920,11 @@ def render_workbench(
         new_groups = get_visible_groups()
         new_sig = _layout_sig(new_groups)
         for grp in new_groups:
-            wb_data["group_invariants"][grp["key"]] = analyze_case_invariants(grp["cases"])
+            wb_data["group_invariants"][grp["key"]] = analyze_case_invariants(
+                grp["cases"],
+                wb_data["ref_data"],
+                group_by=wb["group_by"],
+            )
 
         target_ids = {int(x) for x in (affected_case_ids or ())}
         if prev_sel.get("case_id") != wb["sel"].get("case_id"):

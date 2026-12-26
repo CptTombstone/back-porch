@@ -13,7 +13,7 @@ import services
 from ui.capture_deck import create_capture_drawer
 from ui.chart_studio import render_chart_studio_workspace
 from ui.compare import add_item_to_compare_tray, render_compare_tab
-from ui.helpers import confirm_dialog, fg_title
+from ui.helpers import confirm_dialog, fg_title, is_case_measured
 from ui.projects import open_new_project_wizard, render_projects_tab
 from ui.refs_dialog import render_refs_workspace
 from ui.refresh_coalescer import PostRunRefreshCoalescer, RefreshBatch, guard_refreshable
@@ -114,7 +114,10 @@ def main_page() -> None:
     def select_project(pid: int | None, *, open_workbench: bool = False) -> None:
         if pid is None:
             return
-        state["project_id"] = int(pid)
+        pid_int = int(pid)
+        if state["project_id"] == pid_int and (not open_workbench or state["active_tab"] == "workbench"):
+            return
+        state["project_id"] = pid_int
         state["last_template"] = None
         state["studio_focus_case_ids"] = None
         state["manual_capture_source_override"] = None
@@ -768,7 +771,7 @@ def main_page() -> None:
         ) -> None:
             initial_excluded: set[int] | None = None
             if focus_ids:
-                measured_ids = {int(c["id"]) for c in cases if c["stats"].get("geomean") is not None}
+                measured_ids = {int(c["id"]) for c in cases if is_case_measured(c)}
                 if measured_ids & focus_ids:
                     initial_excluded = measured_ids - focus_ids
             render_chart_studio_workspace(

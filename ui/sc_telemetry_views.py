@@ -12,6 +12,7 @@ from analysis.sc_telemetry import (
     short_shard_id,
 )
 import services
+from ui.colors import PIPELINE_OVERLAY_COLORS
 from ui.echart_helpers import echart_palette, echart_tooltip
 from ui.helpers import current_client, fmt, safe_notify
 
@@ -224,14 +225,14 @@ def render_sc_run_telemetry_panel(
             rows.append(("State / Vehicle", val, f"Locomotion: {meta.get('locomotion_state') or '—'} · Class: {meta.get('vehicle_class') or '—'}"))
 
         if rows:
-            with ui.element("div").classes("ll-stat-grid"):
+            with ui.element("div").classes("ll-tele-grid"):
                 for label, value, tip in rows:
-                    cell = ui.element("div").classes("ll-stat-cell")
+                    cell = ui.element("div").classes("ll-tele-cell")
                     if tip:
                         cell.tooltip(tip)
                     with cell:
-                        ui.label(label).classes("ll-stat-label")
-                        ui.label(value).classes("ll-stat-value ll-num truncate")
+                        ui.label(label).classes("ll-tele-label")
+                        ui.label(value).classes("ll-tele-val truncate")
 
 
 def build_sc_series_echart_option(ticks: list[dict[str, Any]], pal: dict[str, Any]) -> dict[str, Any] | None:
@@ -254,7 +255,8 @@ def build_sc_series_echart_option(ticks: list[dict[str, Any]], pal: dict[str, An
                 "yAxisIndex": 0,
                 "showSymbol": len(ticks) <= 45,
                 "data": sfps_s,
-                "lineStyle": {"width": 2},
+                "itemStyle": {"color": pal["positive"]},
+                "lineStyle": {"color": pal["positive"], "width": 2},
             }
         )
     if any(v is not None for v in ping_s):
@@ -265,10 +267,12 @@ def build_sc_series_echart_option(ticks: list[dict[str, Any]], pal: dict[str, An
                 "yAxisIndex": 1,
                 "showSymbol": False,
                 "data": ping_s,
-                "lineStyle": {"width": 1.6, "type": "dashed"},
+                "itemStyle": {"color": pal["warning"]},
+                "lineStyle": {"color": pal["warning"], "width": 1.6, "type": "dashed"},
             }
         )
     if any(v is not None for v in main_s):
+        clr_main = PIPELINE_OVERLAY_COLORS["sc.main_thread"]
         series_list.append(
             {
                 "name": "Main Thread (ms)",
@@ -276,10 +280,12 @@ def build_sc_series_echart_option(ticks: list[dict[str, Any]], pal: dict[str, An
                 "yAxisIndex": 1,
                 "showSymbol": False,
                 "data": main_s,
-                "lineStyle": {"width": 1.5},
+                "itemStyle": {"color": clr_main},
+                "lineStyle": {"color": clr_main, "width": 1.5},
             }
         )
     if any(v is not None for v in rnd_s):
+        clr_rnd = PIPELINE_OVERLAY_COLORS["sc.render_thread"]
         series_list.append(
             {
                 "name": "Render Thread (ms)",
@@ -287,10 +293,12 @@ def build_sc_series_echart_option(ticks: list[dict[str, Any]], pal: dict[str, An
                 "yAxisIndex": 1,
                 "showSymbol": False,
                 "data": rnd_s,
-                "lineStyle": {"width": 1.5},
+                "itemStyle": {"color": clr_rnd},
+                "lineStyle": {"color": clr_rnd, "width": 1.5},
             }
         )
     if any(v is not None for v in gpu_s):
+        clr_gpu = PIPELINE_OVERLAY_COLORS["sc.gpu"]
         series_list.append(
             {
                 "name": "SC GPU (ms)",
@@ -298,7 +306,8 @@ def build_sc_series_echart_option(ticks: list[dict[str, Any]], pal: dict[str, An
                 "yAxisIndex": 1,
                 "showSymbol": False,
                 "data": gpu_s,
-                "lineStyle": {"width": 1.5},
+                "itemStyle": {"color": clr_gpu},
+                "lineStyle": {"color": clr_gpu, "width": 1.5},
             }
         )
 
@@ -307,30 +316,33 @@ def build_sc_series_echart_option(ticks: list[dict[str, Any]], pal: dict[str, An
 
     muted_clr = pal["text_muted"]
     grid_clr = pal["grid"]
+    fonts = pal.get("fonts") if isinstance(pal.get("fonts"), dict) else {}
+    leg_fs = int(fonts.get("legend", 11))
+    ax_fs = int(fonts.get("axis_label", 11))
     return {
         "backgroundColor": "transparent",
         "tooltip": echart_tooltip(pal, trigger="axis"),
-        "legend": {"top": 4, "textStyle": {"color": muted_clr, "fontSize": 11}},
+        "legend": {"top": 4, "textStyle": {"color": muted_clr, "fontSize": leg_fs}},
         "grid": {"left": 48, "right": 52, "top": 36, "bottom": 34},
         "xAxis": {
             "type": "category",
             "data": [f"{x:.1f}s" for x in xs],
-            "axisLabel": {"color": muted_clr, "fontSize": 10},
+            "axisLabel": {"color": muted_clr, "fontSize": ax_fs},
             "axisLine": {"lineStyle": {"color": grid_clr}},
         },
         "yAxis": [
             {
                 "type": "value",
                 "name": "sFPS",
-                "nameTextStyle": {"color": muted_clr, "fontSize": 10},
-                "axisLabel": {"color": muted_clr, "fontSize": 10},
+                "nameTextStyle": {"color": muted_clr, "fontSize": ax_fs},
+                "axisLabel": {"color": muted_clr, "fontSize": ax_fs},
                 "splitLine": {"lineStyle": {"color": grid_clr}},
             },
             {
                 "type": "value",
                 "name": "ms",
-                "nameTextStyle": {"color": muted_clr, "fontSize": 10},
-                "axisLabel": {"color": muted_clr, "fontSize": 10},
+                "nameTextStyle": {"color": muted_clr, "fontSize": ax_fs},
+                "axisLabel": {"color": muted_clr, "fontSize": ax_fs},
                 "splitLine": {"show": False},
             },
         ],
@@ -373,6 +385,10 @@ def open_sc_series_dialog(
             payload = await run.io_bound(services.get_run_sc_telemetry_series, int(run_id))
         except Exception as exc:
             safe_notify(f"Failed to decode SC telemetry series: {exc}", client=client, type="negative")
+            if not body.is_deleted:
+                body.clear()
+                with body:
+                    ui.label(f"Failed to load telemetry timeline: {exc}").classes("text-xs ll-text-danger py-4")
             return
         if body.is_deleted:
             return

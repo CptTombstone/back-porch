@@ -6,7 +6,8 @@ from nicegui import background_tasks, run, ui
 
 import services
 from ui.echart_helpers import build_waveform_overlay_option, echart_palette
-from ui.helpers import create_hidden_uploader, current_client, fmt, safe_notify, segmented_toggle
+from ui.helpers import create_hidden_uploader, current_client, fmt, format_bytes, safe_notify, segmented_toggle
+from ui.refresh_coalescer import guard_refreshable
 
 
 _FLAG_META: dict[str, tuple[str, str, str]] = {
@@ -49,11 +50,7 @@ def render_waveform_flag_pills(flags: list[str] | tuple[str, ...] | str | None, 
 
 
 def _format_bytes(n_bytes: int) -> str:
-    if n_bytes >= 1024 * 1024:
-        return f"{n_bytes / (1024.0 * 1024.0):.2f} MB"
-    if n_bytes >= 1024:
-        return f"{n_bytes / 1024.0:.1f} KB"
-    return f"{n_bytes} B"
+    return format_bytes(n_bytes)
 
 
 def _compute_live_summary(shots: list[dict[str, Any]]) -> dict[str, float | None]:
@@ -172,8 +169,19 @@ def render_case_waveform_pane(
         "load_seq": 0,
     }
     chart_holder: dict[str, Any] = {"chart": None}
+    safe_refs: dict[str, Callable[[], None]] = {}
     client = current_client()
     root_el = ui.element("div").classes("w-full h-full flex flex-col overflow-hidden")
+
+    def _safe_body_refresh() -> None:
+        fn = safe_refs.get("body")
+        if fn is not None:
+            fn()
+
+    def _safe_summary_refresh() -> None:
+        fn = safe_refs.get("summary")
+        if fn is not None:
+            fn()
 
     def _is_alive() -> bool:
         return not getattr(root_el, "is_deleted", False)
@@ -227,7 +235,7 @@ def render_case_waveform_pane(
             bundle = await run.io_bound(services.get_case_waveforms, int(case_id))
             if _is_alive():
                 state["bundle"] = bundle
-                body.refresh()
+                _safe_body_refresh()
             safe_notify(
                 f"Recomputed {res['recomputed']} waveform(s) across {res['captures']} capture(s) ({res['faults']} fault(s))",
                 client=client,
@@ -267,7 +275,7 @@ def render_case_waveform_pane(
                                 state["hidden_runs"].discard(xrid)
                             else:
                                 state["hidden_runs"].add(xrid)
-                            summary_and_runs_bar.refresh()
+                            _safe_summary_refresh()
                             _update_chart_in_place()
 
                         r_sm = rb["summary"]
@@ -315,6 +323,7 @@ def render_case_waveform_pane(
                 "w-full items-center justify-between px-3 py-1 ll-surface-alt ll-divider-b gap-2 flex-wrap shrink-0"
             ):
                 summary_and_runs_bar()
+                safe_refs["summary"] = guard_refreshable(summary_and_runs_bar)
 
                 with ui.row().classes("items-center gap-1.5 flex-wrap shrink-0"):
                     segmented_toggle(
@@ -352,14 +361,15 @@ def render_case_waveform_pane(
                 chart_holder["chart"] = ui.echart(_chart_option(), renderer="canvas").classes("ll-echart-box")
 
         body()
+        safe_refs["body"] = guard_refreshable(body)
 
-    async def _load() -> None:
+    async def _load(*, initial: bool = False) -> None:
         state["load_seq"] += 1
         my_seq = state["load_seq"]
         state["loading"] = True
         state["error"] = None
-        if _is_alive():
-            body.refresh()
+        if not initial and _is_alive():
+            _safe_body_refresh()
         try:
             bundle = await run.io_bound(services.get_case_waveforms, int(case_id))
         except Exception as exc:
@@ -367,7 +377,7 @@ def render_case_waveform_pane(
                 return
             state["error"] = str(exc)
             state["loading"] = False
-            body.refresh()
+            _safe_body_refresh()
             return
         if my_seq != state["load_seq"] or not _is_alive():
             return
@@ -375,13 +385,13 @@ def render_case_waveform_pane(
         state["hidden_runs"].intersection_update(valid_rids)
         state["bundle"] = bundle
         state["loading"] = False
-        body.refresh()
+        _safe_body_refresh()
 
     def _reload() -> None:
         if _is_alive():
             background_tasks.create(_load())
 
-    background_tasks.create(_load())
+    background_tasks.create(_load(initial=True))
     return {"reload": _reload}
 
 
@@ -414,8 +424,19 @@ def render_run_waveform_pane(
         "load_seq": 0,
     }
     chart_holder: dict[str, Any] = {"chart": None}
+    safe_refs: dict[str, Callable[[], None]] = {}
     client = current_client()
     root_el = ui.element("div").classes("w-full h-full flex flex-col overflow-hidden")
+
+    def _safe_body_refresh() -> None:
+        fn = safe_refs.get("body")
+        if fn is not None:
+            fn()
+
+    def _safe_selected_refresh() -> None:
+        fn = safe_refs.get("selected")
+        if fn is not None:
+            fn()
 
     def _is_alive() -> bool:
         return not getattr(root_el, "is_deleted", False)
@@ -454,7 +475,7 @@ def render_run_waveform_pane(
             bundle = await run.io_bound(services.get_run_waveforms, int(run_id))
             if _is_alive():
                 state["bundle"] = bundle
-                body.refresh()
+                _safe_body_refresh()
             safe_notify(
                 f"Recomputed {res['recomputed']} waveform(s) ({res['faults']} fault(s))",
                 client=client,
@@ -481,7 +502,7 @@ def render_run_waveform_pane(
             bundle = await run.io_bound(services.get_run_waveforms, int(run_id))
             if _is_alive():
                 state["bundle"] = bundle
-                body.refresh()
+                _safe_body_refresh()
             safe_notify(
                 f"Attached {res['attached']}/{res['total_shots']} raw waveforms from {filename}",
                 client=client,
@@ -624,8 +645,10 @@ def render_run_waveform_pane(
             with ui.element("div").classes("w-full flex-1 min-h-0 relative"):
                 chart_holder["chart"] = ui.echart(_chart_option(), renderer="canvas").classes("ll-echart-box")
             selected_strip()
+            safe_refs["selected"] = guard_refreshable(selected_strip)
 
         body()
+        safe_refs["body"] = guard_refreshable(body)
 
     def _select_shot(sample_row_id: int | None) -> None:
         if sample_row_id is not None and state["selected_shot_id"] == int(sample_row_id):
@@ -634,17 +657,17 @@ def render_run_waveform_pane(
             state["selected_shot_id"] = int(sample_row_id) if sample_row_id is not None else None
         _update_chart_in_place()
         if _is_alive():
-            selected_strip.refresh()
+            _safe_selected_refresh()
         if on_selection_changed is not None:
             on_selection_changed(state["selected_shot_id"])
 
-    async def _load() -> None:
+    async def _load(*, initial: bool = False) -> None:
         state["load_seq"] += 1
         my_seq = state["load_seq"]
         state["loading"] = True
         state["error"] = None
-        if _is_alive():
-            body.refresh()
+        if not initial and _is_alive():
+            _safe_body_refresh()
         try:
             bundle = await run.io_bound(services.get_run_waveforms, int(run_id))
         except Exception as exc:
@@ -652,19 +675,19 @@ def render_run_waveform_pane(
                 return
             state["error"] = str(exc)
             state["loading"] = False
-            body.refresh()
+            _safe_body_refresh()
             return
         if my_seq != state["load_seq"] or not _is_alive():
             return
         state["bundle"] = bundle
         state["loading"] = False
-        body.refresh()
+        _safe_body_refresh()
 
     def _reload() -> None:
         if _is_alive():
             background_tasks.create(_load())
 
-    background_tasks.create(_load())
+    background_tasks.create(_load(initial=True))
     return {
         "select_shot": _select_shot,
         "get_selected_shot_id": lambda: state["selected_shot_id"],

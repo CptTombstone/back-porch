@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 import inspect
+import json
 import re
 from typing import Any, Callable
 
 from nicegui import ui
 
+from analysis.environment import format_system_profile_label
 from analysis.invariants import (
     all_stages_for_case,
     analyze_case_invariants,
     collect_common_props,
-    denoiser_stages_for_case,
     fg_factor_label,
     fg_stages_for_case,
     fg_stages_or_fallback,
@@ -19,24 +21,20 @@ from analysis.invariants import (
     format_cap,
     format_quality_preset,
     format_setting_key,
-    format_upscaling_stage_label,
     is_warp_tech,
     lat_stages_for_case,
     parse_extra,
-    scalar_extra_params,
     stage_version_key,
     stimulus_label,
     tech_role_for_stage,
-    upscaling_stages_for_case,
 )
 from analysis.settings import (
     format_model_preset,
     format_preset_variant_clause,
     format_scaling_clause,
-    format_setting_token,
     is_reconstruction_tech,
-    parse_json_dict,
 )
+from identity import format_hardware_owner_label
 import services
 from ui.colors import (
     VENDOR_COLORS,
@@ -113,6 +111,171 @@ def fmt_p(p: float | None) -> str:
     if p is None:
         return "—"
     return "< 0.0001" if p < 0.0001 else f"{p:.4f}"
+
+
+def format_compact_count(n: int | float | None) -> str:
+    """Format sample/frame counts compactly (e.g., 1.2M, 12.5k, 850)."""
+    val = int(n or 0)
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.1f}M"
+    if val >= 10_000:
+        return f"{val / 1_000:.0f}k"
+    if val >= 1_000:
+        return f"{val / 1_000:.1f}k"
+    return str(val)
+
+
+def format_bytes(size_bytes: int | float | None) -> str:
+    """Format byte sizes cleanly for UI labels (B, KB, MB, GB)."""
+    n = max(0.0, float(size_bytes or 0))
+    if n < 1024:
+        return f"{int(n)} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    if n < 1024 * 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    return f"{n / (1024 * 1024 * 1024):.2f} GB"
+
+
+def is_case_measured(tc: Mapping[str, Any] | None) -> bool:
+    """Return True if a test case has any measured latency, framerate, frametime, power, or run data."""
+    if not tc:
+        return False
+    stats = tc.get("stats")
+    if isinstance(stats, Mapping):
+        if stats.get("geomean") is not None:
+            return True
+        if int(stats.get("count") or 0) > 0:
+            return True
+    for key in (
+        "avg_disp_ms",
+        "avg_present_ms",
+        "avg_gpu_power_w",
+        "avg_gpu_load_pct",
+        "avg_gpu_clock_mhz",
+        "avg_fps",
+        "avg_presented_fps",
+    ):
+        if tc.get(key) is not None:
+            return True
+    return int(tc.get("run_count") or 0) > 0
+
+
+def build_author_filter_options(authors: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """Build standard Author filter dropdown options shared across Projects, Workbench, and Compare."""
+    opts: dict[str, str] = {"all": "All Authors", "mine": "Mine Only"}
+    for author in authors:
+        aid = str(author.get("author_id") or "").strip()
+        if not aid:
+            continue
+        name = str(author.get("display_name") or aid)
+        opts[aid] = f"{name} (You)" if author.get("is_local") else name
+    return opts
+
+
+def matches_author_filter(
+    item_author_id: str | None,
+    active_filter: str | None,
+    local_author_id: str | None,
+    *,
+    child_author_ids: Iterable[str | None] | None = None,
+) -> bool:
+    """Evaluate shared Author filter (`all`, `mine`, or explicit `author_id`) with optional child authors."""
+    flt = str(active_filter or "all").strip()
+    if not flt or flt == "all":
+        return True
+    target = str(local_author_id or "").strip() if flt == "mine" else flt
+    if not target:
+        return False
+    if str(item_author_id or "").strip() == target:
+        return True
+    if child_author_ids is not None:
+        return any(str(cid or "").strip() == target for cid in child_author_ids)
+    return False
+
+
+def build_hardware_option_maps(
+    ref_data: Mapping[str, Any],
+    *,
+    local_author_id: str | None = None,
+) -> dict[str, list[tuple[int, str]]]:
+    """Build owner-aware `(id, label)` option lists for Tier 2 hardware dropdowns."""
+    local_id = local_author_id if local_author_id is not None else ref_data.get("local_author_id")
+    displays = [
+        (
+            int(d["id"]),
+            format_hardware_owner_label(
+                f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
+                d,
+                local_id,
+            ),
+        )
+        for d in (ref_data.get("displays") or [])
+    ]
+    systems = [
+        (
+            int(s["id"]),
+            format_hardware_owner_label(
+                format_system_profile_label(s) or f"Profile #{s['id']}",
+                s,
+                local_id,
+            ),
+        )
+        for s in (ref_data.get("system_profiles") or [])
+    ]
+    operating_systems = [
+        (
+            int(o["id"]),
+            format_hardware_owner_label(
+                " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p),
+                o,
+                local_id,
+            ),
+        )
+        for o in (ref_data.get("operating_systems") or [])
+    ]
+    peripherals = [
+        (
+            int(p["id"]),
+            format_hardware_owner_label(
+                f"{p['model']} ({p['type']}, {p['connection_method']})"
+                if p.get("connection_method")
+                else f"{p['model']} ({p['type']})",
+                p,
+                local_id,
+            ),
+        )
+        for p in (ref_data.get("peripherals") or [])
+    ]
+    return {
+        "displays": displays,
+        "systems": systems,
+        "os": operating_systems,
+        "peripherals": peripherals,
+    }
+
+
+def parse_json_object_input(
+    raw: str | None,
+    label: str = "JSON",
+    *,
+    notify: bool = True,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Parse an optional JSON object field from UI inputs, emitting a warning notification on error."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return True, None
+    try:
+        parsed = json.loads(txt)
+    except json.JSONDecodeError as exc:
+        if notify:
+            safe_notify(f"Invalid {label}: {exc}", type="warning")
+        return False, None
+    if not isinstance(parsed, dict):
+        if notify:
+            safe_notify(f"{label} must be a JSON object {{...}}", type="warning")
+        return False, None
+    return True, parsed
 
 
 def layer_rank(layer: str | None) -> int:
@@ -370,6 +533,18 @@ def segmented_toggle(
 ) -> None:
     """Render a flat CapFrameX-style segmented button group with seamless joined borders."""
     last_idx = len(options) - 1
+    buttons_by_key: dict[str, Any] = {}
+
+    def _select(key: str) -> None:
+        for opt_k, btn_el in buttons_by_key.items():
+            if getattr(btn_el, "is_deleted", False):
+                continue
+            if opt_k == key:
+                btn_el.classes(add="ll-btn-primary", remove="ll-btn-secondary")
+            else:
+                btn_el.classes(add="ll-btn-secondary", remove="ll-btn-primary")
+        on_change(key)
+
     with ui.row().classes("items-center gap-0 flex-nowrap"):
         for idx, (opt_key, opt_label, opt_icon) in enumerate(options):
             is_active = value == opt_key
@@ -381,7 +556,7 @@ def segmented_toggle(
 
             kwargs: dict[str, Any] = {
                 "color": None,
-                "on_click": lambda k=opt_key: on_change(k),
+                "on_click": lambda k=opt_key: _select(k),
             }
             if opt_icon:
                 kwargs["icon"] = opt_icon
@@ -391,6 +566,7 @@ def segmented_toggle(
             )
             if styles:
                 btn.style(" ".join(styles))
+            buttons_by_key[opt_key] = btn
 
 
 def latency_source_pill(source_info: dict[str, Any] | None) -> None:
@@ -431,11 +607,14 @@ def render_pipeline_tech_tags(
                 lbl.tooltip(pill["tooltip"])
 
 
-async def _read_upload_bytes(e: Any) -> tuple[bytes, str]:
+async def read_upload_bytes(e: Any) -> tuple[bytes, str]:
     """Read uploaded bytes compatibly across NiceGUI 2.x, 3.x, and 4.x."""
     if hasattr(e, "content"):
         return e.content.read(), e.name
     return await e.file.read(), e.file.name
+
+
+_read_upload_bytes = read_upload_bytes
 
 
 def create_hidden_uploader(
@@ -450,7 +629,7 @@ def create_hidden_uploader(
     async def _on_upload(e: Any) -> None:
         client = current_client()
         try:
-            raw_bytes, filename = await _read_upload_bytes(e)
+            raw_bytes, filename = await read_upload_bytes(e)
             on_bytes(raw_bytes, filename)
         except Exception as exc:
             safe_notify(f"{error_prefix}: {exc}", client=client, type="negative")
@@ -536,6 +715,8 @@ __all__ = [
     "analyze_case_invariants",
     "app_option",
     "bar_color_for_case",
+    "build_author_filter_options",
+    "build_hardware_option_maps",
     "build_osltt_label",
     "collect_common_props",
     "compute_group_tech_invariants",
@@ -543,6 +724,7 @@ __all__ = [
     "contrast_vendor_color",
     "copy_to_clipboard",
     "create_hidden_uploader",
+    "current_client",
     "extract_group_shared_constants",
     "extract_stage_facet_tokens",
     "fg_factor_label",
@@ -553,7 +735,9 @@ __all__ = [
     "fmt",
     "fmt_p",
     "format_app_setting_entry",
+    "format_bytes",
     "format_cap",
+    "format_compact_count",
     "format_fg_version_tag",
     "format_quality_preset",
     "format_setting_key",
@@ -561,15 +745,20 @@ __all__ = [
     "get_common_project_props",
     "has_reprojection_warp",
     "hex_to_rgb01",
+    "is_case_measured",
     "is_warp_tech",
     "lat_stages_for_case",
     "latency_source_pill",
     "layer_rank",
+    "matches_author_filter",
     "parse_extra",
+    "parse_json_object_input",
     "pill_style_css",
+    "read_upload_bytes",
     "render_matching_sources_banner",
     "render_pipeline_tech_tags",
     "resolve_tech_pill_colors",
+    "safe_notify",
     "segmented_toggle",
     "short_run_label",
     "stage_version_key",

@@ -43,7 +43,17 @@ from analysis.settings import (
 )
 import services
 from ui.colors import VENDOR_COLORS, vendor_family_for_tech
-from ui.helpers import app_option, is_warp_tech, layer_rank, parse_extra, segmented_toggle
+from ui.helpers import (
+    app_option,
+    build_hardware_option_maps,
+    current_client,
+    is_warp_tech,
+    layer_rank,
+    parse_extra,
+    parse_json_object_input,
+    safe_notify,
+    segmented_toggle,
+)
 from ui.refs_dialog import open_preset_editor_dialog
 
 
@@ -53,18 +63,7 @@ _NONE_TOKEN = "__LL_NONE__"
 
 
 def _parse_json_obj(raw: str, label: str) -> tuple[bool, dict[str, Any] | None]:
-    txt = (raw or "").strip()
-    if not txt:
-        return True, None
-    try:
-        parsed = json.loads(txt)
-        if not isinstance(parsed, dict):
-            ui.notify(f"{label} must be a JSON object {{...}}", type="warning")
-            return False, None
-        return True, parsed
-    except json.JSONDecodeError as exc:
-        ui.notify(f"Invalid {label}: {exc}", type="warning")
-        return False, None
+    return parse_json_object_input(raw, label)
 
 
 def _presets_by_app_map(ref_data: dict[str, Any]) -> dict[int, list[int]]:
@@ -526,7 +525,7 @@ def open_inline_new_preset_dialog(
     """Open the zero-JSON form-driven preset editor inline from Bulk Edit or Matrix Planner."""
     apps = ref_data.get("applications") or []
     if not apps:
-        ui.notify("Create at least one Application in '4. Library & DB' first.", type="warning")
+        ui.notify("Create at least one Application in '5. Library & DB' first.", type="warning")
         return
     valid_ids = {int(a["id"]) for a in apps}
     init_app = int(default_app_id) if (default_app_id is not None and int(default_app_id) in valid_ids) else int(apps[0]["id"])
@@ -542,7 +541,7 @@ def open_inline_new_version_dialog(
     """Compact inline modal to create an application_version row directly from Matrix Planner."""
     apps = ref_data.get("applications") or []
     if not apps:
-        ui.notify("Create at least one Application in '4. Library & DB' first.", type="warning")
+        ui.notify("Create at least one Application in '5. Library & DB' first.", type="warning")
         return
     app_opts = {int(a["id"]): app_option(a) for a in apps}
     init_app = default_app_id if default_app_id in app_opts else next(iter(app_opts))
@@ -1018,31 +1017,23 @@ def build_bulk_edit_select_options(
             none_label="None (No Scene)",
         )
 
+    hw_maps = build_hardware_option_maps(rd)
     disp_opts = _bulk_select_opts(
-        [
-            (int(d["id"]), f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)")
-            for d in (rd.get("displays") or [])
-        ],
+        hw_maps["displays"],
         allow_mixed=(initial_summary.get("display_id") is MIXED_SENTINEL),
     )
     sys_opts = _bulk_select_opts(
-        [
-            (int(s["id"]), format_system_profile_label(s) or f"Profile #{s['id']}")
-            for s in (rd.get("system_profiles") or [])
-        ],
+        hw_maps["systems"],
         allow_mixed=(initial_summary.get("system_profile_id") is MIXED_SENTINEL),
         allow_none=True,
     )
     os_opts = _bulk_select_opts(
-        [
-            (int(o["id"]), " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p))
-            for o in (rd.get("operating_systems") or [])
-        ],
+        hw_maps["os"],
         allow_mixed=(initial_summary.get("operating_system_id") is MIXED_SENTINEL),
         allow_none=True,
     )
     periph_opts = _bulk_select_opts(
-        [(int(p["id"]), f"{p['model']} ({p['type']})") for p in (rd.get("peripherals") or [])],
+        hw_maps["peripherals"],
         allow_mixed=(initial_summary.get("peripheral_id") is MIXED_SENTINEL),
         allow_none=True,
     )
@@ -1586,6 +1577,8 @@ def open_bulk_edit_group_dialog(
                             on_toggle_select=_toggle_bulk_tech,
                         )
 
+        apply_busy = {"flag": False}
+
         @ui.refreshable
         def patch_footer() -> None:
             patch, err = _compute_patch()
@@ -1607,14 +1600,12 @@ def open_bulk_edit_group_dialog(
                         "text-xs ll-text-subtle"
                     )
 
-                apply_busy = {"flag": False}
-
                 with ui.row().classes("w-full justify-end gap-2"):
                     cancel_btn = ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
                     apply_btn = ui.button(f"Apply to {len(case_ids)} Case(s)", icon="done_all").props(
                         "dense no-caps"
                     ).classes("ll-btn-primary px-3.5")
-                    if err or not patch or not patch["changed_keys"]:
+                    if err or not patch or not patch["changed_keys"] or apply_busy["flag"]:
                         apply_btn.disable()
 
                 async def _apply() -> None:
@@ -1623,21 +1614,31 @@ def open_bulk_edit_group_dialog(
                     p, e_msg = _compute_patch()
                     if e_msg or not p or not p["changed_keys"]:
                         return
+                    client = current_client()
                     apply_busy["flag"] = True
-                    apply_btn.props("loading")
-                    apply_btn.disable()
-                    cancel_btn.disable()
+                    if not apply_btn.is_deleted:
+                        apply_btn.props("loading")
+                        apply_btn.disable()
+                    if not cancel_btn.is_deleted:
+                        cancel_btn.disable()
                     try:
                         n_upd = await run.io_bound(services.apply_bulk_case_patch, case_ids, p)
-                        ui.notify(f"Updated {n_upd} test case(s) ({len(p['summary_lines'])} field(s) patched)", type="positive")
-                        dlg.close()
+                        safe_notify(
+                            f"Updated {n_upd} test case(s) ({len(p['summary_lines'])} field(s) patched)",
+                            client=client,
+                            type="positive",
+                        )
+                        if not dlg.is_deleted:
+                            dlg.close()
                         on_applied()
                     except Exception as exc:
                         apply_busy["flag"] = False
-                        apply_btn.props(remove="loading")
-                        apply_btn.enable()
-                        cancel_btn.enable()
-                        ui.notify(f"Bulk update failed: {exc}", type="negative")
+                        if not apply_btn.is_deleted:
+                            apply_btn.props(remove="loading")
+                            apply_btn.enable()
+                        if not cancel_btn.is_deleted:
+                            cancel_btn.enable()
+                        safe_notify(f"Bulk update failed: {exc}", client=client, type="negative")
 
                 apply_btn.on_click(_apply)
 

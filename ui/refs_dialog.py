@@ -11,7 +11,6 @@ from analysis.settings import (
     COMMON_SETTING_TEMPLATES,
     INSTRUCTION_SUGGESTIONS,
     MODEL_VARIANT_SUGGESTIONS,
-    PIPELINE_STAGE_CATEGORIES,
     SCALING_MODE_OPTIONS,
     coerce_setting_value,
     default_render_scale_for_mode,
@@ -40,6 +39,7 @@ from ui.helpers import (
     fg_factor_label,
     is_warp_tech,
     parse_extra,
+    parse_json_object_input,
     safe_notify,
 )
 
@@ -425,17 +425,7 @@ def _render_ref_table(
 
 
 def _parse_json_object(raw: str, label: str) -> tuple[bool, dict[str, Any] | None]:
-    if not raw:
-        return True, None
-    try:
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            ui.notify(f"{label} must be a JSON object {{...}}", type="warning")
-            return False, None
-        return True, parsed
-    except json.JSONDecodeError as exc:
-        ui.notify(f"Invalid {label}: {exc}", type="warning")
-        return False, None
+    return parse_json_object_input(raw, label)
 
 
 # --- Generic Declarative Reference Tab (Applications, Displays, Systems, OS, Peripherals) ---
@@ -1816,7 +1806,6 @@ def _render_applications_tab(
                         return
                     ed_sd_id = state.get("editing_setting_def_id")
                     is_choice = state.get("setting_draft_type") == "choice"
-                    draft_choices: list[str] = list(state.get("setting_draft_choices") or [])
 
                     with ui.column().classes("w-full ll-surface-inset ll-border p-2.5 gap-2").style("border-radius: 2px;"):
                         with ui.row().classes("w-full items-center justify-between"):
@@ -2133,6 +2122,8 @@ def _render_technologies_tab(
     vendor_names = sorted(vendor_stats.keys(), key=lambda s: (s.lower(), s))
 
     with ui.column().classes("w-full flex-1 min-h-0 gap-3 flex-nowrap overflow-y-auto"):
+        safe_storage_ref: dict[str, Callable[[], None]] = {}
+
         # 0. Database Storage & Maintenance Card
         @ui.refreshable
         def storage_card() -> None:
@@ -2168,11 +2159,12 @@ def _render_technologies_tab(
                                 client=client,
                                 type="positive",
                             )
-                            storage_card.refresh()
+                            if "fn" in safe_storage_ref:
+                                safe_storage_ref["fn"]()
                             on_changed()
                         except Exception as exc:
                             safe_notify(f"Database compaction failed: {exc}", client=client, type="negative")
-                            if btn is not None:
+                            if btn is not None and not getattr(btn, "is_deleted", False):
                                 btn.enable()
 
                     compact_btn = ui.button(
@@ -2228,6 +2220,7 @@ def _render_technologies_tab(
                         ).classes("ll-tag ll-tag-neutral ll-num")
 
         storage_card()
+        safe_storage_ref["fn"] = guard_refreshable(storage_card)
 
         # 0a. Reference Catalog (`catalog/`) Sync & Export Card
         @ui.refreshable
@@ -2544,7 +2537,7 @@ def _render_technologies_tab(
                             ed_mech = ui.select(
                                 _MECHANISMS, value=t["mechanism"]
                             ).props("dense outlined").classes("w-36 shrink-0")
-                            with ui.row().classes("w-36 shrink-0 items-center gap-1 flex-nowrap"):
+                            with ui.row().classes("w-24 shrink-0 items-center gap-1 flex-nowrap"):
                                 ed_stage = ui.select(
                                     _STAGE_CATEGORY_LABELS,
                                     value=t.get("stage_category") or ("reconstruction" if is_reconstruction_tech(t) else "other"),
@@ -2571,7 +2564,7 @@ def _render_technologies_tab(
                                             "integration_layer": l_sel.value,
                                             "mechanism": m_sel.value,
                                             "stage_category": st_cat,
-                                            "reduces_latency": st_cat == "latency" or bool(orig.get("reduces_latency") and st_cat == "latency"),
+                                            "reduces_latency": st_cat == "latency" or bool(orig.get("reduces_latency") and st_cat == "frame_gen"),
                                             "generates_frames": st_cat == "frame_gen" or bool(orig.get("generates_frames") and st_cat == "latency"),
                                             "upscales_frames": st_cat == "reconstruction",
                                             "denoises_frames": bool(orig.get("denoises_frames")) if st_cat == "reconstruction" else False,

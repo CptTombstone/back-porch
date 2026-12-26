@@ -46,7 +46,7 @@ def open_hwinfo_sensor_picker_dialog(
         "query": "",
     }
 
-    with ui.dialog() as dlg, ui.card().classes("ll-card w-[52rem] max-w-[96vw] max-h-[86vh] p-4 gap-3 flex-nowrap"):
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog w-[52rem] max-w-[96vw] max-h-[86vh] p-4 gap-3 flex-nowrap"):
         with ui.row().classes("w-full items-center justify-between gap-2 pb-2 ll-divider-b shrink-0"):
             with ui.column().classes("gap-0.5 min-w-0"):
                 ui.label("HWiNFO64 Sensor Watchlist").classes("text-base font-semibold ll-text")
@@ -57,7 +57,7 @@ def open_hwinfo_sensor_picker_dialog(
 
         # Top toolbar: search + Auto-Select Recommended + Clear + selected count pill
         with ui.row().classes("w-full items-center gap-2 flex-wrap shrink-0"):
-            search_in = ui.input(
+            ui.input(
                 placeholder="Search sensors, devices, units (e.g. GPU Temp, Power, Clock, °C)...",
                 on_change=lambda e: _on_search_change(str(e.value or "")),
             ).props("dense outlined clearable").classes("flex-1 min-w-[14rem] text-xs")
@@ -159,7 +159,7 @@ def open_hwinfo_sensor_picker_dialog(
                                 _update_count_pill()
 
                             row_el = ui.row().classes(
-                                "w-full items-center justify-between gap-2 py-0.5 px-1 rounded hover:bg-black/5 dark:hover:bg-white/5 flex-nowrap"
+                                "w-full items-center justify-between gap-2 py-0.5 px-1 rounded ll-row-hover flex-nowrap"
                             )
                             if rec.tooltip:
                                 row_el.tooltip(rec.tooltip)

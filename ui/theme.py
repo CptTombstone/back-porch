@@ -123,6 +123,8 @@ _DARK_CHART_PALETTE: dict[str, Any] = {
     "box_hw_bg": "rgba(32, 201, 151, 0.22)",
     "box_sw_bg": "rgba(33, 150, 243, 0.22)",
     "iqr_band_bg": "rgba(33, 150, 243, 0.08)",
+    "datazoom_fill": "rgba(33, 150, 243, 0.16)",
+    "warn_band_bg": "rgba(245, 166, 35, 0.14)",
     "is_dark": True,
 }
 
@@ -163,6 +165,8 @@ _LIGHT_CHART_PALETTE: dict[str, Any] = {
     "box_hw_bg": "rgba(13, 148, 110, 0.18)",
     "box_sw_bg": "rgba(25, 118, 210, 0.18)",
     "iqr_band_bg": "rgba(25, 118, 210, 0.08)",
+    "datazoom_fill": "rgba(25, 118, 210, 0.16)",
+    "warn_band_bg": "rgba(217, 119, 6, 0.14)",
     "is_dark": False,
 }
 
@@ -558,6 +562,9 @@ body {
 }
 .ll-divider-t {
     border-top: 1px solid var(--ll-border-subtle);
+}
+.ll-border-t {
+    border-top: 1px solid var(--ll-border);
 }
 .ll-border-b {
     border-bottom: 1px solid var(--ll-border);
@@ -1841,6 +1848,85 @@ _NEAREST_TOOLTIP_JS: str = (
     "    }\n"
     "    return out;\n"
     "  };\n"
+    "  if (typeof ResizeObserver === 'function' && !window.__llEChartResizeObserver) {\n"
+    "    var _observedCharts = new WeakSet();\n"
+    "    var _pendingResize = new Set();\n"
+    "    var _rafId = 0;\n"
+    "    function _flushResizes() {\n"
+    "      _rafId = 0;\n"
+    "      _pendingResize.forEach(function (el) {\n"
+    "        if (!document.contains(el)) return;\n"
+    "        try {\n"
+    "          var chart = window.__llGetEChart(el);\n"
+    "          if (chart && (!chart.isDisposed || !chart.isDisposed())) chart.resize();\n"
+    "        } catch (_) {}\n"
+    "      });\n"
+    "      _pendingResize.clear();\n"
+    "    }\n"
+    "    var _ro = new ResizeObserver(function (entries) {\n"
+    "      for (var i = 0; i < entries.length; i++) {\n"
+    "        var tgt = entries[i] && entries[i].target;\n"
+    "        if (tgt) _pendingResize.add(tgt);\n"
+    "      }\n"
+    "      if (!_rafId && _pendingResize.size) _rafId = requestAnimationFrame(_flushResizes);\n"
+    "    });\n"
+    "    window.__llEChartResizeObserver = _ro;\n"
+    "    function _watchChartNode(el) {\n"
+    "      if (!el || el.nodeType !== 1 || _observedCharts.has(el)) return;\n"
+    "      _observedCharts.add(el);\n"
+    "      _ro.observe(el);\n"
+    "    }\n"
+    "    function _scanCharts(root) {\n"
+    "      if (!root || root.nodeType !== 1) return;\n"
+    "      if (root.hasAttribute && root.hasAttribute('_echarts_instance_')) _watchChartNode(root);\n"
+    "      if (typeof root.querySelectorAll === 'function') {\n"
+    "        var found = root.querySelectorAll('[_echarts_instance_]');\n"
+    "        for (var j = 0; j < found.length; j++) _watchChartNode(found[j]);\n"
+    "      }\n"
+    "    }\n"
+    "    function _startChartObservers() {\n"
+    "      var target = document.body || document.documentElement;\n"
+    "      if (!target) return;\n"
+    "      _scanCharts(target);\n"
+    "      if (typeof MutationObserver === 'function') {\n"
+    "        var _mo = new MutationObserver(function (mutations) {\n"
+    "          for (var m = 0; m < mutations.length; m++) {\n"
+    "            var mut = mutations[m];\n"
+    "            if (mut.type === 'attributes') {\n"
+    "              if (mut.target && mut.target.hasAttribute && mut.target.hasAttribute('_echarts_instance_')) {\n"
+    "                _watchChartNode(mut.target);\n"
+    "              }\n"
+    "              continue;\n"
+    "            }\n"
+    "            var added = mut.addedNodes;\n"
+    "            if (added) {\n"
+    "              for (var a = 0; a < added.length; a++) _scanCharts(added[a]);\n"
+    "            }\n"
+    "            var removed = mut.removedNodes;\n"
+    "            if (removed) {\n"
+    "              for (var r = 0; r < removed.length; r++) {\n"
+    "                var rn = removed[r];\n"
+    "                if (!rn || rn.nodeType !== 1) continue;\n"
+    "                if (_observedCharts.has(rn)) { _ro.unobserve(rn); _observedCharts.delete(rn); }\n"
+    "                if (typeof rn.querySelectorAll === 'function') {\n"
+    "                  var sub = rn.querySelectorAll('[_echarts_instance_]');\n"
+    "                  for (var s = 0; s < sub.length; s++) {\n"
+    "                    if (_observedCharts.has(sub[s])) { _ro.unobserve(sub[s]); _observedCharts.delete(sub[s]); }\n"
+    "                  }\n"
+    "                }\n"
+    "              }\n"
+    "            }\n"
+    "          }\n"
+    "        });\n"
+    "        _mo.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['_echarts_instance_'] });\n"
+    "      }\n"
+    "    }\n"
+    "    if (document.readyState === 'loading') {\n"
+    "      document.addEventListener('DOMContentLoaded', _startChartObservers, { once: true });\n"
+    "    } else {\n"
+    "      _startChartObservers();\n"
+    "    }\n"
+    "  }\n"
     "})();\n"
     "</script>"
 )

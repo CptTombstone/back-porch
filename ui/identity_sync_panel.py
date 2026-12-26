@@ -1,7 +1,6 @@
 """Identity, Project Bundle Export, and Dry-Run Database Merge panel for `5. Library & DB`."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -21,7 +20,7 @@ from db_merge import (
     merge_database,
 )
 import services
-from ui.helpers import _read_upload_bytes, current_client, safe_notify
+from ui.helpers import copy_to_clipboard, current_client, format_bytes, read_upload_bytes, safe_notify
 from ui.refresh_coalescer import guard_refreshable
 
 
@@ -35,12 +34,7 @@ def _cleanup_temp_dir(path_str: str | None) -> None:
 
 
 def _format_size_human(num_bytes: int) -> str:
-    n = max(0, int(num_bytes or 0))
-    if n < 1024:
-        return f"{n} B"
-    if n < 1024 * 1024:
-        return f"{n / 1024.0:.1f} KiB"
-    return f"{n / (1024.0 * 1024.0):.2f} MB"
+    return format_bytes(num_bytes)
 
 
 async def _export_bundle_and_download(
@@ -61,7 +55,7 @@ async def _export_bundle_and_download(
     try:
         rep = await run.io_bound(export_project_bundle, src_db, out_path, project_uids)
         bundle_bytes = await run.io_bound(out_path.read_bytes)
-        if client is not None and not getattr(client, "_deleted", False):
+        if client is not None and not getattr(client, "is_deleted", False):
             with client:
                 ui.download(bundle_bytes, filename=filename)
         safe_notify(
@@ -108,10 +102,14 @@ def render_identity_sync_tab(
             "dry_report": None,
             "error": "",
             "busy": False,
+            "preview_seq": 0,
+            "export_busy": False,
             "create_backup": True,
             "export_selected_uids": [],
         },
     )
+    merge_state.setdefault("preview_seq", 0)
+    merge_state.setdefault("export_busy", False)
 
     def _clear_uploaded_source() -> None:
         old_dir = merge_state.get("upload_tmp_dir")
@@ -162,11 +160,10 @@ def render_identity_sync_tab(
             inst_id = str(ident["instance_id"] or "")
             cur_name = str(ident["author_name"] or "")
 
-            def _copy_val(val: str, label: str) -> None:
+            def _copy_val(val: str, _label: str) -> None:
                 if not val:
                     return
-                ui.run_javascript(f"navigator.clipboard.writeText({json.dumps(val)});")
-                ui.notify(f"Copied {label} to clipboard", type="info")
+                copy_to_clipboard(val)
 
             with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
@@ -267,11 +264,10 @@ def render_identity_sync_tab(
             sel_set = {u for u in (merge_state.get("export_selected_uids") or []) if u in valid_uids}
             merge_state["export_selected_uids"] = sorted(sel_set)
 
-            export_busy = {"active": False}
             exp_btn_ref: dict[str, Any] = {"btn": None}
 
             async def _do_export() -> None:
-                if export_busy["active"]:
+                if merge_state.get("export_busy"):
                     return
                 chosen_uids = list(merge_state.get("export_selected_uids") or [])
                 if not chosen_uids:
@@ -280,15 +276,15 @@ def render_identity_sync_tab(
                 chosen_names = [
                     str(p["name"]) for p in projects if str(p.get("uid") or "") in set(chosen_uids)
                 ]
-                export_busy["active"] = True
+                merge_state["export_busy"] = True
                 btn = exp_btn_ref.get("btn")
-                if btn is not None:
+                if btn is not None and not getattr(btn, "is_deleted", False):
                     btn.props("loading")
                     btn.disable()
                 try:
                     await _export_bundle_and_download(chosen_uids, chosen_names, client=client)
                 finally:
-                    export_busy["active"] = False
+                    merge_state["export_busy"] = False
                     if btn is not None and not getattr(btn, "is_deleted", False):
                         btn.props(remove="loading")
                         btn.enable()
@@ -383,6 +379,8 @@ def render_identity_sync_tab(
             sel_uids: list[str] = list(merge_state.get("selected_uids") or [])
 
             async def _run_dry_preview(src_path_str: str, project_uids: list[str] | None) -> None:
+                merge_state["preview_seq"] = int(merge_state.get("preview_seq") or 0) + 1
+                my_seq = merge_state["preview_seq"]
                 merge_state["busy"] = True
                 merge_state["error"] = ""
                 _safe_merge_refresh()
@@ -395,19 +393,26 @@ def render_identity_sync_tab(
                         project_uids,
                         True,
                     )
+                    if my_seq != merge_state["preview_seq"]:
+                        return
                     merge_state["dry_report"] = rep
                 except Exception as exc:
+                    if my_seq != merge_state["preview_seq"]:
+                        return
                     merge_state["dry_report"] = None
                     merge_state["error"] = f"Dry-run preview failed: {exc}"
                 finally:
-                    merge_state["busy"] = False
-                    _safe_merge_refresh()
+                    if my_seq == merge_state["preview_seq"]:
+                        merge_state["busy"] = False
+                        _safe_merge_refresh()
 
             async def _inspect_and_preview(src_path_str: str) -> None:
                 clean_p = str(src_path_str or "").strip().strip('"').strip("'")
                 if not clean_p:
                     safe_notify("Choose a .db file or enter a local file path first.", client=client, type="warning")
                     return
+                merge_state["preview_seq"] = int(merge_state.get("preview_seq") or 0) + 1
+                my_seq = merge_state["preview_seq"]
                 merge_state["source_path"] = clean_p
                 merge_state["busy"] = True
                 merge_state["error"] = ""
@@ -416,6 +421,8 @@ def render_identity_sync_tab(
                 _safe_merge_refresh()
                 try:
                     inspected = await run.io_bound(inspect_source_database, Path(clean_p))
+                    if my_seq != merge_state["preview_seq"]:
+                        return
                     all_uids = [str(p["uid"]) for p in inspected["projects"]]
                     merge_state["inspect_info"] = inspected
                     merge_state["selected_uids"] = list(all_uids)
@@ -427,20 +434,25 @@ def render_identity_sync_tab(
                         all_uids if all_uids else None,
                         True,
                     )
+                    if my_seq != merge_state["preview_seq"]:
+                        return
                     merge_state["dry_report"] = rep
                 except Exception as exc:
+                    if my_seq != merge_state["preview_seq"]:
+                        return
                     merge_state["inspect_info"] = None
                     merge_state["dry_report"] = None
                     merge_state["error"] = str(exc)
                 finally:
-                    merge_state["busy"] = False
-                    _safe_merge_refresh()
+                    if my_seq == merge_state["preview_seq"]:
+                        merge_state["busy"] = False
+                        _safe_merge_refresh()
 
             async def _handle_upload(e: Any) -> None:
                 _clear_uploaded_source()
                 tmp_dir: str | None = None
                 try:
-                    data, raw_name = await _read_upload_bytes(e)
+                    data, raw_name = await read_upload_bytes(e)
                     if isinstance(data, str):
                         data = data.encode("utf-8")
                     if not data:
@@ -500,7 +512,7 @@ def render_identity_sync_tab(
                     safe_notify(f"Merge failed: {exc}", client=client, type="negative")
                 finally:
                     merge_state["busy"] = False
-                    if not parent_refreshed and not getattr(client, "_deleted", False):
+                    if not parent_refreshed and not getattr(client, "is_deleted", False):
                         _safe_merge_refresh()
 
             with ui.column().classes("w-full ll-panel p-3 gap-2.5 shrink-0"):
@@ -558,7 +570,7 @@ def render_identity_sync_tab(
                         ui.label("Inspecting database & computing dry-run preview…")
 
                 if err_msg:
-                    with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-danger text-xs"):
+                    with ui.row().classes("w-full items-center gap-2 ll-callout ll-callout-err text-xs"):
                         ui.icon("error_outline", size="16px").classes("ll-text-danger shrink-0")
                         ui.label(err_msg).classes("ll-text")
 

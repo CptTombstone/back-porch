@@ -11,8 +11,6 @@ from analysis.case_matrix import (
     VSYNC_CONDITIONS,
     VSYNC_PROVIDERS,
 )
-from analysis.environment import format_system_profile_label
-from analysis.invariants import format_app_setting_entry
 from analysis.metrics import DEFAULT_PROJECT_DOMAIN, normalize_project_domain, project_domain_meta
 from analysis.settings import (
     coerce_setting_value,
@@ -26,7 +24,7 @@ from analysis.settings import (
 )
 import services
 from ui.case_matrix_dialogs import open_inline_new_scene_dialog
-from ui.helpers import app_option, layer_rank, parse_extra, tech_config_option
+from ui.helpers import app_option, build_hardware_option_maps, layer_rank, tech_config_option
 
 
 _VSYNC_CONDITIONS = list(VSYNC_CONDITIONS)
@@ -136,40 +134,11 @@ def open_case_dialog(
                 lp = str(sc.get("load_profile") or "").strip()
                 opts[int(sc["id"])] = f"{sc['name']} ({lp})" if lp else str(sc["name"])
         return opts
-    local_author_id = ref_data.get("local_author_id")
-    disp_opts = _opt_map(
-        ref_data["displays"],
-        lambda d: services.format_hardware_owner_label(
-            f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
-            d,
-            local_author_id,
-        ),
-        none_label=None,
-    )
-    sys_opts = _opt_map(
-        ref_data["system_profiles"],
-        lambda s: services.format_hardware_owner_label(
-            format_system_profile_label(s) or f"Profile #{s['id']}",
-            s,
-            local_author_id,
-        ),
-    )
-    os_opts = _opt_map(
-        ref_data["operating_systems"],
-        lambda o: services.format_hardware_owner_label(
-            " ".join(p for p in (o["type"], o.get("distro"), o["version"]) if p),
-            o,
-            local_author_id,
-        ),
-    )
-    periph_opts = _opt_map(
-        ref_data["peripherals"],
-        lambda p: services.format_hardware_owner_label(
-            f"{p['model']} ({p['type']}, {p['connection_method']})",
-            p,
-            local_author_id,
-        ),
-    )
+    hw_maps = build_hardware_option_maps(ref_data)
+    disp_opts: dict[Any, str] = dict(hw_maps["displays"])
+    sys_opts: dict[Any, str] = {None: "None", **dict(hw_maps["systems"])}
+    os_opts: dict[Any, str] = {None: "None", **dict(hw_maps["os"])}
+    periph_opts: dict[Any, str] = {None: "None", **dict(hw_maps["peripherals"])}
 
     tech_cfgs = ref_data["pipeline_tech_configs"]
     tech_by_id = {c["id"]: c for c in tech_cfgs}
@@ -349,7 +318,7 @@ def open_case_dialog(
                         hint_txt = (
                             "No overrides — inherits preset baseline verbatim."
                             if pr_obj
-                            else ("Click '+ Override Setting' to specify per-case tracked settings." if app_defs else "Define tracked settings on this Application in '4. Library & DB' to add typed overrides.")
+                            else ("Click '+ Override Setting' to specify per-case tracked settings." if app_defs else "Define tracked settings on this Application in '5. Library & DB' to add typed overrides.")
                         )
                         ui.label(hint_txt).classes("text-[0.6875rem] ll-text-subtle")
 
@@ -394,11 +363,17 @@ def open_case_dialog(
                             elif ptype == "boolean":
                                 init_b = bool(cur_eff_val) if cur_eff_val is not None else True
                                 val_holder["val"] = init_b
-                                ui.switch(
+                                sw_el = ui.switch(
                                     "On" if init_b else "Off",
                                     value=init_b,
-                                    on_change=lambda e: val_holder.__setitem__("val", bool(e.value)),
                                 ).props("dense").classes("flex-1 text-xs")
+
+                                def _on_bool_toggle(e: Any, sw: Any = sw_el) -> None:
+                                    b_val = bool(e.value)
+                                    val_holder["val"] = b_val
+                                    sw.text = "On" if b_val else "Off"
+
+                                sw_el.on_value_change(_on_bool_toggle)
                             elif ptype == "number":
                                 init_n = coerce_setting_value(cur_eff_val, "number") if cur_eff_val not in (None, "") else None
                                 val_holder["val"] = init_n
@@ -431,31 +406,41 @@ def open_case_dialog(
 
             preset_and_overrides_section()
 
+            suppress_preset_refresh = {"flag": False}
+
             def on_app_change(e: Any) -> None:
-                new_v_opts = _version_opts_for(e.value)
-                ver_sel.options = new_v_opts
-                if ver_sel.value not in new_v_opts:
-                    ver_sel.value = None
-                ver_sel.update()
+                suppress_preset_refresh["flag"] = True
+                try:
+                    new_v_opts = _version_opts_for(e.value)
+                    ver_sel.options = new_v_opts
+                    if ver_sel.value not in new_v_opts:
+                        ver_sel.value = None
+                    ver_sel.update()
 
-                new_opts = _preset_opts_for(e.value)
-                preset_sel.options = new_opts
-                if preset_sel.value not in new_opts:
-                    preset_sel.value = None
-                preset_sel.update()
+                    new_opts = _preset_opts_for(e.value)
+                    preset_sel.options = new_opts
+                    if preset_sel.value not in new_opts:
+                        preset_sel.value = None
+                    preset_sel.update()
 
-                new_sc_opts = _scene_opts_for(e.value)
-                scene_sel.options = new_sc_opts
-                if scene_sel.value not in new_sc_opts:
-                    scene_sel.value = None
-                scene_sel.update()
-                active_overrides.clear()
-                override_ui_state["adding"] = False
-                override_ui_state["picked_key"] = None
+                    new_sc_opts = _scene_opts_for(e.value)
+                    scene_sel.options = new_sc_opts
+                    if scene_sel.value not in new_sc_opts:
+                        scene_sel.value = None
+                    scene_sel.update()
+                    active_overrides.clear()
+                    override_ui_state["adding"] = False
+                    override_ui_state["picked_key"] = None
+                finally:
+                    suppress_preset_refresh["flag"] = False
                 preset_and_overrides_section.refresh()
 
+            def _on_preset_change(_e: Any) -> None:
+                if not suppress_preset_refresh["flag"]:
+                    preset_and_overrides_section.refresh()
+
             app_sel.on_value_change(on_app_change)
-            preset_sel.on_value_change(lambda _e: preset_and_overrides_section.refresh())
+            preset_sel.on_value_change(_on_preset_change)
 
             with ui.grid(columns=2).classes("w-full gap-3"):
 
@@ -571,7 +556,7 @@ def open_case_dialog(
                             "ll-btn-secondary text-xs px-2.5 shrink-0"
                         )
                 else:
-                    ui.label("No Pipeline Tech Configs created yet. Add them in '4. Library & DB'.").classes(
+                    ui.label("No Pipeline Tech Configs created yet. Add them in '5. Library & DB'.").classes(
                         "text-xs ll-text-subtle"
                     )
 
