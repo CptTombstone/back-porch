@@ -64,9 +64,11 @@ from drivers.sc_telemetry import (
 from hwinfo_client import (
     DEFAULT_HWINFO_BASE_URL,
     DEFAULT_HWINFO_POLL_MS,
+    HWiNFOAPIError,
     HWiNFOCaptureResult,
     HWiNFOConnectionStatus,
     HWiNFOTelemetryCollector,
+    HWiNFOVersionError,
     ReadSnapshot,
     SDBReading,
     normalize_base_url,
@@ -464,6 +466,33 @@ class _WatchdogBridge(FileSystemEventHandler):  # type: ignore[misc]
             self._callback(Path(event.dest_path), self._source)
 
 
+SOURCE_HEALTH_KEYS: tuple[str, ...] = ("pm_bridge", "osltt", "hwinfo", "sc_telemetry")
+
+
+@dataclass(frozen=True)
+class SourceHealth:
+    source: str
+    state: str
+    detail: str = ""
+    checked_at: float = 0.0
+
+
+def _concise_hwinfo_error(exc: Exception) -> str:
+    if isinstance(exc, HWiNFOAPIError):
+        return f"HTTP {exc.status}"
+    if isinstance(exc, HWiNFOVersionError):
+        return "Unsupported API version"
+    cause = getattr(exc, "__cause__", None)
+    low = str(exc).lower()
+    if isinstance(exc, ConnectionRefusedError) or isinstance(cause, ConnectionRefusedError) or "refused" in low:
+        return "Connection refused"
+    if isinstance(exc, TimeoutError) or isinstance(cause, TimeoutError) or "timed out" in low or "timeout" in low:
+        return "Timed out"
+    if "tls" in low or "ssl" in low:
+        return "TLS error"
+    return "Unreachable"
+
+
 @dataclass(frozen=True)
 class StandaloneBridgeSnapshot:
     active: bool = False
@@ -492,6 +521,9 @@ class CaptureManager:
         beep_fn: Callable[[int, int], Any] | None = None,
         overlay_client: NativeOverlayClient | None = None,
         overlay_hotkey_listener: GlobalHotkeyListener | None = None,
+        health_probe_interval_s: float = 5.0,
+        hwinfo_probe_timeout_s: float = 0.8,
+        start_health_monitor: bool = True,
     ) -> None:
         self._settings_path = settings_path
         self.settings = CaptureSettings.load(settings_path)
@@ -503,6 +535,42 @@ class CaptureManager:
         self._watch_lock = threading.Lock()
         self._ingest_lock = threading.Lock()
         self._standalone_lock = threading.Lock()
+        self._health_lock = threading.Lock()
+        self._health_stop = threading.Event()
+        self._health_wake = threading.Event()
+        self._health_force_requested = False
+        self._health_probe_interval_s = max(0.05, float(health_probe_interval_s))
+        self._hwinfo_probe_timeout_s = max(0.1, float(hwinfo_probe_timeout_s))
+        self._health_thread: threading.Thread | None = None
+
+        now_ts = time.time()
+        pm_enabled_init = self.settings.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION")
+        self._source_health: dict[str, SourceHealth] = {
+            "pm_bridge": SourceHealth(
+                source="pm_bridge",
+                state="checking" if pm_enabled_init else "disabled",
+                detail="",
+                checked_at=now_ts,
+            ),
+            "osltt": SourceHealth(
+                source="osltt",
+                state="standby",
+                detail="",
+                checked_at=now_ts,
+            ),
+            "hwinfo": SourceHealth(
+                source="hwinfo",
+                state="checking" if self.settings.hwinfo_enabled else "disabled",
+                detail="",
+                checked_at=now_ts,
+            ),
+            "sc_telemetry": SourceHealth(
+                source="sc_telemetry",
+                state="standby" if self.settings.sc_telemetry_enabled else "disabled",
+                detail="",
+                checked_at=now_ts,
+            ),
+        }
         self._armed_case_id: int | None = None
         self._watching = False
         self._backend_name = "watchdog" if HAS_WATCHDOG else "polling"
@@ -581,9 +649,13 @@ class CaptureManager:
             event_bus=self.events,
             on_log=self._log,
         )
+        self.events.add_listener(self._on_bus_event_for_health)
         self.events.add_listener(self._on_bus_event_for_overlay)
         self._sync_bridge_hotkey_listener()
         self._sync_overlay_config_and_hotkey()
+        if start_health_monitor:
+            self._start_health_monitor()
+            self.probe_enabled_sources(force=True)
 
     def _evaluate_case_precision(self, case_id: int, target_moe_ms: float) -> dict[str, Any]:
         run_data = services.list_test_runs(int(case_id), target_moe_ms=float(target_moe_ms))
@@ -726,6 +798,15 @@ class CaptureManager:
         except Exception:
             pass
         try:
+            self._health_stop.set()
+            self._health_wake.set()
+            ht = self._health_thread
+            if ht is not None and ht.is_alive() and ht is not threading.current_thread():
+                ht.join(timeout=1.5)
+            self._health_thread = None
+        except Exception:
+            pass
+        try:
             self._overlay_sync_stop.set()
             self._overlay_sync_ev.set()
             ot = self._overlay_sync_thread
@@ -759,10 +840,264 @@ class CaptureManager:
     def events_since(self, last_seq: int) -> tuple[int, list[dict[str, Any]]]:
         return self.events.since(last_seq)
 
+    # --- Centralized Source Health Registry & Lightweight Idle Prober ---
+
+    def source_health(self, source: str) -> SourceHealth:
+        key = str(source).strip().lower()
+        with self._health_lock:
+            cur = self._source_health.get(key)
+            if cur is not None:
+                return cur
+        return SourceHealth(source=key, state="disabled", detail="", checked_at=0.0)
+
+    def all_source_health(self) -> dict[str, SourceHealth]:
+        with self._health_lock:
+            return dict(self._source_health)
+
+    def _update_source_health(self, source: str, state: str, detail: str = "") -> bool:
+        """Edge-triggered health state update: publishes ``source_status_changed`` only when (state, detail) changes."""
+        src = str(source).strip().lower()
+        st = str(state).strip().lower()
+        det = str(detail or "").strip()
+        now_ts = time.time()
+        with self._health_lock:
+            prev = self._source_health.get(src)
+            prev_state = prev.state if prev is not None else ""
+            prev_detail = prev.detail if prev is not None else ""
+            if prev is not None and prev_state == st and prev_detail == det:
+                return False
+            self._source_health[src] = SourceHealth(source=src, state=st, detail=det, checked_at=now_ts)
+        self.events.put(
+            {
+                "type": "source_status_changed",
+                "source": src,
+                "state": st,
+                "prev_state": prev_state,
+                "detail": det,
+                "ts": now_ts,
+            }
+        )
+        return True
+
+    def _start_health_monitor(self) -> None:
+        with self._health_lock:
+            if self._health_stop.is_set():
+                return
+            if self._health_thread is not None and self._health_thread.is_alive():
+                return
+            t = threading.Thread(
+                target=self._health_monitor_loop,
+                name="source-health-monitor",
+                daemon=True,
+            )
+            self._health_thread = t
+            t.start()
+
+    def probe_enabled_sources(self, force: bool = False) -> None:
+        """Non-blocking trigger for the background source health monitor."""
+        if self._health_stop.is_set():
+            return
+        with self._health_lock:
+            if force:
+                self._health_force_requested = True
+            has_thread = self._health_thread is not None and self._health_thread.is_alive()
+        if not has_thread:
+            self._start_health_monitor()
+        self._health_wake.set()
+
+    def _refresh_idle_pm_bridge_health(self) -> None:
+        if self.bridge.is_active():
+            return
+        s = self.settings
+        if s.capture_source not in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION"):
+            self._update_source_health("pm_bridge", "disabled", "")
+            return
+        avail = check_bridge_availability(s.presentmon_bridge_path, query_version=False)
+        if avail["available"]:
+            self._update_source_health("pm_bridge", "ready", "")
+        else:
+            self._update_source_health("pm_bridge", "offline", str(avail.get("reason") or "Unavailable"))
+
+    def _probe_hwinfo_once(self) -> None:
+        s = self.settings
+        if not s.hwinfo_enabled:
+            self._update_source_health("hwinfo", "disabled", "")
+            return
+        if self.hwinfo.is_recording():
+            return
+        try:
+            probed_url = normalize_base_url(s.hwinfo_base_url)
+        except ValueError:
+            probed_url = DEFAULT_HWINFO_BASE_URL
+        probed_tls = bool(s.hwinfo_verify_tls)
+        try:
+            self.hwinfo.ping(
+                base_url=probed_url,
+                verify_tls=probed_tls,
+                timeout_s=self._hwinfo_probe_timeout_s,
+            )
+            new_state, new_detail = "ready", ""
+        except Exception as exc:
+            new_state, new_detail = "offline", _concise_hwinfo_error(exc)
+
+        # Guard against settings change or recording start while ping was in flight
+        cur_s = self.settings
+        if not cur_s.hwinfo_enabled or self.hwinfo.is_recording():
+            return
+        try:
+            cur_url = normalize_base_url(cur_s.hwinfo_base_url)
+        except ValueError:
+            cur_url = DEFAULT_HWINFO_BASE_URL
+        if cur_url != probed_url or bool(cur_s.hwinfo_verify_tls) != probed_tls:
+            return
+        self._update_source_health("hwinfo", new_state, new_detail)
+
+    def _run_health_probe_cycle(self, *, force: bool = False) -> None:
+        try:
+            self._probe_hwinfo_once()
+        except Exception:
+            pass
+        try:
+            self._refresh_idle_pm_bridge_health()
+        except Exception:
+            pass
+        if force:
+            try:
+                o_snap = self.osltt.snapshot()
+                cur_o = self.source_health("osltt")
+                if o_snap.connected:
+                    if o_snap.state == "RUNNING":
+                        self._update_source_health("osltt", "recording", "")
+                    elif o_snap.state == "ARMED":
+                        self._update_source_health("osltt", "armed", f"Case #{o_snap.target_case_id}" if o_snap.target_case_id is not None else "")
+                    elif o_snap.state == "FINALIZING":
+                        self._update_source_health("osltt", "finalizing", "")
+                    else:
+                        self._update_source_health("osltt", "ready", str(o_snap.port or ""))
+                elif cur_o.state != "error":
+                    self._update_source_health("osltt", "standby", "")
+            except Exception:
+                pass
+            try:
+                if not self.settings.sc_telemetry_enabled:
+                    self._update_source_health("sc_telemetry", "disabled", "")
+                elif self.sc_telemetry.is_recording():
+                    self._update_source_health("sc_telemetry", "recording", "")
+                else:
+                    cur_sc = self.source_health("sc_telemetry")
+                    if cur_sc.state == "disabled":
+                        self._update_source_health("sc_telemetry", "standby", "")
+            except Exception:
+                pass
+
+    def _health_monitor_loop(self) -> None:
+        while not self._health_stop.is_set():
+            self._health_wake.wait(timeout=self._health_probe_interval_s)
+            self._health_wake.clear()
+            if self._health_stop.is_set():
+                break
+            with self._health_lock:
+                forced = self._health_force_requested
+                self._health_force_requested = False
+            self._run_health_probe_cycle(force=forced)
+
+    def _on_hwinfo_collector_health(self, state: str, detail: str = "") -> None:
+        if not self.settings.hwinfo_enabled:
+            self._update_source_health("hwinfo", "disabled", "")
+            return
+        self._update_source_health("hwinfo", state, detail)
+
+    def _on_sc_collector_health(self, state: str, detail: str = "") -> None:
+        if not self.settings.sc_telemetry_enabled:
+            self._update_source_health("sc_telemetry", "disabled", "")
+            return
+        self._update_source_health("sc_telemetry", state, detail)
+
+    def _on_bus_event_for_health(self, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "source_status_changed":
+            return
+        src = str(ev.get("source") or "")
+        kind = str(ev.get("kind") or "")
+        if src == "OSLTT_SERIAL":
+            if kind == "connected":
+                self._update_source_health("osltt", "ready", str(ev.get("port") or ""))
+            elif kind == "disconnected":
+                self._update_source_health("osltt", "standby", "")
+            elif kind == "armed":
+                cid = ev.get("test_case_id")
+                self._update_source_health("osltt", "armed", f"Case #{cid}" if cid is not None else "")
+            elif kind in ("running", "shot"):
+                self._update_source_health("osltt", "recording", "")
+            elif kind == "finalizing":
+                self._update_source_health("osltt", "finalizing", "")
+            elif kind in ("run_saved", "run_empty", "aborted"):
+                snap = self.osltt.snapshot()
+                self._update_source_health(
+                    "osltt",
+                    "ready" if snap.connected else "standby",
+                    str(snap.port or "") if snap.connected else "",
+                )
+            elif kind == "error":
+                self._update_source_health("osltt", "error", str(ev.get("message") or "OSLTT error"))
+        elif src == "PM_BRIDGE":
+            if kind in ("started", "waiting_for_process", "waiting_for_frames"):
+                self._update_source_health("pm_bridge", "armed", str(ev.get("process") or ""))
+            elif kind == "locked":
+                self._update_source_health(
+                    "pm_bridge",
+                    "locked" if ev.get("wait_for_start") else "recording",
+                    "",
+                )
+            elif kind in ("recording_started", "recording"):
+                self._update_source_health("pm_bridge", "recording", "")
+            elif kind == "stopped_event":
+                self._update_source_health("pm_bridge", "finalizing", "")
+            elif kind == "error":
+                self._update_source_health("pm_bridge", "error", str(ev.get("message") or "Bridge error"))
+            elif kind == "finished":
+                b_snap = self.bridge.snapshot()
+                if b_snap.state == "ERROR":
+                    self._update_source_health("pm_bridge", "error", str(b_snap.last_error or "Bridge error"))
+                else:
+                    self._refresh_idle_pm_bridge_health()
+
+    def _sync_source_health_for_settings(self, old_s: CaptureSettings, new_s: CaptureSettings) -> None:
+        # HWiNFO64
+        if not new_s.hwinfo_enabled:
+            self._update_source_health("hwinfo", "disabled", "")
+        elif not self.hwinfo.is_recording():
+            if (
+                not old_s.hwinfo_enabled
+                or old_s.hwinfo_base_url != new_s.hwinfo_base_url
+                or old_s.hwinfo_verify_tls != new_s.hwinfo_verify_tls
+            ):
+                self._update_source_health("hwinfo", "checking", "")
+
+        # PresentMon Bridge
+        if not self.bridge.is_active():
+            was_pm = old_s.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION")
+            now_pm = new_s.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION")
+            if not now_pm:
+                self._update_source_health("pm_bridge", "disabled", "")
+            elif (not was_pm) or (old_s.presentmon_bridge_path != new_s.presentmon_bridge_path):
+                self._update_source_health("pm_bridge", "checking", "")
+
+        # Star Citizen Telemetry
+        if not new_s.sc_telemetry_enabled:
+            self._update_source_health("sc_telemetry", "disabled", "")
+        elif not self.sc_telemetry.is_recording():
+            if (
+                not old_s.sc_telemetry_enabled
+                or old_s.sc_telemetry_endpoint != new_s.sc_telemetry_endpoint
+                or old_s.sc_telemetry_passphrase != new_s.sc_telemetry_passphrase
+            ):
+                self._update_source_health("sc_telemetry", "standby", "")
+
     # --- Settings & Armed State ---
 
     def update_settings(self, new_settings: CaptureSettings) -> None:
-        old_dirs = (self.settings.osltt_dir, self.settings.presentmon_dir, self.settings.capframex_dir)
+        old_s = self.settings
+        old_dirs = (old_s.osltt_dir, old_s.presentmon_dir, old_s.capframex_dir)
         new_dirs = (new_settings.osltt_dir, new_settings.presentmon_dir, new_settings.capframex_dir)
         dirs_changed = old_dirs != new_dirs
         was_watching = self.is_watching()
@@ -773,7 +1108,9 @@ class CaptureManager:
         if was_watching and dirs_changed and self.has_watch_folders():
             self.start_watching()
         self._sync_bridge_hotkey_listener()
+        self._sync_source_health_for_settings(old_s, new_settings)
         self._sync_overlay_config_and_hotkey()
+        self.probe_enabled_sources(force=True)
 
     def patch_settings(self, **changes: Any) -> CaptureSettings:
         """Atomically patch selected fields on current settings and persist."""
@@ -874,6 +1211,8 @@ class CaptureManager:
         if test_case_id is not None and self.settings.auto_watch_on_arm and self.has_watch_folders() and not self.is_watching():
             self.start_watching()
         self._log("INFO", f"Armed Test Case #{test_case_id}" if test_case_id is not None else "Disarmed target test case")
+        if norm_id is not None:
+            self.probe_enabled_sources(force=True)
         self.sync_overlay_state(refresh_case=True)
 
     def forget_run(self, run_id: int) -> None:
@@ -928,7 +1267,13 @@ class CaptureManager:
     ) -> SCConnectionStatus:
         ep = (endpoint if endpoint is not None else self.settings.sc_telemetry_endpoint).strip() or DEFAULT_SC_ENDPOINT
         pw = passphrase if passphrase is not None else self.settings.sc_telemetry_passphrase
-        return self.sc_telemetry.test_connection(endpoint=ep, passphrase=pw, timeout_s=timeout_s)
+        st = self.sc_telemetry.test_connection(endpoint=ep, passphrase=pw, timeout_s=timeout_s)
+        if self.settings.sc_telemetry_enabled and ep == (self.settings.sc_telemetry_endpoint or DEFAULT_SC_ENDPOINT):
+            if st.connected:
+                self._update_source_health("sc_telemetry", "ready", "" if st.debug_info_enabled else "Debug Info OFF")
+            else:
+                self._update_source_health("sc_telemetry", "offline", st.status_code or "Unavailable")
+        return st
 
     def _should_record_sc_telemetry(
         self,
@@ -976,6 +1321,7 @@ class CaptureManager:
                 endpoint=self.settings.sc_telemetry_endpoint,
                 passphrase=self.settings.sc_telemetry_passphrase,
                 on_status=self._log,
+                on_health=self._on_sc_collector_health,
             )
         except Exception as exc:
             self._log("WARNING", f"Star Citizen telemetry start skipped: {exc}")
@@ -1004,7 +1350,22 @@ class CaptureManager:
     ) -> HWiNFOConnectionStatus:
         url = (base_url if base_url is not None else self.settings.hwinfo_base_url).strip() or DEFAULT_HWINFO_BASE_URL
         vtls = bool(self.settings.hwinfo_verify_tls if verify_tls is None else verify_tls)
-        return self.hwinfo.test_connection(base_url=url, verify_tls=vtls, timeout_s=timeout_s)
+        st = self.hwinfo.test_connection(base_url=url, verify_tls=vtls, timeout_s=timeout_s)
+        if self.settings.hwinfo_enabled and not self.hwinfo.is_recording():
+            try:
+                norm_tested = normalize_base_url(url)
+                norm_cfg = normalize_base_url(self.settings.hwinfo_base_url)
+            except ValueError:
+                norm_tested, norm_cfg = url, self.settings.hwinfo_base_url
+            if norm_tested == norm_cfg:
+                if st.connected:
+                    self._update_source_health("hwinfo", "ready", "")
+                else:
+                    detail = st.error_code or "Unreachable"
+                    if detail == "UNREACHABLE":
+                        detail = "Unreachable"
+                    self._update_source_health("hwinfo", "offline", detail)
+        return st
 
     def fetch_hwinfo_sdb_and_read(
         self,
@@ -1032,6 +1393,7 @@ class CaptureManager:
                 poll_interval_ms=int(self.settings.hwinfo_poll_interval_ms or DEFAULT_HWINFO_POLL_MS),
                 verify_tls=bool(self.settings.hwinfo_verify_tls),
                 on_status=self._log,
+                on_health=self._on_hwinfo_collector_health,
             )
         except Exception as exc:
             self._log("WARNING", f"HWiNFO telemetry start skipped: {exc}")
@@ -1255,6 +1617,9 @@ class CaptureManager:
     def _on_bus_event_for_overlay(self, ev: dict[str, Any]) -> None:
         if not self.settings.overlay_enabled:
             return
+        if ev.get("type") == "source_status_changed":
+            self._enqueue_overlay_sync()
+            return
         src = str(ev.get("source") or "")
         kind = str(ev.get("kind") or "")
         if src == "OVERLAY":
@@ -1308,7 +1673,9 @@ class CaptureManager:
             ac_snap = self.auto_converge.snapshot()
             b_avail = check_bridge_availability(self.settings.presentmon_bridge_path, query_version=False)
             hw_st = self.hwinfo.snapshot_status()
-            hw_health = self.hwinfo.last_health()
+            pm_health = self.source_health("pm_bridge")
+            osltt_health = self.source_health("osltt")
+            hw_health_reg = self.source_health("hwinfo")
             s = self.settings
 
             with self._overlay_cache_lock:
@@ -1437,8 +1804,11 @@ class CaptureManager:
                 osltt_state=o_snap.state,
                 hwinfo_enabled=bool(s.hwinfo_enabled),
                 hwinfo_recording=bool(hw_st.get("recording")),
-                hwinfo_offline=bool(hw_st.get("status") == "ERROR" or (hw_health is not None and not hw_health.connected)),
+                hwinfo_offline=hw_health_reg.state in ("offline", "error"),
                 hwinfo_sensor_count=len(s.hwinfo_selected_sensor_ids or ()),
+                bridge_health_state=pm_health.state,
+                osltt_health_state=osltt_health.state,
+                hwinfo_health_state=hw_health_reg.state,
             )
 
             payload = build_overlay_state_payload(

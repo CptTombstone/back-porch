@@ -674,10 +674,11 @@ class StarCitizenTelemetryCollector:
         sample_interval_s: float = 1.0,
         max_ticks: int = 3600,
         on_status: Callable[[str, str], None] | None = None,
+        on_health: Callable[[str, str], None] | None = None,
     ) -> bool:
         """Start background recording of Star Citizen telemetry (fail-soft; never raises)."""
         if not HAS_SC_TELEMETRY and self._stub_factory is None:
-            self._set_error("UNAVAILABLE", "Star Citizen gRPC telemetry dependencies unavailable.", on_status)
+            self._set_error("UNAVAILABLE", "Star Citizen gRPC telemetry dependencies unavailable.", on_status, on_health)
             return False
 
         # Ensure any previous stream is cancelled cleanly before starting a new one
@@ -700,7 +701,7 @@ class StarCitizenTelemetryCollector:
 
         t = threading.Thread(
             target=self._stream_worker,
-            args=(ep, passphrase, interval, on_status, stop_ev),
+            args=(ep, passphrase, interval, on_status, on_health, stop_ev),
             name="sc-telemetry-stream",
             daemon=True,
         )
@@ -720,16 +721,30 @@ class StarCitizenTelemetryCollector:
             self._t0 = t0
             self._t0_anchor_mono = t0
 
+    def _notify_health(
+        self,
+        on_health: Callable[[str, str], None] | None,
+        state: str,
+        detail: str = "",
+    ) -> None:
+        if on_health is not None:
+            try:
+                on_health(state, detail)
+            except Exception:
+                pass
+
     def _set_error(
         self,
         code_name: str,
         msg: str,
         on_status: Callable[[str, str], None] | None,
+        on_health: Callable[[str, str], None] | None = None,
     ) -> None:
         with self._lock:
             self._last_status = code_name
             self._last_error = msg
         logger.warning("Star Citizen telemetry (%s): %s", code_name, msg)
+        self._notify_health(on_health, "offline" if code_name == "UNAVAILABLE" else "error", code_name)
         if on_status is not None:
             try:
                 on_status("WARNING", msg)
@@ -742,6 +757,7 @@ class StarCitizenTelemetryCollector:
         passphrase: str,
         sample_interval_s: float,
         on_status: Callable[[str, str], None] | None,
+        on_health: Callable[[str, str], None] | None,
         stop_ev: threading.Event,
     ) -> None:
         channel = None
@@ -750,6 +766,7 @@ class StarCitizenTelemetryCollector:
         last_seq: int | None = None
         last_ctx: tuple[Any, ...] | None = None
         warned_debug_off = False
+        had_error = False
         me = threading.current_thread()
         try:
             channel, stub = self._open_channel_and_stub(endpoint)
@@ -763,6 +780,7 @@ class StarCitizenTelemetryCollector:
                 self._active_channel = channel
                 self._active_call = call
                 self._last_status = "STREAMING"
+            self._notify_health(on_health, "recording", "")
 
             for resp in call:
                 if stop_ev.is_set():
@@ -807,8 +825,9 @@ class StarCitizenTelemetryCollector:
                                 pass
         except Exception as exc:
             if not stop_ev.is_set():
+                had_error = True
                 code_name, msg = _describe_grpc_error(exc, endpoint)
-                self._set_error(code_name, msg, on_status)
+                self._set_error(code_name, msg, on_status, on_health)
         finally:
             if call is not None and hasattr(call, "cancel"):
                 try:
@@ -820,6 +839,7 @@ class StarCitizenTelemetryCollector:
                     channel.close()
                 except Exception:
                     pass
+            ended_cleanly = False
             with self._lock:
                 if self._active_call is call:
                     self._active_call = None
@@ -829,6 +849,9 @@ class StarCitizenTelemetryCollector:
                     self._recording = False
                     if self._last_status == "STREAMING":
                         self._last_status = "IDLE"
+                        ended_cleanly = not had_error
+            if ended_cleanly:
+                self._notify_health(on_health, "standby", "")
 
     def stop(
         self,

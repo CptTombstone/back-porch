@@ -99,6 +99,104 @@ _EXTENDED_VKS: set[int] = {
 }
 
 
+# Physical KeyboardEvent.code values for modifier-only keys (ignored while recording hotkeys)
+JS_MODIFIER_CODES: frozenset[str] = frozenset(
+    {
+        "ShiftLeft",
+        "ShiftRight",
+        "ControlLeft",
+        "ControlRight",
+        "AltLeft",
+        "AltRight",
+        "MetaLeft",
+        "MetaRight",
+        "OSLeft",
+        "OSRight",
+    }
+)
+
+# Physical KeyboardEvent.code -> canonical capture/hotkey.py token mapping
+# Using physical e.code guarantees Shift or non-US keyboard layouts (e.g. Hungarian) never mangle keys.
+JS_CODE_TO_TOKEN: dict[str, str] = {
+    "PageDown": "PageDown",
+    "PageUp": "PageUp",
+    "Home": "Home",
+    "End": "End",
+    "Insert": "Insert",
+    "Delete": "Delete",
+    "ArrowUp": "Up",
+    "ArrowDown": "Down",
+    "ArrowLeft": "Left",
+    "ArrowRight": "Right",
+    "Space": "Space",
+    "Enter": "Enter",
+    "NumpadEnter": "Enter",
+    "Tab": "Tab",
+    "Escape": "Escape",
+    "Backspace": "Backspace",
+    "Pause": "Pause",
+    "ScrollLock": "ScrollLock",
+    "PrintScreen": "PrintScreen",
+    "NumLock": "NumLock",
+    "NumpadMultiply": "NumMultiply",
+    "NumpadAdd": "NumAdd",
+    "NumpadSubtract": "NumSubtract",
+    "NumpadDecimal": "NumDecimal",
+    "NumpadDivide": "NumDivide",
+}
+for _ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+    JS_CODE_TO_TOKEN[f"Key{_ch}"] = _ch
+for _d in range(10):
+    JS_CODE_TO_TOKEN[f"Digit{_d}"] = str(_d)
+    JS_CODE_TO_TOKEN[f"Numpad{_d}"] = f"Num{_d}"
+for _fn in range(1, 25):
+    JS_CODE_TO_TOKEN[f"F{_fn}"] = f"F{_fn}"
+
+
+def is_js_modifier_code(code: str | None) -> bool:
+    """Return True if a browser KeyboardEvent.code represents a standalone modifier key."""
+    return str(code or "").strip() in JS_MODIFIER_CODES
+
+
+def js_code_to_hotkey(
+    code: str,
+    *,
+    ctrl: bool = False,
+    shift: bool = False,
+    alt: bool = False,
+    meta: bool = False,
+) -> str | None:
+    """Map browser KeyboardEvent ``code`` + modifier flags to a canonical ``capture/hotkey.py`` string.
+
+    - Returns ``None`` for lone modifier key presses (``ShiftLeft``, ``ControlRight``, etc.).
+    - Raises ``ValueError`` for unmapped or invalid key codes.
+    - Always validates the resulting string with :func:`parse_hotkey`.
+    """
+    raw = str(code or "").strip()
+    if not raw:
+        raise ValueError("Empty key code.")
+    if raw in JS_MODIFIER_CODES:
+        return None
+    token = JS_CODE_TO_TOKEN.get(raw)
+    if token is None:
+        raise ValueError(
+            f"Unsupported key '{raw}'. Use A–Z, 0–9, F1–F24, Numpad0–9, Insert, Home, End, PageUp/PageDown, Pause, or Arrows."
+        )
+    parts: list[str] = []
+    if ctrl:
+        parts.append("Ctrl")
+    if shift:
+        parts.append("Shift")
+    if alt:
+        parts.append("Alt")
+    if meta:
+        parts.append("Win")
+    parts.append(token)
+    combo = "+".join(parts)
+    parse_hotkey(combo)
+    return combo
+
+
 def parse_hotkey(combo: str) -> tuple[list[int], int]:
     """
     Parse a human-readable hotkey string (e.g. 'Shift+PageDown', 'Ctrl+Shift+F11')

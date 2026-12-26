@@ -437,6 +437,9 @@ def main_page() -> None:
                         if (path_val or "").strip()
                     ]
                     b_snap = capture_mgr.bridge.snapshot()
+                    pm_health = capture_mgr.source_health("pm_bridge")
+                    osltt_health = capture_mgr.source_health("osltt")
+                    hw_health_reg = capture_mgr.source_health("hwinfo")
                     cur_src = s.capture_source or "PRESENTMON_BRIDGE"
 
                     # Primary source status pill (PresentMon Bridge or Watch Folders)
@@ -450,9 +453,15 @@ def main_page() -> None:
                         elif b_snap.state in ("STARTING", "WAITING_PROCESS", "WAITING_FRAMES", "STOPPING"):
                             w_dot = "var(--ll-warning)"
                             w_txt = f"PM Bridge: {b_snap.state.replace('_', ' ').title()}"
-                        elif b_snap.state == "ERROR":
+                        elif b_snap.state == "ERROR" or pm_health.state == "error":
                             w_dot = "var(--ll-danger)"
                             w_txt = "PM Bridge: Error"
+                        elif pm_health.state == "checking":
+                            w_dot = "var(--ll-warning)"
+                            w_txt = "PM Bridge: Checking..."
+                        elif pm_health.state == "offline":
+                            w_dot = "var(--ll-danger)"
+                            w_txt = "PM Bridge: Offline"
                         else:
                             w_dot = "var(--ll-positive)" if cur_src == "PRESENTMON_BRIDGE" else "var(--ll-text-subtle)"
                             w_txt = "PM Bridge: Ready"
@@ -471,7 +480,7 @@ def main_page() -> None:
                             ui.label(w_txt).classes("whitespace-nowrap")
 
                     # Calm optional OSLTT status pill (prominent when connected or in OSLTT_COMPANION; muted Standby otherwise)
-                    if snap.connected or cur_src == "OSLTT_COMPANION":
+                    if snap.connected or cur_src == "OSLTT_COMPANION" or osltt_health.state == "error":
                         ui.element("span").classes("ll-status-sep")
                         if snap.connected:
                             osltt_dot = (
@@ -485,13 +494,16 @@ def main_page() -> None:
                                 else "Ready"
                             )
                             osltt_txt = f"OSLTT: {snap.port} ({state_txt})"
+                        elif osltt_health.state == "error":
+                            osltt_dot = "var(--ll-danger)"
+                            osltt_txt = "OSLTT: Error"
                         else:
                             osltt_dot = "var(--ll-text-subtle)"
                             osltt_txt = "OSLTT · Standby"
 
                         with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
                             "ll-status-btn"
-                        ).tooltip("OSLTT Hardware Serial (optional)"):
+                        ).tooltip(osltt_health.detail or "OSLTT Hardware Serial (optional)"):
                             with ui.row().classes("items-center gap-1.5 flex-nowrap"):
                                 ui.element("span").classes("ll-dot").style(f"background-color: {osltt_dot};")
                                 ui.label(osltt_txt).classes("ll-num whitespace-nowrap ll-text-muted")
@@ -505,21 +517,30 @@ def main_page() -> None:
                     if s.hwinfo_enabled:
                         ui.element("span").classes("ll-status-sep")
                         hw_st = capture_mgr.hwinfo.snapshot_status()
-                        hw_health = capture_mgr.hwinfo.last_health()
                         hw_cnt = len(s.hwinfo_selected_sensor_ids or ())
-                        if hw_st.get("recording"):
+                        if hw_health_reg.state == "recording" or hw_st.get("recording"):
                             hw_dot = "var(--ll-positive)"
                             hw_txt = f"HWiNFO: Polling ({hw_st.get('tick_count', 0)}t)"
-                        elif hw_st.get("status") == "ERROR" or (hw_health is not None and not hw_health.connected):
+                        elif hw_health_reg.state == "checking":
+                            hw_dot = "var(--ll-warning)"
+                            hw_txt = "HWiNFO: Checking..."
+                        elif hw_health_reg.state in ("offline", "error"):
                             hw_dot = "var(--ll-danger)"
                             hw_txt = "HWiNFO: Offline"
-                        else:
+                        elif hw_health_reg.state == "ready":
                             hw_dot = "var(--ll-positive)" if hw_cnt > 0 else "var(--ll-warning)"
                             hw_txt = f"HWiNFO: Ready ({hw_cnt} sensors)"
+                        else:
+                            hw_dot = "var(--ll-danger)"
+                            hw_txt = "HWiNFO: Offline"
+
+                        hw_tip = f"HWiNFO64 REST API ({s.hwinfo_base_url})"
+                        if hw_health_reg.detail:
+                            hw_tip = f"{hw_tip} — {hw_health_reg.detail}"
 
                         with ui.button(on_click=toggle_capture_drawer).props("flat dense no-caps").classes(
                             "ll-status-btn"
-                        ).tooltip(f"HWiNFO64 REST API ({s.hwinfo_base_url})"):
+                        ).tooltip(hw_tip):
                             with ui.row().classes("items-center gap-1.5 flex-nowrap"):
                                 ui.element("span").classes("ll-dot").style(f"background-color: {hw_dot};")
                                 ui.label(hw_txt).classes("ll-num whitespace-nowrap ll-text-muted")
@@ -605,6 +626,9 @@ def main_page() -> None:
         need_progress_refresh = False
 
         for ev in events:
+            if ev.get("type") == "source_status_changed":
+                need_deck_refresh = True
+                continue
             src = ev.get("source")
             kind = ev.get("kind")
 

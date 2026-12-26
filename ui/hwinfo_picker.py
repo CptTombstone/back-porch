@@ -306,7 +306,31 @@ def render_hwinfo_config_section(
             ).props("dense outlined options-dense").classes("ll-num text-xs")
 
         prev_health = manager.hwinfo.last_health()
-        if prev_health is not None and prev_health.connected:
+        hw_reg = manager.source_health("hwinfo")
+        if s.hwinfo_enabled:
+            if hw_reg.state == "recording":
+                init_pill_txt = "Polling HWiNFO64 sensors..."
+                init_pill_cls = "ll-badge ll-badge-ok ll-num text-[0.6875rem] self-start"
+            elif hw_reg.state == "checking":
+                init_pill_txt = "Checking HWiNFO64 REST API..."
+                init_pill_cls = "ll-badge ll-badge-warn text-[0.6875rem] self-start"
+            elif hw_reg.state in ("offline", "error"):
+                detail_txt = hw_reg.detail or (prev_health.message if prev_health and not prev_health.connected else "")
+                init_pill_txt = (
+                    f"HWiNFO64 Offline ({detail_txt})" if detail_txt else "HWiNFO64 REST API unreachable"
+                )
+                init_pill_cls = "ll-badge ll-badge-danger text-[0.6875rem] self-start"
+            elif hw_reg.state == "ready":
+                init_pill_txt = (
+                    prev_health.message
+                    if (prev_health is not None and prev_health.connected and prev_health.base_url == s.hwinfo_base_url)
+                    else "Connected · HWiNFO64 REST API ready"
+                )
+                init_pill_cls = "ll-badge ll-badge-ok ll-num text-[0.6875rem] self-start"
+            else:
+                init_pill_txt = "HWiNFO64 REST API unreachable"
+                init_pill_cls = "ll-badge ll-badge-danger text-[0.6875rem] self-start"
+        elif prev_health is not None and prev_health.connected:
             init_pill_txt = prev_health.message
             init_pill_cls = "ll-badge ll-badge-ok ll-num text-[0.6875rem] self-start"
         elif prev_health is not None:

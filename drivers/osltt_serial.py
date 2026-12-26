@@ -480,6 +480,8 @@ class OslttController:
             self._state = "FINALIZING"
             self._last_message = f"Finalizing run ({len(shots)} valid shots)…"
 
+        self._emit("finalizing", test_case_id=case_id, shot_count=len(shots))
+
         try:
             if not shots or case_id is None:
                 if was_triggered and case_id is not None:
@@ -563,6 +565,7 @@ class OslttController:
                 self._state = "RUNNING"
                 fire_case_id = self._active_case_id
         if fire_case_id is not None:
+            self._emit("running", test_case_id=fire_case_id, trigger_reason=trigger_reason)
             self._fire_async(self._on_run_started, fire_case_id, trigger_reason)
 
     def _handle_line(self, line: str) -> None:

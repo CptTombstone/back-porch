@@ -62,6 +62,8 @@ constexpr UINT WM_APP_QUIT = WM_APP + 2;
 constexpr UINT_PTR kTimerTickId = 1;
 constexpr UINT_PTR kTimerCloakId = 2;
 constexpr UINT_PTR kTimerDeviceRetryId = 3;
+constexpr UINT_PTR kTimerZOrderReassertId = 4;
+constexpr UINT kZOrderReassertDelayMs = 200;
 
 constexpr wchar_t kWindowClassName[] = L"BackPorchNativeDCompOverlay";
 
@@ -762,6 +764,7 @@ public:
     }
 
     ~OverlayApp() {
+        UninstallForegroundHook();
         CleanupTimers();
         ReleaseDeviceResources();
         if (m_hwnd) {
@@ -799,6 +802,7 @@ public:
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
 
         ConfigureTimers();
+        InstallForegroundHook();
         return true;
     }
 
@@ -1765,6 +1769,9 @@ private:
         if (!m_hwnd) return;
         const bool wasCloaked = m_cloaked;
         m_cloaked = cloak;
+        if (m_cloaked) {
+            KillTimer(m_hwnd, kTimerZOrderReassertId);
+        }
         if (!m_cloaked && renderIfDirty && m_dirty) {
             UpdateGeometryAndRender(/*forceRender=*/true);
         }
@@ -1861,6 +1868,61 @@ private:
         KillTimer(m_hwnd, kTimerTickId);
         KillTimer(m_hwnd, kTimerCloakId);
         KillTimer(m_hwnd, kTimerDeviceRetryId);
+        KillTimer(m_hwnd, kTimerZOrderReassertId);
+    }
+
+    void InstallForegroundHook() {
+        if (m_foregroundHook) return;
+        m_foregroundHook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            nullptr,
+            OnForegroundChanged,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+
+    void UninstallForegroundHook() {
+        if (m_foregroundHook) {
+            UnhookWinEvent(m_foregroundHook);
+            m_foregroundHook = nullptr;
+        }
+    }
+
+    void ReassertTopmost() {
+        if (!m_hwnd || m_cloaked) return;
+        SetWindowPos(
+            m_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    void HandleForegroundChanged() {
+        if (!m_hwnd || m_cloaked) return;
+        ReassertTopmost();
+        SetTimer(m_hwnd, kTimerZOrderReassertId, kZOrderReassertDelayMs, nullptr);
+    }
+
+    static void CALLBACK OnForegroundChanged(
+        HWINEVENTHOOK,
+        DWORD event,
+        HWND,
+        LONG,
+        LONG,
+        DWORD,
+        DWORD) {
+        if (event != EVENT_SYSTEM_FOREGROUND) return;
+        HWND hwnd = g_overlayHwnd.load(std::memory_order_acquire);
+        if (!hwnd) return;
+        auto* self = reinterpret_cast<OverlayApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self) {
+            self->HandleForegroundChanged();
+        }
     }
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1916,6 +1978,9 @@ private:
                         UpdateGeometryAndRender(/*forceRender=*/true);
                     }
                 }
+            } else if (wParam == kTimerZOrderReassertId) {
+                KillTimer(hwnd, kTimerZOrderReassertId);
+                ReassertTopmost();
             }
             return 0;
 
@@ -1929,6 +1994,7 @@ private:
             return 0;
 
         case WM_DESTROY:
+            UninstallForegroundHook();
             CleanupTimers();
             g_overlayHwnd.store(nullptr, std::memory_order_release);
             m_hwnd = nullptr;
@@ -1946,6 +2012,7 @@ private:
 
     HINSTANCE m_hInstance = nullptr;
     HWND m_hwnd = nullptr;
+    HWINEVENTHOOK m_foregroundHook = nullptr;
     int m_monitorIndex = 0;
     MonitorEntry m_monitor{};
     Corner m_corner = Corner::TopLeft;

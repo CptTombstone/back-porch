@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from nicegui import run, ui
 
-from capture.hotkey import parse_hotkey
+from capture.hotkey import js_code_to_hotkey, parse_hotkey
 from capture.overlay_client import (
     OVERLAY_CORNER_OPTIONS,
     OVERLAY_SCALE_OPTIONS,
@@ -127,6 +127,331 @@ class CaptureDrawerHandles:
     smart_arm_case: Callable[[int | None], None]
 
 
+@dataclass
+class _HotkeyRecorderHandle:
+    get_value: Callable[[], str]
+    set_value: Callable[[str], None]
+    cancel: Callable[[], None]
+
+    @property
+    def value(self) -> str:
+        return self.get_value()
+
+
+def _render_hotkey_recorder(
+    manager: CaptureManager,
+    *,
+    label: str,
+    initial_value: str,
+    pause_reason: str,
+    placeholder_empty: str = "None (disabled)",
+    manual_placeholder: str = "e.g. Shift+PageDown or Ctrl+Shift+O",
+    on_change: Callable[[str], None] | None = None,
+) -> _HotkeyRecorderHandle:
+    """Press-to-record hotkey capture widget backed by physical ``KeyboardEvent.code``.
+
+    Pauses global hotkey listeners via ``CaptureManager`` while recording or manually editing,
+    and always resumes on commit, cancel, blur, or dialog close.
+    """
+    rec_state: dict[str, Any] = {
+        "value": str(initial_value or "").strip(),
+        "recording": False,
+        "manual": False,
+    }
+    manual_pause_reason = f"{pause_reason}_manual"
+
+    with ui.column().classes("w-full gap-1") as container:
+        ui.label(label).classes("text-[0.6875rem] ll-text-muted leading-tight")
+        with ui.row().classes("w-full items-center gap-1.5 flex-nowrap") as wrap_row:
+            capture_box = ui.element("div").props('tabindex="0"').classes(
+                "flex-1 min-w-0 flex items-center px-2.5 ll-surface-inset ll-border cursor-pointer select-none"
+            ).style("height: 32px; border-radius: 2px; outline: none;")
+            with capture_box:
+                display_lbl = ui.label("").classes("text-xs ll-num truncate w-full")
+
+            record_btn = ui.button("Record", icon="fiber_manual_record", color=None).props(
+                "dense no-caps"
+            ).classes("ll-btn-secondary text-xs px-2 shrink-0").tooltip(
+                "Click and press any key combination (Esc cancels, Backspace/Delete clears)"
+            )
+            clear_btn = ui.button(icon="close", color=None).props(
+                "flat round dense size=sm"
+            ).classes("ll-btn-ghost shrink-0").tooltip("Clear / disable hotkey")
+            manual_btn = ui.button(icon="edit", color=None).props(
+                "flat round dense size=sm"
+            ).classes("ll-btn-ghost shrink-0").tooltip(
+                "Manual text edit fallback for browser-reserved combos (e.g. Ctrl+W, Alt+F4, Win+...)"
+            )
+
+        manual_row = ui.row().classes("w-full items-center gap-1.5 flex-nowrap")
+        manual_row.set_visibility(False)
+        with manual_row:
+            manual_in = ui.input(
+                value=rec_state["value"],
+                placeholder=manual_placeholder,
+            ).props("dense outlined clearable").classes("flex-1 min-w-0 ll-num")
+            manual_apply_btn = ui.button("Apply", color=None).props("dense no-caps").classes(
+                "ll-btn-secondary text-xs px-2 shrink-0"
+            )
+
+    def _sync_ui() -> None:
+        if display_lbl.is_deleted:
+            return
+        val = rec_state["value"]
+        is_rec = bool(rec_state["recording"])
+        if is_rec:
+            capture_box.style(
+                "height: 32px; border-radius: 2px; outline: none; "
+                "border-color: var(--ll-accent); background: var(--ll-accent-bg);"
+            )
+            display_lbl.set_text("Press key combo… (Esc cancel · Backspace clear)")
+            display_lbl.classes(replace="text-xs ll-num ll-text-accent font-medium truncate w-full")
+            record_btn.set_text("Cancel")
+            record_btn.props("icon=stop")
+        else:
+            capture_box.style("height: 32px; border-radius: 2px; outline: none;")
+            if val:
+                display_lbl.set_text(val)
+                display_lbl.classes(replace="text-xs ll-num ll-text font-semibold truncate w-full")
+            else:
+                display_lbl.set_text(placeholder_empty)
+                display_lbl.classes(replace="text-xs ll-text-subtle italic truncate w-full")
+            record_btn.set_text("Record")
+            record_btn.props("icon=fiber_manual_record")
+        if not clear_btn.is_deleted:
+            if val or is_rec:
+                clear_btn.enable()
+            else:
+                clear_btn.disable()
+
+    def _stop_client_listener() -> None:
+        try:
+            ui.run_javascript(
+                f"(function(){{ if (window.__llHotkeyRec && window.__llHotkeyRec.boxId === {capture_box.id}) "
+                f"{{ window.__llHotkeyRec.stop(false); }} }})();"
+            )
+        except Exception:
+            pass
+
+    def _stop_recording(*, stop_js: bool = True) -> None:
+        was_rec = bool(rec_state["recording"])
+        rec_state["recording"] = False
+        if stop_js:
+            _stop_client_listener()
+        if was_rec:
+            manager.resume_bridge_hotkey(pause_reason)
+        _sync_ui()
+
+    def _start_recording() -> None:
+        if rec_state["recording"]:
+            return
+        if rec_state["manual"]:
+            rec_state["manual"] = False
+            manual_row.set_visibility(False)
+            manager.resume_bridge_hotkey(manual_pause_reason)
+        rec_state["recording"] = True
+        manager.pause_bridge_hotkey(pause_reason)
+        _sync_ui()
+        js = f"""
+        (function () {{
+          var box = getHtmlElement({capture_box.id});
+          var wrap = getHtmlElement({wrap_row.id});
+          var lbl = getHtmlElement({display_lbl.id});
+          if (!box) return;
+          if (window.__llHotkeyRec && window.__llHotkeyRec.stop) {{
+            window.__llHotkeyRec.stop(true);
+          }}
+          var MOD_CODES = {{
+            ShiftLeft: 1, ShiftRight: 1,
+            ControlLeft: 1, ControlRight: 1,
+            AltLeft: 1, AltRight: 1,
+            MetaLeft: 1, MetaRight: 1,
+            OSLeft: 1, OSRight: 1
+          }};
+          var active = true;
+          function updatePreview(e) {{
+            if (!lbl) return;
+            var parts = [];
+            if (e.ctrlKey) parts.push('Ctrl');
+            if (e.shiftKey) parts.push('Shift');
+            if (e.altKey) parts.push('Alt');
+            if (e.metaKey) parts.push('Win');
+            lbl.textContent = parts.length
+              ? (parts.join(' + ') + ' + ...')
+              : 'Press key combo\u2026 (Esc cancel \u00b7 Backspace clear)';
+          }}
+          function cleanup() {{
+            if (!active) return;
+            active = false;
+            window.removeEventListener('keydown', onKeyDown, true);
+            window.removeEventListener('keyup', onKeyUp, true);
+            window.removeEventListener('blur', onBlur, true);
+            document.removeEventListener('mousedown', onMouseDown, true);
+            if (window.__llHotkeyRec && window.__llHotkeyRec.boxId === {capture_box.id}) {{
+              window.__llHotkeyRec = null;
+            }}
+          }}
+          function cancelRec() {{
+            if (!active) return;
+            cleanup();
+            box.dispatchEvent(new CustomEvent('hotkey_cancel'));
+          }}
+          function onKeyDown(e) {{
+            if (!active) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.repeat) return;
+            var code = e.code || '';
+            if (MOD_CODES[code]) {{
+              updatePreview(e);
+              return;
+            }}
+            if (code === 'Escape') {{
+              cancelRec();
+              return;
+            }}
+            if ((code === 'Backspace' || code === 'Delete') && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {{
+              cleanup();
+              box.dispatchEvent(new CustomEvent('hotkey_clear'));
+              return;
+            }}
+            cleanup();
+            box.dispatchEvent(new CustomEvent('hotkey_commit', {{
+              detail: {{
+                code: code,
+                ctrl: !!e.ctrlKey,
+                shift: !!e.shiftKey,
+                alt: !!e.altKey,
+                meta: !!e.metaKey
+              }}
+            }}));
+          }}
+          function onKeyUp(e) {{
+            if (!active) return;
+            e.preventDefault();
+            e.stopPropagation();
+            updatePreview(e);
+          }}
+          function onBlur() {{
+            cancelRec();
+          }}
+          function onMouseDown(e) {{
+            if (!active) return;
+            if (wrap && wrap.contains(e.target)) return;
+            cancelRec();
+          }}
+          window.__llHotkeyRec = {{
+            boxId: {capture_box.id},
+            stop: function (emitCancel) {{
+              if (emitCancel) cancelRec();
+              else cleanup();
+            }}
+          }};
+          window.addEventListener('keydown', onKeyDown, true);
+          window.addEventListener('keyup', onKeyUp, true);
+          window.addEventListener('blur', onBlur, true);
+          document.addEventListener('mousedown', onMouseDown, true);
+          box.focus();
+        }})();
+        """
+        ui.run_javascript(js)
+
+    def _apply_value(new_val: str) -> None:
+        clean = str(new_val or "").strip()
+        rec_state["value"] = clean
+        if not manual_in.is_deleted:
+            manual_in.value = clean
+        _sync_ui()
+        if on_change is not None:
+            on_change(clean)
+
+    def _on_commit(e: Any) -> None:
+        detail = (e.args or {}).get("detail") if isinstance(e.args, dict) else None
+        try:
+            if not isinstance(detail, dict):
+                return
+            combo = js_code_to_hotkey(
+                str(detail.get("code") or ""),
+                ctrl=bool(detail.get("ctrl")),
+                shift=bool(detail.get("shift")),
+                alt=bool(detail.get("alt")),
+                meta=bool(detail.get("meta")),
+            )
+            if combo is None:
+                return
+            parse_hotkey(combo)
+            _apply_value(combo)
+        except ValueError as exc:
+            ui.notify(str(exc), type="warning")
+        finally:
+            _stop_recording(stop_js=False)
+
+    def _on_cancel(_e: Any = None) -> None:
+        _stop_recording(stop_js=False)
+
+    def _on_clear(_e: Any = None) -> None:
+        _stop_recording(stop_js=True)
+        _apply_value("")
+
+    def _toggle_record() -> None:
+        if rec_state["recording"]:
+            _stop_recording(stop_js=True)
+        else:
+            _start_recording()
+
+    def _toggle_manual() -> None:
+        if rec_state["recording"]:
+            _stop_recording(stop_js=True)
+        rec_state["manual"] = not rec_state["manual"]
+        manual_row.set_visibility(rec_state["manual"])
+        if rec_state["manual"]:
+            manual_in.value = rec_state["value"]
+        else:
+            manager.resume_bridge_hotkey(manual_pause_reason)
+
+    def _commit_manual() -> None:
+        cand = str(manual_in.value or "").strip()
+        if cand:
+            try:
+                parse_hotkey(cand)
+            except ValueError as exc:
+                ui.notify(str(exc), type="warning")
+                return
+        _apply_value(cand)
+        rec_state["manual"] = False
+        manual_row.set_visibility(False)
+        manager.resume_bridge_hotkey(manual_pause_reason)
+
+    def _cancel_all() -> None:
+        _stop_recording(stop_js=True)
+        manager.resume_bridge_hotkey(manual_pause_reason)
+
+    capture_box.on("click", lambda _e: _start_recording())
+    capture_box.on("hotkey_commit", _on_commit, args=["detail"])
+    capture_box.on("hotkey_cancel", _on_cancel, args=[])
+    capture_box.on("hotkey_clear", _on_clear, args=[])
+    record_btn.on_click(_toggle_record)
+    clear_btn.on_click(_on_clear)
+    manual_btn.on_click(_toggle_manual)
+    manual_in.on("focus", lambda _e: manager.pause_bridge_hotkey(manual_pause_reason))
+    manual_in.on("blur", lambda _e: manager.resume_bridge_hotkey(manual_pause_reason))
+    manual_in.on("keydown.enter", lambda _e: _commit_manual())
+    manual_apply_btn.on_click(_commit_manual)
+
+    _sync_ui()
+
+    def _get_current() -> str:
+        if rec_state["manual"] and not manual_in.is_deleted:
+            return str(manual_in.value or "").strip()
+        return str(rec_state["value"] or "").strip()
+
+    return _HotkeyRecorderHandle(
+        get_value=_get_current,
+        set_value=_apply_value,
+        cancel=_cancel_all,
+    )
+
+
 def open_watcher_settings_dialog(
     manager: CaptureManager,
     on_saved: Callable[[], None],
@@ -195,14 +520,15 @@ def open_watcher_settings_dialog(
                         role_cls = "ll-badge-info"
                     ui.label(role_txt).classes(f"ll-badge {role_cls} text-[0.66rem]")
 
-                with ui.grid(columns=2).classes("w-full gap-2.5"):
-                    hk_combo_in = ui.input(
-                        "Hotkey Combination",
-                        value=s.hotkey_combo or "Shift+PageDown",
-                        placeholder="e.g. Shift+PageDown",
-                    ).props("dense outlined").classes("ll-num")
-                    hk_combo_in.on("focus", lambda: manager.pause_bridge_hotkey("settings_edit"))
-                    hk_combo_in.on("blur", lambda: manager.resume_bridge_hotkey("settings_edit"))
+                with ui.grid(columns=2).classes("w-full gap-2.5 items-start"):
+                    hk_combo_in = _render_hotkey_recorder(
+                        manager,
+                        label="Hotkey Combination",
+                        initial_value=str(s.hotkey_combo or ""),
+                        pause_reason="hotkey_record_bridge",
+                        placeholder_empty="None (disabled)",
+                        manual_placeholder="e.g. Shift+PageDown",
+                    )
                     hk_mode_sel = ui.select(
                         HOTKEY_MODE_OPTIONS,
                         value=s.hotkey_mode if s.hotkey_mode in HOTKEY_MODE_OPTIONS else "START_ONLY",
@@ -216,6 +542,9 @@ def open_watcher_settings_dialog(
 
                 def do_test_hotkey() -> None:
                     combo = (hk_combo_in.value or "").strip()
+                    if not combo:
+                        ui.notify("Record or enter a Capture Hotkey first before testing.", type="warning")
+                        return
                     try:
                         parse_hotkey(combo)
                         manager.trigger_test_hotkey(combo, delay_s=2.0)
@@ -515,27 +844,41 @@ def open_watcher_settings_dialog(
                         label="Visibility Mode",
                     ).props("dense outlined options-dense")
 
-                ov_hk_in = ui.input(
-                    "Optional Show/Hide Global Hotkey (blank = disabled)",
-                    value=str(getattr(s, "overlay_toggle_hotkey", "") or ""),
-                    placeholder="e.g. Ctrl+Shift+O or Alt+F10",
-                ).props("dense outlined").classes("w-full ll-num")
-                ov_hk_in.on("focus", lambda: manager.pause_bridge_hotkey("settings_edit"))
-                ov_hk_in.on("blur", lambda: manager.resume_bridge_hotkey("settings_edit"))
+                ov_hk_in = _render_hotkey_recorder(
+                    manager,
+                    label="Optional Show/Hide Global Hotkey (blank = disabled)",
+                    initial_value=str(getattr(s, "overlay_toggle_hotkey", "") or ""),
+                    pause_reason="hotkey_record_overlay",
+                    placeholder_empty="None (disabled)",
+                    manual_placeholder="e.g. Shift+O or Ctrl+Shift+O",
+                )
                 ui.label(
                     "Auto-Cloak hides the HUD via DWMWA_CLOAK the instant capture begins (safe for OSLTT photodiode placement) "
                     "and reveals SAVED summary stats when the run completes."
                 ).classes("text-[0.6875rem] ll-text-subtle")
 
-        def _close_dlg() -> None:
+        def _cleanup_recorders() -> None:
+            hk_combo_in.cancel()
+            ov_hk_in.cancel()
             manager.resume_bridge_hotkey("settings_edit")
+
+        def _close_dlg() -> None:
+            _cleanup_recorders()
             dlg.close()
 
-        dlg.on("hide", lambda: manager.resume_bridge_hotkey("settings_edit"))
+        dlg.on("hide", lambda: _cleanup_recorders())
 
         def save() -> None:
-            combo = (hk_combo_in.value or "").strip() or "Shift+PageDown"
-            if hk_enabled_chk.value or bridge_hk_en_chk.value:
+            raw_combo = (hk_combo_in.value or "").strip()
+            eff_hk_enabled = bool(hk_enabled_chk.value)
+            eff_bridge_hk_enabled = bool(bridge_hk_en_chk.value)
+            if not raw_combo:
+                # Cleared hotkey disables global/companion hotkey triggering cleanly
+                eff_hk_enabled = False
+                eff_bridge_hk_enabled = False
+                combo = ""
+            else:
+                combo = raw_combo
                 try:
                     parse_hotkey(combo)
                 except ValueError as exc:
@@ -557,7 +900,7 @@ def open_watcher_settings_dialog(
                     ui.notify(f"Invalid Overlay Hotkey: {exc}", type="warning")
                     return
 
-            manager.resume_bridge_hotkey("settings_edit")
+            _cleanup_recorders()
             manager.patch_settings(
                 osltt_dir=(osltt_in.value or "").strip(),
                 presentmon_dir=(pm_in.value or "").strip(),
@@ -565,14 +908,14 @@ def open_watcher_settings_dialog(
                 direct_csv_backup_dir=(backup_in.value or "").strip(),
                 pair_window_s=max(0, int(pair_in.value or 0)),
                 auto_watch_on_arm=bool(auto_chk.value),
-                hotkey_enabled=bool(hk_enabled_chk.value),
+                hotkey_enabled=eff_hk_enabled,
                 hotkey_combo=combo,
                 hotkey_mode=str(hk_mode_sel.value or "START_ONLY"),
                 presentmon_bridge_path=(bridge_in.value or "").strip(),
                 bridge_audio_cues=bool(bridge_audio_chk.value),
                 bridge_poll_ms=max(50, min(5000, int(bridge_poll_in.value or 250))),
                 bridge_auto_stop_idle_ms=max(0, int(bridge_idle_in.value or 0)),
-                bridge_hotkey_enabled=bool(bridge_hk_en_chk.value),
+                bridge_hotkey_enabled=eff_bridge_hk_enabled,
                 bridge_hotkey_combo="",
                 bridge_capture_duration_s=max(0, min(600, int(bridge_dur_in.value if bridge_dur_in.value not in (None, "") else 20))),
                 bridge_hotkey_delay_s=max(0, min(15, int(bridge_delay_in.value if bridge_delay_in.value not in (None, "") else 0))),
@@ -893,6 +1236,11 @@ def create_capture_drawer(
         hk_st = manager.bridge_hotkey_status()
         st_snap = manager.standalone_bridge_snapshot()
         ov_st = manager.overlay_status()
+        src_health = manager.all_source_health()
+        health_sig = tuple(
+            (k, src_health[k].state, src_health[k].detail)
+            for k in sorted(src_health)
+        )
         s = manager.settings
         return (
             bool(snap.connected),
@@ -925,6 +1273,9 @@ def create_capture_drawer(
             s.osltt_dir,
             s.presentmon_dir,
             s.capframex_dir,
+            s.hwinfo_enabled,
+            s.hwinfo_base_url,
+            len(s.hwinfo_selected_sensor_ids or ()),
             s.overlay_enabled,
             s.overlay_monitor_index,
             s.overlay_corner,
@@ -933,6 +1284,7 @@ def create_capture_drawer(
             ov_st.running,
             ov_st.visible,
             ov_st.cloaked,
+            health_sig,
         )
 
     def _refresh_all_capture(*, force_body: bool = False) -> None:
@@ -1794,7 +2146,7 @@ def create_capture_drawer(
             hw_open = bool(deck_state.get("hwinfo_section_open", False))
             hw_sel_cnt = len(s.hwinfo_selected_sensor_ids or ())
             hw_st = manager.hwinfo.snapshot_status()
-            hw_health = manager.hwinfo.last_health()
+            hw_reg = manager.source_health("hwinfo")
 
             def _toggle_hwinfo_section() -> None:
                 deck_state["hwinfo_section_open"] = not bool(deck_state.get("hwinfo_section_open", False))
@@ -1807,20 +2159,26 @@ def create_capture_drawer(
                     with ui.row().classes("items-center gap-1"):
                         ui.icon("expand_more" if hw_open else "chevron_right", size="16px").classes("ll-text-muted")
                         ui.label("HWiNFO64 Telemetry").classes("ll-section-label")
-                    if not s.hwinfo_enabled:
+                    if not s.hwinfo_enabled or hw_reg.state == "disabled":
                         ui.label("Off").classes("ll-badge ll-badge-neutral text-[0.625rem]")
-                    elif hw_st.get("recording"):
+                    elif hw_reg.state == "recording" or hw_st.get("recording"):
                         ui.label(f"Polling ({hw_st.get('tick_count', 0)}t)").classes(
                             "ll-badge ll-badge-ok ll-num text-[0.625rem]"
                         )
-                    elif hw_health is not None and not hw_health.connected:
-                        ui.label("Offline").classes("ll-badge ll-badge-danger text-[0.625rem]")
-                    else:
+                    elif hw_reg.state == "checking":
+                        ui.label("Checking...").classes("ll-badge ll-badge-warn text-[0.625rem]")
+                    elif hw_reg.state in ("offline", "error"):
+                        lbl_off = ui.label("Offline").classes("ll-badge ll-badge-danger text-[0.625rem]")
+                        if hw_reg.detail:
+                            lbl_off.tooltip(hw_reg.detail)
+                    elif hw_reg.state == "ready":
                         ui.label(f"Ready ({hw_sel_cnt} sensors)").classes(
                             "ll-badge ll-badge-ok ll-num text-[0.625rem]"
                             if hw_sel_cnt > 0
                             else "ll-badge ll-badge-warn text-[0.625rem]"
                         )
+                    else:
+                        ui.label("Offline").classes("ll-badge ll-badge-danger text-[0.625rem]")
 
                 if hw_open:
                     render_hwinfo_config_section(

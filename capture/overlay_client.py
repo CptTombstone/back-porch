@@ -343,46 +343,65 @@ def build_overlay_sources(
     hwinfo_recording: bool = False,
     hwinfo_offline: bool = False,
     hwinfo_sensor_count: int = 0,
+    bridge_health_state: str | None = None,
+    osltt_health_state: str | None = None,
+    hwinfo_health_state: str | None = None,
 ) -> list[dict[str, str]]:
     """Build compact inline capture source readiness indicators."""
     sources: list[dict[str, str]] = []
 
     b_st = str(bridge_state or "IDLE").upper()
-    if b_st == "RECORDING":
+    b_h = str(bridge_health_state or "").strip().lower()
+    if b_st == "RECORDING" or b_h == "recording":
         pm_lbl, pm_clr = "Recording", OVERLAY_SOURCE_COLORS["active"]
-    elif b_st == "LOCKED":
+    elif b_st == "LOCKED" or b_h == "locked":
         pm_lbl, pm_clr = "Locked", OVERLAY_SOURCE_COLORS["ok"]
     elif b_st in ("STARTING", "WAITING_PROCESS", "WAITING_FRAMES", "STOPPING"):
         pm_lbl, pm_clr = b_st.replace("_", " ").title(), OVERLAY_SOURCE_COLORS["warn"]
-    elif b_st == "ERROR":
+    elif b_st == "ERROR" or b_h == "error":
         pm_lbl, pm_clr = "Error", OVERLAY_SOURCE_COLORS["error"]
-    elif bridge_available:
+    elif b_h == "checking":
+        pm_lbl, pm_clr = "Checking", OVERLAY_SOURCE_COLORS["warn"]
+    elif b_h == "offline":
+        pm_lbl, pm_clr = "Offline", OVERLAY_SOURCE_COLORS["error"]
+    elif b_h == "ready" or (not b_h and bridge_available) or (b_h == "disabled" and bridge_available):
         pm_lbl, pm_clr = "Ready", OVERLAY_SOURCE_COLORS["ok"]
     else:
         pm_lbl, pm_clr = "Unavailable", OVERLAY_SOURCE_COLORS["muted"]
     sources.append({"label": "PM Bridge", "state": pm_lbl, "color": pm_clr})
 
     o_st = str(osltt_state or "DISCONNECTED").upper()
+    o_h = str(osltt_health_state or "").strip().lower()
     if osltt_connected:
-        if o_st == "RUNNING":
+        if o_st == "RUNNING" or o_h == "recording":
             o_lbl, o_clr = "Capturing", OVERLAY_SOURCE_COLORS["active"]
-        elif o_st == "ARMED":
+        elif o_st == "ARMED" or o_h == "armed":
             o_lbl, o_clr = "Armed", OVERLAY_SOURCE_COLORS["warn"]
+        elif o_st == "FINALIZING" or o_h == "finalizing":
+            o_lbl, o_clr = "Finalizing", OVERLAY_SOURCE_COLORS["warn"]
         else:
             o_lbl, o_clr = "Ready", OVERLAY_SOURCE_COLORS["ok"]
         sources.append({"label": "OSLTT", "state": o_lbl, "color": o_clr})
+    elif o_h == "error":
+        sources.append({"label": "OSLTT", "state": "Error", "color": OVERLAY_SOURCE_COLORS["error"]})
     elif str(capture_source or "").upper() == "OSLTT_COMPANION":
         sources.append({"label": "OSLTT", "state": "Standby", "color": OVERLAY_SOURCE_COLORS["muted"]})
 
     if hwinfo_enabled:
-        if hwinfo_recording:
+        h_h = str(hwinfo_health_state or "").strip().lower()
+        if hwinfo_recording or h_h == "recording":
             h_lbl, h_clr = "Polling", OVERLAY_SOURCE_COLORS["active"]
-        elif hwinfo_offline:
+        elif h_h == "checking":
+            h_lbl, h_clr = "Checking", OVERLAY_SOURCE_COLORS["warn"]
+        elif hwinfo_offline or h_h in ("offline", "error"):
             h_lbl, h_clr = "Offline", OVERLAY_SOURCE_COLORS["error"]
-        elif hwinfo_sensor_count > 0:
-            h_lbl, h_clr = "Ready", OVERLAY_SOURCE_COLORS["ok"]
+        elif h_h == "ready" or not h_h:
+            if hwinfo_sensor_count > 0:
+                h_lbl, h_clr = "Ready", OVERLAY_SOURCE_COLORS["ok"]
+            else:
+                h_lbl, h_clr = "0 sensors", OVERLAY_SOURCE_COLORS["warn"]
         else:
-            h_lbl, h_clr = "0 sensors", OVERLAY_SOURCE_COLORS["warn"]
+            h_lbl, h_clr = "Offline", OVERLAY_SOURCE_COLORS["error"]
         sources.append({"label": "HWiNFO", "state": h_lbl, "color": h_clr})
 
     return sources
