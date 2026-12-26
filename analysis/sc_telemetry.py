@@ -1,12 +1,12 @@
 """Single source of truth for Star Citizen telemetry codecs, formatting, confound checks, and Chart Studio pills."""
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Sequence
 import json
-import math
 from typing import Any
 import zlib
+
+from analysis.environment import dominant_str as _dominant_str, safe_float as _safe_float
 
 
 SC_SDK_VERSION = "sc-5.0.4"
@@ -76,29 +76,6 @@ def format_sc_location_compact(hierarchy: str | None) -> str:
     if len(parts) == 1:
         return parts[0]
     return f"{parts[0]} › {parts[-1]}"
-
-
-def _safe_float(val: Any) -> float | None:
-    if val is None:
-        return None
-    try:
-        f = float(val)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _dominant_str(values: Sequence[str | None]) -> str | None:
-    cleaned = [str(v).strip() for v in values if v and str(v).strip()]
-    if not cleaned:
-        return None
-    counts = Counter(cleaned)
-    # Break ties deterministically by first occurrence
-    best_count = max(counts.values())
-    for item in cleaned:
-        if counts[item] == best_count:
-            return item
-    return cleaned[0]
 
 
 def compute_sc_case_confounds(runs_or_metas: Sequence[dict[str, Any]]) -> dict[str, Any] | None:

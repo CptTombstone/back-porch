@@ -168,11 +168,6 @@ def _active_case_scene_map_conn(conn: sqlite3.Connection, project_id: int) -> di
     }
 
 
-def _active_case_ids_conn(conn: sqlite3.Connection, project_id: int) -> list[int]:
-    """Return IDs of active (non-excluded/non-archived) test cases in a project."""
-    return list(_active_case_scene_map_conn(conn, project_id).keys())
-
-
 def _resolve_block_by_scene_conn(
     conn: sqlite3.Connection,
     project_id: int,

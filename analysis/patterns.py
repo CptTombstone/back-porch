@@ -133,12 +133,14 @@ def _detect_regime_shift(y: np.ndarray, r1: float, bc: float) -> PatternResult |
 
     best: tuple[float, int, float, float, float, float] | None = None
     for idx, k in enumerate(range(6, n - 5)):
+        r_sq = float(r_sq_all[idx])
+        if r_sq < 0.45:
+            continue
         left, right = y[:k], y[k:]
         med_l, med_r = float(np.median(left)), float(np.median(right))
         diff = med_r - med_l
         abs_diff = abs(diff)
         pooled_mad = max(0.5 * (mad_sigma(left) + mad_sigma(right)), 0.5)
-        r_sq = float(r_sq_all[idx])
         score = abs_diff / pooled_mad
         if best is None or score > best[0]:
             best = (score, k, diff, pooled_mad, r_sq, 0.0)
@@ -197,17 +199,22 @@ def _detect_bimodal(y: np.ndarray, r1: float, bc: float) -> PatternResult | None
         return None
 
     min_cluster = max(3, int(round(0.18 * n)))
-    best_k = None
-    best_within = float("inf")
-    for k in range(min_cluster, n - min_cluster + 1):
-        lo, hi = ys[:k], ys[k:]
-        within = float(np.sum((lo - np.mean(lo)) ** 2) + np.sum((hi - np.mean(hi)) ** 2))
-        if within < best_within:
-            best_within = within
-            best_k = k
-
-    if best_k is None:
+    if min_cluster > n - min_cluster:
         return None
+    # Exact O(n) vectorized within-cluster SSE across all valid splits k in [min_cluster, n - min_cluster]
+    cs = np.cumsum(ys, dtype=float)
+    total_sum = float(cs[-1])
+    total_sq = float(np.dot(ys, ys))
+    ks = np.arange(min_cluster, n - min_cluster + 1, dtype=float)
+    left_sums = cs[min_cluster - 1 : n - min_cluster]
+    right_sums = total_sum - left_sums
+    within_all = np.maximum(
+        0.0,
+        total_sq - (left_sums * left_sums) / ks - (right_sums * right_sums) / (n - ks),
+    )
+    best_pos = int(np.argmin(within_all))
+    best_k = int(min_cluster + best_pos)
+    best_within = float(within_all[best_pos])
 
     lo, hi = ys[:best_k], ys[best_k:]
     med_lo, med_hi = float(np.median(lo)), float(np.median(hi))

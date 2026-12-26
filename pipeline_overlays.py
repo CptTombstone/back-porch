@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-import json
 import sqlite3
 from typing import Any, Literal, Protocol
 
@@ -21,6 +20,7 @@ from db import (
     read_hwinfo_series_bulk,
     read_hwinfo_summaries,
     read_pm_frame_series_bulk,
+    read_pm_frame_series_columns_meta,
 )
 from pipeline_analysis import (
     align_telemetry_to_frames,
@@ -117,6 +117,7 @@ class OverlayChannel:
     supports_time_sync: bool = False
     default_time_offset_s: float = 0.0
     render_target: Literal["primary", "strip"] = "primary"
+    invert_for_fps: bool = True
     is_flag: bool = False
     sensor_group: str = ""
 
@@ -180,6 +181,7 @@ _PM_CHANNELS: tuple[tuple[str, OverlayChannel], ...] = (
             line_style="dashed",
             is_high_frequency=True,
             default_enabled=False,
+            invert_for_fps=False,
         ),
     ),
     (
@@ -193,6 +195,7 @@ _PM_CHANNELS: tuple[tuple[str, OverlayChannel], ...] = (
             line_style="dashed",
             is_high_frequency=True,
             default_enabled=False,
+            invert_for_fps=False,
         ),
     ),
 )
@@ -211,25 +214,16 @@ class PresentMonOverlayProvider:
         if not uniq:
             return []
 
-        # Fast metadata pre-filter on columns_json so legacy captures without pipeline columns never decode BLOBs
+        # Fast metadata pre-filter via series_store so legacy captures without pipeline columns never decode BLOBs
         candidate_cols: set[str] = set()
         pm_col_names = {col for col, _ in _PM_CHANNELS}
         caps_with_candidates: list[int] = []
-        for i in range(0, len(uniq), 500):
-            chunk = uniq[i : i + 500]
-            ph = ", ".join("?" for _ in chunk)
-            for row in conn.execute(
-                f"SELECT capture_id, columns_json FROM sat_pm_frame_series WHERE capture_id IN ({ph});",
-                chunk,
-            ).fetchall():
-                try:
-                    cols_meta = json.loads(str(row[1]))
-                except Exception:
-                    continue
-                present_here = {str(c.get("name")) for c in cols_meta if isinstance(c, dict)} & pm_col_names
-                if present_here:
-                    candidate_cols.update(present_here)
-                    caps_with_candidates.append(int(row[0]))
+        meta_by_cap = read_pm_frame_series_columns_meta(conn, uniq)
+        for cap_id, col_names in meta_by_cap.items():
+            present_here = set(col_names) & pm_col_names
+            if present_here:
+                candidate_cols.update(present_here)
+                caps_with_candidates.append(int(cap_id))
 
         if not candidate_cols or not caps_with_candidates:
             return []
@@ -261,7 +255,7 @@ class PresentMonOverlayProvider:
             return {}
 
         req_cols = sorted(
-            {"time_in_seconds", "ms_between_presents", "ms_between_display_change", "is_excluded"}
+            {"time_in_seconds", "ms_between_presents", "ms_between_display_change"}
             | {col for col, _ in wanted}
         )
         decoded = read_pm_frame_series_bulk(conn, uniq, columns=req_cols)
@@ -817,10 +811,6 @@ def register_overlay_provider(provider: OverlayProvider) -> None:
         _PROVIDERS.append(provider)
 
 
-def get_overlay_providers() -> tuple[OverlayProvider, ...]:
-    return tuple(_PROVIDERS)
-
-
 def discover_available_overlays(
     capture_ids: Sequence[int],
     *,
@@ -876,7 +866,17 @@ def load_overlay_traces(
     def _run(
         c: sqlite3.Connection,
     ) -> tuple[list[OverlayChannel], dict[str, dict[int, tuple[np.ndarray, np.ndarray]]], OverlaySyncReport]:
-        available = discover_available_overlays(uniq, conn=c)
+        # Discover channels per provider so we only invoke load_traces() on providers with active selections
+        available: list[OverlayChannel] = []
+        seen_avail: set[str] = set()
+        prov_by_channel_id: dict[str, OverlayProvider] = {}
+        for prov in _PROVIDERS:
+            for ch in prov.discover(c, uniq):
+                if ch.id not in seen_avail:
+                    seen_avail.add(ch.id)
+                    available.append(ch)
+                    prov_by_channel_id[ch.id] = prov
+
         capped_ids, _active_units = enforce_strip_unit_cap(available, [str(x) for x in selected_ids if x])
         capped_set = set(capped_ids)
         active_channels = [ch for ch in available if ch.id in capped_set]
@@ -886,20 +886,34 @@ def load_overlay_traces(
         ch_by_id = {ch.id: ch for ch in active_channels}
 
         traces: dict[str, dict[int, tuple[np.ndarray, np.ndarray]]] = {cid: {} for cid in active_ids}
-        sync_provider_by_cap: dict[int, OverlayProvider] = {}
+        sync_providers_by_cap: dict[int, list[OverlayProvider]] = {}
         sync_default_by_cap: dict[int, float] = {}
 
-        for prov in _PROVIDERS:
-            loaded = prov.load_traces(c, uniq, active_ids)
+        # Group active channel IDs by owning provider to skip uninvolved providers completely
+        ids_by_prov: dict[int, tuple[OverlayProvider, list[str]]] = {}
+        for ch_id in active_ids:
+            owner = prov_by_channel_id.get(ch_id)
+            if owner is None:
+                continue
+            pkey = id(owner)
+            if pkey not in ids_by_prov:
+                ids_by_prov[pkey] = (owner, [])
+            ids_by_prov[pkey][1].append(ch_id)
+
+        for prov, prov_ch_ids in ids_by_prov.values():
+            loaded = prov.load_traces(c, uniq, prov_ch_ids)
             for (cap_id, ch_id), (t_s, vals_ms) in loaded.items():
                 if ch_id not in ch_by_id or t_s.size == 0:
                     continue
                 ch = ch_by_id[ch_id]
-                if ch.supports_time_sync and cap_id not in sync_provider_by_cap:
-                    sync_provider_by_cap[cap_id] = prov
-                    sync_default_by_cap[cap_id] = float(
-                        getattr(prov, "default_time_offset_s", ch.default_time_offset_s)
-                    )
+                if ch.supports_time_sync:
+                    provs_here = sync_providers_by_cap.setdefault(cap_id, [])
+                    if prov not in provs_here:
+                        provs_here.append(prov)
+                    if cap_id not in sync_default_by_cap:
+                        sync_default_by_cap[cap_id] = float(
+                            getattr(prov, "default_time_offset_s", ch.default_time_offset_s)
+                        )
                 if ch.is_high_frequency and float(overlay_smooth_window_ms or 0.0) > 0.0:
                     smoothed = smooth_frametime_series(t_s * 1000.0, vals_ms, window_ms=float(overlay_smooth_window_ms))
                     valid = np.isfinite(t_s) & np.isfinite(smoothed)
@@ -913,7 +927,7 @@ def load_overlay_traces(
 
         # Resolve time-sync offsets for captures that have at least one syncable overlay loaded
         per_cap_sync: dict[int, CaptureSyncInfo] = {}
-        sync_caps = sorted(sync_provider_by_cap.keys())
+        sync_caps = sorted(sync_providers_by_cap.keys())
         if sync_caps:
             if eff_mode == "raw":
                 for cid in sync_caps:
@@ -935,18 +949,20 @@ def load_overlay_traces(
             else:
                 # Auto cross-correlation per capture
                 pm_refs = _load_pm_sync_references(c, sync_caps)
-                # Load provider-specific sync candidates (so even if only Render Thread is checked, we align via GPU/Main/FT)
+                # Load provider-specific sync candidates (supporting multiple syncable providers per capture)
                 provider_cands: dict[int, list[tuple[str, np.ndarray, np.ndarray]]] = {}
                 caps_by_prov: dict[int, tuple[OverlayProvider, list[int]]] = {}
-                for cid, prov in sync_provider_by_cap.items():
-                    pid_key = id(prov)
-                    if pid_key not in caps_by_prov:
-                        caps_by_prov[pid_key] = (prov, [])
-                    caps_by_prov[pid_key][1].append(cid)
+                for cid, provs_here in sync_providers_by_cap.items():
+                    for prov in provs_here:
+                        pid_key = id(prov)
+                        if pid_key not in caps_by_prov:
+                            caps_by_prov[pid_key] = (prov, [])
+                        caps_by_prov[pid_key][1].append(cid)
                 for prov, p_caps in caps_by_prov.values():
                     cand_fn = getattr(prov, "load_sync_candidates", None)
                     if callable(cand_fn):
-                        provider_cands.update(cand_fn(c, p_caps))
+                        for cid_k, c_list in cand_fn(c, p_caps).items():
+                            provider_cands.setdefault(cid_k, []).extend(c_list)
 
                 for cid in sync_caps:
                     def_off = sync_default_by_cap.get(cid, 0.0)
@@ -1012,10 +1028,29 @@ def _decimate_trace_xy(
     xs: np.ndarray,
     ys: np.ndarray,
     max_points: int = 1200,
+    *,
+    is_flag: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     n = int(xs.shape[0])
     if n <= max_points:
         return xs, ys
+    if is_flag:
+        # Preserve transient 1-sample throttle/limit spikes via max-pooling per bucket
+        edges = np.linspace(0, n, max_points + 1, dtype=np.int64)
+        out_x = np.empty(max_points, dtype=np.float64)
+        out_y = np.empty(max_points, dtype=np.float64)
+        written = 0
+        for b in range(max_points):
+            a = int(edges[b])
+            c = int(edges[b + 1])
+            if c <= a:
+                continue
+            seg_y = ys[a:c]
+            pos = a + int(np.argmax(seg_y))
+            out_x[written] = float(xs[pos])
+            out_y[written] = float(ys[pos])
+            written += 1
+        return out_x[:written], out_y[:written]
     idx = np.linspace(0, n - 1, max_points, dtype=np.int64)
     return xs[idx], ys[idx]
 
@@ -1052,6 +1087,8 @@ def build_l2_overlay_series(
         if not per_cap:
             continue
         is_strip = ch.render_target == "strip"
+        if is_fps and not is_strip and not ch.invert_for_fps:
+            continue
         segments: list[dict[str, Any]] = []
         for r_lay in runs_layout:
             cap_ids = [int(c) for c in (r_lay.get("capture_ids") or ())]
@@ -1065,7 +1102,7 @@ def build_l2_overlay_series(
                     break
             if t_arr is None or v_arr is None or t_arr.size == 0:
                 continue
-            t_d, v_d = _decimate_trace_xy(t_arr, v_arr, max_points=max_points_per_run)
+            t_d, v_d = _decimate_trace_xy(t_arr, v_arr, max_points=max_points_per_run, is_flag=ch.is_flag)
             if is_fps and not is_strip:
                 pos = np.isfinite(v_d) & (v_d > 0.05)
                 if not np.any(pos):
@@ -1123,6 +1160,8 @@ def build_l3_overlay_series(
     for ch in channels:
         per_cap = traces_by_channel.get(ch.id) or {}
         is_strip = ch.render_target == "strip"
+        if is_fps and not is_strip and not ch.invert_for_fps:
+            continue
         matched_cid: int | None = None
         t_arr: np.ndarray | None = None
         v_arr: np.ndarray | None = None
@@ -1133,7 +1172,7 @@ def build_l3_overlay_series(
                 break
         if t_arr is None or v_arr is None or t_arr.size == 0:
             continue
-        t_d, v_d = _decimate_trace_xy(t_arr, v_arr, max_points=max_points)
+        t_d, v_d = _decimate_trace_xy(t_arr, v_arr, max_points=max_points, is_flag=ch.is_flag)
         if is_fps and not is_strip:
             pos = np.isfinite(v_d) & (v_d > 0.05)
             if not np.any(pos):

@@ -51,8 +51,8 @@ def format_system_profile_label(profile: dict[str, Any] | None) -> str:
     return base
 
 
-def _safe_float(val: Any) -> float | None:
-    if val is None:
+def safe_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         f = float(val)
@@ -61,7 +61,7 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
-def _dominant_str(values: Sequence[str | None]) -> str | None:
+def dominant_str(values: Sequence[str | None]) -> str | None:
     cleaned = [str(v).strip() for v in values if v and str(v).strip()]
     if not cleaned:
         return None
@@ -71,6 +71,10 @@ def _dominant_str(values: Sequence[str | None]) -> str | None:
         if counts[item] == best:
             return item
     return cleaned[0]
+
+
+_safe_float = safe_float
+_dominant_str = dominant_str
 
 
 def _fmt_hz(val: float) -> str:

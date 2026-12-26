@@ -10,21 +10,36 @@ _KEY_SANITIZE_RX = re.compile(r"[^a-z0-9]+")
 
 _ACRONYM_TOKENS: dict[str, str] = {
     "ao": "AO",
+    "api": "API",
+    "cpu": "CPU",
     "dlss": "DLSS",
     "dof": "DoF",
     "fov": "FOV",
+    "fps": "FPS",
     "fsr": "FSR",
+    "fxaa": "FXAA",
     "gi": "GI",
+    "gpu": "GPU",
     "hdr": "HDR",
+    "ingame": "In-Game",
     "lod": "LOD",
+    "lsfg": "LSFG",
     "msaa": "MSAA",
+    "os": "OS",
     "pt": "PT",
+    "ram": "RAM",
     "rt": "RT",
     "rtao": "RTAO",
     "rtgi": "RTGI",
+    "rtx": "RTX",
+    "smaa": "SMAA",
+    "ssao": "SSAO",
     "ssr": "SSR",
     "taa": "TAA",
     "tsr": "TSR",
+    "vram": "VRAM",
+    "vrr": "VRR",
+    "vsync": "V-Sync",
     "xess": "XeSS",
 }
 
@@ -369,6 +384,28 @@ def parse_json_dict(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def canonical_json_str(value: Any) -> str | None:
+    """Serialize a dict/JSON string/value to a deterministic sorted-key JSON string, or None if empty."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            parsed = json.loads(s)
+        except json.JSONDecodeError:
+            return s
+        if isinstance(parsed, dict) and not parsed:
+            return None
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+    if isinstance(value, dict):
+        if not value:
+            return None
+        return json.dumps(value, sort_keys=True, ensure_ascii=False)
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
 def parse_allowed_values(raw: Any) -> list[str]:
     """Parse an ordered list (or JSON array string) of allowed choice values, preserving exact order."""
     items: list[Any]
@@ -599,25 +636,6 @@ def setting_value_sort_key(setting_def: dict[str, Any] | None, value: Any) -> tu
     if s in _STANDARD_TIER_ORDER:
         return (0, _STANDARD_TIER_ORDER[s])
     return (1, s)
-
-
-def index_setting_defs_by_app(
-    setting_defs: Sequence[dict[str, Any]] | None,
-) -> dict[int, list[dict[str, Any]]]:
-    """Group application_setting_def rows by application_id in explicit sort_order."""
-    by_app: dict[int, list[dict[str, Any]]] = {}
-    for sd in setting_defs or ():
-        aid = sd.get("application_id")
-        if aid in (None, ""):
-            continue
-        item = dict(sd)
-        item["allowed_values"] = parse_allowed_values(
-            sd.get("allowed_values") if "allowed_values" in sd else sd.get("allowed_values_json")
-        )
-        by_app.setdefault(int(aid), []).append(item)
-    for lst in by_app.values():
-        lst.sort(key=lambda d: (int(d.get("sort_order") or 0), int(d.get("id") or 0)))
-    return by_app
 
 
 def diff_case_settings(

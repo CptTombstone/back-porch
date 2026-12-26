@@ -25,7 +25,8 @@ from analysis.settings import (
     is_reconstruction_tech,
     parse_json_dict,
 )
-from db import populate_provenance_fields
+from db import iter_id_chunks, populate_provenance_fields
+from identity import format_hardware_owner_label
 
 
 class _MixedSentinel:
@@ -1146,23 +1147,15 @@ def _load_scenes(ref_data: dict[str, Any], parent_app_ids: Any = None) -> list[t
     return out
 
 
-def _with_hw_owner_suffix(label: str, row: dict[str, Any], ref_data: dict[str, Any]) -> str:
-    local_id = str(ref_data.get("local_author_id") or "").strip()
-    aid = str(row.get("author_id") or "").strip()
-    if local_id and aid and aid != local_id:
-        owner = str(row.get("author_name") or "").strip() or "Imported"
-        return f"{label} ({owner})"
-    return label
-
-
 def _load_displays(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    local_id = ref_data.get("local_author_id")
     return [
         (
             int(d["id"]),
-            _with_hw_owner_suffix(
+            format_hardware_owner_label(
                 f"{d['model']} ({d['display_panel_type']}, {d['max_refresh_rate']:g}Hz)",
                 d,
-                ref_data,
+                local_id,
             ),
         )
         for d in (ref_data.get("displays") or [])
@@ -1170,10 +1163,11 @@ def _load_displays(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[
 
 
 def _load_systems(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    local_id = ref_data.get("local_author_id")
     return [(None, "None")] + [
         (
             int(s["id"]),
-            _with_hw_owner_suffix(format_system_profile_label(s) or f"Profile #{s['id']}", s, ref_data),
+            format_hardware_owner_label(format_system_profile_label(s) or f"Profile #{s['id']}", s, local_id),
         )
         for s in (ref_data.get("system_profiles") or [])
     ]
@@ -1188,13 +1182,14 @@ def _load_gpu_drivers(ref_data: dict[str, Any], _parent: Any = None) -> list[tup
 
 
 def _load_os(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    local_id = ref_data.get("local_author_id")
     return [(None, "None")] + [
         (
             int(o["id"]),
-            _with_hw_owner_suffix(
+            format_hardware_owner_label(
                 " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p),
                 o,
-                ref_data,
+                local_id,
             ),
         )
         for o in (ref_data.get("operating_systems") or [])
@@ -1202,8 +1197,9 @@ def _load_os(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, s
 
 
 def _load_peripherals(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+    local_id = ref_data.get("local_author_id")
     return [(None, "None")] + [
-        (int(p["id"]), _with_hw_owner_suffix(f"{p['model']} ({p['type']})", p, ref_data))
+        (int(p["id"]), format_hardware_owner_label(f"{p['model']} ({p['type']})", p, local_id))
         for p in (ref_data.get("peripherals") or [])
     ]
 
@@ -1592,7 +1588,7 @@ def build_bulk_patch(
             new_val = bool(new_val)
         elif k == "tested_refresh_rate_hz":
             new_val = float(new_val) if new_val not in (None, "") else None
-        elif k == "input_action":
+        elif k in ("input_action", "gpu_driver_version"):
             s = str(new_val).strip() if new_val is not None else ""
             new_val = s or None
         elif k == "input_stimulus":
@@ -2009,18 +2005,19 @@ def load_project_case_signatures(conn: sqlite3.Connection, project_id: int) -> s
     if not rows:
         return set()
     cids = [int(r["id"]) for r in rows]
-    placeholders = ", ".join("?" for _ in cids)
     stack_by_case: dict[int, list[int]] = {cid: [] for cid in cids}
-    for lnk in conn.execute(
-        f"""
-        SELECT test_case_id, tech_config_id
-        FROM lnk_case_tech_config
-        WHERE test_case_id IN ({placeholders})
-        ORDER BY test_case_id ASC, pipeline_order ASC;
-        """,
-        cids,
-    ):
-        stack_by_case[int(lnk["test_case_id"])].append(int(lnk["tech_config_id"]))
+    for chunk in iter_id_chunks(cids):
+        placeholders = ", ".join("?" for _ in chunk)
+        for lnk in conn.execute(
+            f"""
+            SELECT test_case_id, tech_config_id
+            FROM lnk_case_tech_config
+            WHERE test_case_id IN ({placeholders})
+            ORDER BY test_case_id ASC, pipeline_order ASC;
+            """,
+            chunk,
+        ):
+            stack_by_case[int(lnk["test_case_id"])].append(int(lnk["tech_config_id"]))
 
     sigs: set[tuple[Any, ...]] = set()
     for r in rows:
@@ -2045,11 +2042,15 @@ def apply_bulk_patch(
     if not unique_ids or (not fields and tech_ids is None):
         return 0
 
-    placeholders = ", ".join("?" for _ in unique_ids)
-    rows = conn.execute(
-        f"SELECT id, project_id, application_id, application_preset_id FROM test_case WHERE id IN ({placeholders});",
-        unique_ids,
-    ).fetchall()
+    rows: list[sqlite3.Row] = []
+    for chunk in iter_id_chunks(unique_ids):
+        ph = ", ".join("?" for _ in chunk)
+        rows.extend(
+            conn.execute(
+                f"SELECT id, project_id, application_id, application_preset_id FROM test_case WHERE id IN ({ph});",
+                chunk,
+            ).fetchall()
+        )
     if not rows:
         return 0
 
@@ -2114,6 +2115,26 @@ def apply_bulk_patch(
 
     if tech_ids is not None:
         norm_tech = list(normalize_tech_stack(tech_ids))
+        if len(norm_tech) >= 2:
+            recon_names: list[str] = []
+            for t_chunk in iter_id_chunks(norm_tech):
+                tph = ", ".join("?" for _ in t_chunk)
+                for trow in conn.execute(
+                    f"""
+                    SELECT t.name, t.stage_category, t.upscales_frames, t.denoises_frames
+                    FROM pipeline_tech_config cfg
+                    JOIN pipeline_technology t ON t.id = cfg.technology_id
+                    WHERE cfg.id IN ({tph});
+                    """,
+                    t_chunk,
+                ).fetchall():
+                    if is_reconstruction_tech(dict(trow)):
+                        recon_names.append(str(trow["name"]))
+            if len(recon_names) > 1:
+                raise ValueError(
+                    "Pipeline tech stack cannot combine multiple mutually-exclusive reconstruction stages "
+                    f"({', '.join(recon_names)})."
+                )
         fields["tech_stack_key"] = tech_stack_key(norm_tech)
     else:
         norm_tech = None
@@ -2121,17 +2142,23 @@ def apply_bulk_patch(
     updated = len(rows)
     if fields:
         set_clause = ", ".join(f"{col} = ?" for col in fields)
-        cur = conn.execute(
-            f"UPDATE test_case SET {set_clause} WHERE id IN ({placeholders});",
-            [*fields.values(), *unique_ids],
-        )
-        updated = max(0, int(cur.rowcount or 0))
+        field_vals = list(fields.values())
+        updated = 0
+        for chunk in iter_id_chunks(unique_ids):
+            ph = ", ".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"UPDATE test_case SET {set_clause} WHERE id IN ({ph});",
+                [*field_vals, *chunk],
+            )
+            updated += max(0, int(cur.rowcount or 0))
 
     if norm_tech is not None:
-        conn.execute(
-            f"DELETE FROM lnk_case_tech_config WHERE test_case_id IN ({placeholders});",
-            unique_ids,
-        )
+        for chunk in iter_id_chunks(unique_ids):
+            ph = ", ".join("?" for _ in chunk)
+            conn.execute(
+                f"DELETE FROM lnk_case_tech_config WHERE test_case_id IN ({ph});",
+                chunk,
+            )
         if norm_tech:
             link_rows = [
                 (cid, cfg_id, order_idx)

@@ -558,7 +558,16 @@ def classify_bottleneck(
             stage_breakdown=breakdown,
         )
 
-    # 6. Mixed / Balanced fallback
+    # 6. Mixed / Balanced fallback (only when active GPU/CPU stage timings exist)
+    if not has_any_active:
+        return BottleneckResult(
+            label="Indeterminate",
+            severity="neutral",
+            severity_color="var(--ll-text-subtle)",
+            primary_ratio_pct=None,
+            detail_text=f"Insufficient active GPU/CPU stage timings to classify bottleneck. {_stage_summary_str()}",
+            stage_breakdown=breakdown,
+        )
     pct = round(min(100.0, gpu_ratio * 100.0), 1) if gpu_ratio is not None else None
     return BottleneckResult(
         label="Mixed / Balanced",

@@ -27,6 +27,7 @@ from db import (
     get_db_cache_token,
     read_cfx_frame_series_bulk,
     read_pm_frame_series_bulk,
+    schema_has_author_provenance,
 )
 import services
 from stats import compute_cluster_ci95, compute_latency_stats, compute_pooled_ci95, compute_series_ci95
@@ -191,11 +192,8 @@ def _lru_put(
             cache.popitem(last=False)
 
 
-def _db_version_key(conn: sqlite3.Connection) -> tuple[str, int] | None:
-    tok = get_db_cache_token(conn)
-    if tok is None:
-        return None
-    return (str(tok[0]), int(tok[1]))
+def _db_version_key(conn: sqlite3.Connection) -> tuple[Any, ...] | None:
+    return get_db_cache_token(conn)
 
 
 # --- Spike-Preserving Min/Max Downsampling ---
@@ -279,10 +277,14 @@ def list_compare_candidates(
             where_sql = "WHERE tc.project_id = ?" if pid_filter is not None else ""
             params: tuple[Any, ...] = (pid_filter,) if pid_filter is not None else ()
 
+            has_tc_author = schema_has_author_provenance(conn, "test_case")
+            has_run_author = schema_has_author_provenance(conn, "test_run")
+            tc_author_sel = "ha.display_name AS author_name," if has_tc_author else "NULL AS author_name,"
+            tc_author_join = "LEFT JOIN hub_author ha ON ha.author_id = tc.author_id" if has_tc_author else ""
             case_rows = conn.execute(
                 f"""
                 SELECT tc.*,
-                       ha.display_name AS author_name,
+                       {tc_author_sel}
                        p.name AS project_name,
                        a.title AS app_title,
                        a.executable_name AS app_executable,
@@ -295,7 +297,7 @@ def list_compare_candidates(
                        sc.route_notes AS scene_route_notes,
                        d.model AS display_model
                 FROM test_case tc
-                LEFT JOIN hub_author ha ON ha.author_id = tc.author_id
+                {tc_author_join}
                 JOIN project p ON p.id = tc.project_id
                 JOIN application a ON a.id = tc.application_id
                 LEFT JOIN application_version av ON av.id = tc.application_version_id
@@ -315,15 +317,25 @@ def list_compare_candidates(
                 stacks_by_case = services._load_tech_stacks_for_cases(conn, case_ids)
                 runs_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
                 all_run_ids: list[int] = []
+                run_author_sel = (
+                    "tr.author_id, rha.display_name AS author_name"
+                    if has_run_author
+                    else "NULL AS author_id, NULL AS author_name"
+                )
+                run_author_join = (
+                    "LEFT JOIN hub_author rha ON rha.author_id = tr.author_id"
+                    if has_run_author
+                    else ""
+                )
                 for i in range(0, len(case_ids), 500):
                     chunk = case_ids[i : i + 500]
                     ph = ", ".join("?" for _ in chunk)
                     for rr in conn.execute(
                         f"""
                         SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp,
-                               tr.author_id, rha.display_name AS author_name
+                               {run_author_sel}
                         FROM test_run tr
-                        LEFT JOIN hub_author rha ON rha.author_id = tr.author_id
+                        {run_author_join}
                         WHERE tr.test_case_id IN ({ph})
                         ORDER BY tr.test_case_id ASC, tr.id ASC;
                         """,
@@ -487,6 +499,7 @@ def list_compare_candidates(
                             "project_id": int(tc["project_id"]),
                             "project_name": str(tc.get("project_name") or f"Project #{tc['project_id']}"),
                             "tested_app": tc["tested_app"],
+                            "scene_name": tc.get("scene_name"),
                             "display_model": tc.get("display_model"),
                             "fg_technology": tc.get("fg_technology"),
                             "fg_mode": tc.get("fg_mode"),
@@ -520,9 +533,15 @@ def list_compare_candidates(
                     while len(_CANDIDATES_LRU) > _CANDIDATES_LRU_MAX:
                         _CANDIDATES_LRU.popitem(last=False)
 
+    def _clone_candidate(tc: dict[str, Any]) -> dict[str, Any]:
+        c = dict(tc)
+        c["runs"] = [dict(r) for r in (tc.get("runs") or ())]
+        c["stats"] = dict(tc.get("stats") or {})
+        return c
+
     q = (search or "").strip().lower()
     if not q:
-        return list(base_list)
+        return [_clone_candidate(tc) for tc in base_list]
 
     filtered: list[dict[str, Any]] = []
     for tc in base_list:
@@ -542,7 +561,7 @@ def list_compare_candidates(
             ]
         ).lower()
         if q in haystack:
-            filtered.append(tc)
+            filtered.append(_clone_candidate(tc))
     return filtered
 
 
@@ -1070,8 +1089,8 @@ def compute_compare_bars(
                 ci_low: float | None = None
                 ci_high: float | None = None
                 ci_half: float | None = None
-                if agg_key in ("geomean", "mean"):
-                    if len(run_arrays) >= 2:
+                if agg_key in ("geomean", "mean") and run_arrays:
+                    if len(run_arrays) >= 2 or agg_key == "geomean":
                         ci = compute_cluster_ci95(run_arrays)
                         if agg_key == "geomean" and ci["geomean_ci_low"] is not None and ci["geomean_ci_high"] is not None:
                             ci_low = float(ci["geomean_ci_low"])

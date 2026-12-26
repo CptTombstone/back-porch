@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterable, Sequence
 import hashlib
 import json
@@ -66,6 +66,7 @@ from analysis.settings import (
     COMMON_SETTING_TEMPLATES,
     PIPELINE_STAGE_CATEGORIES,
     SETTING_VALUE_TYPES,
+    canonical_json_str,
     canonical_overrides_json,
     default_render_scale_for_mode,
     format_model_preset,
@@ -98,6 +99,7 @@ from db import (
     build_pipeline_config_slug,
     compact_database_file,
     deduplicate_catalog_slug,
+    format_hardware_owner_label,
     get_cfx_frame_count,
     get_connection,
     get_database_storage_stats,
@@ -106,6 +108,7 @@ from db import (
     get_db_local_author_id,
     get_env_bool,
     get_pm_frame_count,
+    iter_id_chunks,
     load_or_create_local_author,
     make_frame_sample_id,
     populate_provenance_fields,
@@ -113,8 +116,11 @@ from db import (
     read_hwinfo_summaries,
     read_pm_frame_series_bulk,
     save_local_author,
+    schema_has_author_provenance,
     slugify_catalog_key,
+    sort_hardware_local_first,
     split_frame_sample_id,
+    table_names,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
     upsert_author,
@@ -225,18 +231,7 @@ def _opt_num(val: Any, cast: Callable[[Any], Any]) -> Any:
     return cast(val) if val not in (None, "") else None
 
 
-def _canonical_json(raw: Any) -> str | None:
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return None
-    if isinstance(raw, dict):
-        return json.dumps(raw, sort_keys=True) if raw else None
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return json.dumps(parsed, sort_keys=True) if parsed else None
-    except (TypeError, json.JSONDecodeError):
-        pass
-    return str(raw).strip() or None
+_canonical_json = canonical_json_str
 
 
 def _upsert_row(
@@ -672,8 +667,9 @@ _SUMMARY_CACHE_LOCK = threading.Lock()
 _PROJECT_CASES_CACHE: dict[tuple[Any, int], tuple[list[dict[str, Any]], dict[str, Any]]] = {}
 _REF_DATA_CACHE: dict[Any, dict[str, list[dict[str, Any]]]] = {}
 _PROJECTS_LIST_CACHE: dict[Any, list[dict[str, Any]]] = {}
-# Per-capture immutable sample/breakdown/stats cache keyed by (db_key, source_system, capture_id)
-_CAPTURE_SAMPLES_CACHE: dict[tuple[str, str, int], dict[str, Any]] = {}
+# Per-capture immutable sample/breakdown/stats LRU cache keyed by (db_key, source_system, capture_id)
+_CAPTURE_SAMPLES_CACHE: OrderedDict[tuple[str, str, int], dict[str, Any]] = OrderedDict()
+_CAPTURE_SAMPLES_CACHE_MAX = 512
 # Last db_mutation_version written by services.py (detects out-of-band raw SQL writes cleanly)
 _KNOWN_SERVICES_MUTATION_VER: dict[str, int] = {}
 _CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0, "capture_hits": 0, "capture_misses": 0}
@@ -699,10 +695,6 @@ def _record_profile(stage: str, metrics: dict[str, Any]) -> None:
         tot = metrics.get("total_ms")
         if isinstance(tot, (int, float)) and tot >= 50.0:
             _PROFILE_LOGGER.warning("[slow:%s] %.1f ms", stage, float(tot))
-
-
-def get_last_profile() -> dict[str, dict[str, Any]]:
-    return {k: dict(v) for k, v in _LAST_PROFILE.items()}
 
 
 def invalidate_summary_cache() -> None:
@@ -925,8 +917,10 @@ def _ensure_captures_cached(
     if db_key is not None:
         with _SUMMARY_CACHE_LOCK:
             for cid, src in uniq_pairs:
-                hit = _CAPTURE_SAMPLES_CACHE.get((db_key, src, cid))
+                ck = (db_key, src, cid)
+                hit = _CAPTURE_SAMPLES_CACHE.get(ck)
                 if hit is not None:
+                    _CAPTURE_SAMPLES_CACHE.move_to_end(ck)
                     result[(cid, src)] = hit
                     _CACHE_STATS["capture_hits"] += 1
                 else:
@@ -1157,7 +1151,11 @@ def _ensure_captures_cached(
     if db_key is not None and newly_loaded:
         with _SUMMARY_CACHE_LOCK:
             for (cid, src), entry in newly_loaded.items():
-                _CAPTURE_SAMPLES_CACHE[(db_key, src, cid)] = entry
+                ck = (db_key, src, cid)
+                _CAPTURE_SAMPLES_CACHE[ck] = entry
+                _CAPTURE_SAMPLES_CACHE.move_to_end(ck)
+                while len(_CAPTURE_SAMPLES_CACHE) > _CAPTURE_SAMPLES_CACHE_MAX:
+                    _CAPTURE_SAMPLES_CACHE.popitem(last=False)
 
     result.update(newly_loaded)
     log_slow_operation(
@@ -1427,22 +1425,13 @@ def _persist_run_environment_conn(
         return False
 
 
-def upsert_run_environment(capture_id: int, run_environment: dict[str, Any]) -> bool:
-    """Public helper to upsert one ``sat_run_environment`` satellite record for a capture."""
-    with get_connection() as conn:
-        ok = _persist_run_environment_conn(conn, int(capture_id), run_environment)
-    if ok:
-        _mark_services_mutation(ref_data_changed=True)
-    return ok
-
-
 def _load_run_environments_for_runs(
     conn: sqlite3.Connection,
     run_ids: Sequence[int],
 ) -> dict[int, dict[str, Any]]:
     """Direct indexed fetch of ``sat_run_environment`` rows for Level 2/3 run inspection (never hot-path lists)."""
     uniq_runs = sorted({int(r) for r in run_ids if r is not None})
-    if not uniq_runs:
+    if not uniq_runs or "sat_run_environment" not in table_names(conn):
         return {}
     out: dict[int, dict[str, Any]] = {}
     for i in range(0, len(uniq_runs), 500):
@@ -1808,55 +1797,45 @@ def _load_project_latency_samples_fast(
 # --- Reference Data ---
 
 
-def sort_hardware_local_first(
-    items: Sequence[dict[str, Any]],
-    local_author_id: str | None,
-) -> list[dict[str, Any]]:
-    """Sort Tier 2 hardware rows with local-owner rows first (preserving descending ID within each group)."""
-    local_id = str(local_author_id or "").strip()
-
-    def _key(row: dict[str, Any]) -> tuple[int, int]:
-        aid = str(row.get("author_id") or "").strip()
-        is_remote = 1 if (local_id and aid and aid != local_id) else 0
-        return (is_remote, -int(row.get("id") or 0))
-
-    return sorted([dict(r) for r in items], key=_key)
-
-
-def format_hardware_owner_label(
-    base_label: str,
-    item: dict[str, Any],
-    local_author_id: str | None,
-) -> str:
-    """Append `(<Author Name>)` to hardware dropdown labels when owned by a remote author."""
-    local_id = str(local_author_id or "").strip()
-    aid = str(item.get("author_id") or "").strip()
-    if local_id and aid and aid != local_id:
-        owner = str(item.get("author_name") or "").strip() or "Imported"
-        return f"{base_label} ({owner})"
-    return base_label
-
-
 def get_identity_summary() -> dict[str, Any]:
     """Return local persona, DB instance ID, and per-author project/case/capture counts."""
     with get_connection() as conn:
         instance_id = get_db_instance_id(conn) or ""
         local_author_id = get_db_local_author_id(conn) or ""
+        has_hub_author = "hub_author" in table_names(conn)
 
-        authors_rows = conn.execute(
-            """
-            SELECT ha.author_id,
-                   ha.display_name,
-                   ha.created_at,
-                   ha.updated_at,
-                   (SELECT COUNT(*) FROM project p WHERE p.author_id = ha.author_id) AS project_count,
-                   (SELECT COUNT(*) FROM test_case tc WHERE tc.author_id = ha.author_id) AS case_count,
-                   (SELECT COUNT(*) FROM hub_capture hc WHERE hc.author_id = ha.author_id) AS capture_count
-            FROM hub_author ha
-            ORDER BY CASE WHEN ha.author_id = ? THEN 0 ELSE 1 END ASC, LOWER(ha.display_name) ASC;
-            """,
-            (local_author_id,),
-        ).fetchall()
+        if has_hub_author:
+            proj_cnt_sql = (
+                "(SELECT COUNT(*) FROM project p WHERE p.author_id = ha.author_id)"
+                if schema_has_author_provenance(conn, "project")
+                else "0"
+            )
+            case_cnt_sql = (
+                "(SELECT COUNT(*) FROM test_case tc WHERE tc.author_id = ha.author_id)"
+                if schema_has_author_provenance(conn, "test_case")
+                else "0"
+            )
+            cap_cnt_sql = (
+                "(SELECT COUNT(*) FROM hub_capture hc WHERE hc.author_id = ha.author_id)"
+                if schema_has_author_provenance(conn, "hub_capture")
+                else "0"
+            )
+            authors_rows = conn.execute(
+                f"""
+                SELECT ha.author_id,
+                       ha.display_name,
+                       ha.created_at,
+                       ha.updated_at,
+                       {proj_cnt_sql} AS project_count,
+                       {case_cnt_sql} AS case_count,
+                       {cap_cnt_sql} AS capture_count
+                FROM hub_author ha
+                ORDER BY CASE WHEN ha.author_id = ? THEN 0 ELSE 1 END ASC, LOWER(ha.display_name) ASC;
+                """,
+                (local_author_id,),
+            ).fetchall()
+        else:
+            authors_rows = []
 
         authors = [
             {
@@ -2028,26 +2007,40 @@ def get_reference_data() -> dict[str, Any]:
                 cached = _REF_DATA_CACHE.get(token)
                 if cached is not None:
                     return _clone_ref_data(cached)
+        existing_tables = table_names(conn)
+        has_hub_author = "hub_author" in existing_tables
+        for hw_key, tbl, alias in (
+            ("operating_systems", "operating_system", "o"),
+            ("system_profiles", "system_profile", "sp"),
+            ("displays", "display", "d"),
+            ("peripherals", "peripheral", "p"),
+        ):
+            if not schema_has_author_provenance(conn, tbl):
+                queries[hw_key] = f"SELECT {alias}.*, NULL AS author_name FROM {tbl} {alias} ORDER BY {alias}.id DESC;"
         fresh: dict[str, Any] = {
             key: [dict(r) for r in conn.execute(sql)]
             for key, sql in queries.items()
         }
         local_author_id = get_db_local_author_id(conn) or ""
-        authors_list = [
-            {
-                "author_id": str(r["author_id"]),
-                "display_name": str(r["display_name"]),
-                "is_local": bool(local_author_id and str(r["author_id"]) == local_author_id),
-            }
-            for r in conn.execute(
-                """
-                SELECT author_id, display_name
-                FROM hub_author
-                ORDER BY CASE WHEN author_id = ? THEN 0 ELSE 1 END ASC, LOWER(display_name) ASC;
-                """,
-                (local_author_id,),
-            ).fetchall()
-        ]
+        authors_list = (
+            [
+                {
+                    "author_id": str(r["author_id"]),
+                    "display_name": str(r["display_name"]),
+                    "is_local": bool(local_author_id and str(r["author_id"]) == local_author_id),
+                }
+                for r in conn.execute(
+                    """
+                    SELECT author_id, display_name
+                    FROM hub_author
+                    ORDER BY CASE WHEN author_id = ? THEN 0 ELSE 1 END ASC, LOWER(display_name) ASC;
+                    """,
+                    (local_author_id,),
+                ).fetchall()
+            ]
+            if has_hub_author
+            else []
+        )
         fresh["local_author_id"] = local_author_id
         fresh["authors"] = authors_list
         fresh["is_multi_author"] = len(authors_list) > 1
@@ -2060,19 +2053,29 @@ def get_reference_data() -> dict[str, Any]:
                 hw_row["is_local_owner"] = not bool(local_author_id and aid and aid != local_author_id)
             fresh[hw_key] = sorted_hw
         # Lightweight distinct GPU driver versions (test_case + sat_run_environment) for matrix sweeps
-        drv_rows = conn.execute(
-            """
-            SELECT DISTINCT TRIM(gpu_driver_version) AS drv
-            FROM (
-                SELECT gpu_driver_version FROM test_case
+        if "sat_run_environment" in existing_tables:
+            drv_rows = conn.execute(
+                """
+                SELECT DISTINCT TRIM(gpu_driver_version) AS drv
+                FROM (
+                    SELECT gpu_driver_version FROM test_case
+                    WHERE gpu_driver_version IS NOT NULL AND TRIM(gpu_driver_version) != ''
+                    UNION
+                    SELECT gpu_driver_version FROM sat_run_environment
+                    WHERE gpu_driver_version IS NOT NULL AND TRIM(gpu_driver_version) != ''
+                )
+                ORDER BY drv DESC;
+                """
+            ).fetchall()
+        else:
+            drv_rows = conn.execute(
+                """
+                SELECT DISTINCT TRIM(gpu_driver_version) AS drv
+                FROM test_case
                 WHERE gpu_driver_version IS NOT NULL AND TRIM(gpu_driver_version) != ''
-                UNION
-                SELECT gpu_driver_version FROM sat_run_environment
-                WHERE gpu_driver_version IS NOT NULL AND TRIM(gpu_driver_version) != ''
-            )
-            ORDER BY drv DESC;
-            """
-        ).fetchall()
+                ORDER BY drv DESC;
+                """
+            ).fetchall()
         fresh["gpu_driver_versions"] = [str(r["drv"]) for r in drv_rows if str(r["drv"]).strip()]
         if token is not None:
             with _SUMMARY_CACHE_LOCK:
@@ -2457,6 +2460,7 @@ def append_allowed_value_to_setting_def(setting_def_id: int, new_value: str) -> 
     if not val:
         raise ValueError("Choice value cannot be empty.")
     sd_id = int(setting_def_id)
+    changed = False
     with get_connection() as conn:
         row = conn.execute(
             "SELECT id, value_type, allowed_values_json FROM application_setting_def WHERE id = ?;",
@@ -2471,12 +2475,10 @@ def append_allowed_value_to_setting_def(setting_def_id: int, new_value: str) -> 
                 "UPDATE application_setting_def SET allowed_values_json = ? WHERE id = ?;",
                 (json.dumps(allowed), sd_id),
             )
-            _mark_services_mutation(ref_data_changed=True)
-        return allowed
-
-
-def delete_application_setting_def(setting_def_id: int) -> None:
-    delete_reference_item("application_setting_def", int(setting_def_id))
+            changed = True
+    if changed:
+        _mark_services_mutation(ref_data_changed=True)
+    return allowed
 
 
 def is_tech_compatible_for_app(
@@ -3310,23 +3312,6 @@ def get_or_init_project_queue(
     return queue_dict
 
 
-def sync_queue_with_project_cases(
-    project_id: int,
-    *,
-    block_by_scene: bool | None = None,
-    rng: Any = None,
-) -> bool:
-    """Sync the active RCBD block with current active test cases without disturbing completed/skipped slots."""
-    pid = int(project_id)
-    with get_connection() as conn:
-        mutated = _sync_queue_with_project_cases_conn(
-            conn, pid, block_by_scene=block_by_scene, rng=rng
-        )
-    if mutated:
-        _mark_services_mutation(affected_project_ids=[pid])
-    return mutated
-
-
 def complete_queue_step_for_run(
     project_id: int,
     test_case_id: int,
@@ -3398,25 +3383,6 @@ def check_live_session_conflict(
             int(test_case_id),
             resolver=resolver,
         )
-
-
-def save_run_session_snapshot(
-    run_id: int,
-    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None,
-) -> None:
-    """Persist or enrich composite game/scaler process session columns on an existing test_run."""
-    session_fields = _normalize_session_fields(process_snapshot)
-    if not session_fields:
-        return
-    proj_id: int | None = None
-    with get_connection() as conn:
-        row = conn.execute("SELECT test_case_id FROM test_run WHERE id = ?;", (int(run_id),)).fetchone()
-        if not row:
-            return
-        proj_id = _project_id_for_case(conn, int(row["test_case_id"]))
-        _enrich_run_session_fields_conn(conn, int(run_id), session_fields)
-    if proj_id is not None:
-        _mark_services_mutation(affected_project_ids=[proj_id])
 
 
 def delete_project(project_id: int) -> None:
@@ -3625,10 +3591,13 @@ def list_test_cases_with_stats(
         ).fetchone()
         target_runs = int(proj["target_runs_per_case"]) if proj else 3
 
+        has_tc_author = schema_has_author_provenance(conn, "test_case")
+        tc_author_sel = "ha.display_name AS author_name," if has_tc_author else "NULL AS author_name,"
+        tc_author_join = "LEFT JOIN hub_author ha ON ha.author_id = tc.author_id" if has_tc_author else ""
         rows = conn.execute(
-            """
+            f"""
             SELECT tc.*,
-                   ha.display_name AS author_name,
+                   {tc_author_sel}
                    a.title AS app_title,
                    a.executable_name AS app_executable,
                    COALESCE(av.version_label, a.version) AS app_version,
@@ -3643,7 +3612,7 @@ def list_test_cases_with_stats(
                    sp.gpu_idle_power_w,
                    sp.gpu_tdp_w
             FROM test_case tc
-            LEFT JOIN hub_author ha ON ha.author_id = tc.author_id
+            {tc_author_join}
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_version av ON av.id = tc.application_version_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
@@ -3995,6 +3964,9 @@ def list_test_cases_with_stats(
         # Build per-run telemetry series, source provenance & distribution summaries
         run_series: dict[str, list[float]] = defaultdict(list)
         run_sources: dict[str, set[str]] = defaultdict(set)
+        pres_ft_ms_runs: list[float] = []
+        disp_ft_ms_runs: list[float] = []
+        eff_ft_ms_runs: list[float] = []
 
         def _rec_src(metric_k: str, *srcs: str | None) -> None:
             for s in srcs:
@@ -4030,14 +4002,17 @@ def list_test_cases_with_stats(
                 run_series["vram_used_mb"].append(float(r_vram))
                 _rec_src("vram_used_mb", hw_src)
             if r_pres is not None and float(r_pres) > 0.0:
+                pres_ft_ms_runs.append(float(r_pres))
                 run_series["presented_fps"].append(1000.0 / float(r_pres))
                 _rec_src("presented_fps", ft_src)
             if r_disp is not None and float(r_disp) > 0.0:
+                disp_ft_ms_runs.append(float(r_disp))
                 run_series["displayed_fps"].append(1000.0 / float(r_disp))
                 _rec_src("displayed_fps", ft_src)
 
             r_eff_fps = extract_effective_fps(rt)
             if r_eff_fps is not None and r_eff_fps > 0.0:
+                eff_ft_ms_runs.append(1000.0 / float(r_eff_fps))
                 run_series["effective_fps"].append(float(r_eff_fps))
                 _rec_src("effective_fps", ft_src)
                 if r_pwr is not None and float(r_pwr) > 0.0:
@@ -4064,7 +4039,16 @@ def list_test_cases_with_stats(
                 _rec_src("mj_per_frame", hw_src, ft_src)
 
         tc["telemetry_run_values"] = {k: vals for k, vals in run_series.items() if vals}
-        tc["telemetry_stats"] = {k: compute_latency_stats(vals) for k, vals in run_series.items() if vals}
+        tel_stats = {k: compute_latency_stats(vals) for k, vals in run_series.items() if vals}
+        # Preserve harmonic FPS invariant (1000 / mean(ft_ms)) on pooled FPS means
+        for fps_key, ft_list in (
+            ("effective_fps", eff_ft_ms_runs),
+            ("displayed_fps", disp_ft_ms_runs),
+            ("presented_fps", pres_ft_ms_runs),
+        ):
+            if fps_key in tel_stats and ft_list:
+                tel_stats[fps_key]["mean"] = 1000.0 / float(np.mean(ft_list))
+        tc["telemetry_stats"] = tel_stats
         tc["telemetry_sources"] = {k: sorted(srcs) for k, srcs in run_sources.items() if srcs}
 
     classes = {g["measurement_class"] for g in omnibus_groups if g.get("measurement_class")}
@@ -4287,15 +4271,15 @@ def apply_bulk_case_patch(case_ids: list[int] | tuple[int, ...], patch: dict[str
     unique_ids = sorted({int(cid) for cid in case_ids})
     touched_pids: set[int] = set()
     with get_connection() as conn:
-        if unique_ids:
-            ph = ", ".join("?" for _ in unique_ids)
-            touched_pids = {
+        for chunk in iter_id_chunks(unique_ids):
+            ph = ", ".join("?" for _ in chunk)
+            touched_pids.update(
                 int(r[0])
                 for r in conn.execute(
                     f"SELECT DISTINCT project_id FROM test_case WHERE id IN ({ph});",
-                    unique_ids,
+                    chunk,
                 ).fetchall()
-            }
+            )
         updated = _apply_bulk_patch_conn(conn, case_ids, patch)
         if updated > 0:
             for pid_t in touched_pids:
@@ -4717,10 +4701,11 @@ def _compute_fps_stats(
         [float(v) for v in fps_vals if v is not None and np.isfinite(float(v)) and float(v) > 0.0],
         dtype=np.float64,
     )
-    if ft_arr.size == 0 and arr.size > 0:
-        ft_arr = 1000.0 / arr
-    elif arr.size == 0 and ft_arr.size > 0:
+    if ft_arr.size > 0:
+        # Derive exact distribution stats from the full un-downsampled frametime array whenever available
         arr = np.clip(1000.0 / ft_arr, 0.1, 2000.0)
+    elif arr.size > 0:
+        ft_arr = 1000.0 / arr
 
     if arr.size == 0 and ft_arr.size == 0:
         return {
@@ -5084,11 +5069,19 @@ def list_test_runs(
                         fp = float(pwr)
                         fb_max_power = fp if fb_max_power is None else max(fb_max_power, fp)
 
+        has_run_author = schema_has_author_provenance(conn, "test_run")
         run_rows = conn.execute(
             """
             SELECT tr.*, ha.display_name AS author_name
             FROM test_run tr
             LEFT JOIN hub_author ha ON ha.author_id = tr.author_id
+            WHERE tr.test_case_id = ?
+            ORDER BY tr.id ASC;
+            """
+            if has_run_author
+            else """
+            SELECT tr.*, NULL AS author_name
+            FROM test_run tr
             WHERE tr.test_case_id = ?
             ORDER BY tr.id ASC;
             """,
@@ -5583,6 +5576,13 @@ def list_test_runs(
         eff_pct = proj_pct
         eff_abs = proj_abs
 
+    explicit_abs = (ci_target_abs is not None) or (ci_target is not None) or (target_moe_ms is not None)
+    eff_abs_for_domain: float | None = (
+        eff_abs
+        if (explicit_abs or active_spec.domain in ("latency_hw", "latency_sw", "frametime", "pacing"))
+        else None
+    )
+
     if active_spec.domain in ("latency_hw", "latency_sw"):
         run_consistency = compute_run_consistency(
             agg_runs,
@@ -5594,18 +5594,27 @@ def list_test_runs(
             ci_target_abs=eff_abs,
         )
     elif active_spec.domain in ("framerate", "frametime"):
-        ft_run_series = [
-            (r, ft_arrays_by_run[int(r["id"])])
-            for r in fps_source_runs
-            if ft_arrays_by_run.get(int(r["id"]), np.empty(0)).size >= 1
-        ]
+        if active_spec.estimator in ("p99_fps", "p999_fps", "p99", "p999"):
+            ft_run_series: list[tuple[dict[str, Any], Any]] = []
+            for r in fps_source_runs:
+                arr_ft = ft_arrays_by_run.get(int(r["id"]), np.empty(0))
+                if arr_ft.size >= 1:
+                    val_scalar = compute_metric_from_frametimes(arr_ft, active_spec.id)
+                    if math.isfinite(val_scalar):
+                        ft_run_series.append((r, [float(val_scalar)]))
+        else:
+            ft_run_series = [
+                (r, ft_arrays_by_run[int(r["id"])])
+                for r in fps_source_runs
+                if ft_arrays_by_run.get(int(r["id"]), np.empty(0)).size >= 1
+            ]
         run_consistency = compute_run_consistency(
             fps_source_runs,
             case_pattern=None,
             metric_spec=active_spec,
             ci_target_mode=eff_mode,
             ci_target_pct=eff_pct,
-            ci_target_abs=eff_abs,
+            ci_target_abs=eff_abs_for_domain,
             run_series=ft_run_series,
         )
     elif active_spec.domain == "efficiency":
@@ -5623,7 +5632,7 @@ def list_test_runs(
             metric_spec=active_spec,
             ci_target_mode=eff_mode,
             ci_target_pct=eff_pct,
-            ci_target_abs=eff_abs,
+            ci_target_abs=eff_abs_for_domain,
             run_series=eff_series,
         )
     else:
@@ -5639,7 +5648,7 @@ def list_test_runs(
             metric_spec=active_spec,
             ci_target_mode=eff_mode,
             ci_target_pct=eff_pct,
-            ci_target_abs=eff_abs,
+            ci_target_abs=eff_abs_for_domain,
             run_series=pacing_series,
         )
 
@@ -6575,6 +6584,7 @@ def _recompute_captures_waveforms(
                     """,
                     lat_updates,
                 )
+            chunk_projects: set[int] = set()
             if chunk_caps:
                 cph = ", ".join("?" for _ in chunk_caps)
                 p_rows = conn.execute(
@@ -6589,15 +6599,16 @@ def _recompute_captures_waveforms(
                 ).fetchall()
                 for pr in p_rows:
                     pid_i = int(pr["project_id"])
+                    chunk_projects.add(pid_i)
                     touched_projects.add(pid_i)
                     _touch_project(conn, pid_i)
                 touched_caps.update(chunk_caps)
+        if chunk_caps:
+            _mark_services_mutation(
+                affected_project_ids=chunk_projects,
+                evicted_capture_ids=chunk_caps,
+            )
 
-    if total_updated > 0:
-        _mark_services_mutation(
-            affected_project_ids=touched_projects,
-            evicted_capture_ids=touched_caps,
-        )
     return {
         "captures": len(touched_caps),
         "recomputed": total_updated,

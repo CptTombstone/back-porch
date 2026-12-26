@@ -5,6 +5,7 @@ from typing import Any, Callable
 
 from analysis.environment import format_system_profile_label
 from analysis.settings import (
+    _ACRONYM_TOKENS as _SHARED_SETTING_ACRONYMS,
     diff_case_settings,
     format_model_preset,
     format_preset_variant_clause,
@@ -12,6 +13,7 @@ from analysis.settings import (
     format_scaling_clause,
     format_setting_token,
     is_reconstruction_tech,
+    parse_json_dict,
     resolve_effective_settings,
 )
 
@@ -26,32 +28,8 @@ _STIMULUS_LABELS: dict[str, str] = {
 }
 
 _SETTING_ACRONYMS: dict[str, str] = {
-    "ao": "AO",
-    "api": "API",
-    "cpu": "CPU",
-    "dlss": "DLSS",
+    **_SHARED_SETTING_ACRONYMS,
     "dof": "DOF",
-    "fov": "FOV",
-    "fps": "FPS",
-    "fsr": "FSR",
-    "fxaa": "FXAA",
-    "gpu": "GPU",
-    "hdr": "HDR",
-    "ingame": "In-Game",
-    "lod": "LOD",
-    "lsfg": "LSFG",
-    "msaa": "MSAA",
-    "os": "OS",
-    "ram": "RAM",
-    "rt": "RT",
-    "rtx": "RTX",
-    "smaa": "SMAA",
-    "ssao": "SSAO",
-    "ssr": "SSR",
-    "taa": "TAA",
-    "vram": "VRAM",
-    "vrr": "VRR",
-    "vsync": "V-Sync",
 }
 
 _COMPACT_SETTING_VALUES: dict[str, str] = {
@@ -70,15 +48,7 @@ _COMPACT_SETTING_VALUES: dict[str, str] = {
 
 
 def parse_extra(raw: Any) -> dict[str, Any]:
-    if not raw:
-        return {}
-    if isinstance(raw, dict):
-        return raw
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except (TypeError, json.JSONDecodeError):
-        return {}
+    return parse_json_dict(raw)
 
 
 def is_lsfg_tech(tech: str | None) -> bool:
@@ -145,12 +115,7 @@ def format_cap(
 
 def format_quality_preset(raw: str | None) -> str | None:
     """Format a stage quality_preset for display (e.g. single-letter DLSS preset 'C' -> 'Preset C')."""
-    s = str(raw or "").strip()
-    if not s:
-        return None
-    if len(s) == 1 and s.isalpha():
-        return f"Preset {s.upper()}"
-    return s
+    return format_model_preset(raw)
 
 
 def short_present_mode(mode: str | None) -> str:

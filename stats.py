@@ -376,8 +376,11 @@ def _sample_hard_reasons(
     if click_flags[idx] and clicks is not None:
         hard_reasons.append(f"HID click stall ({float(clicks[idx]):.2f} ms vs median {click_med:.2f} ms)")
     if bad_flags[idx]:
-        dsp = float(disps[idx]) if (disps is not None and np.isfinite(disps[idx])) else 0.0
-        hard_reasons.append(f"Invalid latency component (total={val:.2f} ms, display={dsp:.2f} ms)")
+        if disps is not None:
+            dsp = float(disps[idx]) if np.isfinite(disps[idx]) else 0.0
+            hard_reasons.append(f"Invalid latency component (total={val:.2f} ms, display={dsp:.2f} ms)")
+        else:
+            hard_reasons.append(f"Invalid latency value (total={val:.2f} ms)")
     return hard_reasons
 
 
@@ -556,6 +559,48 @@ def analyze_run_shots(
     totals = np.asarray([_sample_latency(m) for m in active], dtype=float)
     min_ms = HARD_MIN_LATENCY_MS if is_hardware else None
     out_info = detect_total_latency_outliers(totals, min_valid_ms=min_ms)
+    if (
+        out_info["median"] is None
+        or out_info["upper_fence"] is None
+        or out_info["lower_fence"] is None
+    ):
+        click_flags, bad_flags, click_med, clicks, disps = _hardware_sample_anomalies(active, totals, is_hardware)
+        for idx, m in enumerate(active):
+            val = float(totals[idx])
+            row_id = m.get("sample_row_id") if m.get("sample_row_id") is not None else m.get("id")
+            if row_id is None:
+                continue
+            rid_int = int(row_id)
+            h_reasons = _sample_hard_reasons(
+                idx, val, out_info, click_flags, bad_flags, click_med, clicks, disps
+            )
+            if h_reasons:
+                hard_outlier_shot_ids.append(rid_int)
+                outlier_tiers[rid_int] = "hard_outlier"
+                outlier_reasons[rid_int] = "; ".join(h_reasons)
+        if hard_outlier_shot_ids:
+            noun = "hard anomaly" if len(hard_outlier_shot_ids) == 1 else "hard anomalies"
+            flags.append(f"{len(hard_outlier_shot_ids)} {noun}")
+        fin_totals = totals[np.isfinite(totals)]
+        return {
+            "flags": flags,
+            "hard_outlier_shot_ids": hard_outlier_shot_ids,
+            "soft_tail_shot_ids": soft_tail_shot_ids,
+            "within_pooled_iqr_shot_ids": within_pooled_iqr_shot_ids,
+            "outlier_shot_ids": list(hard_outlier_shot_ids),
+            "outlier_tiers": outlier_tiers,
+            "outlier_reasons": outlier_reasons,
+            "upper_fence_ms": None,
+            "lower_fence_ms": None,
+            "hard_upper_fence_ms": None,
+            "hard_lower_fence_ms": None,
+            "pooled_upper_fence_ms": pooled_hi,
+            "pooled_lower_fence_ms": pooled_lo,
+            "median_ms": float(np.median(fin_totals)) if fin_totals.size > 0 else None,
+            "mad_sigma_ms": None,
+            "skew_gap_pct": None,
+        }
+
     median = float(out_info["median"])
     iqr = float(out_info["iqr"])
     upper_fence = float(out_info["upper_fence"])
@@ -880,10 +925,11 @@ def compute_cluster_ci95(
         if pos.size > 1 and gm_val is not None:
             log_s2 = float(np.var(np.log(pos), ddof=1))
             half_log = float(student_t.ppf(0.975, df=pos.size - 1) * math.sqrt(log_s2 / pos.size))
-            gm_lo = float(gm_val * math.exp(-half_log))
-            gm_hi = float(gm_val * math.exp(half_log))
-            gm_half = 0.5 * (gm_hi - gm_lo)
-            gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
+            if math.isfinite(half_log) and half_log <= 700.0:
+                gm_lo = float(gm_val * math.exp(-half_log))
+                gm_hi = float(gm_val * math.exp(half_log))
+                gm_half = 0.5 * (gm_hi - gm_lo)
+                gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
 
         return {
             "run_count": 1,
@@ -939,10 +985,11 @@ def compute_cluster_ci95(
         gm_val = float(gmean(all_pos))
         log_anova = _oneway_random_effects_anova([np.log(pa) for pa in pos_arrays])
         half_log = float(t_crit * log_anova["se"])
-        gm_lo = float(gm_val * math.exp(-half_log))
-        gm_hi = float(gm_val * math.exp(half_log))
-        gm_half = 0.5 * (gm_hi - gm_lo)
-        gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
+        if math.isfinite(half_log) and half_log <= 700.0:
+            gm_lo = float(gm_val * math.exp(-half_log))
+            gm_hi = float(gm_val * math.exp(half_log))
+            gm_half = 0.5 * (gm_hi - gm_lo)
+            gm_pct = float((math.exp(half_log) - 1.0) * 100.0)
 
     return {
         "run_count": r_cnt,
@@ -988,8 +1035,8 @@ def compute_project_omnibus(
         rc = int(g["run_count"]) if g.get("run_count") is not None else int(r_arr.size)
         if s_arr.size >= 1:
             run_counts.append(rc)
-        if rc < target_runs_per_case:
-            below_target += 1
+            if rc < target_runs_per_case:
+                below_target += 1
     run_summary = summarize_run_counts(run_counts)
 
     shot_h, shot_p = _safe_kruskal(shot_arrays)
