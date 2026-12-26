@@ -1,12 +1,45 @@
 from __future__ import annotations
 
+import argparse
+from dataclasses import dataclass
+import importlib
+import os
 from pathlib import Path
+import socket
+import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, TextIO
+import warnings
 
-from nicegui import app, background_tasks, run, ui
+_APP_DIR = Path(__file__).resolve().parent
+_LOG_PATH = _APP_DIR / "back_porch.log"
+_STDIO_LOG_STREAM: TextIO | None = None
 
-from capture.watcher import CaptureSettings, get_capture_manager
+
+def ensure_stdio_streams(log_path: Path | None = None) -> TextIO | None:
+    """Redirect None sys.stdout/sys.stderr (under pythonw.exe) to an append-mode UTF-8 log file."""
+    global _STDIO_LOG_STREAM
+    if sys.stdout is not None and sys.stderr is not None:
+        return None
+    target = _LOG_PATH if log_path is None else Path(log_path)
+    try:
+        stream: TextIO = open(target, "a", encoding="utf-8", errors="replace", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "a", encoding="utf-8", errors="replace")
+    _STDIO_LOG_STREAM = stream
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+    return stream
+
+
+# Guard windowless pythonw.exe launches before NiceGUI/Uvicorn import or configure logging.
+ensure_stdio_streams()
+
+from nicegui import app, background_tasks, native as nicegui_native, run, ui
+
+from capture.watcher import CaptureSettings, get_capture_manager, shutdown_capture_manager
 from catalog_sync import sync_catalog_db
 from db import get_env_bool, init_db, resolve_db_path
 import services
@@ -23,8 +56,93 @@ from ui.workbench import WorkbenchHandles, ensure_wb_state, render_workbench
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _FAVICON_PATH = _STATIC_DIR / "favicon.svg"
+_FAVICON_ICO_PATH = _STATIC_DIR / "favicon.ico"
 _BRAND_ICON_PATH = _STATIC_DIR / "back_porch_icon.svg"
 _BRAND_ICON_SVG = _BRAND_ICON_PATH.read_text(encoding="utf-8").strip() if _BRAND_ICON_PATH.is_file() else ""
+
+DEFAULT_PORT = 8080
+DEFAULT_NATIVE_HOST = "127.0.0.1"
+DEFAULT_NATIVE_WINDOW_SIZE: tuple[int, int] = (1480, 920)
+DEFAULT_NATIVE_MIN_SIZE: tuple[int, int] = (1100, 720)
+_RELOAD_WORKER_ENV = "_BACK_PORCH_RELOAD_WORKER"
+_WEBVIEW2_ARGS_ENV = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+_WEBVIEW2_DISABLE_GPU_FLAG = "--disable-gpu"
+_WE_ADDED_WEBVIEW2_DISABLE_GPU = False
+_LIFECYCLE_REGISTERED = False
+
+
+def _is_env_truthy(env_map: dict[str, str], suffix: str) -> bool:
+    for prefix in ("BACK_PORCH_", "LATENCY_LAB_"):
+        raw = str(env_map.get(f"{prefix}{suffix}", "") or "").strip().lower()
+        if raw:
+            return raw in {"1", "true", "yes", "on"}
+    return False
+
+
+def configure_webview2_env(
+    enable_gpu: bool = False,
+    *,
+    platform_name: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """Default Windows WebView2 to software rendering (--disable-gpu) unless opted out."""
+    global _WE_ADDED_WEBVIEW2_DISABLE_GPU
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat != "win32":
+        return None
+
+    target_env = os.environ if env is None else env
+    existing = str(target_env.get(_WEBVIEW2_ARGS_ENV, "") or "").strip()
+    tokens = existing.split() if existing else []
+
+    if enable_gpu or _is_env_truthy(target_env, "WEBVIEW_GPU"):
+        return existing or None
+
+    if _WEBVIEW2_DISABLE_GPU_FLAG not in tokens:
+        tokens.append(_WEBVIEW2_DISABLE_GPU_FLAG)
+        updated = " ".join(tokens)
+        target_env[_WEBVIEW2_ARGS_ENV] = updated
+        if env is None:
+            _WE_ADDED_WEBVIEW2_DISABLE_GPU = True
+        return updated
+    return existing
+
+
+def _revoke_auto_webview2_disable_gpu() -> None:
+    """Undo module-level --disable-gpu injection when the user explicitly passed --webview-gpu."""
+    global _WE_ADDED_WEBVIEW2_DISABLE_GPU
+    if not _WE_ADDED_WEBVIEW2_DISABLE_GPU:
+        return
+    existing = str(os.environ.get(_WEBVIEW2_ARGS_ENV, "") or "").strip()
+    tokens = [tok for tok in existing.split() if tok != _WEBVIEW2_DISABLE_GPU_FLAG]
+    if tokens:
+        os.environ[_WEBVIEW2_ARGS_ENV] = " ".join(tokens)
+    else:
+        os.environ.pop(_WEBVIEW2_ARGS_ENV, None)
+    _WE_ADDED_WEBVIEW2_DISABLE_GPU = False
+
+
+def configure_native_app(*, platform_name: str | None = None, devtools: bool | None = None) -> None:
+    """Configure ``app.native`` settings at module level so spawned window processes inherit them."""
+    plat = platform_name if platform_name is not None else sys.platform
+    enable_devtools = get_env_bool("DEVTOOLS", default=False) if devtools is None else bool(devtools)
+
+    app.native.settings["ALLOW_DOWNLOADS"] = True
+    app.native.window_args["resizable"] = True
+    app.native.window_args["min_size"] = DEFAULT_NATIVE_MIN_SIZE
+    if plat.startswith("linux"):
+        app.native.start_args["gui"] = "qt"
+    else:
+        app.native.start_args.pop("gui", None)
+    if enable_devtools:
+        app.native.start_args["debug"] = True
+    else:
+        app.native.start_args.pop("debug", None)
+
+
+# Must run at module top level (outside __main__) so NiceGUI's spawned pywebview process sees it.
+configure_webview2_env()
+configure_native_app()
 
 _NAV_TABS: tuple[tuple[str, str], ...] = (
     ("projects", "1. Projects"),
@@ -878,24 +996,267 @@ def main_page() -> None:
     refresh_refs["main_view"] = guard_refreshable(main_view)
 
 
-_active_db = resolve_db_path()
-init_db(_active_db)
-try:
-    _cat_sync = sync_catalog_db(_active_db, force=False)
-    if not _cat_sync.get("skipped") and (_cat_sync.get("added") or _cat_sync.get("updated")):
-        print(
-            f"[Catalog] Synced reference catalog: {_cat_sync['added']} added, "
-            f"{_cat_sync['updated']} updated ({_cat_sync['unchanged']} unchanged)."
+@dataclass(frozen=True)
+class LaunchConfig:
+    native: bool
+    port: int
+    host: str | None
+    reload: bool
+    devtools: bool
+    window_size: tuple[int, int] | None
+    favicon: Path | None
+    webview_gpu: bool = False
+    fallback_reason: str | None = None
+    port_fallback_note: str | None = None
+
+
+def can_use_native_mode(
+    *,
+    platform_name: str | None = None,
+    import_fn: Callable[[str], Any] | None = None,
+) -> tuple[bool, str]:
+    """Return ``(True, 'ok')`` if pywebview and its platform backend can be imported cleanly."""
+    plat = platform_name if platform_name is not None else sys.platform
+    importer = importlib.import_module if import_fn is None else import_fn
+
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=DeprecationWarning)
+            importer("webview")
+    except Exception as exc:
+        return False, f"pywebview is unavailable ({exc}); install with `pip install pywebview`"
+
+    if plat.startswith("linux"):
+        try:
+            importer("PySide6.QtWebEngineWidgets")
+        except Exception as exc:
+            return (
+                False,
+                f"PySide6 QtWebEngine is unavailable ({exc}); install with `pip install 'pywebview[pyside6]'`",
+            )
+
+    return True, "ok"
+
+
+def _is_port_available(host: str, port: int) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((host, port))
+            return True
+    except OSError:
+        return False
+
+
+def _resolve_favicon(native_mode: bool, *, platform_name: str | None = None) -> Path | None:
+    plat = platform_name if platform_name is not None else sys.platform
+    if native_mode and plat == "win32" and _FAVICON_ICO_PATH.is_file():
+        return _FAVICON_ICO_PATH
+    if _FAVICON_PATH.is_file():
+        return _FAVICON_PATH
+    if _FAVICON_ICO_PATH.is_file():
+        return _FAVICON_ICO_PATH
+    return None
+
+
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="back-porch",
+        description="Back Porch v3.0 — local PC game benchmarking workbench.",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--native",
+        action="store_true",
+        help="Force desktop window mode via pywebview (default when available).",
+    )
+    mode_group.add_argument(
+        "--browser",
+        action="store_true",
+        help="Open in your default web browser instead of a native desktop window.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help=f"HTTP server port (default: {DEFAULT_PORT}).",
+    )
+    parser.add_argument(
+        "--devtools",
+        action="store_true",
+        help="Enable webview DevTools in native desktop mode (sets BACK_PORCH_DEVTOOLS=1).",
+    )
+    parser.add_argument(
+        "--webview-gpu",
+        action="store_true",
+        help="Enable GPU acceleration in Windows WebView2 (opt out of default --disable-gpu software rendering).",
+    )
+    parser.add_argument(
+        "--reload",
+        action="store_true",
+        help="Enable NiceGUI auto-reload (honored in --browser mode only; forced off in native mode).",
+    )
+    args = parser.parse_args(argv)
+    if not (1 <= int(args.port) <= 65535):
+        parser.error(f"--port must be between 1 and 65535 (got {args.port})")
+    return args
+
+
+def resolve_launch_config(
+    args: argparse.Namespace,
+    *,
+    platform_name: str | None = None,
+    native_check: Callable[[], tuple[bool, str]] | None = None,
+    port_available_fn: Callable[[str, int], bool] | None = None,
+    find_open_port_fn: Callable[[], int] | None = None,
+) -> LaunchConfig:
+    """Resolve effective native/browser launch settings from CLI flags and environment variables."""
+    plat = platform_name if platform_name is not None else sys.platform
+    devtools = bool(args.devtools) or get_env_bool("DEVTOOLS", default=False)
+    webview_gpu = bool(getattr(args, "webview_gpu", False)) or get_env_bool("WEBVIEW_GPU", default=False)
+
+    if args.browser:
+        want_native = False
+        explicit_native = False
+    elif args.native:
+        want_native = True
+        explicit_native = True
+    elif get_env_bool("BROWSER", default=False):
+        want_native = False
+        explicit_native = False
+    else:
+        want_native = True
+        explicit_native = False
+
+    fallback_reason: str | None = None
+    if want_native:
+        check_fn = native_check if native_check is not None else (lambda: can_use_native_mode(platform_name=plat))
+        native_ok, reason = check_fn()
+        if native_ok:
+            use_native = True
+        elif explicit_native:
+            raise RuntimeError(f"Native desktop mode requested via --native, but unavailable: {reason}")
+        else:
+            use_native = False
+            fallback_reason = reason
+    else:
+        use_native = False
+
+    requested_reload = bool(args.reload) or get_env_bool("RELOAD", default=False)
+    reload_enabled = False if use_native else requested_reload
+
+    resolved_port = int(args.port)
+    port_fallback_note: str | None = None
+    if use_native:
+        host: str | None = DEFAULT_NATIVE_HOST
+        check_port = port_available_fn if port_available_fn is not None else _is_port_available
+        if not check_port(DEFAULT_NATIVE_HOST, resolved_port):
+            finder = find_open_port_fn if find_open_port_fn is not None else nicegui_native.find_open_port
+            alt_port = int(finder())
+            port_fallback_note = f"Port {resolved_port} is already in use; using open port {alt_port} for native mode."
+            resolved_port = alt_port
+    else:
+        host = None
+
+    return LaunchConfig(
+        native=use_native,
+        port=resolved_port,
+        host=host,
+        reload=reload_enabled,
+        devtools=devtools,
+        window_size=DEFAULT_NATIVE_WINDOW_SIZE if use_native else None,
+        favicon=_resolve_favicon(use_native, platform_name=plat),
+        webview_gpu=webview_gpu,
+        fallback_reason=fallback_reason,
+        port_fallback_note=port_fallback_note,
+    )
+
+
+def _startup_backend() -> None:
+    """Initialize SQLite schema, sync reference catalog, and mount bundled fonts once per server process."""
+    active_db = resolve_db_path()
+    init_db(active_db)
+    try:
+        cat_sync = sync_catalog_db(active_db, force=False)
+        if not cat_sync.get("skipped") and (cat_sync.get("added") or cat_sync.get("updated")):
+            print(
+                f"[Catalog] Synced reference catalog: {cat_sync['added']} added, "
+                f"{cat_sync['updated']} updated ({cat_sync['unchanged']} unchanged)."
+            )
+    except Exception as cat_exc:
+        print(f"[Catalog] WARNING: Startup catalog sync skipped due to error: {cat_exc}")
+    register_static_fonts(app)
+
+
+def _shutdown_backend() -> None:
+    """Stop CaptureManager, health monitor, hotkeys, native overlay, and PresentMon Bridge cleanly."""
+    shutdown_capture_manager()
+
+
+def _register_lifecycle_hooks() -> None:
+    global _LIFECYCLE_REGISTERED
+    if _LIFECYCLE_REGISTERED:
+        return
+    app.on_startup(_startup_backend)
+    app.on_shutdown(_shutdown_backend)
+    _LIFECYCLE_REGISTERED = True
+
+
+def main(argv: list[str] | None = None) -> int:
+    is_reload_worker = __name__ == "__mp_main__" and os.environ.get(_RELOAD_WORKER_ENV) == "1"
+    args = parse_cli_args(argv)
+    try:
+        cfg = resolve_launch_config(
+            args,
+            port_available_fn=(lambda _h, _p: True) if is_reload_worker else None,
         )
-except Exception as _cat_exc:
-    print(f"[Catalog] WARNING: Startup catalog sync skipped due to error: {_cat_exc}")
-register_static_fonts(app)
-app.on_shutdown(lambda: get_capture_manager().shutdown())
-_dev_reload = get_env_bool("RELOAD", default=False)
-print(f"Back Porch v3.0 | DB: {_active_db.name} | http://localhost:8080")
-ui.run(
-    title="Back Porch",
-    favicon=_FAVICON_PATH if _FAVICON_PATH.is_file() else None,
-    port=8080,
-    reload=_dev_reload,
-)
+    except RuntimeError as exc:
+        print(f"[Back Porch] ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if cfg.devtools:
+        os.environ["BACK_PORCH_DEVTOOLS"] = "1"
+    if cfg.webview_gpu:
+        os.environ["BACK_PORCH_WEBVIEW_GPU"] = "1"
+        _revoke_auto_webview2_disable_gpu()
+    configure_webview2_env(enable_gpu=cfg.webview_gpu)
+    configure_native_app(devtools=cfg.devtools)
+    _register_lifecycle_hooks()
+
+    if not is_reload_worker:
+        if cfg.fallback_reason:
+            print(f"[Back Porch] Native desktop mode unavailable ({cfg.fallback_reason}); falling back to browser mode.")
+        if cfg.port_fallback_note:
+            print(f"[Back Porch] {cfg.port_fallback_note}")
+        if cfg.native and (args.reload or get_env_bool("RELOAD", default=False)):
+            print("[Back Porch] Auto-reload is disabled in native desktop mode (use --browser --reload for UI dev).")
+        active_db = resolve_db_path()
+        mode_label = "Desktop App (native)" if cfg.native else "Browser"
+        display_host = cfg.host or "localhost"
+        print(f"Back Porch v3.0 | {mode_label} | DB: {active_db.name} | http://{display_host}:{cfg.port}")
+
+    if cfg.reload:
+        os.environ[_RELOAD_WORKER_ENV] = "1"
+    else:
+        os.environ.pop(_RELOAD_WORKER_ENV, None)
+
+    run_kwargs: dict[str, Any] = {
+        "title": "Back Porch",
+        "favicon": cfg.favicon,
+        "port": cfg.port,
+        "reload": cfg.reload,
+        "native": cfg.native,
+    }
+    if cfg.native:
+        run_kwargs["window_size"] = cfg.window_size
+        run_kwargs["host"] = cfg.host or DEFAULT_NATIVE_HOST
+    elif cfg.host is not None:
+        run_kwargs["host"] = cfg.host
+
+    ui.run(**run_kwargs)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+elif __name__ == "__mp_main__" and os.environ.get(_RELOAD_WORKER_ENV) == "1":
+    main()

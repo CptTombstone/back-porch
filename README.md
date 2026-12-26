@@ -45,7 +45,7 @@ Repository: <https://github.com/CptTombstone/back-porch>
 
 * Python 3.11+ (required by `watchdog` 7.1.1+)
 * SQLite (included with Python)
-* Dependencies (pinned in `requirements.txt`): `nicegui`, `numpy`, `scipy`, `matplotlib`, `pyserial`, `watchdog`
+* Dependencies (`requirements.txt`): `nicegui`, `numpy`, `scipy`, `matplotlib`, `pyserial`, `watchdog`, `pywebview` (uses the OS **WebView2 Runtime** on Windows, Cocoa/WebKit on macOS, and self-contained `pywebview[pyside6]` QtWebEngine wheels inside `.venv` on Linux)
 
 ## Setup & Usage
 
@@ -60,8 +60,10 @@ cd back-porch
    * **Intel PresentMon Service prerequisite:** `install.ps1` handles `presentmon-bridge` and `backporch-overlay` automatically, but you still need the **Intel PresentMon Service** installed once on Windows for PresentMon Bridge live captures. Any custom `presentmon-bridge.exe` path set in `lab_settings.json` (Live Capture -> Settings) always takes priority over the bundled default.
    * **Fetch latest public dataset:** Run `.\install.ps1 -FetchLatestDb` (or answer `y` when prompted on a fresh install) to download the latest release dataset ZIP from GitHub Releases, extract the database, and run automatic schema migration. Add `-Force` to overwrite an existing local DB (the previous DB is always backed up to `.bak` first).
    * *(To perform a clean rebuild of `.venv` later, run `.\install.ps1 -RecreateVenv`.)*
-2. Double-click **`run.bat`** to start Back Porch (it will run `install.bat` automatically if `.venv` does not exist yet).
-3. Open `http://localhost:8080` in your browser.
+2. Double-click **`Back Porch.lnk`** (created automatically by `install.ps1` with zero terminal window) or **`run.bat`** to start Back Porch as a native desktop app window (`run.bat` launches detached via `pythonw.exe` and runs `install.bat` automatically if `.venv` does not exist yet).
+   * **Console logs:** Run `run.bat --console` to launch attached to a terminal window with live stdout/stderr (windowless launches append logs to `back_porch.log`).
+   * **Browser mode:** Run `run.bat --browser` (or set `BACK_PORCH_BROWSER=1`) to open Back Porch in your default web browser instead — handy if you want to close the UI tab completely during live capture for zero browser overhead.
+   * **WebView2 software rendering / DevTools / custom port:** Windows native mode defaults to WebView2 software rendering (`--disable-gpu`) to avoid windowed VRR flicker or GPU contention during benchmarking (opt out with `--webview-gpu` or `BACK_PORCH_WEBVIEW_GPU=1`). `run.bat --devtools` enables webview DevTools in native mode; `run.bat --port 8090` selects a custom port (native mode also falls back automatically to an open port if `8080` is busy).
 
 ### Manual Setup (Windows / macOS / Linux)
 
@@ -81,13 +83,28 @@ cd back-porch
    pip install -r requirements.txt
    ```
 
+   * On **Windows**, `pywebview` uses the built-in Microsoft Edge WebView2 Runtime (no Qt download).
+   * On **Linux**, `requirements.txt` automatically installs `pywebview[pyside6]` (self-contained QtWebEngine wheels inside `.venv`) so no distro-specific WebKitGTK packages are required.
+   * On **macOS**, `pywebview` uses native Cocoa/WebKit.
+   * If `pywebview` or its platform backend is unavailable, Back Porch automatically logs the reason and falls back to browser mode.
+
 3. Start the application:
 
    ```bash
-   python main.py
+   # Native desktop window (default when pywebview is available)
+   python main.py          # or ./run.sh on Linux/macOS
+
+   # Force browser mode (opens http://localhost:8080 in your default browser)
+   python main.py --browser
+
+   # Native mode with webview DevTools enabled
+   python main.py --devtools
+
+   # Browser mode with NiceGUI auto-reload for UI development
+   python main.py --browser --reload
    ```
 
-4. Open `http://localhost:8080` in your browser. A fresh `back_porch.db` SQLite database is initialized automatically on first launch (or an existing `latency_lab.db` in the project directory is opened seamlessly via automatic legacy fallback).
+4. A fresh `back_porch.db` SQLite database is initialized automatically on first launch (or an existing `latency_lab.db` in the project directory is opened seamlessly via automatic legacy fallback).
 
 ### HWiNFO64 REST API Setup (Optional)
 
@@ -127,7 +144,10 @@ All `BACK_PORCH_*` variables automatically fall back to their legacy `LATENCY_LA
 | Variable | Legacy Alias | Purpose |
 | :--- | :--- | :--- |
 | `BACK_PORCH_DB` | `LATENCY_LAB_DB` | Explicit path to the SQLite database file (overrides auto-detection). |
-| `BACK_PORCH_RELOAD` | `LATENCY_LAB_RELOAD` | Set to `1` to opt into NiceGUI auto-reload during UI development (off by default to protect active COM/Bridge sessions). |
+| `BACK_PORCH_BROWSER` | `LATENCY_LAB_BROWSER` | Set to `1` to default to browser mode instead of the native desktop window. |
+| `BACK_PORCH_DEVTOOLS` | `LATENCY_LAB_DEVTOOLS` | Set to `1` to enable webview DevTools in native desktop mode (equivalent to `--devtools`). |
+| `BACK_PORCH_WEBVIEW_GPU` | `LATENCY_LAB_WEBVIEW_GPU` | Set to `1` on Windows to opt out of default WebView2 `--disable-gpu` software rendering (equivalent to `--webview-gpu`). |
+| `BACK_PORCH_RELOAD` | `LATENCY_LAB_RELOAD` | Set to `1` to opt into NiceGUI auto-reload during UI development (browser mode only; always off in native mode to protect active COM/Bridge sessions). |
 | `BACK_PORCH_PROFILE` | `LATENCY_LAB_PROFILE` | Set to `1` to log slow SQL, stats, and UI refresh warnings. |
 
 ### Running Tests
@@ -142,7 +162,8 @@ pytest -v
 back-porch/
 ├── install.bat              # Windows one-click setup wrapper
 ├── install.ps1              # PowerShell venv, dependency, and DB initializer
-├── run.bat                  # Windows one-click launcher
+├── run.bat                  # Windows one-click launcher (forwards CLI args, defaults to desktop window)
+├── run.sh                   # Linux/macOS launcher (forwards CLI args, defaults to desktop window)
 ├── requirements.txt         # Pinned Python dependencies
 ├── main.py                  # NiceGUI entry point, 5-tab shell, status bar & event loop
 ├── db.py                    # SQLite WAL schema init, migrations, VACUUM, resolve_db_path() & env helpers

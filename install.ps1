@@ -12,7 +12,8 @@ param(
     [switch]$NoPause,
     [switch]$BuildOverlay,
     [switch]$SkipOverlay,
-    [switch]$SkipBridge
+    [switch]$SkipBridge,
+    [switch]$SkipShortcut
 )
 
 $ErrorActionPreference = "Stop"
@@ -113,6 +114,11 @@ pkgs = [
 for mod, dist in pkgs:
     importlib.import_module(mod)
     print(f"  [OK] {dist:<12} {md.version(dist)}")
+try:
+    importlib.import_module("webview")
+    print(f"  [OK] {'pywebview':<12} {md.version('pywebview')}")
+except Exception as exc:
+    print(f"  [WARN] pywebview unavailable ({exc}); browser mode will be used as fallback.")
 '@
 $verifyScript | & $venvPy -
 if ($LASTEXITCODE -ne 0) { throw "Package verification failed." }
@@ -721,14 +727,58 @@ function Invoke-InstallPresentMonBridge {
     Write-Host "WARNING: PresentMon Bridge unavailable; Back Porch will run normally without it." -ForegroundColor Yellow
 }
 
+function Invoke-CreateDesktopShortcut {
+    param(
+        [Parameter(Mandatory = $true)][string]$VenvDir,
+        [switch]$Skip
+    )
+
+    if ($Skip) {
+        Write-Step "Skipping Back Porch.lnk shortcut creation (-SkipShortcut)"
+        return
+    }
+
+    Write-Step "Creating Back Porch.lnk launcher shortcut"
+    $pythonwExe = Join-Path $VenvDir "Scripts\pythonw.exe"
+    if (-not (Test-Path -LiteralPath $pythonwExe)) {
+        Write-Host "WARNING: pythonw.exe not found at '$pythonwExe'; skipping Back Porch.lnk creation." -ForegroundColor Yellow
+        return
+    }
+
+    $shortcutPath = Join-Path $PSScriptRoot "Back Porch.lnk"
+    $mainScript   = Join-Path $PSScriptRoot "main.py"
+    $icoPath      = Join-Path $PSScriptRoot "static\favicon.ico"
+
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath = $pythonwExe
+        $shortcut.Arguments = "`"$mainScript`""
+        $shortcut.WorkingDirectory = $PSScriptRoot
+        $shortcut.Description = "Back Porch v3.0"
+        if (Test-Path -LiteralPath $icoPath) {
+            $shortcut.IconLocation = "$icoPath,0"
+        }
+        $shortcut.Save()
+        Write-Host "[OK] Created shortcut -> $shortcutPath" -ForegroundColor Green
+    } catch {
+        Write-Host "WARNING: Could not create Back Porch.lnk shortcut: $_" -ForegroundColor Yellow
+    }
+}
+
 # 6. Install or verify pre-built Native DirectComposition Overlay
 Invoke-InstallNativeOverlay -ForceLocalBuild:$BuildOverlay -Skip:$SkipOverlay
 
 # 7. Install or verify pre-built PresentMon Bridge
 Invoke-InstallPresentMonBridge -Skip:$SkipBridge
 
+# 8. Create windowless desktop launcher shortcut (Back Porch.lnk)
+Invoke-CreateDesktopShortcut -VenvDir $venvDir -Skip:$SkipShortcut
+
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Green
-Write-Host "  Setup complete! Run run.bat to start. " -ForegroundColor Green
-Write-Host "  App URL: http://localhost:8080        " -ForegroundColor Green
+Write-Host "  Setup complete!                       " -ForegroundColor Green
+Write-Host "  Launch via Back Porch.lnk or run.bat  " -ForegroundColor Green
+Write-Host "  Console logs: run.bat --console       " -ForegroundColor Green
+Write-Host "  Browser mode: run.bat --browser       " -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Green

@@ -2767,3 +2767,11 @@ def get_capture_manager() -> CaptureManager:
             _MANAGER = CaptureManager()
             atexit.register(_MANAGER.shutdown)
         return _MANAGER
+
+
+def shutdown_capture_manager() -> None:
+    """Shut down the singleton CaptureManager if initialized (idempotent no-op if never created)."""
+    with _MANAGER_LOCK:
+        mgr = _MANAGER
+    if mgr is not None:
+        mgr.shutdown()

@@ -8,3 +8,5 @@ pytest==7.4.2
 grpcio==1.86.1
 grpcio-tools==1.86.1
 protobuf==7.37.1
+pywebview>=5.3; sys_platform != "linux"
+pywebview[pyside6]>=5.3; sys_platform == "linux"
