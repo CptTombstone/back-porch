@@ -198,6 +198,7 @@ def _send_vk_win32(user32: object, vk: int, *, key_up: bool = False) -> None:
     inp.type = _INPUT_KEYBOARD
     inp.ki = _KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
 
+    ctypes.set_last_error(0)
     sent = int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))  # type: ignore[attr-defined]
     if sent != 1:
         err = ctypes.get_last_error()

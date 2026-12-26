@@ -4,30 +4,32 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 from pathlib import Path
-import re
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 from typing import Any, Callable
 
+from capture._native_binary import (
+    CREATE_NO_WINDOW as _CREATE_NO_WINDOW,
+    compare_binary_version,
+    load_release_manifest,
+    normalize_version_token,
+    query_binary_version,
+)
+from capture.process_identity import is_scaler_wrapper_exe
 from db import BASE_DIR
+from parsers._common import parse_finite_float, parse_int
 
 try:
     import winsound as _winsound  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - non-Windows platforms
     _winsound = None
 
-_CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 EARLY_STOP_REASONS = frozenset({"idle_timeout", "fullscreen_lost"})
-_EARLY_STOP_REASONS = EARLY_STOP_REASONS
 _LOSSLESS_EXE = "LosslessScaling.exe"
 _DEFAULT_BRIDGE_EXE = "presentmon-bridge.exe"
 _DEFAULT_BRIDGE_REQUIRED_FILES = ("presentmon-bridge.exe", "PresentMonAPI2Loader.dll")
-
-_BRIDGE_VERSION_CACHE_LOCK = threading.Lock()
-_BRIDGE_VERSION_CACHE: dict[tuple[str, int, int], str | None] = {}
 
 
 def bundled_bridge_dir(repo_root: Path = BASE_DIR) -> Path:
@@ -37,31 +39,25 @@ def bundled_bridge_dir(repo_root: Path = BASE_DIR) -> Path:
 
 def load_bridge_release_manifest(repo_root: Path = BASE_DIR) -> dict[str, Any] | None:
     """Read pinned PresentMon Bridge release metadata from `native/presentmon-bridge/release.json`."""
-    manifest_path = bundled_bridge_dir(repo_root) / "release.json"
-    if not manifest_path.is_file():
+    raw = load_release_manifest(bundled_bridge_dir(repo_root) / "release.json")
+    if raw is None:
         return None
-    try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return None
-        exe_name = str(raw.get("exe_name") or _DEFAULT_BRIDGE_EXE).strip() or _DEFAULT_BRIDGE_EXE
-        raw_req = raw.get("required_files")
-        if isinstance(raw_req, list):
-            req_files = [str(x).strip() for x in raw_req if str(x).strip()]
-        else:
-            req_files = []
-        if not req_files:
-            req_files = [exe_name, "PresentMonAPI2Loader.dll"]
-        return {
-            "repo": str(raw.get("repo") or "").strip(),
-            "tag": str(raw.get("tag") or "").strip(),
-            "asset": str(raw.get("asset") or "").strip(),
-            "checksum_asset": str(raw.get("checksum_asset") or "").strip(),
-            "exe_name": exe_name,
-            "required_files": req_files,
-        }
-    except Exception:
-        return None
+    exe_name = str(raw.get("exe_name") or _DEFAULT_BRIDGE_EXE).strip() or _DEFAULT_BRIDGE_EXE
+    raw_req = raw.get("required_files")
+    if isinstance(raw_req, list):
+        req_files = [str(x).strip() for x in raw_req if str(x).strip()]
+    else:
+        req_files = []
+    if not req_files:
+        req_files = [exe_name, "PresentMonAPI2Loader.dll"]
+    return {
+        "repo": str(raw.get("repo") or "").strip(),
+        "tag": str(raw.get("tag") or "").strip(),
+        "asset": str(raw.get("asset") or "").strip(),
+        "checksum_asset": str(raw.get("checksum_asset") or "").strip(),
+        "exe_name": exe_name,
+        "required_files": req_files,
+    }
 
 
 def expected_bridge_version(repo_root: Path = BASE_DIR) -> str | None:
@@ -74,63 +70,17 @@ def expected_bridge_version(repo_root: Path = BASE_DIR) -> str | None:
 
 
 def _normalize_bridge_version_token(raw: str | None) -> str | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-    if not first_line:
-        return None
-    if first_line.startswith("{"):
-        try:
-            obj = json.loads(first_line)
-            if isinstance(obj, dict) and obj.get("version"):
-                first_line = str(obj["version"]).strip()
-        except json.JSONDecodeError:
-            pass
-    if first_line.lower() == "dev":
-        return "dev"
-    m = re.search(r"(?:^|\s)(v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", first_line)
-    if m:
-        tok = m.group(1)
-        return tok if tok.lower().startswith("v") else f"v{tok}"
-    return first_line
+    return normalize_version_token(raw, parse_json_and_semver=True)
 
 
 def query_bridge_version(exe_path: Path, *, timeout_s: float = 1.5) -> str | None:
     """Query `presentmon-bridge.exe --version`, cached by `(path, mtime_ns, size)`."""
-    try:
-        resolved = Path(exe_path).resolve()
-        st = resolved.stat()
-    except OSError:
-        return None
-    if st.st_size < 1024:
-        return None
-
-    cache_key = (str(resolved), int(st.st_mtime_ns), int(st.st_size))
-    with _BRIDGE_VERSION_CACHE_LOCK:
-        if cache_key in _BRIDGE_VERSION_CACHE:
-            return _BRIDGE_VERSION_CACHE[cache_key]
-
-    ver: str | None = None
-    try:
-        proc = subprocess.run(
-            [str(resolved), "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=timeout_s,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        if proc.returncode == 0:
-            ver = _normalize_bridge_version_token(proc.stdout)
-    except Exception:
-        ver = None
-
-    with _BRIDGE_VERSION_CACHE_LOCK:
-        if len(_BRIDGE_VERSION_CACHE) > 32:
-            _BRIDGE_VERSION_CACHE.clear()
-        _BRIDGE_VERSION_CACHE[cache_key] = ver
-    return ver
+    return query_binary_version(
+        exe_path,
+        timeout_s=timeout_s,
+        normalizer=_normalize_bridge_version_token,
+        cache_namespace="bridge",
+    )
 
 
 def compare_bridge_version(
@@ -140,42 +90,12 @@ def compare_bridge_version(
     exists: bool,
 ) -> dict[str, Any]:
     """Compare installed PresentMon Bridge version against expected manifest tag."""
-    exp = _normalize_bridge_version_token(expected)
-    if not exists:
-        return {
-            "status": "missing",
-            "installed_version": None,
-            "expected_version": exp,
-            "summary": "Not installed — run install.ps1",
-        }
-    inst = _normalize_bridge_version_token(installed)
-    if inst is None:
-        return {
-            "status": "unknown",
-            "installed_version": None,
-            "expected_version": exp,
-            "summary": "Ready",
-        }
-    if inst.lower() == "dev":
-        return {
-            "status": "dev",
-            "installed_version": inst,
-            "expected_version": exp,
-            "summary": f"Ready (dev; release {exp})" if exp else "Ready (dev)",
-        }
-    if exp and inst != exp:
-        return {
-            "status": "outdated",
-            "installed_version": inst,
-            "expected_version": exp,
-            "summary": f"Outdated ({inst} -> {exp}) — re-run install.ps1",
-        }
-    return {
-        "status": "matching",
-        "installed_version": inst,
-        "expected_version": exp,
-        "summary": f"Ready ({inst})",
-    }
+    return compare_binary_version(
+        installed,
+        expected,
+        exists=exists,
+        normalizer=_normalize_bridge_version_token,
+    )
 
 
 def default_bridge_exe_path(repo_root: Path = BASE_DIR) -> str:
@@ -276,6 +196,8 @@ def inspect_bridge(
         [avail["exe_path"], "--inspect"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout_s,
         creationflags=_CREATE_NO_WINDOW,
     )
@@ -295,7 +217,7 @@ def inspect_bridge(
 
 
 def is_lossless_scaling_process(process_name: str | None) -> bool:
-    return "losslessscaling" in str(process_name or "").strip().lower()
+    return is_scaler_wrapper_exe(process_name)
 
 
 def is_lossless_scaling_case(tc: dict[str, Any] | None) -> bool:
@@ -418,6 +340,7 @@ class PresentMonBridgeController:
         self._staging_dir = staging_dir or (Path(tempfile.gettempdir()) / "back_porch_bridge")
 
         self._lock = threading.Lock()
+        self._start_lock = threading.Lock()
         self._stdin_lock = threading.Lock()
         self._snap = BridgeSnapshot()
         self._proc: Any = None
@@ -532,73 +455,76 @@ class PresentMonBridgeController:
             if not avail["available"]:
                 raise RuntimeError(avail["reason"])
 
-        if self.is_active():
-            self.stop(ingest=False, timeout_s=2.0)
+        with self._start_lock:
+            if self.is_active():
+                self.stop(ingest=False, timeout_s=2.0)
 
-        is_ls = is_lossless_scaling_process(proc_clean)
-        req_fs = is_ls if require_fullscreen is None else bool(require_fullscreen)
-        idle_ms = (2000 if is_ls else 0) if auto_stop_idle_ms is None else max(0, int(auto_stop_idle_ms))
+            is_ls = is_lossless_scaling_process(proc_clean)
+            req_fs = is_ls if require_fullscreen is None else bool(require_fullscreen)
+            idle_ms = (2000 if is_ls else 0) if auto_stop_idle_ms is None else max(0, int(auto_stop_idle_ms))
 
-        self._staging_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        out_csv = self._staging_dir / f"pmbridge_tc{int(case_id)}_{stamp}.csv"
-        out_json = self._staging_dir / f"pmbridge_tc{int(case_id)}_{stamp}.json"
+            self._staging_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            out_csv = self._staging_dir / f"pmbridge_tc{int(case_id)}_{stamp}.csv"
+            out_json = self._staging_dir / f"pmbridge_tc{int(case_id)}_{stamp}.json"
 
-        cmd = self.build_command(
-            exe,
-            process_name=proc_clean,
-            output_csv=out_csv,
-            telemetry_json=out_json,
-            require_fullscreen=req_fs,
-            wait_for_start=bool(wait_for_start),
-            auto_stop_idle_ms=idle_ms,
-            poll_ms=poll_ms,
-            lock_min_fps=lock_min_fps,
-            lock_window_ms=lock_window_ms,
-            wait_timeout_sec=wait_timeout_sec,
-        )
-
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-            "bufsize": 1,
-        }
-        if _CREATE_NO_WINDOW:
-            popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
-
-        proc = self._popen_factory(cmd, **popen_kwargs)
-
-        with self._lock:
-            self._proc = proc
-            self._discard_on_exit = False
-            self._audio_enabled = bool(audio_enabled)
-            self._had_error = False
-            self._warned_this_run = False
-            self._recording_started_notified = False
-            self._recording_started_mono = None
-            self._recording_started_epoch_s = None
-            self._snap = BridgeSnapshot(
-                state="STARTING",
-                case_id=int(case_id),
+            cmd = self.build_command(
+                exe,
                 process_name=proc_clean,
-                output_csv=str(out_csv),
-                telemetry_json=str(out_json),
+                output_csv=out_csv,
+                telemetry_json=out_json,
                 require_fullscreen=req_fs,
                 wait_for_start=bool(wait_for_start),
                 auto_stop_idle_ms=idle_ms,
+                poll_ms=poll_ms,
+                lock_min_fps=lock_min_fps,
+                lock_window_ms=lock_window_ms,
+                wait_timeout_sec=wait_timeout_sec,
             )
 
-        t = threading.Thread(
-            target=self._reader_loop,
-            args=(proc, int(case_id), out_csv, out_json),
-            name=f"pm-bridge-reader-{case_id}",
-            daemon=True,
-        )
-        with self._lock:
-            self._reader_thread = t
-        t.start()
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+            }
+            if _CREATE_NO_WINDOW:
+                popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
+
+            proc = self._popen_factory(cmd, **popen_kwargs)
+
+            with self._lock:
+                self._proc = proc
+                self._discard_on_exit = False
+                self._audio_enabled = bool(audio_enabled)
+                self._had_error = False
+                self._warned_this_run = False
+                self._recording_started_notified = False
+                self._recording_started_mono = None
+                self._recording_started_epoch_s = None
+                self._snap = BridgeSnapshot(
+                    state="STARTING",
+                    case_id=int(case_id),
+                    process_name=proc_clean,
+                    output_csv=str(out_csv),
+                    telemetry_json=str(out_json),
+                    require_fullscreen=req_fs,
+                    wait_for_start=bool(wait_for_start),
+                    auto_stop_idle_ms=idle_ms,
+                )
+
+            t = threading.Thread(
+                target=self._reader_loop,
+                args=(proc, int(case_id), out_csv, out_json),
+                name=f"pm-bridge-reader-{case_id}",
+                daemon=True,
+            )
+            with self._lock:
+                self._reader_thread = t
+            t.start()
         self._emit("started", case_id=int(case_id), process=proc_clean)
         return self.snapshot()
 
@@ -672,7 +598,7 @@ class PresentMonBridgeController:
                 except Exception:
                     pass
 
-    def _handle_event_obj(self, obj: dict[str, Any]) -> None:
+    def _handle_event_obj(self, obj: dict[str, Any], *, proc: Any = None) -> None:
         ev = str(obj.get("event") or "").strip().lower()
         if not ev:
             return
@@ -683,6 +609,8 @@ class PresentMonBridgeController:
         notify_rec_case_id: int | None = None
 
         with self._lock:
+            if proc is not None and self._proc is not proc:
+                return
             if ev == "session_open":
                 self._snap.api_version = obj.get("api_version")
                 self._snap.gpu_name = obj.get("gpu")
@@ -694,19 +622,22 @@ class PresentMonBridgeController:
                 emit_extra["process"] = obj.get("process") or self._snap.process_name
             elif ev == "waiting_for_frames":
                 self._snap.state = "WAITING_FRAMES"
-                if obj.get("pid") is not None:
-                    self._snap.pid = int(obj["pid"])
+                pid_v = parse_int(obj.get("pid"))
+                if pid_v is not None:
+                    self._snap.pid = pid_v
                 emit_kind = "waiting_for_frames"
                 emit_extra["pid"] = self._snap.pid
             elif ev == "locked":
                 self._snap.state = "LOCKED" if self._snap.wait_for_start else "RECORDING"
-                if obj.get("pid") is not None:
-                    self._snap.pid = int(obj["pid"])
+                pid_v = parse_int(obj.get("pid"))
+                if pid_v is not None:
+                    self._snap.pid = pid_v
                 self._snap.swapchain = obj.get("swapchain")
-                self._snap.lock_fps = float(obj["lock_fps"]) if obj.get("lock_fps") is not None else None
+                self._snap.lock_fps = parse_finite_float(obj.get("lock_fps"))
                 fs_win = obj.get("fullscreen_window")
                 self._snap.fullscreen_window = dict(fs_win) if isinstance(fs_win, dict) else None
-                self._snap.frames = int(obj.get("frames") or 0)
+                frames_v = parse_int(obj.get("frames"))
+                self._snap.frames = frames_v if frames_v is not None else 0
                 play_kind = "locked" if self._snap.wait_for_start else "recording_started"
                 if not self._snap.wait_for_start and not self._recording_started_notified:
                     self._recording_started_notified = True
@@ -739,19 +670,25 @@ class PresentMonBridgeController:
                     self._recording_started_mono = time.monotonic()
                     self._recording_started_epoch_s = time.time()
                     notify_rec_case_id = self._snap.case_id
-                self._snap.frames = int(obj.get("frames") or self._snap.frames)
+                frames_v = parse_int(obj.get("frames"))
+                if frames_v is not None:
+                    self._snap.frames = frames_v
                 for key in ("gpu_power_w", "gpu_load_pct", "gpu_temp_c", "gpu_clock_mhz", "vram_used_mb", "cpu_load_pct"):
-                    if obj.get(key) is not None:
-                        setattr(self._snap, key, float(obj[key]))
+                    fval = parse_finite_float(obj.get(key))
+                    if fval is not None:
+                        setattr(self._snap, key, fval)
                 emit_kind = "recording"
                 emit_extra["frames"] = self._snap.frames
             elif ev == "stopped":
-                self._snap.frames = int(obj.get("frames") or self._snap.frames)
+                frames_v = parse_int(obj.get("frames"))
+                if frames_v is not None:
+                    self._snap.frames = frames_v
                 self._snap.stop_reason = str(obj.get("stop_reason") or "stdin")
                 if isinstance(obj.get("telemetry_summary"), dict):
                     self._snap.telemetry_summary = dict(obj["telemetry_summary"])
-                    if obj["telemetry_summary"].get("avg_gpu_clock_mhz") is not None:
-                        self._snap.gpu_clock_mhz = float(obj["telemetry_summary"]["avg_gpu_clock_mhz"])
+                    clk_v = parse_finite_float(obj["telemetry_summary"].get("avg_gpu_clock_mhz"))
+                    if clk_v is not None:
+                        self._snap.gpu_clock_mhz = clk_v
                 if obj.get("output"):
                     self._snap.output_csv = str(obj["output"])
                 emit_kind = "stopped_event"
@@ -816,13 +753,14 @@ class PresentMonBridgeController:
                     except json.JSONDecodeError:
                         continue
                     if isinstance(obj, dict):
-                        self._handle_event_obj(obj)
+                        self._handle_event_obj(obj, proc=proc)
         except Exception as exc:
             with self._lock:
-                self._snap.last_error = f"Bridge stdout reader error: {exc}"
-                self._snap.state = "ERROR"
-                self._had_error = True
-                self._warned_this_run = True
+                if self._proc is proc:
+                    self._snap.last_error = f"Bridge stdout reader error: {exc}"
+                    self._snap.state = "ERROR"
+                    self._had_error = True
+                    self._warned_this_run = True
             self._play_cue("warn")
             self._emit("error", message=f"Bridge stdout reader error: {exc}")
         finally:
@@ -848,16 +786,20 @@ class PresentMonBridgeController:
                         pass
 
             with self._lock:
-                discard = self._discard_on_exit
-                had_error = self._had_error
-                already_warned = self._warned_this_run
-                if rc not in (0, None) and not had_error and not discard:
-                    self._snap.last_error = stderr_txt or f"presentmon-bridge exited with code {rc}"
-                    had_error = True
-                # Keep state as STOPPING and _ingesting=True while _on_session_complete ingests CSV
-                self._ingesting = True
-                if self._snap.state not in ("ERROR",):
-                    self._snap.state = "STOPPING"
+                is_current = self._proc is proc
+                discard = self._discard_on_exit if is_current else True
+                had_error = self._had_error if is_current else False
+                already_warned = self._warned_this_run if is_current else True
+                rec_mono = self._recording_started_mono if is_current else None
+                rec_epoch = self._recording_started_epoch_s if is_current else None
+                if is_current:
+                    if rc not in (0, None) and not had_error and not discard:
+                        self._snap.last_error = stderr_txt or f"presentmon-bridge exited with code {rc}"
+                        had_error = True
+                    # Keep state as STOPPING and _ingesting=True while _on_session_complete ingests CSV
+                    self._ingesting = True
+                    if self._snap.state not in ("ERROR",):
+                        self._snap.state = "STOPPING"
                 final_snap = self._copy_snap_locked()
 
             stop_reason = final_snap.stop_reason or ("aborted" if discard else "unknown")
@@ -870,8 +812,8 @@ class PresentMonBridgeController:
                 self._play_cue("stopped")
 
             elapsed_s = (
-                max(0.0, time.monotonic() - self._recording_started_mono)
-                if self._recording_started_mono is not None
+                max(0.0, time.monotonic() - rec_mono)
+                if rec_mono is not None
                 else None
             )
             result = {
@@ -881,8 +823,8 @@ class PresentMonBridgeController:
                 "swapchain": final_snap.swapchain,
                 "frames": final_snap.frames,
                 "duration_s": elapsed_s,
-                "recording_started_mono": self._recording_started_mono,
-                "recording_started_epoch_s": self._recording_started_epoch_s,
+                "recording_started_mono": rec_mono,
+                "recording_started_epoch_s": rec_epoch,
                 "stop_reason": stop_reason,
                 "early_stop": early_stop,
                 "returncode": rc,
@@ -902,7 +844,7 @@ class PresentMonBridgeController:
                     if self._proc is proc:
                         self._proc = None
                         self._snap.state = "ERROR" if had_error else "IDLE"
-                    self._ingesting = False
+                        self._ingesting = False
                 self._emit(
                     "finished",
                     case_id=case_id,

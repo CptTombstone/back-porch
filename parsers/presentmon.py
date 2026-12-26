@@ -49,14 +49,20 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
     """Parse a PresentMon 2.x CSV into grain-adjusted hw_telemetry, frametime, and sparse latency_samples."""
     file_hash = hashlib.sha256(content).hexdigest()
     text = decode_text_bytes(content)
+    if "\x00" in text:
+        raise ValueError("PresentMon CSV contains NUL bytes and cannot be parsed.")
     if not any(ln.strip() for ln in text.splitlines()):
         raise ValueError("PresentMon CSV is empty.")
 
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
+    try:
+        reader = csv.DictReader(io.StringIO(text))
+        fieldnames = reader.fieldnames
+    except csv.Error as exc:
+        raise ValueError(f"Malformed PresentMon CSV '{filename}': {exc}") from exc
+    if not fieldnames:
         raise ValueError("PresentMon CSV is missing headers.")
 
-    col = {h.strip().lower(): h for h in reader.fieldnames if h and h.strip()}
+    col = {h.strip().lower(): h for h in fieldnames if h and h.strip()}
     if "msbetweenpresents" not in col and "msbetweendisplaychange" not in col:
         raise ValueError(
             "File does not appear to be a PresentMon CSV (missing MsBetweenPresents / MsBetweenDisplayChange)."
@@ -89,89 +95,95 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
     t_max: float | None = None
     latency_samples: list[dict[str, Any]] = []
 
-    for frame_idx, row in enumerate(reader):
-        total_frames += 1
+    try:
+        for row in reader:
+            if not row or not any((v or "").strip() for v in row.values() if isinstance(v, str)):
+                continue
+            frame_idx = total_frames
+            total_frames += 1
 
-        if app_val := (_get(row, "application") or "").strip():
-            app_counts[app_val] += 1
-        if rt_val := (_get(row, "presentruntime") or "").strip():
-            runtime_counts[rt_val] += 1
-        if pm_val := normalize_present_mode(_get(row, "presentmode")):
-            mode_counts[pm_val] += 1
-        if (si := parse_int(_get(row, "syncinterval"))) is not None:
-            sync_counts[si] += 1
-        if (at := parse_int(_get(row, "allowstearing"))) is not None:
-            tear_counts[at] += 1
+            if app_val := (_get(row, "application") or "").strip():
+                app_counts[app_val] += 1
+            if rt_val := (_get(row, "presentruntime") or "").strip():
+                runtime_counts[rt_val] += 1
+            if pm_val := normalize_present_mode(_get(row, "presentmode")):
+                mode_counts[pm_val] += 1
+            if (si := parse_int(_get(row, "syncinterval"))) is not None:
+                sync_counts[si] += 1
+            if (at := parse_int(_get(row, "allowstearing"))) is not None:
+                tear_counts[at] += 1
 
-        ft_cls = is_generated_frame_type(_get(row, "frametype"))
-        if ft_cls is not None:
-            frame_type_seen += 1
-            if ft_cls:
-                gen_frames += 1
+            ft_cls = is_generated_frame_type(_get(row, "frametype"))
+            if ft_cls is not None:
+                frame_type_seen += 1
+                if ft_cls:
+                    gen_frames += 1
 
-        ts = parse_finite_float(_get(row, "timeinseconds"))
-        if ts is not None:
-            t_min = ts if t_min is None else min(t_min, ts)
-            t_max = ts if t_max is None else max(t_max, ts)
+            ts = parse_finite_float(_get(row, "timeinseconds"))
+            if ts is not None:
+                t_min = ts if t_min is None else min(t_min, ts)
+                t_max = ts if t_max is None else max(t_max, ts)
 
-        row_vals: dict[str, float] = {}
-        for bucket, hdr, mode in active_specs:
-            val = parse_finite_float(
-                row.get(hdr),
-                positive_only=(mode == "pos"),
-                non_negative=(mode == "nonneg"),
-            )
-            if val is not None:
-                buckets[bucket].append(val)
-                row_vals[bucket] = val
+            row_vals: dict[str, float] = {}
+            for bucket, hdr, mode in active_specs:
+                val = parse_finite_float(
+                    row.get(hdr),
+                    positive_only=(mode == "pos"),
+                    non_negative=(mode == "nonneg"),
+                )
+                if val is not None:
+                    buckets[bucket].append(val)
+                    row_vals[bucket] = val
 
-        ud = parse_finite_float(_get(row, "msuntildisplayed"), positive_only=True)
-        if ud is not None:
-            until_disp.append(ud)
-        rp = parse_finite_float(_get(row, "msrenderpresentlatency"), positive_only=True)
-        if rp is not None:
-            render_pres.append(rp)
-        gl = parse_finite_float(_get(row, "msgpulatency"), positive_only=True)
-        if gl is not None:
-            gpu_lat.append(gl)
+            ud = parse_finite_float(_get(row, "msuntildisplayed"), positive_only=True)
+            if ud is not None:
+                until_disp.append(ud)
+            rp = parse_finite_float(_get(row, "msrenderpresentlatency"), positive_only=True)
+            if rp is not None:
+                render_pres.append(rp)
+            gl = parse_finite_float(_get(row, "msgpulatency"), positive_only=True)
+            if gl is not None:
+                gpu_lat.append(gl)
 
-        if (v := parse_int(_get(row, "psocompilecount"))) is not None and v > 0:
-            pso_count_total += v
-        if (v := parse_finite_float(_get(row, "mspsocompiletime"), positive_only=True)) is not None:
-            pso_ms_total += v
+            if (v := parse_int(_get(row, "psocompilecount"))) is not None and v > 0:
+                pso_count_total += v
+            if (v := parse_finite_float(_get(row, "mspsocompiletime"), positive_only=True)) is not None:
+                pso_ms_total += v
 
-        click_lat = parse_finite_float(_get(row, "msclicktophotonlatency"), positive_only=True)
-        all_input_lat = parse_finite_float(_get(row, "msallinputtophotonlatency"), positive_only=True)
-        pc_lat = parse_finite_float(_get(row, "mspclatency"), positive_only=True)
-        inst_lat = parse_finite_float(_get(row, "instrumentedlatency"), positive_only=True)
+            click_lat = parse_finite_float(_get(row, "msclicktophotonlatency"), positive_only=True)
+            all_input_lat = parse_finite_float(_get(row, "msallinputtophotonlatency"), positive_only=True)
+            pc_lat = parse_finite_float(_get(row, "mspclatency"), positive_only=True)
+            inst_lat = parse_finite_float(_get(row, "instrumentedlatency"), positive_only=True)
 
-        gpu_busy_v = row_vals.get("gpu_busy")
-        gpu_wait_v = row_vals.get("gpu_wait")
-        cpu_busy_v = row_vals.get("cpu_busy")
-        cpu_wait_v = row_vals.get("cpu_wait")
-        has_pipeline_row = any(x is not None for x in (gpu_busy_v, gpu_wait_v, cpu_busy_v, cpu_wait_v))
+            gpu_busy_v = row_vals.get("gpu_busy")
+            gpu_wait_v = row_vals.get("gpu_wait")
+            cpu_busy_v = row_vals.get("cpu_busy")
+            cpu_wait_v = row_vals.get("cpu_wait")
+            has_pipeline_row = any(x is not None for x in (gpu_busy_v, gpu_wait_v, cpu_busy_v, cpu_wait_v))
 
-        if any(x is not None for x in (click_lat, all_input_lat, pc_lat, inst_lat)) or has_pipeline_row:
-            entry: dict[str, Any] = {
-                "frame_idx": frame_idx,
-                "time_in_seconds": ts,
-                "click_to_photon_ms": click_lat,
-                "all_input_to_photon_ms": all_input_lat,
-                "pc_latency_ms": pc_lat,
-                "instrumented_latency_ms": inst_lat,
-                "render_present_latency_ms": rp,
-                "until_displayed_ms": ud,
-                "gpu_latency_ms": gl,
-                "is_excluded": 0,
-            }
-            if has_pipeline_row:
-                entry["ms_between_presents"] = row_vals.get("presents")
-                entry["ms_between_display_change"] = row_vals.get("disp_change")
-                entry["ms_gpu_busy"] = gpu_busy_v
-                entry["ms_gpu_wait"] = gpu_wait_v
-                entry["ms_cpu_busy"] = cpu_busy_v
-                entry["ms_cpu_wait"] = cpu_wait_v
-            latency_samples.append(entry)
+            if any(x is not None for x in (click_lat, all_input_lat, pc_lat, inst_lat)) or has_pipeline_row:
+                entry: dict[str, Any] = {
+                    "frame_idx": frame_idx,
+                    "time_in_seconds": ts,
+                    "click_to_photon_ms": click_lat,
+                    "all_input_to_photon_ms": all_input_lat,
+                    "pc_latency_ms": pc_lat,
+                    "instrumented_latency_ms": inst_lat,
+                    "render_present_latency_ms": rp,
+                    "until_displayed_ms": ud,
+                    "gpu_latency_ms": gl,
+                    "is_excluded": 0,
+                }
+                if has_pipeline_row:
+                    entry["ms_between_presents"] = row_vals.get("presents")
+                    entry["ms_between_display_change"] = row_vals.get("disp_change")
+                    entry["ms_gpu_busy"] = gpu_busy_v
+                    entry["ms_gpu_wait"] = gpu_wait_v
+                    entry["ms_cpu_busy"] = cpu_busy_v
+                    entry["ms_cpu_wait"] = cpu_wait_v
+                latency_samples.append(entry)
+    except csv.Error as exc:
+        raise ValueError(f"Malformed PresentMon CSV '{filename}': {exc}") from exc
 
     if total_frames == 0 or (not buckets["presents"] and not buckets["disp_change"]):
         raise ValueError("PresentMon CSV contains no valid frame timing rows.")

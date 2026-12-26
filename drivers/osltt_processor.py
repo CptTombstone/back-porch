@@ -179,10 +179,18 @@ def process_raw_shot(raw: RawOslttShot, shot_number: int) -> ProcessedOslttShot:
     click_ms = round(float(raw.click_time_us) / 1000.0, 3)
     trans_ms = round((trans_idx * sample_time_us) / 1000.0, 3)
     total_ms = round((float(raw.click_time_us) + trans_idx * sample_time_us) / 1000.0, 3)
-    proc_ms = round(float(raw.frame_time_ms), 3)
+    proc_raw = float(raw.frame_time_ms)
+    if not (
+        np.isfinite(click_ms)
+        and np.isfinite(trans_ms)
+        and np.isfinite(total_ms)
+        and np.isfinite(proc_raw)
+    ):
+        return ProcessedOslttShot(shot_number, 0.0, 0.0, 0.0, 0.0, "NONE", 0, False)
+    proc_ms = round(proc_raw, 3)
     disp_ms = round(trans_ms - proc_ms, 3)
 
-    if total_ms <= 0.0 or click_ms == total_ms or disp_ms <= 0.0:
+    if not (total_ms > 0.0 and disp_ms > 0.0 and click_ms != total_ms):
         return ProcessedOslttShot(shot_number, 0.0, 0.0, 0.0, 0.0, "NONE", 0, False)
 
     return ProcessedOslttShot(

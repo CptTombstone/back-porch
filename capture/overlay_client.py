@@ -14,17 +14,20 @@ from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import subprocess
-import sys
 import threading
 import time
 from typing import Any, Callable
 
 from analysis.invariants import (
-    classify_present_mode,
     evaluate_run_present_mode,
     fg_factor_label,
     fg_stages_for_case,
-    short_present_mode,
+)
+from capture._native_binary import (
+    CREATE_NO_WINDOW as _CREATE_NO_WINDOW,
+    compare_binary_version,
+    load_release_manifest,
+    query_binary_version,
 )
 from db import BASE_DIR
 from ui.colors import (
@@ -34,8 +37,6 @@ from ui.colors import (
     OVERLAY_WARNING_BANNER_STYLE,
     build_case_pill_specs,
 )
-
-_CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 
 OVERLAY_CORNER_OPTIONS: dict[str, str] = {
     "tl": "Top-Left",
@@ -64,27 +65,18 @@ _MAX_SCALE = 1.75
 _MAX_AUTO_RESTARTS = 3
 _HEALTHY_UPTIME_RESET_S = 15.0
 
-_VERSION_CACHE_LOCK = threading.Lock()
-_VERSION_CACHE: dict[tuple[str, int, int], str | None] = {}
-
 
 def load_overlay_release_manifest(repo_root: Path = BASE_DIR) -> dict[str, str] | None:
     """Read pinned native overlay release metadata from `native/overlay/release.json`."""
-    manifest_path = Path(repo_root).resolve() / "native" / "overlay" / "release.json"
-    if not manifest_path.is_file():
+    raw = load_release_manifest(Path(repo_root).resolve() / "native" / "overlay" / "release.json")
+    if raw is None:
         return None
-    try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return None
-        return {
-            "repo": str(raw.get("repo") or "").strip(),
-            "tag": str(raw.get("tag") or "").strip(),
-            "asset": str(raw.get("asset") or "").strip(),
-            "checksum_asset": str(raw.get("checksum_asset") or "").strip(),
-        }
-    except Exception:
-        return None
+    return {
+        "repo": str(raw.get("repo") or "").strip(),
+        "tag": str(raw.get("tag") or "").strip(),
+        "asset": str(raw.get("asset") or "").strip(),
+        "checksum_asset": str(raw.get("checksum_asset") or "").strip(),
+    }
 
 
 def expected_overlay_version(repo_root: Path = BASE_DIR) -> str | None:
@@ -98,40 +90,7 @@ def expected_overlay_version(repo_root: Path = BASE_DIR) -> str | None:
 
 def query_overlay_version(exe_path: Path, *, timeout_s: float = 1.5) -> str | None:
     """Query `backporch-overlay.exe --version`, cached by `(path, mtime_ns, size)`."""
-    try:
-        resolved = Path(exe_path).resolve()
-        st = resolved.stat()
-    except OSError:
-        return None
-    if st.st_size < 1024:
-        return None
-
-    cache_key = (str(resolved), int(st.st_mtime_ns), int(st.st_size))
-    with _VERSION_CACHE_LOCK:
-        if cache_key in _VERSION_CACHE:
-            return _VERSION_CACHE[cache_key]
-
-    ver: str | None = None
-    try:
-        proc = subprocess.run(
-            [str(resolved), "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=timeout_s,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        if proc.returncode == 0:
-            line = ((proc.stdout or "").splitlines() or [""])[0].strip()
-            ver = line or None
-    except Exception:
-        ver = None
-
-    with _VERSION_CACHE_LOCK:
-        if len(_VERSION_CACHE) > 32:
-            _VERSION_CACHE.clear()
-        _VERSION_CACHE[cache_key] = ver
-    return ver
+    return query_binary_version(exe_path, timeout_s=timeout_s, cache_namespace="overlay")
 
 
 def compare_overlay_version(
@@ -141,42 +100,7 @@ def compare_overlay_version(
     exists: bool,
 ) -> dict[str, Any]:
     """Compare installed overlay binary version against expected manifest tag."""
-    if not exists:
-        return {
-            "status": "missing",
-            "installed_version": None,
-            "expected_version": expected,
-            "summary": "Not installed — run install.ps1",
-        }
-    inst = str(installed or "").strip() or None
-    exp = str(expected or "").strip() or None
-    if inst is None:
-        return {
-            "status": "unknown",
-            "installed_version": None,
-            "expected_version": exp,
-            "summary": "Ready",
-        }
-    if inst.lower() == "dev":
-        return {
-            "status": "dev",
-            "installed_version": inst,
-            "expected_version": exp,
-            "summary": f"Ready (dev; release {exp})" if exp else "Ready (dev)",
-        }
-    if exp and inst != exp:
-        return {
-            "status": "outdated",
-            "installed_version": inst,
-            "expected_version": exp,
-            "summary": f"Outdated ({inst} -> {exp}) — re-run install.ps1",
-        }
-    return {
-        "status": "matching",
-        "installed_version": inst,
-        "expected_version": exp,
-        "summary": f"Ready ({inst})",
-    }
+    return compare_binary_version(installed, expected, exists=exists)
 
 
 def clamp_overlay_scale(value: Any, *, default: float = 1.15) -> float:
@@ -748,9 +672,9 @@ class NativeOverlayClient:
                 self._restart_count = 0
             return True
 
-        # Process exited unexpectedly -> bounded auto-restart
+        # Process exited unexpectedly -> clean up pipes & bounded auto-restart
         if self._proc is not None:
-            self._proc = None
+            self._stop_proc_locked(graceful=False)
             if self._restart_count >= _MAX_AUTO_RESTARTS:
                 self._last_error = "Overlay exited repeatedly; disabled until re-enabled"
                 return False
@@ -839,56 +763,58 @@ class NativeOverlayClient:
                 self._last_visible = False
                 self._restart_count = 0
                 self._stop_proc_locked(graceful=True)
-                return self._status_locked()
+            else:
+                if not was_enabled:
+                    self._restart_count = 0
+                    self._last_error = None
 
-            if not was_enabled:
-                self._restart_count = 0
-                self._last_error = None
+                vis = resolve_overlay_visibility(
+                    enabled=norm.enabled,
+                    visibility_mode=norm.visibility_mode,
+                    is_capturing=self._last_is_capturing,
+                    manual_hidden=self._manual_hidden,
+                )
+                self._last_visible = vis
+                if self._ensure_running_locked():
+                    cfg_line = _canonical_json(self._build_config_msg_locked(vis))
+                    if cfg_line != self._last_config_line:
+                        if self._write_line_locked(cfg_line):
+                            self._last_config_line = cfg_line
+                    if self._last_state_payload is not None:
+                        replay = dict(self._last_state_payload)
+                        replay["visible"] = vis
+                        st_line = _canonical_json(replay)
+                        if st_line != self._last_state_line:
+                            if self._write_line_locked(st_line):
+                                self._last_state_line = st_line
+            snap_fields = self._status_fields_locked()
+        return self._build_status(snap_fields, query_version=True)
 
-            vis = resolve_overlay_visibility(
-                enabled=norm.enabled,
-                visibility_mode=norm.visibility_mode,
-                is_capturing=self._last_is_capturing,
-                manual_hidden=self._manual_hidden,
-            )
-            self._last_visible = vis
-            if self._ensure_running_locked():
-                cfg_line = _canonical_json(self._build_config_msg_locked(vis))
-                if cfg_line != self._last_config_line:
-                    if self._write_line_locked(cfg_line):
-                        self._last_config_line = cfg_line
-                if self._last_state_payload is not None:
-                    replay = dict(self._last_state_payload)
-                    replay["visible"] = vis
-                    st_line = _canonical_json(replay)
-                    if st_line != self._last_state_line:
-                        if self._write_line_locked(st_line):
-                            self._last_state_line = st_line
-            return self._status_locked()
+    def _set_manual_hidden_locked(self, hidden: bool) -> bool:
+        self._manual_hidden = bool(hidden)
+        vis = resolve_overlay_visibility(
+            enabled=self._config.enabled,
+            visibility_mode=self._config.visibility_mode,
+            is_capturing=self._last_is_capturing,
+            manual_hidden=self._manual_hidden,
+        )
+        self._last_visible = vis
+        if self._config.enabled:
+            cfg_line = _canonical_json(self._build_config_msg_locked(vis))
+            if cfg_line != self._last_config_line:
+                if self._write_line_locked(cfg_line):
+                    self._last_config_line = cfg_line
+        return vis
 
     def set_manual_hidden(self, hidden: bool) -> bool:
         """Manually hide or show the overlay (from UI button or toggle hotkey). Returns new `visible` state."""
         with self._lock:
-            self._manual_hidden = bool(hidden)
-            vis = resolve_overlay_visibility(
-                enabled=self._config.enabled,
-                visibility_mode=self._config.visibility_mode,
-                is_capturing=self._last_is_capturing,
-                manual_hidden=self._manual_hidden,
-            )
-            self._last_visible = vis
-            if self._config.enabled:
-                cfg_line = _canonical_json(self._build_config_msg_locked(vis))
-                if cfg_line != self._last_config_line:
-                    if self._write_line_locked(cfg_line):
-                        self._last_config_line = cfg_line
-            return vis
+            return self._set_manual_hidden_locked(hidden)
 
     def toggle_manual_hidden(self) -> bool:
-        """Toggle manual visibility override. Returns new `visible` state."""
+        """Atomically toggle manual visibility override. Returns new `visible` state."""
         with self._lock:
-            new_hidden = not self._manual_hidden
-        return self.set_manual_hidden(new_hidden)
+            return self._set_manual_hidden_locked(not self._manual_hidden)
 
     def send_state(
         self,
@@ -938,30 +864,47 @@ class NativeOverlayClient:
                 return True
             return False
 
-    def _status_locked(self) -> OverlayStatus:
-        avail = check_overlay_availability(self._repo_root)
+    def _status_fields_locked(self) -> tuple[bool, bool, bool, bool, int, str | None]:
         running = self._is_proc_alive_locked()
-        visible = bool(self._config.enabled and running and self._last_visible)
-        cloaked = bool(self._config.enabled and running and not self._last_visible)
+        return (
+            bool(self._config.enabled),
+            running,
+            bool(self._last_visible),
+            bool(self._manual_hidden),
+            int(self._restart_count),
+            self._last_error,
+        )
+
+    def _build_status(
+        self,
+        fields: tuple[bool, bool, bool, bool, int, str | None],
+        *,
+        query_version: bool = True,
+    ) -> OverlayStatus:
+        enabled, running, last_visible, manual_hidden, restart_count, last_error = fields
+        avail = check_overlay_availability(self._repo_root, query_version=query_version)
+        visible = bool(enabled and running and last_visible)
+        cloaked = bool(enabled and running and not last_visible)
         return OverlayStatus(
-            enabled=bool(self._config.enabled),
+            enabled=enabled,
             available=bool(avail["available"]),
             running=running,
             visible=visible,
             cloaked=cloaked,
-            manual_hidden=bool(self._manual_hidden),
+            manual_hidden=manual_hidden,
             exe_path=str(avail["exe_path"]),
             reason=str(avail["reason"]),
             installed_version=avail.get("installed_version"),
             expected_version=avail.get("expected_version"),
             version_status=str(avail.get("version_status") or "missing"),
-            restart_count=int(self._restart_count),
-            last_error=self._last_error,
+            restart_count=restart_count,
+            last_error=last_error,
         )
 
-    def status(self) -> OverlayStatus:
+    def status(self, *, query_version: bool = True) -> OverlayStatus:
         with self._lock:
-            return self._status_locked()
+            fields = self._status_fields_locked()
+        return self._build_status(fields, query_version=query_version)
 
     def shutdown(self) -> None:
         """Stop `backporch-overlay.exe` cleanly on app exit."""

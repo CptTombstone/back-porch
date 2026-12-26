@@ -67,7 +67,13 @@ def _probe_os_version() -> str | None:
 
                 build_str = ""
                 if build_num is not None:
-                    build_str = f"{build_num}.{int(ubr_raw)}" if ubr_raw is not None else str(build_num)
+                    ubr_num: int | None = None
+                    if ubr_raw not in (None, ""):
+                        try:
+                            ubr_num = int(str(ubr_raw).strip())
+                        except (TypeError, ValueError):
+                            ubr_num = None
+                    build_str = f"{build_num}.{ubr_num}" if ubr_num is not None else str(build_num)
 
                 bits = [prod]
                 if disp_ver:

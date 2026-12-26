@@ -89,11 +89,16 @@ def parse_osltt_raw_csv(content: bytes, filename: str = "") -> list[dict[str, An
         if len(tokens) < 64:
             continue
         try:
-            click_us = int(float(tokens[0]))
-            frame_time_ms = float(tokens[1])
-            time_taken_us = int(float(tokens[2]))
-            sample_count = int(float(tokens[3]))
-        except ValueError:
+            click_f = parse_finite_float(tokens[0], non_negative=True)
+            frame_time_ms = parse_finite_float(tokens[1])
+            time_taken_f = parse_finite_float(tokens[2], positive_only=True)
+            sample_cnt_f = parse_finite_float(tokens[3], positive_only=True)
+            if click_f is None or frame_time_ms is None or time_taken_f is None or sample_cnt_f is None:
+                continue
+            click_us = int(click_f)
+            time_taken_us = int(time_taken_f)
+            sample_count = int(sample_cnt_f)
+        except (ValueError, OverflowError):
             continue
         if click_us < 0 or time_taken_us <= 0 or sample_count <= 0:
             continue
@@ -129,19 +134,25 @@ def _looks_like_raw_osltt_csv(lines: list[str]) -> bool:
     if len(tokens) < 64:
         return False
     try:
-        float(tokens[0])
-        float(tokens[1])
-        float(tokens[2])
-        int(float(tokens[3]))
+        if (
+            parse_finite_float(tokens[0], non_negative=True) is None
+            or parse_finite_float(tokens[1]) is None
+            or parse_finite_float(tokens[2], positive_only=True) is None
+            or parse_finite_float(tokens[3], positive_only=True) is None
+        ):
+            return False
         int(tokens[4])
         return True
-    except ValueError:
+    except (ValueError, OverflowError):
         return False
 
 
 def parse_osltt_csv(content: bytes, filename: str) -> dict[str, Any]:
     file_hash = hashlib.sha256(content).hexdigest()
-    lines = decode_text_bytes(content).splitlines()
+    raw_text = decode_text_bytes(content)
+    if "\x00" in raw_text:
+        raise ValueError("CSV file contains NUL bytes and cannot be parsed.")
+    lines = raw_text.splitlines()
     if not any(ln.strip() for ln in lines):
         raise ValueError("CSV file is empty or missing headers.")
 
@@ -192,27 +203,30 @@ def parse_osltt_csv(content: bytes, filename: str) -> dict[str, Any]:
             "waveforms": waveforms,
         }
 
-    header_idx, delimiter, col_map = _locate_header_and_delimiter(lines)
-    osltt_version = _extract_version_from_preamble(lines[:header_idx])
-    comma_decimal = delimiter == ";"
-    shot_col = col_map[_SHOT_COL_NORM]
+    try:
+        header_idx, delimiter, col_map = _locate_header_and_delimiter(lines)
+        osltt_version = _extract_version_from_preamble(lines[:header_idx])
+        comma_decimal = delimiter == ";"
+        shot_col = col_map[_SHOT_COL_NORM]
 
-    reader = csv.DictReader(io.StringIO("\n".join(lines[header_idx:])), delimiter=delimiter)
-    measurements = []
+        reader = csv.DictReader(io.StringIO("\n".join(lines[header_idx:])), delimiter=delimiter)
+        measurements = []
 
-    for row in reader:
-        shot_str = str(row.get(shot_col) or "").strip()
-        if not shot_str:
-            continue
-        try:
-            shot_number = int(shot_str)
-        except ValueError:
-            continue
+        for row in reader:
+            shot_str = str(row.get(shot_col) or "").strip()
+            if not shot_str:
+                continue
+            try:
+                shot_number = int(shot_str)
+            except ValueError:
+                continue
 
-        entry: dict[str, Any] = {"shot_number": shot_number, "is_excluded": 0}
-        for key, norm, label in _MEASUREMENT_FIELDS:
-            entry[key] = _require_float(row.get(col_map[norm]), label, shot_number, comma_decimal)
-        measurements.append(entry)
+            entry: dict[str, Any] = {"shot_number": shot_number, "is_excluded": 0}
+            for key, norm, label in _MEASUREMENT_FIELDS:
+                entry[key] = _require_float(row.get(col_map[norm]), label, shot_number, comma_decimal)
+            measurements.append(entry)
+    except csv.Error as exc:
+        raise ValueError(f"Malformed OSLTT CSV '{filename}': {exc}") from exc
 
     if not measurements:
         raise ValueError("No measurement rows found in CSV.")

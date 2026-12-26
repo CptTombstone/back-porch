@@ -133,7 +133,10 @@ def normalize_present_mode(raw: Any) -> str | None:
     if not s or s.lower() in _NA_TOKENS:
         return None
     if s.lstrip("+-").isdigit():
-        return PRESENT_MODE_MAP.get(int(s))
+        try:
+            return PRESENT_MODE_MAP.get(int(s))
+        except ValueError:
+            pass
     canon_key = "".join(ch for ch in s.lower() if ch.isalnum())
     if canon_key in _PRESENT_MODE_BY_CANON:
         return _PRESENT_MODE_BY_CANON[canon_key]

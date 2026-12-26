@@ -25,13 +25,17 @@ def _find_sensor(
     exact_name: str | None = None,
     name_contains: str | None = None,
     exclude_tokens: tuple[str, ...] = (),
+    positive_only: bool = False,
+    non_negative: bool = False,
 ) -> list[Any] | None:
-    """Collect sensor Values matching BOTH Type and Name across runs."""
+    """Collect sensor Values matching BOTH Type and Name across runs, skipping empty/all-zero shadows."""
     needle = name_contains.lower() if name_contains else None
     collected: list[Any] = []
     for sensor_data in sensor_sources:
         if not isinstance(sensor_data, dict):
             continue
+        fallback_vals: list[Any] | None = None
+        matched_usable = False
         for entry in sensor_data.values():
             if not isinstance(entry, dict) or str(entry.get("Type") or "").strip() != sensor_type:
                 continue
@@ -41,9 +45,17 @@ def _find_sensor(
                 continue
             if (exact_name is not None and name == exact_name) or (needle is not None and needle in name_low):
                 vals = entry.get("Values")
-                if isinstance(vals, list):
+                if not isinstance(vals, list) or not vals:
+                    continue
+                usable = filter_finite_floats(vals, positive_only=positive_only, non_negative=non_negative)
+                if usable:
                     collected.extend(vals)
-                break
+                    matched_usable = True
+                    break
+                if fallback_vals is None:
+                    fallback_vals = vals
+        if not matched_usable and fallback_vals:
+            collected.extend(fallback_vals)
     return collected or None
 
 
@@ -56,9 +68,21 @@ def _sensor_mean(
 ) -> float | None:
     for kind, pattern in matchers:
         vals = (
-            _find_sensor(sensor_sources, sensor_type=sensor_type, exact_name=pattern)
+            _find_sensor(
+                sensor_sources,
+                sensor_type=sensor_type,
+                exact_name=pattern,
+                positive_only=positive_only,
+                non_negative=non_negative,
+            )
             if kind == "exact"
-            else _find_sensor(sensor_sources, sensor_type=sensor_type, name_contains=pattern)
+            else _find_sensor(
+                sensor_sources,
+                sensor_type=sensor_type,
+                name_contains=pattern,
+                positive_only=positive_only,
+                non_negative=non_negative,
+            )
         )
         if vals:
             mean_val = safe_mean(vals, positive_only=positive_only, non_negative=non_negative)
@@ -80,6 +104,7 @@ def _extract_vram_gb(sensor_sources: list[dict[str, Any]]) -> float | None:
             sensor_type="Data",
             exact_name=exact_name,
             exclude_tokens=_VRAM_EXCLUDED_TOKENS,
+            positive_only=True,
         )
         if not raw_vals:
             continue
@@ -275,9 +300,7 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
         "avg_pc_latency_ms": safe_mean(all_pc_latency, positive_only=True),
     }
 
-    valid_presents = [
-        f for v in all_presents if (f := parse_finite_float(v, positive_only=True)) is not None
-    ]
+    valid_presents = filter_finite_floats(all_presents, positive_only=True)
 
     return {
         "file_name": filename,

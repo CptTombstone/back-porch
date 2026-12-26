@@ -7,13 +7,14 @@ Provides:
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 import math
 import re
 from typing import Any, Literal
 
-from hwinfo_client import DEFAULT_HWINFO_BASE_URL, DEFAULT_HWINFO_POLL_MS, SDBReading
+from hwinfo_client import SDBReading
+from parsers._common import parse_finite_float as _opt_finite
 
 
 POLL_INTERVAL_OPTIONS_MS: tuple[int, ...] = (500, 1000, 2000)
@@ -36,15 +37,6 @@ _PIN_CONTEXT_TOKENS: tuple[str, ...] = (
 )
 
 
-@dataclass
-class HWiNFOSettingsView:
-    enabled: bool = False
-    base_url: str = DEFAULT_HWINFO_BASE_URL
-    poll_interval_ms: int = DEFAULT_HWINFO_POLL_MS
-    verify_tls: bool = False
-    selected_sensor_ids: list[str] = field(default_factory=list)
-
-
 def _is_cpu_sensor(sensor_label: str) -> bool:
     up = sensor_label.upper()
     return up.startswith("CPU") or "RYZEN" in up or "INTEL CORE" in up or "THREADRIPPER" in up
@@ -62,9 +54,210 @@ def _is_gpu_sensor(sensor_label: str) -> bool:
     )
 
 
+def _is_primary_gpu_sensor(sensor_label: str) -> bool:
+    return _is_gpu_sensor(sensor_label) and "ITE IT" not in sensor_label.upper()
+
+
 def _is_system_sensor(sensor_label: str) -> bool:
     up = sensor_label.upper()
     return up.startswith("SYSTEM") or up.startswith("OS")
+
+
+def _is_coolant_sensor(sensor_label: str) -> bool:
+    up = sensor_label.upper()
+    if _is_cpu_sensor(sensor_label) or _is_gpu_sensor(sensor_label):
+        return False
+    return True if up else False
+
+
+@dataclass(frozen=True)
+class _SensorMatchRule:
+    sensor_pred: Callable[[str], bool] | None
+    label_rxs: tuple[re.Pattern[str], ...]
+    exclude_rxs: tuple[re.Pattern[str], ...] = ()
+    allowed_types: tuple[str, ...] | None = None
+    allowed_units: tuple[str, ...] | None = None
+
+
+def _compile_rule(
+    *,
+    sensor_pred: Callable[[str], bool] | None = None,
+    label_patterns: Sequence[str],
+    exclude_patterns: Sequence[str] = (),
+    allowed_types: Sequence[str] | None = None,
+    allowed_units: Sequence[str] | None = None,
+) -> _SensorMatchRule:
+    return _SensorMatchRule(
+        sensor_pred=sensor_pred,
+        label_rxs=tuple(re.compile(p, re.IGNORECASE) for p in label_patterns),
+        exclude_rxs=tuple(re.compile(p, re.IGNORECASE) for p in exclude_patterns),
+        allowed_types=tuple(allowed_types) if allowed_types is not None else None,
+        allowed_units=tuple(u.lower() for u in allowed_units) if allowed_units is not None else None,
+    )
+
+
+# Single Source of Truth for promoted HWiNFO sensor matching (shared by auto-select & KPI extraction)
+_PROMOTED_SENSOR_RULES: dict[str, _SensorMatchRule] = {
+    "cpu_temp": _compile_rule(
+        sensor_pred=_is_cpu_sensor,
+        label_patterns=(
+            r"^CPU\s*\(Tctl/Tdie\)$",
+            r"^CPU\s*Package$",
+            r"^CPU\s*Die\s*\(average\)$",
+            r"^CPU\s*Tdie$",
+            r"^Core\s*Temperatures?$",
+            r"\bTctl/Tdie\b",
+            r"\bCPU\s*Package\b",
+        ),
+        allowed_types=("1",),
+        allowed_units=("°c", "c"),
+    ),
+    "cpu_power": _compile_rule(
+        sensor_pred=_is_cpu_sensor,
+        label_patterns=(
+            r"^CPU\s*Package\s*Power$",
+            r"^Package\s*Power$",
+            r"^CPU\s*PPT$",
+            r"\bCPU\s*Package\s*Power\b",
+        ),
+        allowed_types=("5",),
+        allowed_units=("w",),
+    ),
+    "cpu_eff_clock": _compile_rule(
+        sensor_pred=_is_cpu_sensor,
+        label_patterns=(
+            r"^Average\s*Effective\s*Clock$",
+            r"^Core\s*Effective\s*Clocks?$",
+            r"^Core\s*Clocks?$",
+            r"Effective\s*Clock.*\(avg\)",
+            r"\bAverage\s*Effective\s*Clock\b",
+            r"^Core\s*0\s*T0\s*Effective\s*Clock$",
+            r"^Core\s*0\s*Clock$",
+        ),
+        allowed_types=("6",),
+        allowed_units=("mhz",),
+    ),
+    "cpu_load": _compile_rule(
+        sensor_pred=_is_cpu_sensor,
+        label_patterns=(
+            r"^Total\s*CPU\s*Usage$",
+            r"^CPU\s*Total\s*Usage$",
+            r"^Max\s*CPU/Thread\s*Usage$",
+        ),
+        allowed_types=("7",),
+        allowed_units=("%",),
+    ),
+    "gpu_temp": _compile_rule(
+        sensor_pred=_is_primary_gpu_sensor,
+        label_patterns=(
+            r"^GPU\s*Temperature$",
+            r"^GPU\s*Core\s*Temperature$",
+            r"^GPU\s*Edge\s*Temperature$",
+        ),
+        allowed_types=("1",),
+        allowed_units=("°c", "c"),
+    ),
+    "gpu_hotspot": _compile_rule(
+        sensor_pred=_is_primary_gpu_sensor,
+        label_patterns=(
+            r"^GPU\s*Hot\s*Spot\s*Temperature$",
+            r"^GPU\s*Hotspot\s*Temperature$",
+            r"Hot\s*Spot\s*Temp",
+        ),
+        allowed_types=("1",),
+        allowed_units=("°c", "c"),
+    ),
+    "gpu_mem_junc": _compile_rule(
+        sensor_pred=_is_primary_gpu_sensor,
+        label_patterns=(
+            r"^GPU\s*Memory\s*Junction\s*Temperature$",
+            r"^GPU\s*Memory\s*Temperature$",
+            r"Memory\s*Junction",
+        ),
+        allowed_types=("1",),
+        allowed_units=("°c", "c"),
+    ),
+    "gpu_power": _compile_rule(
+        sensor_pred=_is_primary_gpu_sensor,
+        label_patterns=(
+            r"^GPU\s*Power$",
+            r"^Total\s*Board\s*Power$",
+            r"^GPU\s*Total\s*Board\s*Power$",
+            r"^GPU\s*Chip\s*Power$",
+            r"^GPU\s*PPT$",
+        ),
+        exclude_patterns=(r"Limit", r"Pin", r"12V", r"Rail", r"PCIe", r"Connector"),
+        allowed_types=("5",),
+        allowed_units=("w",),
+    ),
+    "gpu_clock": _compile_rule(
+        sensor_pred=_is_primary_gpu_sensor,
+        label_patterns=(
+            r"^GPU\s*Clock$",
+            r"^GPU\s*Effective\s*Clock$",
+            r"^GPU\s*Core\s*Clock$",
+            r"^GPU\s*SCLK$",
+        ),
+        exclude_patterns=(r"Memory", r"Video", r"Shader"),
+        allowed_types=("6",),
+        allowed_units=("mhz",),
+    ),
+    "ram_used": _compile_rule(
+        sensor_pred=_is_system_sensor,
+        label_patterns=(r"^Physical\s*Memory\s*Used$",),
+        exclude_patterns=(r"Virtual\s*Memory", r"Virtual", r"Page\s*File"),
+        allowed_units=("mb", "gb"),
+    ),
+    "ram_load": _compile_rule(
+        sensor_pred=_is_system_sensor,
+        label_patterns=(r"^Physical\s*Memory\s*Load$",),
+        exclude_patterns=(r"Virtual\s*Memory", r"Virtual", r"Page\s*File"),
+        allowed_units=("%",),
+    ),
+    "water_temp": _compile_rule(
+        sensor_pred=_is_coolant_sensor,
+        label_patterns=(
+            r"^Water\s*Out\s*T\s*Sensor$",
+            r"^Water\s*Out\s*Temp",
+            r"^Coolant\s*Temp",
+            r"^Water\s*Temp",
+            r"^Liquid\s*Temp",
+            r"^Water\s*In\s*T\s*Sensor$",
+        ),
+        allowed_types=("1",),
+        allowed_units=("°c", "c"),
+    ),
+    "flow_rate": _compile_rule(
+        sensor_pred=_is_coolant_sensor,
+        label_patterns=(
+            r"^Flow\s*Rate$",
+            r"^Water\s*Flow",
+            r"^Coolant\s*Flow",
+        ),
+    ),
+}
+
+
+def _find_first_by_rule(
+    readings: Sequence[SDBReading],
+    rule: _SensorMatchRule,
+    already_picked: set[str],
+) -> SDBReading | None:
+    type_set = set(rule.allowed_types) if rule.allowed_types is not None else None
+    for rx in rule.label_rxs:
+        for r in readings:
+            if not r.active or r.reading_id in already_picked:
+                continue
+            if rule.sensor_pred is not None and not rule.sensor_pred(r.sensor_label):
+                continue
+            if type_set is not None and r.type_key not in type_set:
+                continue
+            lbl = r.reading_label
+            if any(ex.search(lbl) for ex in rule.exclude_rxs):
+                continue
+            if rx.search(lbl):
+                return r
+    return None
 
 
 def _find_first_match(
@@ -77,23 +270,16 @@ def _find_first_match(
     already_picked: set[str],
 ) -> SDBReading | None:
     """Return the first active reading matching the earliest regex in ``label_patterns``."""
-    compiled_excl = [re.compile(p, re.IGNORECASE) for p in exclude_patterns]
-    type_set = set(allowed_types) if allowed_types is not None else None
-    for pat in label_patterns:
-        rx = re.compile(pat, re.IGNORECASE)
-        for r in readings:
-            if not r.active or r.reading_id in already_picked:
-                continue
-            if not sensor_pred(r.sensor_label):
-                continue
-            if type_set is not None and r.type_key not in type_set:
-                continue
-            lbl = r.reading_label
-            if any(ex.search(lbl) for ex in compiled_excl):
-                continue
-            if rx.search(lbl):
-                return r
-    return None
+    return _find_first_by_rule(
+        readings,
+        _compile_rule(
+            sensor_pred=sensor_pred,
+            label_patterns=label_patterns,
+            exclude_patterns=exclude_patterns,
+            allowed_types=allowed_types,
+        ),
+        already_picked,
+    )
 
 
 def _find_up_to_n_matches(
@@ -127,14 +313,6 @@ def _find_up_to_n_matches(
                 found.append(r)
                 already_picked.add(r.reading_id)
     return found
-
-
-def _is_coolant_sensor(sensor_label: str) -> bool:
-    up = sensor_label.upper()
-    return any(
-        tok in up
-        for tok in ("ASUS EC", "AQUACOMPUTER", "QUADRO", "OCTO", "HIGH FLOW", "CORSAIR", "KRAKEN", "NUVOTON", "ITE", "SUPERIO", "EC:")
-    ) or True  # Any active non-GPU/CPU sensor carrying explicit Water/Coolant/Flow labels
 
 
 def _match_pin_number(label: str, group: str = "", sub_group: str = "") -> int | None:
@@ -194,72 +372,9 @@ def auto_select_recommended_sensors(
             picked.append(rec.reading_id)
 
     # --- CPU ---
-    # 1. CPU Temperature
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_cpu_sensor,
-            label_patterns=(
-                r"^CPU\s*\(Tctl/Tdie\)$",
-                r"^CPU\s*Package$",
-                r"^CPU\s*Die\s*\(average\)$",
-                r"^CPU\s*Tdie$",
-                r"^Core\s*Temperatures?$",
-                r"\bTctl/Tdie\b",
-                r"\bCPU\s*Package\b",
-            ),
-            allowed_types=("1",),
-            already_picked=seen,
-        )
-    )
-    # 2. CPU Package Power
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_cpu_sensor,
-            label_patterns=(
-                r"^CPU\s*Package\s*Power$",
-                r"^Package\s*Power$",
-                r"^CPU\s*PPT$",
-                r"\bCPU\s*Package\s*Power\b",
-            ),
-            allowed_types=("5",),
-            already_picked=seen,
-        )
-    )
-    # 3. CPU Effective / Average Clock
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_cpu_sensor,
-            label_patterns=(
-                r"^Average\s*Effective\s*Clock$",
-                r"^Core\s*Effective\s*Clocks?$",
-                r"^Core\s*Clocks?$",
-                r"Effective\s*Clock.*\(avg\)",
-                r"\bAverage\s*Effective\s*Clock\b",
-                r"^Core\s*0\s*T0\s*Effective\s*Clock$",
-                r"^Core\s*0\s*Clock$",
-            ),
-            allowed_types=("6",),
-            already_picked=seen,
-        )
-    )
-    # 4. Total CPU Usage
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_cpu_sensor,
-            label_patterns=(
-                r"^Total\s*CPU\s*Usage$",
-                r"^CPU\s*Total\s*Usage$",
-                r"^Max\s*CPU/Thread\s*Usage$",
-            ),
-            allowed_types=("7",),
-            already_picked=seen,
-        )
-    )
-    # 5. CPU Thermal Throttling flags (up to 2)
+    for rule_key in ("cpu_temp", "cpu_power", "cpu_eff_clock", "cpu_load"):
+        _add(_find_first_by_rule(active, _PROMOTED_SENSOR_RULES[rule_key], seen))
+    # CPU Thermal Throttling flags (up to 2)
     for rec in _find_up_to_n_matches(
         active,
         sensor_pred=_is_cpu_sensor,
@@ -277,91 +392,12 @@ def auto_select_recommended_sensors(
         picked.append(rec.reading_id)
 
     # --- GPU ---
-    # Prefer primary dGPU/GPU sensor (exclude secondary I2C/ITE daughterboards for core GPU metrics)
-    def _is_primary_gpu(s_lbl: str) -> bool:
-        if not _is_gpu_sensor(s_lbl):
-            return False
-        return "ITE IT" not in s_lbl.upper()
-
-    # 6. GPU Temperature
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_primary_gpu,
-            label_patterns=(
-                r"^GPU\s*Temperature$",
-                r"^GPU\s*Core\s*Temperature$",
-                r"^GPU\s*Edge\s*Temperature$",
-            ),
-            allowed_types=("1",),
-            already_picked=seen,
-        )
-    )
-    # 7. GPU Hot Spot Temperature
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_primary_gpu,
-            label_patterns=(
-                r"^GPU\s*Hot\s*Spot\s*Temperature$",
-                r"^GPU\s*Hotspot\s*Temperature$",
-                r"Hot\s*Spot\s*Temp",
-            ),
-            allowed_types=("1",),
-            already_picked=seen,
-        )
-    )
-    # 8. GPU Memory Junction Temperature
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_primary_gpu,
-            label_patterns=(
-                r"^GPU\s*Memory\s*Junction\s*Temperature$",
-                r"^GPU\s*Memory\s*Temperature$",
-                r"Memory\s*Junction",
-            ),
-            allowed_types=("1",),
-            already_picked=seen,
-        )
-    )
-    # 9. GPU Power / Total Board Power
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_primary_gpu,
-            label_patterns=(
-                r"^GPU\s*Power$",
-                r"^Total\s*Board\s*Power$",
-                r"^GPU\s*Total\s*Board\s*Power$",
-                r"^GPU\s*Chip\s*Power$",
-                r"^GPU\s*PPT$",
-            ),
-            exclude_patterns=(r"Limit", r"Pin", r"12V", r"Rail", r"PCIe", r"Connector"),
-            allowed_types=("5",),
-            already_picked=seen,
-        )
-    )
-    # 10. GPU Clock / Effective Clock
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_primary_gpu,
-            label_patterns=(
-                r"^GPU\s*Clock$",
-                r"^GPU\s*Effective\s*Clock$",
-                r"^GPU\s*Core\s*Clock$",
-                r"^GPU\s*SCLK$",
-            ),
-            exclude_patterns=(r"Memory", r"Video", r"Shader"),
-            allowed_types=("6",),
-            already_picked=seen,
-        )
-    )
-    # 11. GPU Performance Limit / Thermal / Power throttle flags (up to 3)
+    for rule_key in ("gpu_temp", "gpu_hotspot", "gpu_mem_junc", "gpu_power", "gpu_clock"):
+        _add(_find_first_by_rule(active, _PROMOTED_SENSOR_RULES[rule_key], seen))
+    # GPU Performance Limit / Thermal / Power throttle flags (up to 3)
     for rec in _find_up_to_n_matches(
         active,
-        sensor_pred=_is_primary_gpu,
+        sensor_pred=_is_primary_gpu_sensor,
         label_patterns=(
             r"^Performance\s*Limit\s*-\s*Thermal$",
             r"^Performance\s*Limit\s*-\s*Power$",
@@ -377,24 +413,8 @@ def auto_select_recommended_sensors(
         picked.append(rec.reading_id)
 
     # --- System / Memory (Physical RAM only; never auto-select Virtual Memory or Page File) ---
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_system_sensor,
-            label_patterns=(r"^Physical\s*Memory\s*Used$",),
-            exclude_patterns=(r"Virtual\s*Memory", r"Page\s*File"),
-            already_picked=seen,
-        )
-    )
-    _add(
-        _find_first_match(
-            active,
-            sensor_pred=_is_system_sensor,
-            label_patterns=(r"^Physical\s*Memory\s*Load$",),
-            exclude_patterns=(r"Virtual\s*Memory", r"Page\s*File"),
-            already_picked=seen,
-        )
-    )
+    for rule_key in ("ram_used", "ram_load"):
+        _add(_find_first_by_rule(active, _PROMOTED_SENSOR_RULES[rule_key], seen))
 
     # --- Optional 12VHPWR / 12V-2x6 Per-Pin Currents & Total Connector Power ---
     if include_12vhpwr:
@@ -424,34 +444,8 @@ def auto_select_recommended_sensors(
 
     # --- Optional Liquid-Cooling Sensors (Coolant Temp & Flow Rate) ---
     if include_coolant:
-        _add(
-            _find_first_match(
-                active,
-                sensor_pred=_is_coolant_sensor,
-                label_patterns=(
-                    r"^Water\s*Out\s*T\s*Sensor$",
-                    r"^Water\s*Out\s*Temp",
-                    r"^Coolant\s*Temp",
-                    r"^Water\s*Temp",
-                    r"^Liquid\s*Temp",
-                    r"^Water\s*In\s*T\s*Sensor$",
-                ),
-                allowed_types=("1",),
-                already_picked=seen,
-            )
-        )
-        _add(
-            _find_first_match(
-                active,
-                sensor_pred=_is_coolant_sensor,
-                label_patterns=(
-                    r"^Flow\s*Rate$",
-                    r"^Water\s*Flow",
-                    r"^Coolant\s*Flow",
-                ),
-                already_picked=seen,
-            )
-        )
+        for rule_key in ("water_temp", "flow_rate"):
+            _add(_find_first_by_rule(active, _PROMOTED_SENSOR_RULES[rule_key], seen))
 
     return picked
 
@@ -496,10 +490,12 @@ def extract_12vhpwr_pin_summary(
     if not sensors:
         return None
 
-    # 1. Group candidate per-pin current sensors (unit == "A" or type_key == "4") by (group, sub_group)
+    # 1. Group candidate per-pin sensors by (group, sub_group) so multi-device systems don't cross-pair pins
     current_buckets: dict[tuple[str, str], dict[int, Mapping[str, Any]]] = {}
-    voltage_by_pin: dict[int, Mapping[str, Any]] = {}
-    power_by_pin: dict[int, Mapping[str, Any]] = {}
+    voltage_buckets: dict[tuple[str, str], dict[int, Mapping[str, Any]]] = {}
+    power_buckets: dict[tuple[str, str], dict[int, Mapping[str, Any]]] = {}
+    voltage_by_grp: dict[str, dict[int, Mapping[str, Any]]] = {}
+    power_by_grp: dict[str, dict[int, Mapping[str, Any]]] = {}
     total_power_candidates: list[Mapping[str, Any]] = []
     conn_temp_candidates: list[Mapping[str, Any]] = []
 
@@ -514,16 +510,17 @@ def extract_12vhpwr_pin_summary(
 
         pnum = _match_pin_number(lbl, grp, sub)
         if pnum is not None:
+            bkey = (grp, sub)
             if u_up == "A" or (not unit and t_key == "4"):
-                bkey = (grp, sub)
-                current_buckets.setdefault(bkey, {})
-                current_buckets[bkey].setdefault(pnum, item)
+                current_buckets.setdefault(bkey, {}).setdefault(pnum, item)
                 continue
             if u_up == "V" or (not unit and t_key == "2"):
-                voltage_by_pin.setdefault(pnum, item)
+                voltage_buckets.setdefault(bkey, {}).setdefault(pnum, item)
+                voltage_by_grp.setdefault(grp, {}).setdefault(pnum, item)
                 continue
             if u_up == "W" or (not unit and t_key == "5"):
-                power_by_pin.setdefault(pnum, item)
+                power_buckets.setdefault(bkey, {}).setdefault(pnum, item)
+                power_by_grp.setdefault(grp, {}).setdefault(pnum, item)
                 continue
 
         # Optional total connector power sensor (W)
@@ -557,30 +554,28 @@ def extract_12vhpwr_pin_summary(
     pin_voltages_avg: list[float] = []
     pin_powers_avg: list[float] = []
 
+    chosen_v_map = voltage_buckets.get(chosen_bucket) or voltage_by_grp.get(chosen_bucket[0]) or {}
+    chosen_w_map = power_buckets.get(chosen_bucket) or power_by_grp.get(chosen_bucket[0]) or {}
+
     for pnum in range(1, 7):
         rec = chosen_pins[pnum]
-        raw_avg = rec.get("avg")
-        raw_max = rec.get("max")
-        raw_min = rec.get("min")
-        avg_a = float(raw_avg) if (raw_avg is not None and math.isfinite(float(raw_avg))) else 0.0
-        max_a = float(raw_max) if (raw_max is not None and math.isfinite(float(raw_max))) else avg_a
-        min_a = float(raw_min) if (raw_min is not None and math.isfinite(float(raw_min))) else avg_a
+        avg_a = _opt_finite(rec.get("avg")) or 0.0
+        max_a = _opt_finite(rec.get("max"))
+        min_a = _opt_finite(rec.get("min"))
+        if max_a is None:
+            max_a = avg_a
+        if min_a is None:
+            min_a = avg_a
 
-        v_rec = voltage_by_pin.get(pnum)
-        v_avg = (
-            round(float(v_rec["avg"]), 3)
-            if (v_rec is not None and v_rec.get("avg") is not None and math.isfinite(float(v_rec["avg"])))
-            else None
-        )
+        v_rec = chosen_v_map.get(pnum)
+        v_raw = _opt_finite(v_rec.get("avg")) if v_rec is not None else None
+        v_avg = round(v_raw, 3) if v_raw is not None else None
         if v_avg is not None:
             pin_voltages_avg.append(v_avg)
 
-        w_rec = power_by_pin.get(pnum)
-        w_avg = (
-            round(float(w_rec["avg"]), 2)
-            if (w_rec is not None and w_rec.get("avg") is not None and math.isfinite(float(w_rec["avg"])))
-            else (round(avg_a * v_avg, 2) if v_avg is not None else None)
-        )
+        w_rec = chosen_w_map.get(pnum)
+        w_raw = _opt_finite(w_rec.get("avg")) if w_rec is not None else None
+        w_avg = round(w_raw, 2) if w_raw is not None else (round(avg_a * v_avg, 2) if v_avg is not None else None)
         if w_avg is not None:
             pin_powers_avg.append(w_avg)
 
@@ -670,31 +665,17 @@ def extract_12vhpwr_pin_summary(
     }
 
 
-def _opt_finite(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        fv = float(val)
-        return fv if math.isfinite(fv) else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _match_summary_sensor(
+def _match_summary_by_rule(
     sensors: Sequence[Mapping[str, Any]],
+    rule: _SensorMatchRule,
     *,
-    label_patterns: Sequence[str],
-    exclude_patterns: Sequence[str] = (),
-    group_pred: Any = None,
-    allowed_units: Sequence[str] | None = None,
-    allowed_types: Sequence[str] | None = None,
+    ignore_group_pred: bool = False,
 ) -> Mapping[str, Any] | None:
-    excl = [re.compile(p, re.IGNORECASE) for p in exclude_patterns]
-    unit_set = {u.lower() for u in allowed_units} if allowed_units is not None else None
-    type_set = set(allowed_types) if allowed_types is not None else None
+    unit_set = set(rule.allowed_units) if rule.allowed_units is not None else None
+    type_set = set(rule.allowed_types) if rule.allowed_types is not None else None
+    group_pred = None if ignore_group_pred else rule.sensor_pred
 
-    for pat in label_patterns:
-        rx = re.compile(pat, re.IGNORECASE)
+    for rx in rule.label_rxs:
         for item in sensors:
             lbl = str(item.get("label") or "").strip()
             grp = str(item.get("group") or "").strip()
@@ -709,7 +690,7 @@ def _match_summary_sensor(
                     continue
             elif type_set is not None and unit_set is None and t_key not in type_set:
                 continue
-            if any(ex.search(lbl) for ex in excl):
+            if any(ex.search(lbl) for ex in rule.exclude_rxs):
                 continue
             if rx.search(lbl):
                 return item
@@ -762,131 +743,24 @@ def extract_promoted_hwinfo_kpis(
     if not sensors:
         return out
 
-    def _is_primary_gpu(grp: str) -> bool:
-        return _is_gpu_sensor(grp) and "ITE IT" not in grp.upper()
+    for rule_key, avg_k, max_k in (
+        ("cpu_temp", "cpu_temp_c", "cpu_temp_max_c"),
+        ("cpu_power", "cpu_power_w", "cpu_power_max_w"),
+        ("cpu_eff_clock", "cpu_eff_clock_mhz", "cpu_eff_clock_max_mhz"),
+        ("cpu_load", "cpu_load_pct", None),
+        ("gpu_temp", "gpu_temp_c", None),
+        ("gpu_hotspot", "gpu_hotspot_c", "gpu_hotspot_max_c"),
+        ("gpu_power", "gpu_power_w", "gpu_power_max_w"),
+        ("gpu_clock", "gpu_clock_mhz", None),
+    ):
+        matched = _match_summary_by_rule(sensors, _PROMOTED_SENSOR_RULES[rule_key])
+        if matched:
+            out[avg_k] = _opt_finite(matched.get("avg"))
+            if max_k is not None:
+                out[max_k] = _opt_finite(matched.get("max"))
 
-    # CPU Temperature
-    cpu_t = _match_summary_sensor(
-        sensors,
-        group_pred=_is_cpu_sensor,
-        label_patterns=(
-            r"^CPU\s*\(Tctl/Tdie\)$",
-            r"^CPU\s*Package$",
-            r"^CPU\s*Die\s*\(average\)$",
-            r"^CPU\s*Tdie$",
-            r"^Core\s*Temperatures?$",
-            r"\bTctl/Tdie\b",
-            r"\bCPU\s*Package\b",
-        ),
-        allowed_units=("°c", "c"),
-        allowed_types=("1",),
-    )
-    if cpu_t:
-        out["cpu_temp_c"] = _opt_finite(cpu_t.get("avg"))
-        out["cpu_temp_max_c"] = _opt_finite(cpu_t.get("max"))
-
-    # CPU Package Power
-    cpu_p = _match_summary_sensor(
-        sensors,
-        group_pred=_is_cpu_sensor,
-        label_patterns=(
-            r"^CPU\s*Package\s*Power$",
-            r"^Package\s*Power$",
-            r"^CPU\s*PPT$",
-            r"\bCPU\s*Package\s*Power\b",
-        ),
-        allowed_units=("w",),
-        allowed_types=("5",),
-    )
-    if cpu_p:
-        out["cpu_power_w"] = _opt_finite(cpu_p.get("avg"))
-        out["cpu_power_max_w"] = _opt_finite(cpu_p.get("max"))
-
-    # CPU Effective Clock
-    cpu_clk = _match_summary_sensor(
-        sensors,
-        group_pred=_is_cpu_sensor,
-        label_patterns=(
-            r"^Average\s*Effective\s*Clock$",
-            r"^Core\s*Effective\s*Clocks?$",
-            r"^Core\s*Clocks?$",
-            r"Effective\s*Clock.*\(avg\)",
-            r"\bAverage\s*Effective\s*Clock\b",
-        ),
-        allowed_units=("mhz",),
-        allowed_types=("6",),
-    )
-    if cpu_clk:
-        out["cpu_eff_clock_mhz"] = _opt_finite(cpu_clk.get("avg"))
-        out["cpu_eff_clock_max_mhz"] = _opt_finite(cpu_clk.get("max"))
-
-    # CPU Total Usage
-    cpu_load = _match_summary_sensor(
-        sensors,
-        group_pred=_is_cpu_sensor,
-        label_patterns=(r"^Total\s*CPU\s*Usage$", r"^CPU\s*Total\s*Usage$", r"^Max\s*CPU/Thread\s*Usage$"),
-        allowed_units=("%",),
-        allowed_types=("7",),
-    )
-    if cpu_load:
-        out["cpu_load_pct"] = _opt_finite(cpu_load.get("avg"))
-
-    # GPU Core Temp & Hot Spot Temp
-    gpu_t = _match_summary_sensor(
-        sensors,
-        group_pred=_is_primary_gpu,
-        label_patterns=(r"^GPU\s*Temperature$", r"^GPU\s*Core\s*Temperature$", r"^GPU\s*Edge\s*Temperature$"),
-        allowed_units=("°c", "c"),
-        allowed_types=("1",),
-    )
-    if gpu_t:
-        out["gpu_temp_c"] = _opt_finite(gpu_t.get("avg"))
-
-    gpu_hs = _match_summary_sensor(
-        sensors,
-        group_pred=_is_primary_gpu,
-        label_patterns=(
-            r"^GPU\s*Hot\s*Spot\s*Temperature$",
-            r"^GPU\s*Hotspot\s*Temperature$",
-            r"Hot\s*Spot\s*Temp",
-        ),
-        allowed_units=("°c", "c"),
-        allowed_types=("1",),
-    )
-    if gpu_hs:
-        out["gpu_hotspot_c"] = _opt_finite(gpu_hs.get("avg"))
-        out["gpu_hotspot_max_c"] = _opt_finite(gpu_hs.get("max"))
-
-    gpu_p = _match_summary_sensor(
-        sensors,
-        group_pred=_is_primary_gpu,
-        label_patterns=(r"^GPU\s*Power$", r"^Total\s*Board\s*Power$", r"^GPU\s*Total\s*Board\s*Power$"),
-        exclude_patterns=(r"Limit", r"Pin", r"12V", r"Rail", r"PCIe", r"Connector"),
-        allowed_units=("w",),
-        allowed_types=("5",),
-    )
-    if gpu_p:
-        out["gpu_power_w"] = _opt_finite(gpu_p.get("avg"))
-        out["gpu_power_max_w"] = _opt_finite(gpu_p.get("max"))
-
-    gpu_clk = _match_summary_sensor(
-        sensors,
-        group_pred=_is_primary_gpu,
-        label_patterns=(r"^GPU\s*Clock$", r"^GPU\s*Effective\s*Clock$", r"^GPU\s*Core\s*Clock$"),
-        exclude_patterns=(r"Memory", r"Video", r"Shader"),
-        allowed_units=("mhz",),
-        allowed_types=("6",),
-    )
-    if gpu_clk:
-        out["gpu_clock_mhz"] = _opt_finite(gpu_clk.get("avg"))
-
-    # Physical Memory Used (normalize MB -> GB) & Load
-    ram_used = _match_summary_sensor(
-        sensors,
-        label_patterns=(r"^Physical\s*Memory\s*Used$",),
-        exclude_patterns=(r"Virtual", r"Page\s*File"),
-        allowed_units=("mb", "gb"),
-    )
+    # Physical Memory Used (normalize MB -> GB) & Load (allow group-agnostic match on summary dicts)
+    ram_used = _match_summary_by_rule(sensors, _PROMOTED_SENSOR_RULES["ram_used"], ignore_group_pred=True)
     if ram_used:
         u_low = str(ram_used.get("unit") or "").strip().lower()
         div = 1024.0 if u_low == "mb" else 1.0
@@ -895,37 +769,17 @@ def extract_promoted_hwinfo_kpis(
         out["ram_used_gb"] = round(avg_v / div, 2) if avg_v is not None else None
         out["ram_used_max_gb"] = round(max_v / div, 2) if max_v is not None else None
 
-    ram_load = _match_summary_sensor(
-        sensors,
-        label_patterns=(r"^Physical\s*Memory\s*Load$",),
-        exclude_patterns=(r"Virtual", r"Page\s*File"),
-        allowed_units=("%",),
-    )
+    ram_load = _match_summary_by_rule(sensors, _PROMOTED_SENSOR_RULES["ram_load"], ignore_group_pred=True)
     if ram_load:
         out["ram_load_pct"] = _opt_finite(ram_load.get("avg"))
 
     # Liquid Cooling: Water / Coolant Temperature & Flow Rate (normalize L/h -> L/m)
-    water_t = _match_summary_sensor(
-        sensors,
-        label_patterns=(
-            r"^Water\s*Out\s*T\s*Sensor$",
-            r"^Water\s*Out\s*Temp",
-            r"^Coolant\s*Temp",
-            r"^Water\s*Temp",
-            r"^Liquid\s*Temp",
-            r"^Water\s*In\s*T\s*Sensor$",
-        ),
-        allowed_units=("°c", "c"),
-        allowed_types=("1",),
-    )
+    water_t = _match_summary_by_rule(sensors, _PROMOTED_SENSOR_RULES["water_temp"], ignore_group_pred=True)
     if water_t:
         out["water_temp_c"] = _opt_finite(water_t.get("avg"))
         out["water_temp_max_c"] = _opt_finite(water_t.get("max"))
 
-    flow_s = _match_summary_sensor(
-        sensors,
-        label_patterns=(r"^Flow\s*Rate$", r"^Water\s*Flow", r"^Coolant\s*Flow"),
-    )
+    flow_s = _match_summary_by_rule(sensors, _PROMOTED_SENSOR_RULES["flow_rate"], ignore_group_pred=True)
     if flow_s:
         fv = _opt_finite(flow_s.get("avg"))
         if fv is not None:

@@ -22,6 +22,7 @@ from typing import Any, Callable
 import numpy as np
 
 from analysis.sc_telemetry import SC_SDK_VERSION, SC_SERIES_ENCODING, encode_sc_series
+from parsers._common import parse_finite_float as _finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -109,16 +110,6 @@ def _has_field(msg: Any, field_name: str) -> bool:
         return bool(msg.HasField(field_name))
     except (ValueError, AttributeError):
         return getattr(msg, field_name, None) is not None
-
-
-def _finite_float(val: Any) -> float | None:
-    if val is None:
-        return None
-    try:
-        f = float(val)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
 
 
 def extract_tick_from_response(resp: Any, *, t_rel_s: float = 0.0) -> dict[str, Any]:
@@ -691,14 +682,15 @@ class StarCitizenTelemetryCollector:
 
         # Ensure any previous stream is cancelled cleanly before starting a new one
         if self.is_recording():
-            self.stop(timeout_s=1.0)
+            self.stop(timeout_s=1.0, discard=True)
 
         ep = str(endpoint or DEFAULT_SC_ENDPOINT).strip() or DEFAULT_SC_ENDPOINT
         interval = max(0.1, float(sample_interval_s))
         cap_ticks = max(10, int(max_ticks))
 
+        stop_ev = threading.Event()
         with self._lock:
-            self._stop_event.clear()
+            self._stop_event = stop_ev
             self._ticks = deque(maxlen=cap_ticks)
             self._last_error = None
             self._last_status = "CONNECTING"
@@ -708,7 +700,7 @@ class StarCitizenTelemetryCollector:
 
         t = threading.Thread(
             target=self._stream_worker,
-            args=(ep, passphrase, interval, on_status),
+            args=(ep, passphrase, interval, on_status, stop_ev),
             name="sc-telemetry-stream",
             daemon=True,
         )
@@ -750,6 +742,7 @@ class StarCitizenTelemetryCollector:
         passphrase: str,
         sample_interval_s: float,
         on_status: Callable[[str, str], None] | None,
+        stop_ev: threading.Event,
     ) -> None:
         channel = None
         call = None
@@ -757,21 +750,22 @@ class StarCitizenTelemetryCollector:
         last_seq: int | None = None
         last_ctx: tuple[Any, ...] | None = None
         warned_debug_off = False
+        me = threading.current_thread()
         try:
             channel, stub = self._open_channel_and_stub(endpoint)
             req = api_pb2.TelemetryStreamRequest() if api_pb2 is not None else None
             call = stub.TelemetryStream(req, metadata=_auth_metadata(passphrase))
             with self._lock:
-                self._active_channel = channel
-                self._active_call = call
-                if self._stop_event.is_set():
+                if stop_ev.is_set() or self._thread is not me:
                     if hasattr(call, "cancel"):
                         call.cancel()
                     return
+                self._active_channel = channel
+                self._active_call = call
                 self._last_status = "STREAMING"
 
             for resp in call:
-                if self._stop_event.is_set():
+                if stop_ev.is_set():
                     break
                 now = time.monotonic()
                 with self._lock:
@@ -797,7 +791,8 @@ class StarCitizenTelemetryCollector:
                 )
                 if should_record:
                     with self._lock:
-                        self._ticks.append(tick)
+                        if self._thread is me:
+                            self._ticks.append(tick)
                     last_recorded_mono = now
                     last_ctx = ctx
                     if not tick.get("debug_present") and not warned_debug_off:
@@ -811,7 +806,7 @@ class StarCitizenTelemetryCollector:
                             except Exception:
                                 pass
         except Exception as exc:
-            if not self._stop_event.is_set():
+            if not stop_ev.is_set():
                 code_name, msg = _describe_grpc_error(exc, endpoint)
                 self._set_error(code_name, msg, on_status)
         finally:
@@ -826,11 +821,14 @@ class StarCitizenTelemetryCollector:
                 except Exception:
                     pass
             with self._lock:
-                self._active_call = None
-                self._active_channel = None
-                self._recording = False
-                if self._last_status == "STREAMING":
-                    self._last_status = "IDLE"
+                if self._active_call is call:
+                    self._active_call = None
+                if self._active_channel is channel:
+                    self._active_channel = None
+                if self._thread is me:
+                    self._recording = False
+                    if self._last_status == "STREAMING":
+                        self._last_status = "IDLE"
 
     def stop(
         self,
@@ -845,8 +843,8 @@ class StarCitizenTelemetryCollector:
         ``t_rel_s`` is rebased to ``tick_mono - anchor_mono`` and pre-roll ticks occurring before
         capture start (``t_rel_s < -0.05``) are discarded cleanly before aggregation.
         """
-        self._stop_event.set()
         with self._lock:
+            self._stop_event.set()
             call = self._active_call
             channel = self._active_channel
             thread = self._thread

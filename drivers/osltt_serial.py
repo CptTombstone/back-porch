@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 import re
 import threading
@@ -17,6 +18,8 @@ from drivers.osltt_processor import (
     parse_res_line,
     process_raw_shot,
 )
+
+logger = logging.getLogger(__name__)
 
 try:
     import serial
@@ -214,7 +217,14 @@ class OslttController:
     def _fire_async(self, fn: Callable[..., None] | None, *args: Any) -> None:
         if fn is None:
             return
-        threading.Thread(target=fn, args=args, daemon=True).start()
+
+        def _runner() -> None:
+            try:
+                fn(*args)
+            except Exception as exc:
+                logger.warning("OSLTT async callback failed: %s", exc)
+
+        threading.Thread(target=_runner, name="osltt-callback", daemon=True).start()
 
     def _open_port(self, port_name: str) -> Any:
         if self._serial_factory is not None:
@@ -354,10 +364,11 @@ class OslttController:
             self._sync_event.clear()
             port = self._port
         if port is not None and hasattr(port, "reset_input_buffer"):
-            try:
-                port.reset_input_buffer()
-            except Exception:
-                pass
+            with self._io_lock:
+                try:
+                    port.reset_input_buffer()
+                except Exception:
+                    pass
         packet = encode_settings_packet(cfg)
         self._write_raw(packet)
         if not self._sync_event.wait(timeout=timeout_s):
@@ -386,6 +397,8 @@ class OslttController:
         self.sync_settings(cfg)
         clean_prefix = re.sub(r'[<>:"/\\|?*]+', "-", (label_prefix or "").strip()).strip("-")
         with self._lock:
+            if not self._connected:
+                raise RuntimeError("OSLTT device disconnected during settings sync.")
             self._active_case_id = int(test_case_id)
             self._active_label_prefix = clean_prefix
             self._active_run_title = title.strip()
@@ -397,7 +410,14 @@ class OslttController:
             self._last_message = "Armed — press the OSLTT button (or trigger) to begin"
 
         # Single-byte 'T' matches official OSLTT 2.0 Main.cs verbatim (no trailing spaces in RX FIFO)
-        self._write_raw("T")
+        try:
+            self._write_raw("T")
+        except Exception:
+            with self._lock:
+                if self._state == "ARMED":
+                    self._state = "IDLE" if self._connected else "DISCONNECTED"
+                    self._last_message = "Failed to arm OSLTT"
+            raise
         self._emit("armed", test_case_id=test_case_id, target_shots=cfg.shot_count)
 
     def stop_run(self, *, save: bool = True) -> dict[str, Any] | None:
@@ -410,6 +430,8 @@ class OslttController:
             return self._finalize_run(reason="manual_stop")
 
         with self._lock:
+            if self._state == "FINALIZING":
+                return None
             was_triggered = self._capture_triggered
             case_id = self._active_case_id
             self._reset_run_state_locked()
@@ -684,7 +706,10 @@ class OslttController:
                 break
 
             if not raw_bytes:
-                self._check_shot_count_auto_finish()
+                try:
+                    self._check_shot_count_auto_finish()
+                except Exception as exc:
+                    logger.warning("OSLTT auto-finish check error: %s", exc)
                 continue
 
             # Accumulate bytes until a full newline arrives so 60KB RES: lines
@@ -696,12 +721,16 @@ class OslttController:
                 del line_buf[: nl_idx + 1]
                 try:
                     line = complete.decode("ascii", errors="ignore")
-                except Exception:
+                    self._handle_line(line)
+                except Exception as exc:
+                    logger.warning("OSLTT serial line handler error: %s", exc)
                     continue
-                self._handle_line(line)
 
             # Guard against unbounded growth if garbage arrives with no newline
             if len(line_buf) > 512_000:
                 line_buf.clear()
 
-            self._check_shot_count_auto_finish()
+            try:
+                self._check_shot_count_auto_finish()
+            except Exception as exc:
+                logger.warning("OSLTT auto-finish check error: %s", exc)

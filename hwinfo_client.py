@@ -395,9 +395,10 @@ def normalize_base_url(base_url: str | None) -> str:
         raise ValueError(f"Unsupported HWiNFO URL scheme: {parsed.scheme!r} (expected http or https).")
     if not parsed.hostname:
         raise ValueError(f"Invalid HWiNFO base URL: {base_url!r}")
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
     port_part = f":{parsed.port}" if parsed.port is not None else ""
     base_path = parsed.path.rstrip("/")
-    return f"{parsed.scheme.lower()}://{parsed.hostname}{port_part}{base_path}"
+    return f"{parsed.scheme.lower()}://{host}{port_part}{base_path}"
 
 
 class HWiNFOClient:
@@ -510,6 +511,11 @@ class HWiNFOClient:
                         f"HWiNFO REST API unreachable at {self.base_url} ({exc}). "
                         "Verify HWiNFO64 Sensor Status + REST API server is running "
                         "(note: HWiNFO's free-tier REST server stops after 12 hours)."
+                    ) from exc
+                except http.client.HTTPException as exc:
+                    self._close_locked()
+                    raise HWiNFOConnectionError(
+                        f"HWiNFO HTTP protocol error at {self.base_url}: {exc}"
                     ) from exc
             else:
                 raise HWiNFOConnectionError(
@@ -783,6 +789,7 @@ class HWiNFOTelemetryCollector:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._active_client: HWiNFOClient | None = None
         self._recording = False
         self._last_status: str = "IDLE"
         self._last_error: str | None = None
@@ -882,8 +889,9 @@ class HWiNFOTelemetryCollector:
         norm_url = normalize_base_url(base_url)
         interval_s = max(0.2, min(10.0, float(poll_interval_ms or DEFAULT_HWINFO_POLL_MS) / 1000.0))
 
+        stop_ev = threading.Event()
         with self._lock:
-            self._stop_event.clear()
+            self._stop_event = stop_ev
             self._ticks.clear()
             self._selected_ids = sel
             self._recording = True
@@ -896,7 +904,7 @@ class HWiNFOTelemetryCollector:
 
         t = threading.Thread(
             target=self._poll_worker,
-            args=(norm_url, sel, interval_s, bool(verify_tls), on_status),
+            args=(norm_url, sel, interval_s, bool(verify_tls), on_status, stop_ev),
             name="hwinfo-rest-poller",
             daemon=True,
         )
@@ -923,22 +931,32 @@ class HWiNFOTelemetryCollector:
         interval_s: float,
         verify_tls: bool,
         on_status: Callable[[str, str], None] | None,
+        stop_ev: threading.Event,
     ) -> None:
         client = self._make_client(base_url, verify_tls, DEFAULT_HWINFO_TIMEOUT_S)
         sel_set = set(selected_ids)
         last_ts_ms: float | None = None
         consecutive_errors = 0
         warned_disconnect = False
+        me = threading.current_thread()
+        with self._lock:
+            if self._thread is me:
+                self._active_client = client
 
         try:
             # 1. Clock sync via 3x /api/ping
             try:
                 sync = client.measure_clock_offset(samples=3)
                 with self._lock:
-                    self._clock_offset_ms = float(sync.offset_ms)
-                    self._clock_rtt_ms = float(sync.rtt_ms)
+                    if self._thread is me:
+                        self._clock_offset_ms = float(sync.offset_ms)
+                        self._clock_rtt_ms = float(sync.rtt_ms)
             except Exception as exc:
-                self._emit_warn(f"unreachable at start ({exc})", on_status)
+                if not stop_ev.is_set():
+                    self._emit_warn(f"unreachable at start ({exc})", on_status)
+                return
+
+            if stop_ev.is_set():
                 return
 
             # 2. Fetch SDB once at capture start (falling back to cached SDB if unchanged/transient error)
@@ -951,18 +969,26 @@ class HWiNFOTelemetryCollector:
                 with self._lock:
                     has_cache = bool(self._cached_sdb) and self._cached_sdb_url == base_url
                 if not has_cache:
-                    self._emit_warn(f"failed loading SDB ({exc})", on_status)
+                    if not stop_ev.is_set():
+                        self._emit_warn(f"failed loading SDB ({exc})", on_status)
                     return
                 logger.warning("HWiNFO SDB refresh failed; reusing cached SDB: %s", exc)
 
             with self._lock:
-                self._last_status = "POLLING"
+                if self._thread is me:
+                    self._last_status = "POLLING"
 
             # 3. Poll /api/sensors/read until stopped
-            while not self._stop_event.is_set():
+            while not stop_ev.is_set():
                 loop_start = time.monotonic()
                 try:
                     snap = client.get_read()
+                    if consecutive_errors > 0 or warned_disconnect:
+                        warned_disconnect = False
+                        with self._lock:
+                            if self._thread is me:
+                                self._last_status = "POLLING"
+                                self._last_error = None
                     consecutive_errors = 0
                     ts_ms = snap.timestamp_ms
                     if ts_ms is None:
@@ -977,8 +1003,11 @@ class HWiNFOTelemetryCollector:
                                 filtered[rid] = (rv.value, rv.is_flag)
                         if filtered:
                             with self._lock:
-                                self._ticks.append((ts_ms, filtered))
+                                if self._thread is me:
+                                    self._ticks.append((ts_ms, filtered))
                 except Exception as exc:
+                    if stop_ev.is_set():
+                        break
                     consecutive_errors += 1
                     if not warned_disconnect:
                         warned_disconnect = True
@@ -988,13 +1017,16 @@ class HWiNFOTelemetryCollector:
 
                 elapsed = time.monotonic() - loop_start
                 wait_s = max(0.05, interval_s - elapsed)
-                self._stop_event.wait(wait_s)
+                stop_ev.wait(wait_s)
         finally:
             client.close()
             with self._lock:
-                self._recording = False
-                if self._last_status in ("CONNECTING", "POLLING"):
-                    self._last_status = "IDLE"
+                if self._active_client is client:
+                    self._active_client = None
+                if self._thread is me:
+                    self._recording = False
+                    if self._last_status in ("CONNECTING", "POLLING"):
+                        self._last_status = "IDLE"
 
     def stop(
         self,
@@ -1004,14 +1036,21 @@ class HWiNFOTelemetryCollector:
         anchor_epoch_s: float | None = None,
     ) -> HWiNFOCaptureResult | None:
         """Stop background polling and return aggregated capture result (or None)."""
-        self._stop_event.set()
         with self._lock:
+            self._stop_event.set()
             thread = self._thread
+            client = self._active_client
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.1, float(timeout_s)))
 
         with self._lock:
             self._thread = None
+            self._active_client = None
             self._recording = False
             ticks = [] if discard else list(self._ticks)
             sel_ids = list(self._selected_ids)

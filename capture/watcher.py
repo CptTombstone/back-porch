@@ -71,6 +71,7 @@ from hwinfo_client import (
     SDBReading,
     normalize_base_url,
 )
+from identity import read_settings_file, resolve_settings_path, update_settings_file
 import services
 
 try:
@@ -84,7 +85,7 @@ except ImportError:  # pragma: no cover - graceful pure-Python polling fallback
     HAS_WATCHDOG = False
 
 
-SETTINGS_PATH = BASE_DIR / "lab_settings.json"
+SETTINGS_PATH = resolve_settings_path()
 
 HOTKEY_MODE_OPTIONS: dict[str, str] = {
     "START_ONLY": "Start Only (Timed Capture in PM / CFX)",
@@ -319,41 +320,40 @@ class CaptureSettings:
 
     @classmethod
     def load(cls, path: Path = SETTINGS_PATH) -> CaptureSettings:
-        if path.exists():
+        raw = read_settings_file(path)
+        if raw:
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    merged = dict(raw)
-                    # Backward-compatible migration from legacy latency CI target keys
-                    if "ci_target_latency_ms" not in merged:
-                        for legacy_key in ("target_precision_ms", "target_ci_ms", "precision_target_ms"):
-                            if merged.get(legacy_key) not in (None, ""):
-                                merged["ci_target_latency_ms"] = merged[legacy_key]
-                                merged["target_precision_ms"] = merged[legacy_key]
-                                break
-                    elif "target_precision_ms" not in merged:
-                        merged["target_precision_ms"] = merged["ci_target_latency_ms"]
-                    valid_fields = set(cls.__dataclass_fields__)
-                    return cls(**{k: v for k, v in merged.items() if k in valid_fields})
+                merged = dict(raw)
+                # Backward-compatible migration from legacy latency CI target keys
+                if "ci_target_latency_ms" not in merged:
+                    for legacy_key in ("target_precision_ms", "target_ci_ms", "precision_target_ms"):
+                        if merged.get(legacy_key) not in (None, ""):
+                            merged["ci_target_latency_ms"] = merged[legacy_key]
+                            merged["target_precision_ms"] = merged[legacy_key]
+                            break
+                elif "target_precision_ms" not in merged:
+                    merged["target_precision_ms"] = merged["ci_target_latency_ms"]
+                valid_fields = set(cls.__dataclass_fields__)
+                return cls(**{k: v for k, v in merged.items() if k in valid_fields})
             except Exception:
                 pass
         return cls()
 
     def save(self, path: Path = SETTINGS_PATH) -> None:
         payload = asdict(self)
-        if path.exists():
-            try:
-                existing = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(existing, dict):
-                    if not str(payload.get("author_id") or "").strip() and existing.get("author_id"):
-                        payload["author_id"] = str(existing["author_id"])
-                        self.author_id = payload["author_id"]
-                    if not str(payload.get("author_name") or "").strip() and existing.get("author_name"):
-                        payload["author_name"] = str(existing["author_name"])
-                        self.author_name = payload["author_name"]
-            except Exception:
-                pass
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        def _merge_save(existing: dict[str, Any]) -> dict[str, Any]:
+            merged = dict(existing)
+            if not str(payload.get("author_id") or "").strip() and existing.get("author_id"):
+                payload["author_id"] = str(existing["author_id"])
+                self.author_id = payload["author_id"]
+            if not str(payload.get("author_name") or "").strip() and existing.get("author_name"):
+                payload["author_name"] = str(existing["author_name"])
+                self.author_name = payload["author_name"]
+            merged.update(payload)
+            return merged
+
+        update_settings_file(_merge_save, settings_path=path)
 
 
 _SOURCE_GLOB = {"OSLTT": "*.csv", "PRESENTMON": "*.csv", "CAPFRAMEX": "*.json"}
@@ -563,6 +563,11 @@ class CaptureManager:
         self._overlay_saved_pm_mode_counts: dict[str, int] | None = None
         self._overlay_saved_osltt_summary: dict[str, Any] | None = None
         self._overlay_saved_active: bool = False
+        self._overlay_sync_stop = threading.Event()
+        self._overlay_sync_ev = threading.Event()
+        self._overlay_sync_req_lock = threading.Lock()
+        self._overlay_sync_pending: dict[str, Any] | None = None
+        self._overlay_sync_thread: threading.Thread | None = None
         self.auto_converge = AutoConvergeController(
             evaluate_precision=self._evaluate_case_precision,
             arm_osltt=self.osltt.arm_run,
@@ -579,7 +584,6 @@ class CaptureManager:
         self.events.add_listener(self._on_bus_event_for_overlay)
         self._sync_bridge_hotkey_listener()
         self._sync_overlay_config_and_hotkey()
-        atexit.register(self.shutdown)
 
     def _evaluate_case_precision(self, case_id: int, target_moe_ms: float) -> dict[str, Any]:
         run_data = services.list_test_runs(int(case_id), target_moe_ms=float(target_moe_ms))
@@ -719,6 +723,15 @@ class CaptureManager:
             pass
         try:
             self.overlay_hotkey_listener.stop()
+        except Exception:
+            pass
+        try:
+            self._overlay_sync_stop.set()
+            self._overlay_sync_ev.set()
+            ot = self._overlay_sync_thread
+            if ot is not None and ot.is_alive() and ot is not threading.current_thread():
+                ot.join(timeout=1.0)
+            self._overlay_sync_thread = None
         except Exception:
             pass
         try:
@@ -1188,6 +1201,57 @@ class CaptureManager:
 
         self.sync_overlay_state(refresh_case=True)
 
+    def _enqueue_overlay_sync(
+        self,
+        *,
+        refresh_case: bool = False,
+        throttle_key: str | None = None,
+        min_interval_s: float = 0.0,
+    ) -> None:
+        """Schedule a coalesced overlay sync on a background daemon thread so capture threads never block."""
+        if not self.settings.overlay_enabled or self._overlay_sync_stop.is_set():
+            return
+        with self._overlay_sync_req_lock:
+            cur = self._overlay_sync_pending
+            if cur is None:
+                self._overlay_sync_pending = {
+                    "refresh_case": bool(refresh_case),
+                    "throttle_key": throttle_key,
+                    "min_interval_s": float(min_interval_s),
+                }
+            else:
+                # Non-throttled urgent events override a pending throttled tick
+                cur["refresh_case"] = bool(cur["refresh_case"] or refresh_case)
+                if not throttle_key or float(min_interval_s) <= 0.0:
+                    cur["throttle_key"] = None
+                    cur["min_interval_s"] = 0.0
+            if self._overlay_sync_thread is None or not self._overlay_sync_thread.is_alive():
+                t = threading.Thread(
+                    target=self._overlay_sync_worker,
+                    name="overlay-sync-worker",
+                    daemon=True,
+                )
+                self._overlay_sync_thread = t
+                t.start()
+            self._overlay_sync_ev.set()
+
+    def _overlay_sync_worker(self) -> None:
+        while not self._overlay_sync_stop.is_set():
+            self._overlay_sync_ev.wait(timeout=1.0)
+            self._overlay_sync_ev.clear()
+            if self._overlay_sync_stop.is_set():
+                break
+            with self._overlay_sync_req_lock:
+                req = self._overlay_sync_pending
+                self._overlay_sync_pending = None
+            if req is None:
+                continue
+            self.sync_overlay_state(
+                refresh_case=bool(req["refresh_case"]),
+                throttle_key=req["throttle_key"],
+                min_interval_s=float(req["min_interval_s"]),
+            )
+
     def _on_bus_event_for_overlay(self, ev: dict[str, Any]) -> None:
         if not self.settings.overlay_enabled:
             return
@@ -1196,17 +1260,17 @@ class CaptureManager:
         if src == "OVERLAY":
             return
         if src == "PM_BRIDGE" and kind in ("recording", "standalone_tick"):
-            self.sync_overlay_state(throttle_key="pm_tick", min_interval_s=1.0)
+            self._enqueue_overlay_sync(throttle_key="pm_tick", min_interval_s=1.0)
             return
         if src == "OSLTT_SERIAL" and kind == "shot":
             with self._overlay_cache_lock:
                 self._overlay_saved_active = False
-            self.sync_overlay_state()
+            self._enqueue_overlay_sync()
             return
         if src == "PM_BRIDGE" and kind in ("started", "recording_started", "locked"):
             with self._overlay_cache_lock:
                 self._overlay_saved_active = False
-            self.sync_overlay_state()
+            self._enqueue_overlay_sync()
             return
         if src in ("OSLTT_SERIAL", "PM_BRIDGE", "AUTO_CONVERGE"):
             if kind in (
@@ -1223,7 +1287,7 @@ class CaptureManager:
                 "started",
                 "tick",
             ):
-                self.sync_overlay_state()
+                self._enqueue_overlay_sync()
 
     def sync_overlay_state(
         self,
@@ -1242,7 +1306,7 @@ class CaptureManager:
             b_snap = self.bridge.snapshot()
             st_snap = self.standalone_bridge_snapshot()
             ac_snap = self.auto_converge.snapshot()
-            b_avail = self.bridge_availability()
+            b_avail = check_bridge_availability(self.settings.presentmon_bridge_path, query_version=False)
             hw_st = self.hwinfo.snapshot_status()
             hw_health = self.hwinfo.last_health()
             s = self.settings
@@ -1454,6 +1518,10 @@ class CaptureManager:
                 remaining_s=rem,
             )
 
+    def cancel_standalone_countdown(self) -> None:
+        """Cancel any active standalone Bridge lead-in countdown or auto-stop timer cleanly."""
+        self._cancel_standalone_timer_and_reset()
+
     def _cancel_standalone_timer_and_reset(self) -> None:
         with self._standalone_lock:
             self._standalone_cancel_ev.set()
@@ -1569,7 +1637,11 @@ class CaptureManager:
         )
 
         # Optional lead-in countdown (cancellable by pressing hotkey again or Stop)
+        old_tmr: threading.Timer | None = None
         with self._standalone_lock:
+            self._standalone_cancel_ev.set()
+            old_tmr = self._standalone_timer
+            self._standalone_timer = None
             self._standalone_session_seq += 1
             my_seq = self._standalone_session_seq
             self._standalone_cancel_ev = threading.Event()
@@ -1585,6 +1657,11 @@ class CaptureManager:
             else:
                 self._standalone_phase = "WAITING"
                 self._standalone_countdown_end = 0.0
+        if old_tmr is not None:
+            try:
+                old_tmr.cancel()
+            except Exception:
+                pass
 
         if eff_delay > 0.0:
             self._emit_ui(
@@ -2127,22 +2204,23 @@ class CaptureManager:
             return True, f"Watching {names}"
 
     def stop_watching(self) -> None:
-        self._stop_poll.set()
-        with self._lock:
-            obs = self._observer
-            self._observer = None
-            poll_t = self._poll_thread
-            self._poll_thread = None
-            was = self._watching
-            self._watching = False
-        if obs is not None:
-            try:
-                obs.stop()
-                obs.join(timeout=2.0)
-            except Exception:
-                pass
-        if poll_t is not None and poll_t.is_alive() and poll_t is not threading.current_thread():
-            poll_t.join(timeout=2.0)
+        with self._watch_lock:
+            self._stop_poll.set()
+            with self._lock:
+                obs = self._observer
+                self._observer = None
+                poll_t = self._poll_thread
+                self._poll_thread = None
+                was = self._watching
+                self._watching = False
+            if obs is not None:
+                try:
+                    obs.stop()
+                    obs.join(timeout=2.0)
+                except Exception:
+                    pass
+            if poll_t is not None and poll_t.is_alive() and poll_t is not threading.current_thread():
+                poll_t.join(timeout=2.0)
         if was:
             self._emit_ui("watch_stopped", "Folder Watcher paused", level="info")
 
@@ -2169,10 +2247,15 @@ class CaptureManager:
             return
         try:
             key = str(path.resolve())
+            st = path.stat()
+            cur_sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
         except OSError:
             key = str(path)
+            cur_sig = None
 
         with self._lock:
+            if cur_sig is not None and self._seen_files.get(key) == cur_sig:
+                return
             if key in self._inflight:
                 return
             self._inflight.add(key)
@@ -2212,21 +2295,24 @@ class CaptureManager:
                 )
                 return
 
+            # Wait for any optional OSLTT RAW sibling file BEFORE acquiring _ingest_lock
+            raw_sibling_bytes: bytes | None = None
+            if source == "OSLTT":
+                raw_sib_name = re.sub(r"-PROCESSED-", "-RAW-", path.name, flags=re.IGNORECASE)
+                if raw_sib_name != path.name:
+                    raw_sib_path = path.with_name(raw_sib_name)
+                    if raw_sib_path.is_file():
+                        try:
+                            raw_sibling_bytes = _wait_until_file_stable(
+                                raw_sib_path, timeout_s=10.0, interval_s=0.25, stop_event=self._stop_poll
+                            )
+                        except Exception:
+                            raw_sibling_bytes = None
+
             proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=None, merge_cached=True)
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, source)
                 if source == "OSLTT":
-                    raw_sibling_bytes: bytes | None = None
-                    raw_sib_name = re.sub(r"-PROCESSED-", "-RAW-", path.name, flags=re.IGNORECASE)
-                    if raw_sib_name != path.name:
-                        raw_sib_path = path.with_name(raw_sib_name)
-                        if raw_sib_path.is_file():
-                            try:
-                                raw_sibling_bytes = _wait_until_file_stable(
-                                    raw_sib_path, timeout_s=10.0, interval_s=0.25, stop_event=self._stop_poll
-                                )
-                            except Exception:
-                                raw_sibling_bytes = None
                     run_id = services.import_osltt_bytes(
                         case_id,
                         raw,
@@ -2237,8 +2323,7 @@ class CaptureManager:
                         process_snapshot=proc_snap,
                     )
                     self._record_run_activity(case_id, run_id, source)
-                    pm_mode_counts = extract_present_mode_counts_from_csv(raw)
-                    self._record_saved_run_for_overlay(case_id, run_id, present_mode_counts=pm_mode_counts)
+                    self._record_saved_run_for_overlay(case_id, run_id)
                     tag = f"paired with Run #{run_id}" if pair_run_id else f"new Run #{run_id}"
                     self._emit_ui(
                         "ingested",
@@ -2301,11 +2386,14 @@ class CaptureManager:
                 self._inflight.discard(key)
 
 
+_MANAGER_LOCK = threading.Lock()
 _MANAGER: CaptureManager | None = None
 
 
 def get_capture_manager() -> CaptureManager:
     global _MANAGER
-    if _MANAGER is None:
-        _MANAGER = CaptureManager()
-    return _MANAGER
+    with _MANAGER_LOCK:
+        if _MANAGER is None:
+            _MANAGER = CaptureManager()
+            atexit.register(_MANAGER.shutdown)
+        return _MANAGER
