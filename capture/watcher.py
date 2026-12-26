@@ -34,6 +34,7 @@ from capture.overlay_client import (
     build_overlay_state_payload,
     build_overlay_stats_and_warning_from_run,
     build_overlay_stats_from_run,
+    build_setup_change_warning_banner,
     clamp_overlay_scale,
     normalize_overlay_corner,
     normalize_overlay_visibility_mode,
@@ -631,6 +632,7 @@ class CaptureManager:
         self._overlay_saved_pm_mode_counts: dict[str, int] | None = None
         self._overlay_saved_osltt_summary: dict[str, Any] | None = None
         self._overlay_saved_active: bool = False
+        self._overlay_setup_cue: dict[str, str] | None = None
         self._overlay_sync_stop = threading.Event()
         self._overlay_sync_ev = threading.Event()
         self._overlay_sync_req_lock = threading.Lock()
@@ -1197,11 +1199,21 @@ class CaptureManager:
         if self.auto_converge.is_running() and norm_id != self.auto_converge.snapshot().case_id:
             self.auto_converge.stop()
         with self._lock:
+            prev_armed = self._armed_case_id
             self._armed_case_id = norm_id
             if norm_id is not None:
                 self._case_process_snapshots.pop(norm_id, None)
+        setup_cue: dict[str, str] | None = None
+        if norm_id is not None and prev_armed is not None and prev_armed != norm_id:
+            try:
+                tr = services.compute_case_setup_transition(prev_armed, norm_id)
+                if tr.is_group_boundary and tr.label:
+                    setup_cue = build_setup_change_warning_banner(tr.label)
+            except Exception:
+                setup_cue = None
         with self._overlay_cache_lock:
             self._overlay_brief_cache = (None, None)
+            self._overlay_setup_cue = setup_cue
             if norm_id != self._overlay_saved_case_id:
                 self._overlay_saved_case_id = None
                 self._overlay_saved_pm_summary = None
@@ -1795,6 +1807,14 @@ class CaptureManager:
                     osltt_summary=saved_osltt,
                     present_mode_counts=saved_pm_counts,
                 )
+            elif status == "ARMED" and warning_banner is None:
+                with self._overlay_cache_lock:
+                    setup_cue_now = self._overlay_setup_cue
+                if setup_cue_now is not None:
+                    warning_banner = dict(setup_cue_now)
+            elif is_capturing:
+                with self._overlay_cache_lock:
+                    self._overlay_setup_cue = None
 
             sources = build_overlay_sources(
                 capture_source=s.capture_source,

@@ -1153,6 +1153,14 @@ def _merge_tier3_observational(
             report.projects_matched += 1
             continue
         payload = {c: row.get(c) for c in proj_copy_cols}
+        if "queue_group_by_json" in proj_main_cols and "queue_group_by_json" not in proj_src_cols:
+            legacy_bbs = row.get("block_queue_by_scene")
+            payload["queue_group_by_json"] = '["scene"]' if (legacy_bbs is None or bool(int(legacy_bbs))) else "[]"
+        if "queue_group_scope" in proj_main_cols and "queue_group_scope" not in proj_src_cols:
+            payload["queue_group_scope"] = "within_block"
+        if "restart_warn_mode" in proj_main_cols and "restart_warn_mode" not in proj_src_cols:
+            legacy_rr = row.get("require_restart_between_cases")
+            payload["restart_warn_mode"] = "every_case" if (legacy_rr is None or bool(int(legacy_rr))) else "off"
         if "author_id" in payload:
             payload["author_id"] = _ensure_author_present(
                 conn, payload.get("author_id"), known_authors, report

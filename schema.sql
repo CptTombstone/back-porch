@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS project (
     is_published                  INTEGER NOT NULL DEFAULT 0 CHECK (is_published IN (0, 1)),
     require_restart_between_cases INTEGER NOT NULL DEFAULT 1 CHECK (require_restart_between_cases IN (0, 1)),
     block_queue_by_scene          INTEGER NOT NULL DEFAULT 1 CHECK (block_queue_by_scene IN (0, 1)),
+    queue_group_by_json           TEXT NOT NULL DEFAULT '["scene"]',
+    queue_group_scope             TEXT NOT NULL DEFAULT 'within_block' CHECK (
+        queue_group_scope IN ('within_block', 'across_blocks')
+    ),
+    restart_warn_mode             TEXT NOT NULL DEFAULT 'every_case' CHECK (
+        restart_warn_mode IN ('off', 'group_change', 'every_case')
+    ),
     target_game_exe               TEXT
 );
 

@@ -1189,9 +1189,21 @@ body.ll-resizing-col * {
     padding: 10px 14px;
     background-color: var(--ll-surface-alt);
     border-bottom: 1px solid var(--ll-border);
-    max-height: 16rem;
+    max-height: 22rem;
     overflow-y: auto;
     flex-shrink: 0;
+}
+.ll-protocol-group {
+    border: 1px solid var(--ll-border);
+    border-radius: 5px;
+    background-color: var(--ll-surface);
+    padding: 4px 7px;
+}
+.ll-protocol-group-hdr {
+    font-size: 0.68rem;
+    font-weight: 600;
+    color: var(--ll-text-muted);
+    letter-spacing: 0.02em;
 }
 .ll-detail-pane {
     flex: 1;

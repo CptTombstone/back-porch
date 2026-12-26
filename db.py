@@ -933,6 +933,28 @@ def ensure_protocol_and_session_schema(conn: sqlite3.Connection) -> bool:
                 conn.execute(f"ALTER TABLE project ADD COLUMN {col_name} {col_def};")
                 proj_cols.add(col_name)
                 changed = True
+        if "queue_group_by_json" not in proj_cols:
+            conn.execute("ALTER TABLE project ADD COLUMN queue_group_by_json TEXT;")
+            conn.execute(
+                "UPDATE project SET queue_group_by_json = "
+                "CASE WHEN COALESCE(block_queue_by_scene, 1) = 1 THEN '[\"scene\"]' ELSE '[]' END;"
+            )
+            proj_cols.add("queue_group_by_json")
+            changed = True
+        if "queue_group_scope" not in proj_cols:
+            conn.execute(
+                "ALTER TABLE project ADD COLUMN queue_group_scope TEXT NOT NULL DEFAULT 'within_block';"
+            )
+            proj_cols.add("queue_group_scope")
+            changed = True
+        if "restart_warn_mode" not in proj_cols:
+            conn.execute("ALTER TABLE project ADD COLUMN restart_warn_mode TEXT;")
+            conn.execute(
+                "UPDATE project SET restart_warn_mode = "
+                "CASE WHEN COALESCE(require_restart_between_cases, 1) = 1 THEN 'every_case' ELSE 'off' END;"
+            )
+            proj_cols.add("restart_warn_mode")
+            changed = True
 
     run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(test_run);")}
     if run_cols:

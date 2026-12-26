@@ -407,6 +407,20 @@ def build_overlay_sources(
     return sources
 
 
+def build_setup_change_warning_banner(transition_label: str | None) -> dict[str, str] | None:
+    """Return a styled amber warning banner dict for a split-plot setup change (uses existing overlay-v1 warning slot)."""
+    txt = str(transition_label or "").strip()
+    if not txt:
+        return None
+    pretty = txt.replace(" -> ", " \u2192 ")
+    return {
+        "text": f"SETUP CHANGE \u00b7 {pretty}",
+        "bg": OVERLAY_WARNING_BANNER_STYLE["bg"],
+        "border": OVERLAY_WARNING_BANNER_STYLE["border"],
+        "fg": OVERLAY_WARNING_BANNER_STYLE["fg"],
+    }
+
+
 def build_mpo_warning_banner(
     dominant_mode: str | None,
     present_mode_counts: dict[str, int] | None = None,

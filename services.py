@@ -46,11 +46,28 @@ from analysis.metrics import (
 from analysis.pareto import extract_effective_fps
 from analysis.patterns import PatternResult, aggregate_case_patterns, classify_run_pattern
 from analysis.protocol import (
+    QUEUE_GROUP_SCOPES,
+    RESTART_WARN_MODES,
+    QueueFactorOption,
+    QueueGroupScope,
+    RestartWarnMode,
     SessionConflict,
+    SplitPlotStep,
+    StepTransition,
     check_live_session_conflict_conn as _check_live_session_conflict_conn,
     complete_queue_step_for_run_conn as _complete_queue_step_for_run_conn,
+    compute_case_setup_transition_conn as _compute_case_setup_transition_conn,
+    compute_step_transition,
+    discover_varying_queue_factors,
+    extract_case_factor_value,
+    format_queue_step_label,
+    generate_split_plot_order,
     get_or_init_project_queue_conn as _get_or_init_project_queue_conn,
     get_project_session_warnings_conn as _get_project_session_warnings_conn,
+    normalize_group_by_factors,
+    normalize_group_scope,
+    normalize_restart_warn_mode,
+    rebuild_pending_queue_conn as _rebuild_pending_queue_conn,
     reshuffle_pending_block_conn as _reshuffle_pending_block_conn,
     skip_queue_step_conn as _skip_queue_step_conn,
     sync_queue_with_project_cases_conn as _sync_queue_with_project_cases_conn,
@@ -3261,37 +3278,84 @@ def update_project_protocol_settings(
     project_id: int,
     *,
     require_restart_between_cases: bool | None = None,
+    restart_warn_mode: RestartWarnMode | str | None = None,
     block_queue_by_scene: bool | None = None,
+    group_by_factors: Sequence[str] | None = None,
+    group_scope: QueueGroupScope | str | None = None,
     target_game_exe: Any = _UNSET,
 ) -> dict[str, Any]:
-    """Update project-level run protocol / restart-guard settings and return the updated values."""
+    """Update project-level run protocol / split-plot / restart-guard settings and return the updated values."""
     pid = int(project_id)
-    updates: dict[str, Any] = {}
-    if require_restart_between_cases is not None:
-        updates["require_restart_between_cases"] = 1 if bool(require_restart_between_cases) else 0
-    if block_queue_by_scene is not None:
-        updates["block_queue_by_scene"] = 1 if bool(block_queue_by_scene) else 0
-    if target_game_exe is not _UNSET:
-        clean_exe = str(target_game_exe or "").strip() or None
-        updates["target_game_exe"] = clean_exe
     with get_connection() as conn:
+        proj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
+        cur_row = conn.execute("SELECT * FROM project WHERE id = ?;", (pid,)).fetchone()
+        if not cur_row:
+            raise ValueError(f"Project #{pid} not found.")
+        cur_d = dict(cur_row)
+
+        updates: dict[str, Any] = {}
+
+        if restart_warn_mode is not None:
+            norm_rmode = normalize_restart_warn_mode(restart_warn_mode)
+            if "restart_warn_mode" in proj_cols:
+                updates["restart_warn_mode"] = norm_rmode
+            updates["require_restart_between_cases"] = 0 if norm_rmode == "off" else 1
+        elif require_restart_between_cases is not None:
+            req_b = bool(require_restart_between_cases)
+            updates["require_restart_between_cases"] = 1 if req_b else 0
+            if "restart_warn_mode" in proj_cols:
+                updates["restart_warn_mode"] = "every_case" if req_b else "off"
+
+        if group_by_factors is not None:
+            norm_factors = normalize_group_by_factors(list(group_by_factors))
+            if "queue_group_by_json" in proj_cols:
+                updates["queue_group_by_json"] = json.dumps(norm_factors)
+            updates["block_queue_by_scene"] = 1 if "scene" in norm_factors else 0
+        elif block_queue_by_scene is not None:
+            bbs = bool(block_queue_by_scene)
+            updates["block_queue_by_scene"] = 1 if bbs else 0
+            if "queue_group_by_json" in proj_cols:
+                cur_factors = normalize_group_by_factors(cur_d.get("queue_group_by_json"))
+                if bbs:
+                    next_factors = ["scene", *[f for f in cur_factors if f != "scene"]]
+                else:
+                    next_factors = [f for f in cur_factors if f != "scene"]
+                updates["queue_group_by_json"] = json.dumps(next_factors)
+
+        if group_scope is not None and "queue_group_scope" in proj_cols:
+            updates["queue_group_scope"] = normalize_group_scope(group_scope)
+
+        if target_game_exe is not _UNSET:
+            clean_exe = str(target_game_exe or "").strip() or None
+            updates["target_game_exe"] = clean_exe
+
         if updates:
             updates["ts_last_modified"] = _now_iso()
             set_sql = ", ".join(f"{k} = ?" for k in updates)
             conn.execute(f"UPDATE project SET {set_sql} WHERE id = ?;", (*updates.values(), pid))
-        row = conn.execute(
-            "SELECT id, require_restart_between_cases, block_queue_by_scene, target_game_exe FROM project WHERE id = ?;",
-            (pid,),
-        ).fetchone()
+
+        row = conn.execute("SELECT * FROM project WHERE id = ?;", (pid,)).fetchone()
     if updates:
         _mark_services_mutation(affected_project_ids=[pid])
     if not row:
         raise ValueError(f"Project #{pid} not found.")
+    rd = dict(row)
+    req_legacy = bool(int(rd["require_restart_between_cases"])) if rd.get("require_restart_between_cases") is not None else True
+    bbs_legacy = bool(int(rd["block_queue_by_scene"])) if rd.get("block_queue_by_scene") is not None else True
+    rmode = normalize_restart_warn_mode(rd.get("restart_warn_mode"), fallback_require_restart=req_legacy)
+    factors = (
+        normalize_group_by_factors(rd.get("queue_group_by_json"))
+        if rd.get("queue_group_by_json") is not None
+        else (["scene"] if bbs_legacy else [])
+    )
     return {
         "project_id": pid,
-        "require_restart_between_cases": bool(int(row["require_restart_between_cases"])),
-        "block_queue_by_scene": bool(int(row["block_queue_by_scene"])),
-        "target_game_exe": str(row["target_game_exe"] or "").strip() or None,
+        "require_restart_between_cases": rmode != "off",
+        "restart_warn_mode": rmode,
+        "block_queue_by_scene": "scene" in factors,
+        "group_by_factors": factors,
+        "group_scope": normalize_group_scope(rd.get("queue_group_scope")),
+        "target_game_exe": str(rd.get("target_game_exe") or "").strip() or None,
     }
 
 
@@ -3299,13 +3363,20 @@ def get_or_init_project_queue(
     project_id: int,
     *,
     block_by_scene: bool | None = None,
+    group_by_factors: Sequence[str] | None = None,
+    group_scope: QueueGroupScope | None = None,
     rng: Any = None,
 ) -> dict[str, Any]:
-    """Return the active RCBD block queue for `project_id`, initializing or rolling over blocks as needed."""
+    """Return the active split-plot/RCBD queue for `project_id`, initializing or rolling over blocks as needed."""
     pid = int(project_id)
     with get_connection() as conn:
         queue_dict, mutated = _get_or_init_project_queue_conn(
-            conn, pid, block_by_scene=block_by_scene, rng=rng
+            conn,
+            pid,
+            block_by_scene=block_by_scene,
+            group_by_factors=group_by_factors,
+            group_scope=group_scope,
+            rng=rng,
         )
     if mutated:
         _mark_services_mutation(affected_project_ids=[pid])
@@ -3318,13 +3389,22 @@ def complete_queue_step_for_run(
     run_id: int,
     *,
     block_by_scene: bool | None = None,
+    group_by_factors: Sequence[str] | None = None,
+    group_scope: QueueGroupScope | None = None,
     rng: Any = None,
 ) -> bool:
     """Mark the earliest pending queue slot for `test_case_id` as completed and roll over to Block N+1 if done."""
     pid = int(project_id)
     with get_connection() as conn:
         completed = _complete_queue_step_for_run_conn(
-            conn, pid, int(test_case_id), int(run_id), block_by_scene=block_by_scene, rng=rng
+            conn,
+            pid,
+            int(test_case_id),
+            int(run_id),
+            block_by_scene=block_by_scene,
+            group_by_factors=group_by_factors,
+            group_scope=group_scope,
+            rng=rng,
         )
     if completed:
         _mark_services_mutation(affected_project_ids=[pid])
@@ -3335,12 +3415,19 @@ def skip_queue_step(
     queue_item_id: int,
     *,
     block_by_scene: bool | None = None,
+    group_by_factors: Sequence[str] | None = None,
+    group_scope: QueueGroupScope | None = None,
     rng: Any = None,
 ) -> dict[str, Any]:
-    """Mark a pending RCBD queue item as skipped and return the updated project queue."""
+    """Mark a pending queue item as skipped and return the updated project queue."""
     with get_connection() as conn:
         pid, queue_dict = _skip_queue_step_conn(
-            conn, int(queue_item_id), block_by_scene=block_by_scene, rng=rng
+            conn,
+            int(queue_item_id),
+            block_by_scene=block_by_scene,
+            group_by_factors=group_by_factors,
+            group_scope=group_scope,
+            rng=rng,
         )
     _mark_services_mutation(affected_project_ids=[pid])
     return queue_dict
@@ -3350,17 +3437,57 @@ def reshuffle_pending_block(
     project_id: int,
     *,
     block_by_scene: bool | None = None,
+    group_by_factors: Sequence[str] | None = None,
+    group_scope: QueueGroupScope | None = None,
     rng: Any = None,
 ) -> dict[str, Any]:
     """Reshuffle only pending items in the active block, preserving completed and skipped history."""
     pid = int(project_id)
     with get_connection() as conn:
         queue_dict, mutated = _reshuffle_pending_block_conn(
-            conn, pid, block_by_scene=block_by_scene, rng=rng
+            conn,
+            pid,
+            block_by_scene=block_by_scene,
+            group_by_factors=group_by_factors,
+            group_scope=group_scope,
+            rng=rng,
         )
     if mutated:
         _mark_services_mutation(affected_project_ids=[pid])
     return queue_dict
+
+
+def rebuild_pending_queue(
+    project_id: int,
+    *,
+    block_by_scene: bool | None = None,
+    group_by_factors: Sequence[str] | None = None,
+    group_scope: QueueGroupScope | None = None,
+    rng: Any = None,
+) -> dict[str, Any]:
+    """Regenerate pending queue items for the current split-plot grouping/scope without altering completed history."""
+    pid = int(project_id)
+    with get_connection() as conn:
+        queue_dict, mutated = _rebuild_pending_queue_conn(
+            conn,
+            pid,
+            block_by_scene=block_by_scene,
+            group_by_factors=group_by_factors,
+            group_scope=group_scope,
+            rng=rng,
+        )
+    if mutated:
+        _mark_services_mutation(affected_project_ids=[pid])
+    return queue_dict
+
+
+def compute_case_setup_transition(
+    prev_case_id: int | None,
+    next_case_id: int | None,
+) -> StepTransition:
+    """Compute any split-plot group boundary setup delta between two test cases in the same project."""
+    with get_connection() as conn:
+        return _compute_case_setup_transition_conn(conn, prev_case_id, next_case_id)
 
 
 def get_project_session_warnings(project_id: int) -> dict[str, Any]:

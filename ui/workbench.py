@@ -2875,6 +2875,36 @@ def render_workbench(
                 next_it = q.get("next_item")
                 is_level1 = wb["sel"].get("level", 1) == 1
                 drawer_open = bool(wb.get("protocol_drawer_open", False))
+                saved_factors: list[str] = list(q.get("group_by_factors") or [])
+                effective_factors: list[str] = list(q.get("effective_group_by_factors") or [])
+                group_scope = str(q.get("group_scope") or "within_block")
+                restart_warn_mode = str(
+                    q.get("restart_warn_mode")
+                    or ("every_case" if q.get("require_restart_between_cases", True) else "off")
+                )
+                factor_labels_map: dict[str, str] = dict(q.get("factor_labels") or {})
+                setting_labels_map: dict[str, str] = dict(q.get("setting_labels") or {})
+
+                # Compute setup-change callout relative to currently armed case (if different) or last completed step
+                next_transition_dict = dict(q.get("next_transition") or {})
+                armed_now = capture_mgr.armed_case_id
+                if (
+                    next_it is not None
+                    and effective_factors
+                    and armed_now is not None
+                    and int(armed_now) != int(next_it["test_case_id"])
+                    and int(armed_now) in wb_data["cases_by_id"]
+                    and int(next_it["test_case_id"]) in wb_data["cases_by_id"]
+                ):
+                    armed_tr = services.compute_step_transition(
+                        wb_data["cases_by_id"][int(armed_now)],
+                        wb_data["cases_by_id"][int(next_it["test_case_id"])],
+                        effective_factors,
+                        setting_labels=setting_labels_map,
+                    )
+                    next_transition_dict = armed_tr.to_dict()
+                is_next_boundary = bool(next_transition_dict.get("is_group_boundary"))
+                next_boundary_label = str(next_transition_dict.get("label") or "").replace(" -> ", " \u2192 ")
 
                 async def _do_skip() -> None:
                     if not next_it:
@@ -2900,11 +2930,17 @@ def render_workbench(
                     wb["protocol_drawer_open"] = not bool(wb.get("protocol_drawer_open", False))
                     _refresh_protocol_safe()
 
+                scope_prefix = (
+                    f"Across-Blocks · Step {step_num}/{total_n}"
+                    if (group_scope == "across_blocks" and effective_factors)
+                    else f"Block {block_idx} · Step {step_num}/{total_n}"
+                )
+
                 with ui.element("div").classes("ll-protocol-strip"):
                     with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                         with ui.row().classes("items-center gap-2 min-w-0 flex-1 flex-nowrap overflow-hidden"):
                             ui.icon("playlist_play", size="16px").classes("ll-text-accent shrink-0")
-                            ui.label(f"Block {block_idx} · Step {step_num}/{total_n}").classes(
+                            ui.label(scope_prefix).classes(
                                 "ll-num text-xs font-semibold ll-text shrink-0"
                             )
                             if next_it:
@@ -2917,7 +2953,17 @@ def render_workbench(
                                     "ll-btn-ghost text-xs font-semibold ll-text-accent px-1.5 min-w-0 truncate"
                                 ).tooltip("Jump to next scheduled test case")
 
-                        with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap"):
+                        with ui.row().classes("items-center gap-1.5 shrink-0 flex-nowrap"):
+                            if next_it and is_next_boundary and next_boundary_label:
+                                with ui.row().classes(
+                                    "ll-badge ll-badge-warn items-center gap-1 px-2 py-0.5 shrink-0"
+                                ).tooltip(
+                                    f"Next step crosses a grouped setup boundary: {next_boundary_label}"
+                                ):
+                                    ui.icon("swap_horiz", size="13px")
+                                    ui.label(f"SETUP CHANGE · {next_boundary_label}").classes(
+                                        "text-[0.6875rem] font-semibold whitespace-nowrap"
+                                    )
                             if next_it:
                                 ui.button(
                                     "Arm Next",
@@ -2952,20 +2998,24 @@ def render_workbench(
                             ).props("dense no-caps").classes("ll-btn-secondary text-[0.72rem] px-2")
 
                 if drawer_open:
-                    has_multi_scenes = bool(q.get("has_multiple_scenes"))
-                    block_by_scene_on = bool(q.get("block_queue_by_scene", True))
-                    distinct_sc_cnt = int(q.get("distinct_scene_count") or 0)
+                    avail_factors: list[dict[str, Any]] = list(q.get("available_factors") or [])
                     with ui.element("div").classes("ll-protocol-drawer"):
                         with ui.column().classes("w-full gap-2.5"):
                             with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                                sc_mode_tag = (
-                                    f" · Scene-blocked ({distinct_sc_cnt} scenes)"
-                                    if (has_multi_scenes and block_by_scene_on)
-                                    else ""
+                                if effective_factors:
+                                    grp_names = " \u203a ".join(
+                                        factor_labels_map.get(fk, fk) for fk in effective_factors
+                                    )
+                                    scope_lbl = "Across Blocks" if group_scope == "across_blocks" else "Within Block"
+                                    grp_mode_tag = f" · Split-Plot: {grp_names} ({scope_lbl})"
+                                else:
+                                    grp_mode_tag = ""
+                                order_hdr_prefix = (
+                                    f"Across-Blocks Randomized Order ({done_n}/{total_n} done){grp_mode_tag}"
+                                    if (group_scope == "across_blocks" and effective_factors)
+                                    else f"Block {block_idx} Randomized Order ({done_n}/{total_n} done){grp_mode_tag}"
                                 )
-                                ui.label(
-                                    f"Block {block_idx} Randomized Order ({done_n}/{total_n} done){sc_mode_tag}"
-                                ).classes("ll-section-label")
+                                ui.label(order_hdr_prefix).classes("ll-section-label")
                                 if not is_level1 and next_it:
                                     with ui.row().classes("items-center gap-1"):
                                         ui.button("Skip Next", icon="skip_next", color=None, on_click=_do_skip).props(
@@ -2976,95 +3026,211 @@ def render_workbench(
                                         ).classes("ll-btn-secondary text-[0.6875rem] px-2")
 
                             next_id = int(next_it["id"]) if next_it else None
-                            with ui.row().classes("w-full gap-1.5 flex-wrap"):
-                                for it in q.get("items") or []:
-                                    st = str(it["status"])
-                                    is_next = next_id is not None and int(it["id"]) == next_id
-                                    if st == "completed":
-                                        chip_cls, icon_n, st_lbl = "ll-badge-ok", "check_circle", "Done"
-                                    elif st == "skipped":
-                                        chip_cls, icon_n, st_lbl = "ll-badge-warn", "redo", "Skipped"
-                                    elif is_next:
-                                        chip_cls, icon_n, st_lbl = "ll-badge-info", "arrow_forward", "Next"
+                            q_items = list(q.get("items") or [])
+
+                            def _render_queue_step_chip(it: dict[str, Any]) -> None:
+                                st = str(it["status"])
+                                is_next = next_id is not None and int(it["id"]) == next_id
+                                if st == "completed":
+                                    chip_cls, icon_n, st_lbl = "ll-badge-ok", "check_circle", "Done"
+                                elif st == "skipped":
+                                    chip_cls, icon_n, st_lbl = "ll-badge-warn", "redo", "Skipped"
+                                elif is_next:
+                                    chip_cls, icon_n, st_lbl = "ll-badge-info", "arrow_forward", "Next"
+                                else:
+                                    chip_cls, icon_n, st_lbl = "ll-badge-neutral", "radio_button_unchecked", "Pending"
+
+                                tr_info = it.get("transition_from_prev") or {}
+                                tr_tip = ""
+                                if tr_info.get("is_group_boundary") and tr_info.get("label"):
+                                    tr_tip = f" · Setup change: {str(tr_info['label']).replace(' -> ', ' → ')}"
+
+                                with ui.row().classes(
+                                    f"ll-badge {chip_cls} items-center gap-1 cursor-pointer px-2 py-0.5"
+                                ).on("click", lambda _e, cid_j=int(it["test_case_id"]): select_level2(cid_j)).tooltip(
+                                    f"{it['case_label']} · {st_lbl} ({it['run_count']} runs){tr_tip} — click to inspect"
+                                ):
+                                    ui.icon(icon_n, size="12px")
+                                    ui.label(str(it["short_label"])).classes("text-[0.72rem]")
+                                    if st == "pending":
+                                        ui.button(
+                                            icon="bolt",
+                                            color=None,
+                                            on_click=lambda _e, cid_a=int(it["test_case_id"]): guarded_arm_case(
+                                                cid_a, focus_after=True
+                                            ),
+                                        ).props("flat round dense size=xs").classes("ll-btn-ghost").on(
+                                            "click.stop", lambda: None
+                                        ).tooltip("Arm this test case")
+
+                            if effective_factors and q_items:
+                                # Partition consecutive items by their grouped factor tuple
+                                runs_of_groups: list[tuple[str, list[dict[str, Any]]]] = []
+                                for it in q_items:
+                                    g_badge = str(it.get("group_badge") or "")
+                                    if runs_of_groups and runs_of_groups[-1][0] == g_badge:
+                                        runs_of_groups[-1][1].append(it)
                                     else:
-                                        chip_cls, icon_n, st_lbl = "ll-badge-neutral", "radio_button_unchecked", "Pending"
+                                        runs_of_groups.append((g_badge, [it]))
 
-                                    with ui.row().classes(
-                                        f"ll-badge {chip_cls} items-center gap-1 cursor-pointer px-2 py-0.5"
-                                    ).on("click", lambda _e, cid_j=int(it["test_case_id"]): select_level2(cid_j)).tooltip(
-                                        f"{it['case_label']} · {st_lbl} ({it['run_count']} runs) — click to inspect"
-                                    ):
-                                        ui.icon(icon_n, size="12px")
-                                        ui.label(str(it["short_label"])).classes("text-[0.72rem]")
-                                        if st == "pending":
-                                            ui.button(
-                                                icon="bolt",
-                                                color=None,
-                                                on_click=lambda _e, cid_a=int(it["test_case_id"]): guarded_arm_case(
-                                                    cid_a, focus_after=True
-                                                ),
-                                            ).props("flat round dense size=xs").classes("ll-btn-ghost").on(
-                                                "click.stop", lambda: None
-                                            ).tooltip("Arm this test case")
+                                with ui.row().classes("w-full gap-2 flex-wrap items-stretch"):
+                                    for grp_badge, grp_items in runs_of_groups:
+                                        with ui.column().classes("ll-protocol-group gap-1"):
+                                            with ui.row().classes("items-center gap-1"):
+                                                ui.icon("layers", size="12px").classes("ll-text-subtle")
+                                                ui.label(grp_badge or "Group").classes("ll-protocol-group-hdr")
+                                            with ui.row().classes("gap-1.5 flex-wrap items-center"):
+                                                for it in grp_items:
+                                                    _render_queue_step_chip(it)
+                            else:
+                                with ui.row().classes("w-full gap-1.5 flex-wrap"):
+                                    for it in q_items:
+                                        _render_queue_step_chip(it)
 
-                            # Protocol & Restart Guard Settings
-                            with ui.row().classes("w-full items-center justify-between gap-3 pt-2 ll-divider-t flex-wrap"):
-                                async def _on_req_restart_change(e: Any) -> None:
-                                    client = current_client()
-                                    try:
-                                        await run.io_bound(
-                                            services.update_project_protocol_settings,
-                                            pid_int,
-                                            require_restart_between_cases=bool(e.value),
-                                        )
-                                        safe_notify("Updated cross-case restart guard setting", client=client, type="positive")
-                                        _notify_case_mutated(set(wb_data["cases_by_id"].keys()), structural=False)
-                                    except Exception as exc:
-                                        safe_notify(f"Failed saving setting: {exc}", client=client, type="negative")
+                            # Protocol & Split-Plot Controls
+                            with ui.row().classes("w-full items-start justify-between gap-3 pt-2 ll-divider-t flex-wrap"):
+                                with ui.row().classes("items-center gap-2.5 flex-wrap"):
+                                    # 1. Group by (keep together) multi-select
+                                    factor_opts: dict[str, str] = {}
+                                    for f_opt in avail_factors:
+                                        fkey = str(f_opt["key"])
+                                        flbl = str(f_opt["label"])
+                                        dvals = list(f_opt.get("distinct_values") or [])
+                                        if len(dvals) <= 3:
+                                            factor_opts[fkey] = f"{flbl} ({', '.join(dvals)})"
+                                        else:
+                                            factor_opts[fkey] = f"{flbl} ({len(dvals)} values)"
+                                    for fk in saved_factors:
+                                        if fk not in factor_opts:
+                                            flbl = factor_labels_map.get(fk, fk)
+                                            factor_opts[fk] = f"{flbl} (constant)"
 
-                                ui.checkbox(
-                                    "Warn if game wasn't restarted between different test cases",
-                                    value=bool(q.get("require_restart_between_cases", True)),
-                                    on_change=_on_req_restart_change,
-                                ).props("dense").classes("text-xs ll-text")
+                                    async def _on_group_by_change(e: Any) -> None:
+                                        client = current_client()
+                                        raw_vals = e.value if isinstance(e.value, (list, tuple)) else []
+                                        new_factors = services.normalize_group_by_factors(list(raw_vals))
+                                        if new_factors == saved_factors:
+                                            return
+                                        try:
+                                            await run.io_bound(
+                                                services.update_project_protocol_settings,
+                                                pid_int,
+                                                group_by_factors=new_factors,
+                                            )
+                                            wb_data["queue"] = await run.io_bound(
+                                                services.rebuild_pending_queue,
+                                                pid_int,
+                                                group_by_factors=new_factors,
+                                            )
+                                            if new_factors:
+                                                lbls = " › ".join(
+                                                    factor_labels_map.get(k, k) for k in new_factors
+                                                )
+                                                safe_notify(
+                                                    f"Queue grouped by {lbls} (pending steps updated)",
+                                                    client=client,
+                                                    type="info",
+                                                )
+                                            else:
+                                                safe_notify(
+                                                    "Queue grouping cleared (full randomization on pending steps)",
+                                                    client=client,
+                                                    type="info",
+                                                )
+                                            _refresh_protocol_safe()
+                                            _notify_case_mutated(set(wb_data["cases_by_id"].keys()), structural=False)
+                                        except Exception as exc:
+                                            safe_notify(f"Failed updating grouping: {exc}", client=client, type="negative")
 
-                                async def _on_block_scene_change(e: Any) -> None:
-                                    client = current_client()
-                                    val = bool(e.value)
-                                    try:
-                                        await run.io_bound(
-                                            services.update_project_protocol_settings,
-                                            pid_int,
-                                            block_queue_by_scene=val,
-                                        )
-                                        wb_data["queue"] = await run.io_bound(
-                                            services.reshuffle_pending_block,
-                                            pid_int,
-                                            block_by_scene=val,
-                                        )
-                                        safe_notify(
-                                            "Queue blocked by scene (pending steps regrouped)"
-                                            if val
-                                            else "Scene blocking disabled (pending steps reshuffled)",
-                                            client=client,
-                                            type="info",
-                                        )
-                                        _refresh_protocol_safe()
-                                    except Exception as exc:
-                                        safe_notify(f"Failed updating scene blocking: {exc}", client=client, type="negative")
+                                    ui.select(
+                                        options=factor_opts,
+                                        multiple=True,
+                                        value=list(saved_factors),
+                                        label="Group by (keep together)",
+                                        on_change=_on_group_by_change,
+                                    ).props("use-chips dense outlined options-dense").classes(
+                                        "min-w-[16rem] max-w-[26rem] text-xs"
+                                    ).tooltip(
+                                        "Keep selected hard-to-change factors contiguous while randomizing remaining factors inside each group. Selection order defines outer → inner nesting."
+                                    )
 
-                                sc_chk_lbl = (
-                                    f"Block by Scene ({distinct_sc_cnt} scenes)"
-                                    if distinct_sc_cnt >= 2
-                                    else "Block by Scene"
-                                )
-                                ui.checkbox(
-                                    sc_chk_lbl,
-                                    value=block_by_scene_on,
-                                    on_change=_on_block_scene_change,
-                                ).props("dense").classes("text-xs ll-text").tooltip(
-                                    "Group randomized execution by scene within each block so all cases in one scene finish before switching scenes"
-                                )
+                                    # 2. Scope (Within Block vs Across Blocks)
+                                    async def _on_scope_change(e: Any) -> None:
+                                        client = current_client()
+                                        new_scope = services.normalize_group_scope(e.value)
+                                        if new_scope == group_scope:
+                                            return
+                                        try:
+                                            await run.io_bound(
+                                                services.update_project_protocol_settings,
+                                                pid_int,
+                                                group_scope=new_scope,
+                                            )
+                                            wb_data["queue"] = await run.io_bound(
+                                                services.rebuild_pending_queue,
+                                                pid_int,
+                                                group_scope=new_scope,
+                                            )
+                                            safe_notify(
+                                                "Grouping scope set to Across Blocks (pending queue rebuilt)"
+                                                if new_scope == "across_blocks"
+                                                else "Grouping scope set to Within Block (pending queue rebuilt)",
+                                                client=client,
+                                                type="info",
+                                            )
+                                            _refresh_protocol_safe()
+                                        except Exception as exc:
+                                            safe_notify(f"Failed updating scope: {exc}", client=client, type="negative")
+
+                                    ui.select(
+                                        options={
+                                            "within_block": "Within Block",
+                                            "across_blocks": "Across Blocks",
+                                        },
+                                        value=group_scope,
+                                        label="Scope",
+                                        on_change=_on_scope_change,
+                                    ).props("dense outlined options-dense").classes("w-36 text-xs").tooltip(
+                                        "Within Block: true split-plot per block (guards against time/thermal drift). Across Blocks: finishes all replicates of each group before switching."
+                                    )
+
+                                    # 3. 3-option Game Restart Warning
+                                    async def _on_restart_mode_change(e: Any) -> None:
+                                        client = current_client()
+                                        new_mode = services.normalize_restart_warn_mode(e.value)
+                                        if new_mode == restart_warn_mode:
+                                            return
+                                        try:
+                                            res = await run.io_bound(
+                                                services.update_project_protocol_settings,
+                                                pid_int,
+                                                restart_warn_mode=new_mode,
+                                            )
+                                            wb_data["queue"]["restart_warn_mode"] = res["restart_warn_mode"]
+                                            wb_data["queue"]["require_restart_between_cases"] = res[
+                                                "require_restart_between_cases"
+                                            ]
+                                            safe_notify(
+                                                f"Restart guard set to: {new_mode.replace('_', ' ')}",
+                                                client=client,
+                                                type="positive",
+                                            )
+                                            _notify_case_mutated(set(wb_data["cases_by_id"].keys()), structural=False)
+                                        except Exception as exc:
+                                            safe_notify(f"Failed saving restart guard: {exc}", client=client, type="negative")
+
+                                    ui.select(
+                                        options={
+                                            "off": "Off",
+                                            "group_change": "On group change",
+                                            "every_case": "Every case",
+                                        },
+                                        value=restart_warn_mode,
+                                        label="Restart Warning",
+                                        on_change=_on_restart_mode_change,
+                                    ).props("dense outlined options-dense").classes("w-40 text-xs").tooltip(
+                                        "Warn if the game was not restarted: Off, On group change (only when crossing a grouped setup boundary), or Every case."
+                                    )
 
                                 with ui.row().classes("items-center gap-1.5 flex-nowrap"):
                                     exe_in = ui.input(
@@ -3145,6 +3311,13 @@ def render_workbench(
                                     ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2").tooltip(
                                         "Scan currently running windowed processes to pick the game .exe"
                                     )
+
+                            if group_scope == "across_blocks":
+                                with ui.row().classes("w-full items-center gap-1.5"):
+                                    ui.icon("info", size="13px").classes("ll-text-warning shrink-0")
+                                    ui.label(
+                                        "Across Blocks minimizes setup changes, but grouped factors may be confounded with thermal or session drift."
+                                    ).classes("text-[0.6875rem] ll-text-warning")
 
             protocol_strip()
             safe_protocol_ref["fn"] = guard_refreshable(protocol_strip)
@@ -5979,6 +6152,7 @@ def render_workbench(
         sel = wb["sel"]
         if sel.get("level") == 2 and sel.get("case_id") in touched:
             _refresh_detail_safe()
+        _refresh_protocol_safe()
 
     def _focus_case(case_id: int) -> None:
         cid = int(case_id)
