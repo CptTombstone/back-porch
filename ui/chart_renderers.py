@@ -2323,19 +2323,6 @@ def _build_pipeline_model(tc: dict[str, Any]) -> dict[str, Any]:
             footer_style = "warp"
             stacked_tot_txt = f"{e2e:.2f} ms (-{saved:.1f} ms Warp)"
         else:
-            saved = abs(disp_raw)
-            if saved <= 2.0:
-                footer_note = (
-                    f"HID + {src_name} PC Latency exceeds OSLTT E2E by {saved:.2f} ms "
-                    f"(within statistical aggregation / PCL estimate variance)"
-                )
-                footer_style = "info"
-            else:
-                footer_note = (
-                    f"Note: HID + {src_name} PC Latency exceeds OSLTT E2E by {saved:.2f} ms "
-                    f"(check for untagged reprojection/warp or capture sync drift)"
-                )
-                footer_style = "warn"
             stacked_tot_txt = f"{e2e:.2f} ms"
 
         total_label = "Measured E2E\n(OSLTT)"

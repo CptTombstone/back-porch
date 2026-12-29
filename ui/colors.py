@@ -146,12 +146,34 @@ def pin_current_palette(*, dark_mode: bool = True) -> dict[str, str]:
     """Return centralized palette for the 12V-2x6 / 12VHPWR 6-pin current widget."""
     return dict(PIN_CURRENT_COLORS[bool(dark_mode)])
 
+
+# High-visibility live OSLTT streaming overlay palette (distinct from persisted run traces)
+LIVE_OSLTT_PLOT_COLORS: dict[bool, dict[str, str]] = {
+    True: {
+        "valid": "#22D3EE",    # Bright Cyan
+        "invalid": "#F59E0B",  # Amber warning X marker
+        "median": "#38BDF8",   # Sky Blue dashed reference line
+    },
+    False: {
+        "valid": "#0284C7",    # Ocean Blue
+        "invalid": "#D97706",  # Amber warning X marker
+        "median": "#0369A1",   # Deep Sky dashed reference line
+    },
+}
+
+
+def live_osltt_plot_palette(*, dark_mode: bool = True) -> dict[str, str]:
+    """Return centralized palette for live OSLTT shot streaming on Shots Over Time."""
+    return dict(LIVE_OSLTT_PLOT_COLORS[bool(dark_mode)])
+
 WAVEFORM_TRACE_COLORS: dict[bool, dict[str, Any]] = {
     True: {
         "normal": "#38BDF8",
         "flagged": "#FB923C",
         "excluded": "#EF5350",
         "selected": "#FFFFFF",
+        "composite": "#FFFFFF",
+        "composite_ref": "#FDE68A",
         "t50_line": "#20C997",
         "stock_line": "#F5A623",
         "t10_line": "#7DD3FC",
@@ -164,6 +186,8 @@ WAVEFORM_TRACE_COLORS: dict[bool, dict[str, Any]] = {
         "flagged": "#EA580C",
         "excluded": "#D32F2F",
         "selected": "#111827",
+        "composite": "#111827",
+        "composite_ref": "#B45309",
         "t50_line": "#0D946E",
         "stock_line": "#C87A0A",
         "t10_line": "#0369A1",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Callable
 
 from nicegui import background_tasks, run, ui
@@ -97,12 +98,47 @@ def _compute_live_summary(shots: list[dict[str, Any]]) -> dict[str, float | None
     }
 
 
+_OLED_DEDIP_TOOLTIP = (
+    "Display-only 1.0 ms 1D morphological closing to remove OLED refresh dips. "
+    "Stored ADC data and all latency metrics remain untouched."
+)
+_OLED_DEDIP_BADGE_TEXT = "Display filter: 1D Morph (1.0 ms) · Raw metrics"
+_GEOMEAN_COMPOSITE_TOOLTIP = (
+    "Display-only onset-aligned Geomean Composite trace (pointwise median of valid included shots "
+    "anchored at the Geomean onset latency). Stored ADC data and all metrics remain untouched."
+)
+
+
+def _compute_geomean_composite_summary(shots: list[dict[str, Any]]) -> tuple[float, int] | None:
+    """Return `(geomean_onset_ms, trace_count)` for valid, included, non-faulted waveform shots."""
+    onsets: list[float] = []
+    for sh in shots:
+        if not sh.get("has_waveform") and not (sh.get("norm_points") or sh.get("raw_points")):
+            continue
+        if sh.get("is_excluded") or sh.get("flags"):
+            continue
+        raw_v = sh.get("stock_ms")
+        try:
+            v = float(raw_v)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v) and v > 0.0:
+            onsets.append(v)
+    if not onsets:
+        return None
+    gm = math.exp(sum(math.log(x) for x in onsets) / float(len(onsets)))
+    return gm, len(onsets)
+
+
 def _render_summary_badges(
     sm: dict[str, Any],
     *,
     fault_count: int | None = None,
     meta_label: str = "",
-) -> None:
+    oled_dedip: bool = True,
+    geomean_info: tuple[float, int] | None = None,
+    show_geomean: bool = True,
+) -> dict[str, Any]:
     m_stock = sm.get("mean_stock_ms")
     m_cent = sm.get("mean_centroid_ms")
     m_t50 = sm.get("mean_t50_ms")
@@ -110,6 +146,7 @@ def _render_summary_badges(
     avg_steps = sm.get("avg_interp_steps")
     delta = (float(m_cent) - float(m_stock)) if (m_cent is not None and m_stock is not None) else None
 
+    badges: dict[str, Any] = {"dedip": None, "geomean": None}
     with ui.row().classes("items-center gap-1.5 flex-wrap ll-num text-[0.72rem]"):
         ui.label(f"Stock (Onset): {fmt(m_stock)} ms").classes("ll-badge ll-badge-neutral").tooltip(
             "OSLTT native first-change latency"
@@ -139,8 +176,21 @@ def _render_summary_badges(
             ).tooltip(
                 "Genuine measurement faults only (low_contrast, no_transition, spike_rebound)"
             )
+        if geomean_info is not None:
+            gm_ms, gm_cnt = geomean_info
+            gm_badge = ui.label(
+                f"Geomean Composite: {gm_ms:.2f} ms ({gm_cnt} trace{'s' if gm_cnt != 1 else ''})"
+            ).classes("ll-badge ll-badge-neutral text-[0.6875rem]").tooltip(_GEOMEAN_COMPOSITE_TOOLTIP)
+            gm_badge.set_visibility(bool(show_geomean))
+            badges["geomean"] = gm_badge
+        dedip_badge = ui.label(_OLED_DEDIP_BADGE_TEXT).classes(
+            "ll-badge ll-badge-info text-[0.6875rem]"
+        ).tooltip(_OLED_DEDIP_TOOLTIP)
+        dedip_badge.set_visibility(bool(oled_dedip))
+        badges["dedip"] = dedip_badge
         if meta_label:
             ui.label(meta_label).classes("text-[0.6875rem] ll-text-subtle")
+    return badges
 
 
 def render_case_waveform_pane(
@@ -164,6 +214,8 @@ def render_case_waveform_pane(
         "zoom_mode": "transition",
         "faults_only": False,
         "show_t50_t90": False,
+        "oled_dedip": True,
+        "show_geomean": True,
         "hidden_runs": set(),
         "busy": False,
         "load_seq": 0,
@@ -215,6 +267,8 @@ def render_case_waveform_pane(
             show_excluded=False,
             flagged_only=state["faults_only"],
             show_t50_t90=state["show_t50_t90"],
+            oled_dedip=bool(state["oled_dedip"]),
+            show_geomean_composite=bool(state["show_geomean"]),
         )
 
     def _update_chart_in_place() -> None:
@@ -262,6 +316,9 @@ def render_case_waveform_pane(
                     sm,
                     fault_count=vis_faults,
                     meta_label=f"{len(shots)}/{b['waveform_count']} traces",
+                    oled_dedip=bool(state["oled_dedip"]),
+                    geomean_info=_compute_geomean_composite_summary(shots),
+                    show_geomean=bool(state["show_geomean"]) and not bool(state["faults_only"]),
                 )
                 wf_runs = [rb for rb in b["runs"] if rb.get("has_waveforms")]
                 if len(wf_runs) >= 2:
@@ -346,8 +403,30 @@ def render_case_waveform_pane(
                     ui.checkbox(
                         "Faults Only",
                         value=state["faults_only"],
-                        on_change=lambda e: (state.__setitem__("faults_only", bool(e.value)), _update_chart_in_place()),
+                        on_change=lambda e: (
+                            state.__setitem__("faults_only", bool(e.value)),
+                            _safe_summary_refresh(),
+                            _update_chart_in_place(),
+                        ),
                     ).props("dense").classes("text-xs ll-text-muted")
+                    ui.checkbox(
+                        "1D Morph",
+                        value=state["oled_dedip"],
+                        on_change=lambda e: (
+                            state.__setitem__("oled_dedip", bool(e.value)),
+                            _safe_summary_refresh(),
+                            _update_chart_in_place(),
+                        ),
+                    ).props("dense").classes("text-xs ll-text-muted").tooltip(_OLED_DEDIP_TOOLTIP)
+                    ui.checkbox(
+                        "Geomean",
+                        value=state["show_geomean"],
+                        on_change=lambda e: (
+                            state.__setitem__("show_geomean", bool(e.value)),
+                            _safe_summary_refresh(),
+                            _update_chart_in_place(),
+                        ),
+                    ).props("dense").classes("text-xs ll-text-muted").tooltip(_GEOMEAN_COMPOSITE_TOOLTIP)
                     ui.button(
                         "Recompute Waveforms",
                         icon="refresh",
@@ -419,6 +498,8 @@ def render_run_waveform_pane(
         "show_excluded": True,
         "faults_only": False,
         "show_t50_t90": False,
+        "oled_dedip": True,
+        "show_geomean": True,
         "selected_shot_id": None,
         "busy": False,
         "load_seq": 0,
@@ -455,6 +536,8 @@ def render_run_waveform_pane(
             show_excluded=state["show_excluded"],
             flagged_only=state["faults_only"],
             show_t50_t90=state["show_t50_t90"],
+            oled_dedip=bool(state["oled_dedip"]),
+            show_geomean_composite=bool(state["show_geomean"]),
         )
 
     def _update_chart_in_place() -> None:
@@ -599,10 +682,13 @@ def render_run_waveform_pane(
             with ui.row().classes(
                 "w-full items-center justify-between px-3 py-1 ll-surface-alt ll-divider-b gap-2 flex-wrap shrink-0"
             ):
-                _render_summary_badges(
+                run_badges = _render_summary_badges(
                     b["summary"],
                     fault_count=int(b["flagged_count"]),
                     meta_label=f"{b['waveform_count']} traces · {_format_bytes(int(b['total_blob_bytes']))}",
+                    oled_dedip=bool(state["oled_dedip"]),
+                    geomean_info=_compute_geomean_composite_summary(b["shots"]),
+                    show_geomean=bool(state["show_geomean"]) and not bool(state["faults_only"]),
                 )
 
                 with ui.row().classes("items-center gap-1.5 flex-wrap shrink-0"):
@@ -628,11 +714,47 @@ def render_run_waveform_pane(
                         value=state["show_excluded"],
                         on_change=lambda e: (state.__setitem__("show_excluded", bool(e.value)), _update_chart_in_place()),
                     ).props("dense").classes("text-xs ll-text-muted")
+
+                    def _sync_run_geomean_badge(bmap: dict[str, Any] = run_badges) -> None:
+                        gm_el = bmap.get("geomean")
+                        if gm_el is not None and not getattr(gm_el, "is_deleted", False):
+                            gm_el.set_visibility(bool(state["show_geomean"]) and not bool(state["faults_only"]))
+
+                    def _on_run_faults_only_change(e: Any) -> None:
+                        state["faults_only"] = bool(e.value)
+                        _sync_run_geomean_badge()
+                        _update_chart_in_place()
+
                     ui.checkbox(
                         "Faults Only",
                         value=state["faults_only"],
-                        on_change=lambda e: (state.__setitem__("faults_only", bool(e.value)), _update_chart_in_place()),
+                        on_change=_on_run_faults_only_change,
                     ).props("dense").classes("text-xs ll-text-muted")
+
+                    def _on_run_dedip_change(e: Any, bmap: dict[str, Any] = run_badges) -> None:
+                        val = bool(e.value)
+                        state["oled_dedip"] = val
+                        badge_el = bmap.get("dedip")
+                        if badge_el is not None and not getattr(badge_el, "is_deleted", False):
+                            badge_el.set_visibility(val)
+                        _update_chart_in_place()
+
+                    ui.checkbox(
+                        "1D Morph",
+                        value=state["oled_dedip"],
+                        on_change=_on_run_dedip_change,
+                    ).props("dense").classes("text-xs ll-text-muted").tooltip(_OLED_DEDIP_TOOLTIP)
+
+                    def _on_run_geomean_change(e: Any) -> None:
+                        state["show_geomean"] = bool(e.value)
+                        _sync_run_geomean_badge()
+                        _update_chart_in_place()
+
+                    ui.checkbox(
+                        "Geomean",
+                        value=state["show_geomean"],
+                        on_change=_on_run_geomean_change,
+                    ).props("dense").classes("text-xs ll-text-muted").tooltip(_GEOMEAN_COMPOSITE_TOOLTIP)
                     ui.button(
                         "Recompute Waveforms",
                         icon="refresh",

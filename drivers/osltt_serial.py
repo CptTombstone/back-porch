@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
+import math
 from pathlib import Path
 import re
 import threading
@@ -418,7 +419,12 @@ class OslttController:
                     self._state = "IDLE" if self._connected else "DISCONNECTED"
                     self._last_message = "Failed to arm OSLTT"
             raise
-        self._emit("armed", test_case_id=test_case_id, target_shots=cfg.shot_count)
+        self._emit(
+            "armed",
+            case_id=int(test_case_id),
+            test_case_id=int(test_case_id),
+            target_shots=int(cfg.shot_count),
+        )
 
     def stop_run(self, *, save: bool = True) -> dict[str, Any] | None:
         """Send 'X' to stop the board; optionally finalize and save any collected shots."""
@@ -440,7 +446,7 @@ class OslttController:
             self._last_message = "Run aborted (discarded)"
         if was_triggered and case_id is not None:
             self._fire_async(self._on_run_finished, case_id, "aborted")
-        self._emit("aborted")
+        self._emit("aborted", case_id=case_id, test_case_id=case_id)
         return None
 
     def snapshot(self) -> LiveSessionSnapshot:
@@ -486,7 +492,13 @@ class OslttController:
             if not shots or case_id is None:
                 if was_triggered and case_id is not None:
                     self._fire_async(self._on_run_finished, case_id, "run_empty")
-                self._emit("run_empty", reason=reason, failed_shots=failed)
+                self._emit(
+                    "run_empty",
+                    case_id=case_id,
+                    test_case_id=case_id,
+                    reason=reason,
+                    failed_shots=failed,
+                )
                 return None
 
             if was_triggered:
@@ -549,7 +561,13 @@ class OslttController:
                     self._emit("error", message=f"Failed saving OSLTT run: {exc}")
                     return None
 
-            self._emit("run_saved", test_case_id=case_id, shot_count=len(shots), failed_shots=failed)
+            self._emit(
+                "run_saved",
+                case_id=case_id,
+                test_case_id=case_id,
+                shot_count=len(shots),
+                failed_shots=failed,
+            )
             return payload
         finally:
             with self._lock:
@@ -559,13 +577,21 @@ class OslttController:
 
     def _trigger_burst_start_if_needed(self, trigger_reason: str) -> None:
         fire_case_id: int | None = None
+        target_shots = 30
         with self._lock:
             if self._state in ("ARMED", "RUNNING") and not self._capture_triggered and self._active_case_id is not None:
                 self._capture_triggered = True
                 self._state = "RUNNING"
                 fire_case_id = self._active_case_id
+                target_shots = int(self._active_cfg.shot_count)
         if fire_case_id is not None:
-            self._emit("running", test_case_id=fire_case_id, trigger_reason=trigger_reason)
+            self._emit(
+                "running",
+                case_id=fire_case_id,
+                test_case_id=fire_case_id,
+                target_shots=target_shots,
+                trigger_reason=trigger_reason,
+            )
             self._fire_async(self._on_run_started, fire_case_id, trigger_reason)
 
     def _handle_line(self, line: str) -> None:
@@ -619,6 +645,9 @@ class OslttController:
                 if self._run_epoch != shot_epoch or self._state not in ("ARMED", "RUNNING"):
                     return
                 self._shots_received += 1
+                shot_idx = int(self._shots_received)
+                active_cid = self._active_case_id
+                target_shots = int(self._active_cfg.shot_count)
                 self._last_shot_mono = time.monotonic()
                 if processed.valid:
                     self._shots.append(processed)
@@ -634,11 +663,18 @@ class OslttController:
                         f"Shot missed edge detection ({self._failed_shots} missed; "
                         f"{len(self._shots)}/{self._active_cfg.shot_count} valid)"
                     )
+            raw_lat = float(processed.total_system_input_lag_ms)
+            e2e_ms = raw_lat if (processed.valid and math.isfinite(raw_lat)) else None
             self._emit(
                 "shot",
-                valid=processed.valid,
+                case_id=active_cid,
+                test_case_id=active_cid,
+                shot_idx=shot_idx,
                 shot_number=processed.shot_number,
+                e2e_ms=e2e_ms,
                 latency_ms=processed.total_system_input_lag_ms,
+                valid=bool(processed.valid),
+                target_shots=target_shots,
                 transition_type=processed.transition_type,
             )
             return

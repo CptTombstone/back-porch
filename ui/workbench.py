@@ -82,6 +82,7 @@ from ui.echart_helpers import (
     build_efficiency_runs_chart,
     build_group_bars_option,
     build_group_range_option,
+    build_live_osltt_series_patch,
     build_run_framerate_scatter_option,
     build_run_frametime_option,
     build_run_scatter_option,
@@ -92,6 +93,7 @@ from ui.echart_helpers import (
     format_y_scale_button_label,
     is_default_y_scale,
     normalize_y_scale_pref,
+    summarize_live_osltt_shots,
     y_scale_presets_for_kind,
 )
 from ui.helpers import (
@@ -140,6 +142,7 @@ class WorkbenchHandles:
     focus_case: Callable[[int], None]
     refresh_detail: Callable[[], None]
     refresh_tree: Callable[[], None]
+    on_osltt_live_event: Callable[[list[dict[str, Any]]], None] = lambda _evs: None
 
 
 _MAX_INLINE_SAMPLES = 250
@@ -170,6 +173,7 @@ def ensure_wb_state(
             "case_fps_source": "display",           # "display" | "present"
             "case_eff_metric": "energy",            # "energy" | "power"
             "run_chart_mode": "scatter",
+            "live_osltt_plot": True,
             "protocol_drawer_open": False,
             "sel": {"level": 1, "group_key": None, "case_id": None, "run_id": None},
         },
@@ -191,6 +195,7 @@ def ensure_wb_state(
     wb.setdefault("case_fps_source", "display")
     wb.setdefault("case_eff_metric", "energy")
     wb.setdefault("run_chart_mode", "scatter")
+    wb.setdefault("live_osltt_plot", True)
     wb.setdefault("protocol_drawer_open", False)
     return wb
 
@@ -2003,6 +2008,15 @@ def render_workbench(
     safe_protocol_ref: dict[str, Callable[[], None]] = {}
     safe_facets_refs: dict[str, Callable[[], None]] = {}
     active_l2_ref: dict[str, Any] = {"cid": None, "update": None}
+    active_l2_live_ref: dict[str, Any] = {
+        "cid": None,
+        "push": None,
+        "clear": None,
+        "hide_badge": None,
+        "has_chart": False,
+        "metric": None,
+        "mode": None,
+    }
     wb_client = current_client()
 
     def _restore_tree_scroll() -> None:
@@ -3326,6 +3340,13 @@ def render_workbench(
         def detail_pane() -> None:
             active_l2_ref["cid"] = None
             active_l2_ref["update"] = None
+            active_l2_live_ref["cid"] = None
+            active_l2_live_ref["push"] = None
+            active_l2_live_ref["clear"] = None
+            active_l2_live_ref["hide_badge"] = None
+            active_l2_live_ref["has_chart"] = False
+            active_l2_live_ref["metric"] = None
+            active_l2_live_ref["mode"] = None
             cases_now = wb_data["cases"]
             cases_by_id = wb_data["cases_by_id"]
             with ui.element("div").classes("ll-detail-pane"):
@@ -4048,6 +4069,38 @@ def render_workbench(
                         overlay_prefs = _ensure_overlay_prefs(ui_state)
                         l2_sync_status_ref: dict[str, Any] = {"label": None}
                         l2_y_scale_hook: dict[str, Callable[[], None] | None] = {"apply": None}
+                        live_badge_row: Any = None
+                        live_badge_lbl: Any = None
+                        live_toggle_cb_ref: dict[str, Callable[[bool], None] | None] = {"fn": None}
+                        live_init_state = capture_mgr.get_live_osltt_state(cid)
+                        show_live_osltt_controls = display_metric == "latency" and (
+                            chart_mode == "timeline" or bool(live_init_state.get("active"))
+                        )
+                        if show_live_osltt_controls:
+                            def _on_live_plot_toggle(e: Any) -> None:
+                                enabled_now = bool(e.value)
+                                wb["live_osltt_plot"] = enabled_now
+                                cb = live_toggle_cb_ref.get("fn")
+                                if callable(cb):
+                                    cb(enabled_now)
+
+                            ui.switch(
+                                "Live Plot",
+                                value=bool(wb.get("live_osltt_plot", True)),
+                                on_change=_on_live_plot_toggle,
+                            ).props("dense size=xs").classes("text-xs ll-text-muted").tooltip(
+                                "Stream incoming OSLTT shots directly onto Shots Over Time in real time"
+                            )
+                            live_badge_row = ui.row().classes(
+                                "ll-badge ll-badge-info ll-num items-center gap-1 px-2 py-0.5 shrink-0"
+                            )
+                            with live_badge_row:
+                                ui.element("span").classes("ll-dot").style("background-color: var(--ll-info);")
+                                live_badge_lbl = ui.label("").classes(
+                                    "text-[0.6875rem] font-semibold whitespace-nowrap"
+                                )
+                            live_badge_row.set_visibility(False)
+
                         if display_metric in ("framerate", "frametime") and chart_mode == "timeline":
                             l2_cap_ids = [
                                 int(c["id"])
@@ -4151,6 +4204,21 @@ def render_workbench(
                         ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2")
 
             # Upper ECharts Pane (~47%): Waveforms | Run-to-Run Boxplot | Multi-Run Shots / FPS Over Time
+            def _format_live_badge_text(shots: list[dict[str, Any]], target_shots: int | None) -> str:
+                summ = summarize_live_osltt_shots(shots, target_shots=target_shots)
+                v_cnt = int(summ["valid_count"])
+                i_cnt = int(summ["invalid_count"])
+                tgt_n = int(summ["target_shots"] or 30)
+                med = summ["median_ms"]
+                if v_cnt == 0 and i_cnt == 0:
+                    return f"LIVE · Armed (0/{tgt_n})"
+                bits = [f"LIVE · {v_cnt}/{tgt_n}"]
+                if med is not None:
+                    bits.append(f"Med {float(med):.1f} ms")
+                if i_cnt > 0:
+                    bits.append(f"{i_cnt} invalid")
+                return " · ".join(bits)
+
             l2_chart_state: dict[str, Any] = {
                 "chart": None,
                 "wf_handle": None,
@@ -4161,6 +4229,9 @@ def render_workbench(
                 "renderer": None,
                 "run_ids_by_idx": [],
                 "strip_active": False,
+                "live_x_offset": 0,
+                "live_y_bounds": None,
+                "is_live_zero_run": False,
             }
             l2_upper_box = ui.element("div").classes("ll-upper-chart")
             with l2_upper_box:
@@ -4328,13 +4399,58 @@ def render_workbench(
                         ui_density=str(pal.get("density") or "comfortable"),
                         on_mutated=lambda: _notify_case_mutated({cid}, structural=False),
                     )
-                elif not runs_with_vals:
+                elif not runs_with_vals and not (
+                    live_init_state.get("active") or (is_armed and l2_chart_state["mode"] == "timeline")
+                ):
                     with ui.column().classes("w-full h-full items-center justify-center gap-2"):
                         ui.label(f"No runs recorded for Case #{cid} yet.").classes("text-xs ll-text-muted")
-                elif l2_chart_state["mode"] == "timeline":
+                elif l2_chart_state["mode"] == "timeline" or not runs_with_vals:
+                    is_zero_run_live = not bool(runs_with_vals)
+                    l2_chart_state["is_live_zero_run"] = is_zero_run_live
                     tl_opt = build_case_timeline_option(
-                        runs_with_vals, data["aggregate_stats"], pal, pooled_fences=pooled_fences
+                        runs_with_vals,
+                        data["aggregate_stats"] if runs_with_vals else {},
+                        pal,
+                        pooled_fences=pooled_fences if runs_with_vals else None,
+                        default_is_hw=True,
+                        initial_x_max=live_init_state.get("target_shots") or 30,
                     )
+                    if runs_with_vals:
+                        x_ax_max = tl_opt.get("xAxis", {}).get("max")
+                        l2_chart_state["live_x_offset"] = (
+                            max(0, int(round(float(x_ax_max) + 0.5))) if x_ax_max is not None else 0
+                        )
+                        y_ax = tl_opt.get("yAxis") or {}
+                        if y_ax.get("min") is not None and y_ax.get("max") is not None:
+                            l2_chart_state["live_y_bounds"] = (float(y_ax["min"]), float(y_ax["max"]))
+                    else:
+                        l2_chart_state["live_x_offset"] = 0
+                        l2_chart_state["live_y_bounds"] = None
+
+                    # Mid-run hydration: pre-populate live shots directly into initial option before mounting
+                    if live_init_state.get("active") and bool(wb.get("live_osltt_plot", True)):
+                        init_shots = live_init_state.get("shots") or []
+                        init_tgt = live_init_state.get("target_shots")
+                        if init_shots:
+                            init_patch = build_live_osltt_series_patch(
+                                init_shots,
+                                init_tgt,
+                                pal=pal,
+                                x_offset=l2_chart_state["live_x_offset"],
+                                existing_y_bounds=l2_chart_state["live_y_bounds"],
+                            )
+                            patch_by_id = {s["id"]: s for s in init_patch.get("series") or [] if "id" in s}
+                            tl_opt["series"] = [
+                                patch_by_id.get(s.get("id"), s) for s in (tl_opt.get("series") or [])
+                            ]
+                            if "xAxis" in init_patch and isinstance(tl_opt.get("xAxis"), dict):
+                                tl_opt["xAxis"].update(init_patch["xAxis"])
+                            if "yAxis" in init_patch and isinstance(tl_opt.get("yAxis"), dict):
+                                tl_opt["yAxis"].update(init_patch["yAxis"])
+                        if live_badge_lbl is not None:
+                            live_badge_lbl.set_text(_format_live_badge_text(init_shots, init_tgt))
+                        if live_badge_row is not None:
+                            live_badge_row.set_visibility(True)
 
                     def on_timeline_click(e: Any) -> None:
                         if isinstance(e.data, dict) and e.data.get("runId"):
@@ -5209,6 +5325,8 @@ def render_workbench(
                 else:
                     fresh_rwv = _extract_runs_with_vals(fresh_data["runs"])
                     chart_el = l2_chart_state["chart"]
+                    if l2_chart_state.get("is_live_zero_run") and fresh_rwv:
+                        return False
                     if (chart_el is None) != (not fresh_rwv):
                         return False
                     if chart_el is not None and fresh_rwv:
@@ -5219,6 +5337,18 @@ def render_workbench(
                             new_opt = build_case_timeline_option(
                                 fresh_rwv, fresh_data["aggregate_stats"], pal, pooled_fences=fresh_data.get("pooled_fences")
                             )
+                            x_ax_max = new_opt.get("xAxis", {}).get("max")
+                            l2_chart_state["live_x_offset"] = (
+                                max(0, int(round(float(x_ax_max) + 0.5))) if x_ax_max is not None else 0
+                            )
+                            y_ax = new_opt.get("yAxis") or {}
+                            l2_chart_state["live_y_bounds"] = (
+                                (float(y_ax["min"]), float(y_ax["max"]))
+                                if (y_ax.get("min") is not None and y_ax.get("max") is not None)
+                                else None
+                            )
+                            if live_badge_row is not None and not getattr(live_badge_row, "is_deleted", False):
+                                live_badge_row.set_visibility(False)
                         else:
                             new_opt, new_rids = build_case_boxplot_option(
                                 fresh_rwv, pal, pooled_fences=fresh_data.get("pooled_fences")
@@ -5247,8 +5377,64 @@ def render_workbench(
                 safe_l2_lower()
                 return True
 
+            def _push_l2_live_plot(live_st: dict[str, Any]) -> None:
+                ch = l2_chart_state.get("chart")
+                if ch is None or getattr(ch, "is_deleted", False):
+                    return
+                if wb_client is not None and getattr(wb_client, "is_deleted", False):
+                    return
+                if not bool(wb.get("live_osltt_plot", True)):
+                    return
+                shots_now = live_st.get("shots") or []
+                tgt_now = live_st.get("target_shots")
+                patch = build_live_osltt_series_patch(
+                    shots_now,
+                    tgt_now,
+                    pal=pal,
+                    x_offset=int(l2_chart_state.get("live_x_offset") or 0),
+                    existing_y_bounds=l2_chart_state.get("live_y_bounds"),
+                )
+                ch.run_chart_method("setOption", patch)
+                if live_badge_lbl is not None and not getattr(live_badge_lbl, "is_deleted", False):
+                    live_badge_lbl.set_text(_format_live_badge_text(shots_now, tgt_now))
+                if live_badge_row is not None and not getattr(live_badge_row, "is_deleted", False):
+                    live_badge_row.set_visibility(bool(live_st.get("active")))
+
+            def _clear_l2_live_plot() -> None:
+                ch = l2_chart_state.get("chart")
+                if ch is not None and not getattr(ch, "is_deleted", False):
+                    if wb_client is None or not getattr(wb_client, "is_deleted", False):
+                        ch.run_chart_method("setOption", build_live_osltt_series_patch([], pal=pal))
+                if live_badge_row is not None and not getattr(live_badge_row, "is_deleted", False):
+                    live_badge_row.set_visibility(False)
+
+            def _hide_l2_live_badge() -> None:
+                if live_badge_row is not None and not getattr(live_badge_row, "is_deleted", False):
+                    live_badge_row.set_visibility(False)
+
+            def _handle_live_plot_toggle(enabled_now: bool) -> None:
+                if not enabled_now:
+                    _clear_l2_live_plot()
+                    return
+                st_now = capture_mgr.get_live_osltt_state(cid)
+                if st_now.get("active"):
+                    _push_l2_live_plot(st_now)
+
+            live_toggle_cb_ref["fn"] = _handle_live_plot_toggle
+
             active_l2_ref["cid"] = cid
             active_l2_ref["update"] = _update_l2_in_place
+            active_l2_live_ref["cid"] = cid
+            active_l2_live_ref["push"] = _push_l2_live_plot
+            active_l2_live_ref["clear"] = _clear_l2_live_plot
+            active_l2_live_ref["hide_badge"] = _hide_l2_live_badge
+            active_l2_live_ref["has_chart"] = (
+                l2_chart_state.get("chart") is not None
+                and l2_chart_state.get("metric") == "latency"
+                and (l2_chart_state.get("mode") == "timeline" or bool(l2_chart_state.get("is_live_zero_run")))
+            )
+            active_l2_live_ref["metric"] = l2_chart_state.get("metric")
+            active_l2_live_ref["mode"] = l2_chart_state.get("mode")
 
         # =====================================================================
         # LEVEL 3: INDIVIDUAL RUN VIEW (Shot Scatter + Overhead + 30-Sample Grid)
@@ -6163,6 +6349,70 @@ def render_workbench(
         _refresh_protocol_safe()
         _refresh_detail_safe()
 
+    def _on_osltt_live_event(events: list[dict[str, Any]]) -> None:
+        """Apply zero-overhead incremental OSLTT shot patches on NiceGUI's asyncio loop (no SQLite/DOM rebuild)."""
+        if not events:
+            return
+        if wb["sel"].get("level") != 2:
+            return
+        viewed_cid = wb["sel"].get("case_id")
+        if viewed_cid is None or active_l2_live_ref.get("cid") != int(viewed_cid):
+            return
+        viewed_cid_i = int(viewed_cid)
+
+        saw_active_for_case = False
+        saw_clear = False
+        saw_saved = False
+        for ev in events:
+            kind = str(ev.get("kind") or "")
+            raw_cid = ev.get("case_id") if ev.get("case_id") is not None else ev.get("test_case_id")
+            ev_cid = int(raw_cid) if raw_cid is not None else None
+            if kind in ("armed", "running", "shot"):
+                if ev_cid is None or ev_cid == viewed_cid_i:
+                    saw_active_for_case = True
+                    saw_clear = False
+                    saw_saved = False
+            elif kind in ("aborted", "run_empty", "disconnected"):
+                if ev_cid is None or ev_cid == viewed_cid_i:
+                    saw_clear = True
+                    saw_active_for_case = False
+            elif kind == "run_saved":
+                if ev_cid is None or ev_cid == viewed_cid_i:
+                    saw_saved = True
+                    saw_active_for_case = False
+
+        if saw_clear:
+            clear_fn = active_l2_live_ref.get("clear")
+            if callable(clear_fn):
+                clear_fn()
+            return
+
+        if saw_saved:
+            hide_fn = active_l2_live_ref.get("hide_badge")
+            if callable(hide_fn):
+                hide_fn()
+            return
+
+        if not saw_active_for_case:
+            return
+        if not bool(wb.get("live_osltt_plot", True)):
+            return
+
+        live_st = capture_mgr.get_live_osltt_state(viewed_cid_i)
+        if not live_st.get("active"):
+            return
+
+        if not active_l2_live_ref.get("has_chart"):
+            # Zero-run planned case showing placeholder: mount Shots Over Time once on run start
+            if active_l2_live_ref.get("metric") == "latency" and active_l2_live_ref.get("mode") != "waveforms":
+                wb["case_chart_mode"] = "timeline"
+                _refresh_detail_safe()
+            return
+
+        push_fn = active_l2_live_ref.get("push")
+        if callable(push_fn):
+            push_fn(live_st)
+
     return WorkbenchHandles(
         project_id=pid_int,
         refresh_case_data=_refresh_case_data,
@@ -6170,4 +6420,5 @@ def render_workbench(
         focus_case=_focus_case,
         refresh_detail=_refresh_detail_safe,
         refresh_tree=_refresh_outliner_full,
+        on_osltt_live_event=_on_osltt_live_event,
     )

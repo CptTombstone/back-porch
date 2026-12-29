@@ -1128,7 +1128,7 @@ class RefactorInvariantTests(unittest.TestCase):
             bars = build_group_bars_option(case_rev, ["#5 Baseline"], pal, ["#FFFF00"])
             self.assertEqual(len(bars["series"]), 2)
             tl = build_case_timeline_option(runs_with_vals, run_obj["stats"], pal)
-            self.assertEqual(len(tl["series"]), 2)
+            self.assertEqual(len(tl["series"]), 5)  # 2 persisted + 3 pre-registered live OSLTT series IDs
             tl_marks = tl["series"][0]["markLine"]["data"]
             tl_mark_fmts = [str((m.get("label") or {}).get("formatter") or "") for m in tl_marks]
             self.assertTrue(any("IQR High" in f for f in tl_mark_fmts))

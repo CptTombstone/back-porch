@@ -742,6 +742,7 @@ def main_page() -> None:
 
         need_deck_refresh = False
         need_progress_refresh = False
+        osltt_live_events: list[dict[str, Any]] = []
 
         for ev in events:
             if ev.get("type") == "source_status_changed":
@@ -774,9 +775,11 @@ def main_page() -> None:
                         post_run_coalescer.notify_pair_ended()
                     need_deck_refresh = True
             elif src == "OSLTT_SERIAL":
+                if kind in ("armed", "running", "shot", "aborted", "run_empty", "disconnected", "run_saved"):
+                    osltt_live_events.append(ev)
                 if kind == "shot":
                     need_progress_refresh = True
-                elif kind in ("connected", "disconnected", "device_info", "armed", "aborted"):
+                elif kind in ("connected", "disconnected", "device_info", "armed", "running", "aborted"):
                     need_deck_refresh = True
                 elif kind == "run_saved":
                     cid_raw = ev.get("test_case_id")
@@ -835,6 +838,11 @@ def main_page() -> None:
                     need_deck_refresh = True
                 else:
                     need_progress_refresh = True
+
+        if osltt_live_events and state["active_tab"] == "workbench":
+            wb_h_live = active_wb_handles["handles"]
+            if wb_h_live is not None and wb_h_live.project_id == state["project_id"]:
+                wb_h_live.on_osltt_live_event(osltt_live_events)
 
         flushed = post_run_coalescer.tick()
         if not flushed:

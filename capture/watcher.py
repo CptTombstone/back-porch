@@ -6,6 +6,7 @@ import ctypes
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -638,6 +639,13 @@ class CaptureManager:
         self._overlay_sync_req_lock = threading.Lock()
         self._overlay_sync_pending: dict[str, Any] | None = None
         self._overlay_sync_thread: threading.Thread | None = None
+
+        # Thread-safe in-memory live OSLTT shot buffer for real-time Workbench plotting
+        self._live_osltt_lock = threading.Lock()
+        self._live_osltt_active: bool = False
+        self._live_osltt_case_id: int | None = None
+        self._live_osltt_target_shots: int = 30
+        self._live_osltt_shots: list[dict[str, Any]] = []
         self.auto_converge = AutoConvergeController(
             evaluate_precision=self._evaluate_case_precision,
             arm_osltt=self.osltt.arm_run,
@@ -652,6 +660,7 @@ class CaptureManager:
             on_log=self._log,
         )
         self.events.add_listener(self._on_bus_event_for_health)
+        self.events.add_listener(self._on_bus_event_for_live_osltt)
         self.events.add_listener(self._on_bus_event_for_overlay)
         self._sync_bridge_hotkey_listener()
         self._sync_overlay_config_and_hotkey()
@@ -1625,6 +1634,118 @@ class CaptureManager:
                 throttle_key=req["throttle_key"],
                 min_interval_s=float(req["min_interval_s"]),
             )
+
+    def _on_bus_event_for_live_osltt(self, ev: dict[str, Any]) -> None:
+        """Maintain the thread-safe in-memory OSLTT live shot buffer from EventBus events."""
+        if ev.get("source") != "OSLTT_SERIAL":
+            return
+        kind = str(ev.get("kind") or "")
+        raw_cid = ev.get("case_id") if ev.get("case_id") is not None else ev.get("test_case_id")
+        cid: int | None = None
+        if raw_cid is not None:
+            try:
+                cid = int(raw_cid)
+            except (TypeError, ValueError):
+                cid = None
+
+        raw_tgt = ev.get("target_shots")
+        tgt: int | None = None
+        if raw_tgt is not None:
+            try:
+                tgt = max(1, int(raw_tgt))
+            except (TypeError, ValueError):
+                tgt = None
+
+        if kind == "armed":
+            with self._live_osltt_lock:
+                self._live_osltt_active = True
+                self._live_osltt_case_id = cid if cid is not None else self._armed_case_id
+                if tgt is not None:
+                    self._live_osltt_target_shots = tgt
+                self._live_osltt_shots = []
+            return
+
+        if kind == "running":
+            with self._live_osltt_lock:
+                eff_cid = cid if cid is not None else self._live_osltt_case_id
+                if (not self._live_osltt_active) or (eff_cid is not None and self._live_osltt_case_id != eff_cid):
+                    self._live_osltt_shots = []
+                self._live_osltt_active = True
+                self._live_osltt_case_id = eff_cid if eff_cid is not None else self._armed_case_id
+                if tgt is not None:
+                    self._live_osltt_target_shots = tgt
+            return
+
+        if kind == "shot":
+            is_valid = bool(ev.get("valid", False))
+            raw_val = ev.get("e2e_ms") if "e2e_ms" in ev else ev.get("latency_ms")
+            e2e_val: float | None = None
+            if is_valid:
+                try:
+                    cand = float(raw_val)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    return
+                if not math.isfinite(cand):
+                    return
+                e2e_val = cand
+
+            with self._live_osltt_lock:
+                eff_cid = cid if cid is not None else (
+                    self._live_osltt_case_id if self._live_osltt_case_id is not None else self._armed_case_id
+                )
+                if not self._live_osltt_active or (
+                    eff_cid is not None and self._live_osltt_case_id is not None and self._live_osltt_case_id != eff_cid
+                ):
+                    self._live_osltt_shots = []
+                    self._live_osltt_active = True
+                    self._live_osltt_case_id = eff_cid
+                elif self._live_osltt_case_id is None and eff_cid is not None:
+                    self._live_osltt_case_id = eff_cid
+                if tgt is not None:
+                    self._live_osltt_target_shots = tgt
+
+                raw_idx = ev.get("shot_idx")
+                if raw_idx is None:
+                    raw_idx = len(self._live_osltt_shots) + 1
+                try:
+                    shot_idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    shot_idx = len(self._live_osltt_shots) + 1
+
+                self._live_osltt_shots.append(
+                    {
+                        "shot_idx": shot_idx,
+                        "e2e_ms": e2e_val,
+                        "valid": is_valid,
+                    }
+                )
+            return
+
+        if kind in ("aborted", "disconnected", "run_empty", "run_saved"):
+            with self._live_osltt_lock:
+                self._live_osltt_active = False
+                self._live_osltt_case_id = None
+                self._live_osltt_shots = []
+
+    def get_live_osltt_state(self, case_id: int | None = None) -> dict[str, Any]:
+        """Return a thread-safe read-only snapshot of the active OSLTT shot buffer (isolated by case_id if given)."""
+        with self._live_osltt_lock:
+            active = bool(self._live_osltt_active)
+            buf_cid = self._live_osltt_case_id
+            target = int(self._live_osltt_target_shots)
+            if case_id is not None and buf_cid != int(case_id):
+                return {
+                    "active": False,
+                    "case_id": buf_cid,
+                    "target_shots": target,
+                    "shots": [],
+                }
+            return {
+                "active": active,
+                "case_id": buf_cid,
+                "target_shots": target,
+                "shots": [dict(s) for s in self._live_osltt_shots],
+            }
 
     def _on_bus_event_for_overlay(self, ev: dict[str, Any]) -> None:
         if not self.settings.overlay_enabled:

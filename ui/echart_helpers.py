@@ -9,6 +9,7 @@ import numpy as np
 
 from analysis.metrics import classify_delta, compute_energy_per_frame_mj, get_metric_spec
 from analysis.pareto import compute_pareto_frontier
+from analysis.waveform import apply_oled_dedip_filter, build_geomean_composite_waveform
 from pipeline_analysis import compute_smoothed_fps
 from stats import HARD_MIN_LATENCY_MS, classify_run_pooled_anomalies, compute_series_ci95, detect_total_latency_outliers
 from ui.colors import (
@@ -17,6 +18,7 @@ from ui.colors import (
     PIPELINE_OVERLAY_COLORS,
     VARIANCE_BUCKET_COLORS,
     contrast_vendor_color,
+    live_osltt_plot_palette,
     waveform_trace_palette,
 )
 from ui.helpers import short_run_label
@@ -1379,14 +1381,214 @@ def build_group_tradeoff_option(
     }
 
 
+LIVE_OSLTT_VALID_SERIES_ID = "live_osltt_valid"
+LIVE_OSLTT_INVALID_SERIES_ID = "live_osltt_invalid"
+LIVE_OSLTT_MEDIAN_SERIES_ID = "live_osltt_median"
+_LIVE_INVALID_X_SYMBOL = "path://M-4,-2L-2,-4L0,-2L2,-4L4,-2L2,0L4,2L2,4L0,2L-2,4L-4,2L-2,0Z"
+
+
+def summarize_live_osltt_shots(
+    shots: Iterable[dict[str, Any]],
+    target_shots: int | None = None,
+) -> dict[str, Any]:
+    """Summarize buffered live OSLTT shots (valid/invalid counts and running median in ms)."""
+    valid_vals: list[float] = []
+    invalid_count = 0
+    for sh in shots or ():
+        if not isinstance(sh, dict):
+            continue
+        if sh.get("valid"):
+            raw_v = sh.get("e2e_ms") if "e2e_ms" in sh else sh.get("latency_ms")
+            try:
+                val = float(raw_v)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val):
+                valid_vals.append(val)
+        else:
+            invalid_count += 1
+
+    valid_count = len(valid_vals)
+    med_ms = float(np.median(valid_vals)) if valid_vals else None
+    return {
+        "valid_count": valid_count,
+        "invalid_count": invalid_count,
+        "total_count": valid_count + invalid_count,
+        "target_shots": int(target_shots) if target_shots is not None else None,
+        "median_ms": med_ms,
+    }
+
+
+def build_live_osltt_series_patch(
+    shots: Iterable[dict[str, Any]],
+    target_shots: int | None = None,
+    *,
+    pal: dict[str, Any] | None = None,
+    dark_mode: bool = True,
+    x_offset: int = 0,
+    existing_y_bounds: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """Build a minimal, animation-free ECharts `setOption` patch updating only the 3 live OSLTT series IDs."""
+    eff_pal = pal if pal is not None else echart_palette(dark=dark_mode)
+    is_dark = str(eff_pal.get("bg", "#1E1E1E")).upper() == "#1E1E1E"
+    live_pal = live_osltt_plot_palette(dark_mode=is_dark)
+    fs = _fonts(eff_pal)
+
+    shot_list = [sh for sh in (shots or ()) if isinstance(sh, dict)]
+    summary = summarize_live_osltt_shots(shot_list, target_shots=target_shots)
+    med_ms = summary["median_ms"]
+
+    valid_pts: list[dict[str, Any]] = []
+    valid_vals: list[float] = []
+    invalid_entries: list[int] = []
+    max_shot_idx = 0
+
+    for seq_i, sh in enumerate(shot_list, start=1):
+        raw_idx = sh.get("shot_idx")
+        try:
+            shot_idx = int(raw_idx) if raw_idx is not None else seq_i
+        except (TypeError, ValueError):
+            shot_idx = seq_i
+        if sh.get("valid"):
+            raw_v = sh.get("e2e_ms") if "e2e_ms" in sh else sh.get("latency_ms")
+            try:
+                val = float(raw_v)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(val):
+                continue
+            max_shot_idx = max(max_shot_idx, shot_idx)
+            valid_vals.append(val)
+            valid_pts.append(
+                {
+                    "value": [x_offset + shot_idx, round(val, 3)],
+                    "shotIdx": shot_idx,
+                    "isLive": True,
+                    "valid": True,
+                }
+            )
+        else:
+            max_shot_idx = max(max_shot_idx, shot_idx)
+            invalid_entries.append(shot_idx)
+
+    if med_ms is not None:
+        inv_baseline_y = round(med_ms, 3)
+    elif existing_y_bounds is not None:
+        inv_baseline_y = round(0.5 * (float(existing_y_bounds[0]) + float(existing_y_bounds[1])), 3)
+    else:
+        inv_baseline_y = 0.0
+
+    invalid_pts: list[dict[str, Any]] = [
+        {
+            "value": [x_offset + idx, inv_baseline_y],
+            "shotIdx": idx,
+            "isLive": True,
+            "valid": False,
+            "invalidReason": "Invalid shot",
+        }
+        for idx in invalid_entries
+    ]
+
+    median_marks: list[dict[str, Any]] = []
+    if med_ms is not None:
+        median_marks.append(
+            {
+                "yAxis": round(med_ms, 3),
+                "lineStyle": {"type": "dashed", "color": live_pal["median"], "width": 1.6},
+                "label": {
+                    "position": "insideEndTop",
+                    "formatter": f"Live Med: {med_ms:.1f} ms",
+                    "color": live_pal["median"],
+                    "fontFamily": MONO_FONT,
+                    "fontSize": fs["mark_label"],
+                    "fontWeight": 600,
+                },
+            }
+        )
+
+    patch: dict[str, Any] = {
+        "series": [
+            {
+                "id": LIVE_OSLTT_VALID_SERIES_ID,
+                "name": "Live OSLTT",
+                "type": "line",
+                "data": valid_pts,
+                "connectNulls": True,
+                "showSymbol": True,
+                "symbol": "circle",
+                "symbolSize": 7,
+                "lineStyle": {"color": live_pal["valid"], "width": 2.0, "opacity": 0.9},
+                "itemStyle": {"color": live_pal["valid"]},
+                "animation": False,
+                "animationDurationUpdate": 0,
+                "legendHoverLink": False,
+                "z": 10,
+            },
+            {
+                "id": LIVE_OSLTT_INVALID_SERIES_ID,
+                "name": "Live Invalid",
+                "type": "scatter",
+                "data": invalid_pts,
+                "symbol": _LIVE_INVALID_X_SYMBOL,
+                "symbolSize": 10,
+                "itemStyle": {"color": live_pal["invalid"]},
+                "animation": False,
+                "animationDurationUpdate": 0,
+                "legendHoverLink": False,
+                "z": 11,
+            },
+            {
+                "id": LIVE_OSLTT_MEDIAN_SERIES_ID,
+                "name": "Live Median",
+                "type": "line",
+                "data": [],
+                "showSymbol": False,
+                "silent": True,
+                "animation": False,
+                "animationDurationUpdate": 0,
+                "legendHoverLink": False,
+                "markLine": {
+                    "silent": True,
+                    "symbol": "none",
+                    "animation": False,
+                    "data": median_marks,
+                },
+                "z": 9,
+            },
+        ]
+    }
+
+    if valid_pts or invalid_pts:
+        tgt_n = max(1, int(target_shots)) if target_shots is not None else 1
+        x_max = float(x_offset + max(tgt_n, max_shot_idx)) + 0.5
+        x_patch: dict[str, Any] = {"max": x_max}
+        if x_offset == 0:
+            x_patch["min"] = 0.5
+        patch["xAxis"] = x_patch
+
+        if valid_vals:
+            if existing_y_bounds is not None:
+                ex_lo, ex_hi = float(existing_y_bounds[0]), float(existing_y_bounds[1])
+                if min(valid_vals) < ex_lo or max(valid_vals) > ex_hi:
+                    y_lo, y_hi = compute_y_bounds(valid_vals, extra_vals=[ex_lo, ex_hi], pad_lo=0.12, pad_hi=0.16)
+                    patch["yAxis"] = {"min": y_lo, "max": y_hi}
+            else:
+                y_lo, y_hi = compute_y_bounds(valid_vals, pad_lo=0.14, pad_hi=0.18)
+                patch["yAxis"] = {"min": y_lo, "max": y_hi}
+
+    return patch
+
+
 def build_case_timeline_option(
     runs_with_vals: list[tuple[int, dict[str, Any], list[float], set[int]]],
     agg: dict[str, Any],
     pal: dict[str, Any],
     *,
     pooled_fences: dict[str, Any] | None = None,
+    default_is_hw: bool = True,
+    initial_x_max: int | None = None,
 ) -> dict[str, Any]:
-    """Build an ECharts multi-run Shots Over Time option with pooled two-tier Tukey fences for Level 2."""
+    """Build an ECharts multi-run Shots Over Time option with pooled two-tier Tukey fences and live OSLTT slots."""
     total_active = sum(len(vals) for _, _, vals, _ in runs_with_vals)
     step = max(1, total_active // 1800)
 
@@ -1396,8 +1598,9 @@ def build_case_timeline_option(
     all_y_vals: list[float] = []
     cursor = 0
     first_is_hw = (
-        bool(runs_with_vals)
-        and (runs_with_vals[0][1].get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
+        (runs_with_vals[0][1].get("latency_source") or {}).get("measurement_class") == "HARDWARE_MEASUREMENT"
+        if runs_with_vals
+        else bool(default_is_hw)
     )
     base_clr = pal["positive"] if first_is_hw else pal["accent"]
 
@@ -1481,21 +1684,37 @@ def build_case_timeline_option(
             scatter_pts_all.append(pt)
             cursor += 1
 
-    horiz_marks, mark_areas_all, ref_y_vals = build_sd_reference_overlays(
-        pal,
-        median=agg.get("median"),
-        mean=agg.get("mean"),
-        stddev=agg.get("stddev"),
-        upper_fence=iqr_info.get("upper_fence"),
-        lower_fence=iqr_info.get("lower_fence"),
-        include_fences_in_bounds=True,
-    )
-    y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.16)
+    if all_y_vals:
+        horiz_marks, mark_areas_all, ref_y_vals = build_sd_reference_overlays(
+            pal,
+            median=agg.get("median"),
+            mean=agg.get("mean"),
+            stddev=agg.get("stddev"),
+            upper_fence=iqr_info.get("upper_fence"),
+            lower_fence=iqr_info.get("lower_fence"),
+            include_fences_in_bounds=True,
+        )
+        y_min, y_max = compute_y_bounds(all_y_vals, extra_vals=ref_y_vals, pad_lo=0.12, pad_hi=0.16)
+    else:
+        horiz_marks, mark_areas_all = [], []
+        y_min, y_max = None, None
 
+    is_dark = str(pal.get("bg", "#1E1E1E")).upper() == "#1E1E1E"
+    live_pal = live_osltt_plot_palette(dark_mode=is_dark)
     tl_tooltip_js = (
         "function(p) {"
         "  const d = p.data || {};"
         "  const val = Array.isArray(d.value) ? d.value[1] : p.value;"
+        f"  if (d.isLive) {{"
+        f"    const sIdx = d.shotIdx != null ? d.shotIdx : '';"
+        f"    if (d.valid === false) {{"
+        f"      return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\">'"
+        f"        + '<b style=\"color:{live_pal['invalid']}\">LIVE · Shot #' + sIdx + '</b><br/>'"
+        f"        + '<span style=\"color:{live_pal['invalid']}\">' + (d.invalidReason || 'Invalid shot') + '</span></div>';"
+        f"    }}"
+        f"    return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px\">'"
+        f"      + '<b style=\"color:{live_pal['valid']}\">LIVE · Shot #' + sIdx + '</b>: ' + Number(val).toFixed(3) + ' ms</div>';"
+        f"  }}"
         "  const clr = d.tier === 'hard_outlier' ? '" + pal["danger"] + "' : '" + pal["warning"] + "';"
         "  const tag = d.tier === 'hard_outlier' ? 'HARD ANOMALY · ' : (d.tier === 'soft_tail' ? 'SOFT TAIL · ' : '');"
         "  const reason = d.reason ? ('<br/><span style=\"color:' + clr + '\">' + tag + d.reason + '</span>') : '';"
@@ -1518,6 +1737,10 @@ def build_case_timeline_option(
     if mark_areas_all:
         tl_line_series["markArea"] = {"silent": True, "data": mark_areas_all}
 
+    x_min = -0.5 if cursor > 0 else 0.5
+    x_max = max(1.0, cursor - 0.5) if cursor > 0 else float(max(1, int(initial_x_max or 30))) + 0.5
+    live_init_series = build_live_osltt_series_patch([], pal=pal)["series"]
+
     return {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
@@ -1526,9 +1749,9 @@ def build_case_timeline_option(
         "tooltip": echart_tooltip(pal, formatter_js=tl_tooltip_js),
         "xAxis": echart_value_axis(
             pal,
-            name="Sequential Sample # (all runs)",
-            min_val=-0.5,
-            max_val=max(1.0, cursor - 0.5),
+            name="Sequential Sample # (all runs)" if cursor > 0 else "Live Shot #",
+            min_val=x_min,
+            max_val=x_max,
             show_grid=False,
             show_axis_line=True,
             name_location="middle",
@@ -1552,6 +1775,7 @@ def build_case_timeline_option(
                 "data": scatter_pts_all,
                 "z": 6,
             },
+            *live_init_series,
         ],
     }
 
@@ -3558,13 +3782,19 @@ def build_waveform_overlay_option(
     show_excluded: bool = True,
     flagged_only: bool = False,
     show_t50_t90: bool = False,
+    oled_dedip: bool = False,
+    oled_dedip_window_ms: float = 1.0,
+    show_geomean_composite: bool = True,
 ) -> dict[str, Any]:
     """Build an ECharts multi-trace photodiode waveform overlay option (Canvas-optimized).
 
     Clean monotonic staircases render in normal blue/teal; amber/coral is reserved strictly
     for genuine measurement faults (`low_contrast`, `no_transition`, `spike_rebound`).
     Primary reference lines show Mean Stock (dashed) and Mean Centroid (solid), with optional
-    Mean t50/t90 guides.
+    Mean t50/t90 guides. When `show_geomean_composite=True`, overlays an onset-aligned
+    Geomean Composite trace (bright solid foreground by default, subtle dashed reference when
+    a specific shot is selected). When `oled_dedip=True`, applies display-only 1D morphological
+    closing strictly to rendered trace points without mutating stored shot data or altering raw metrics.
     """
     is_dark = bool(pal.get("is_dark", True))
     wf_colors = waveform_trace_palette(dark_mode=is_dark)
@@ -3573,12 +3803,43 @@ def build_waveform_overlay_option(
     pts_key = "norm_points" if is_norm else "raw_points"
     run_pal = wf_colors["run_palette"]
 
+    def _display_pts(raw_pts: list[list[float]]) -> list[list[float]]:
+        if not oled_dedip or len(raw_pts) < 3:
+            return raw_pts
+        ts = [float(p[0]) for p in raw_pts]
+        ys = [float(p[1]) for p in raw_pts]
+        filt = apply_oled_dedip_filter(ts, ys, window_ms=oled_dedip_window_ms)
+        return [[ts[i], round(filt[i], 2) if math.isfinite(filt[i]) else filt[i]] for i in range(len(ts))]
+
+    # Compute display-only Geomean Composite over valid, included, non-faulted shots
+    geomean_comp: dict[str, Any] | None = None
+    if show_geomean_composite and not flagged_only:
+        comp_inputs = [
+            {
+                "onset_ms": sh.get("stock_ms"),
+                "points": sh.get(pts_key) or [],
+                "is_excluded": bool(sh.get("is_excluded")),
+                "flags": sh.get("flags") or [],
+            }
+            for sh in shots
+            if sh.get(pts_key)
+        ]
+        geomean_comp = build_geomean_composite_waveform(
+            comp_inputs,
+            dedip=oled_dedip,
+            dedip_window_ms=oled_dedip_window_ms,
+        )
+
     # Scale trace opacity down smoothly on dense multi-run overlays so individual shelves stay crisp
     vis_normal_cnt = 0
     vis_flagged_cnt = 0
+    has_selected_visible = False
     for sh in shots:
         if not (sh.get(pts_key) or []):
             continue
+        s_id = int(sh.get("sample_row_id", sh.get("shot_number", 0)))
+        if selected_shot_id is not None and s_id == int(selected_shot_id):
+            has_selected_visible = True
         is_e = bool(sh.get("is_excluded"))
         if is_e and not show_excluded:
             continue
@@ -3599,15 +3860,28 @@ def build_waveform_overlay_option(
     else:
         flagged_opacity, flagged_width = 0.62, 1.45
 
+    excl_opacity = 0.34
+    if has_selected_visible:
+        # Subtly declutter unselected background traces so the highlighted white trace stands out
+        normal_opacity = min(normal_opacity, 0.17)
+        flagged_opacity = min(flagged_opacity, 0.24)
+        excl_opacity = 0.16
+    elif geomean_comp is not None:
+        # Gently dim background blue traces so the foreground Geomean Composite stands out on load
+        normal_opacity = min(normal_opacity, 0.22)
+        flagged_opacity = min(flagged_opacity, 0.45)
+        excl_opacity = 0.24
+
     series: list[dict[str, Any]] = []
     selected_shot_obj: dict[str, Any] | None = None
+    selected_plot_pts: list[list[float]] = []
     data_y_min: float | None = None
     data_y_max: float | None = None
     data_x_max = 0.0
 
     for sh in shots:
-        pts = sh.get(pts_key) or []
-        if not pts:
+        raw_pts = sh.get(pts_key) or []
+        if not raw_pts:
             continue
         is_excl = bool(sh.get("is_excluded"))
         flags = sh.get("flags") or []
@@ -3620,14 +3894,16 @@ def build_waveform_overlay_option(
         if flagged_only and not is_flagged and not is_sel:
             continue
 
+        pts = _display_pts(raw_pts)
         for pt in pts:
             tx, ty = float(pt[0]), float(pt[1])
             if tx > data_x_max:
                 data_x_max = tx
-            if data_y_min is None or ty < data_y_min:
-                data_y_min = ty
-            if data_y_max is None or ty > data_y_max:
-                data_y_max = ty
+            if math.isfinite(ty):
+                if data_y_min is None or ty < data_y_min:
+                    data_y_min = ty
+                if data_y_max is None or ty > data_y_max:
+                    data_y_max = ty
 
         run_idx = sh.get("run_index")
         run_tag = f"R{run_idx} " if run_idx is not None else ""
@@ -3635,6 +3911,7 @@ def build_waveform_overlay_option(
 
         if is_sel:
             selected_shot_obj = sh
+            selected_plot_pts = pts
             # Render selected trace last on top so it never gets buried
             continue
 
@@ -3642,7 +3919,7 @@ def build_waveform_overlay_option(
             line_style: dict[str, Any] = {
                 "color": wf_colors["excluded"],
                 "width": 1.1,
-                "opacity": 0.34,
+                "opacity": excl_opacity,
                 "type": "dashed",
             }
             z_lvl = 2
@@ -3680,8 +3957,47 @@ def build_waveform_overlay_option(
             }
         )
 
+    if geomean_comp is not None:
+        comp_pts = [
+            [round(float(tx), 3), round(float(ty), 2)]
+            for tx, ty in zip(geomean_comp["times_ms"], geomean_comp["values"])
+        ]
+        comp_count = int(geomean_comp["trace_count"])
+        comp_lbl = f"Geomean Composite ({comp_count} trace{'s' if comp_count != 1 else ''})"
+        if has_selected_visible:
+            comp_line_style: dict[str, Any] = {
+                "color": wf_colors["composite_ref"],
+                "width": 1.8,
+                "opacity": 0.45,
+                "type": "dashed",
+            }
+            comp_z = 14
+        else:
+            comp_line_style = {
+                "color": wf_colors["composite"],
+                "width": 2.4,
+                "opacity": 1.0,
+            }
+            comp_z = 16
+        series.append(
+            {
+                "id": "geomean_composite",
+                "name": comp_lbl,
+                "type": "line",
+                "data": comp_pts,
+                "symbol": "none",
+                "showSymbol": False,
+                "smooth": False,
+                "silent": False,
+                "animation": False,
+                "lineStyle": comp_line_style,
+                "itemStyle": {"color": comp_line_style["color"]},
+                "z": comp_z,
+            }
+        )
+
     if selected_shot_obj is not None:
-        sel_pts = selected_shot_obj.get(pts_key) or []
+        sel_pts = selected_plot_pts
         run_idx = selected_shot_obj.get("run_index")
         run_tag = f"R{run_idx} " if run_idx is not None else ""
         series.append(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
@@ -627,3 +628,215 @@ def downsample_trace_minmax(
             pts.append([round(click_time_ms + (i0 + i_max) * dt_ms, 3), round(float(seg[i_max]), 2)])
             pts.append([round(click_time_ms + (i0 + i_min) * dt_ms, 3), round(float(seg[i_min]), 2)])
     return pts
+
+
+def _rolling_extrema_centered(values: list[float], radius: int, *, find_max: bool) -> list[float]:
+    """O(N) bounded symmetric rolling max/min via monotonic deque, ignoring non-finite values."""
+    n = len(values)
+    out = list(values)
+    dq: deque[int] = deque()
+
+    def _push(idx: int) -> None:
+        v = values[idx]
+        if not math.isfinite(v):
+            return
+        if find_max:
+            while dq and values[dq[-1]] <= v:
+                dq.pop()
+        else:
+            while dq and values[dq[-1]] >= v:
+                dq.pop()
+        dq.append(idx)
+
+    init_hi = min(n - 1, radius)
+    for k in range(init_hi + 1):
+        _push(k)
+
+    for i in range(n):
+        if i > 0:
+            right = i + radius
+            if right < n:
+                _push(right)
+        left = i - radius
+        while dq and dq[0] < left:
+            dq.popleft()
+        if math.isfinite(values[i]) and dq:
+            out[i] = values[dq[0]]
+        else:
+            out[i] = values[i]
+    return out
+
+
+def apply_oled_dedip_filter(
+    times_ms: Sequence[float],
+    values: Sequence[float],
+    window_ms: float = 1.0,
+) -> list[float]:
+    """Display-only O(N) 1D morphological closing (erode(dilate(y, r), r)) to remove OLED refresh dips.
+
+    - Strictly non-mutating: always returns a new list of floats.
+    - Sample-rate invariant: computes radius from the positive median sample interval `dt_ms`.
+    - Zero edge shift: preserves rising/falling edges and staircase shelves (> window_ms) at exact timestamps.
+    - Commutes with strictly increasing affine transforms (identical geometry in Raw ADC & Normalized % modes).
+    - Non-finite safe: NaN/inf samples never poison neighboring points.
+    """
+    n = len(values)
+    raw = [float(v) for v in values]
+    if window_ms <= 0.0 or n < 3 or len(times_ms) != n:
+        return raw
+
+    pos_dts: list[float] = []
+    for i in range(n - 1):
+        t0 = float(times_ms[i])
+        t1 = float(times_ms[i + 1])
+        if math.isfinite(t0) and math.isfinite(t1):
+            dt = t1 - t0
+            if dt > 0.0:
+                pos_dts.append(dt)
+    if not pos_dts:
+        return raw
+
+    pos_dts.sort()
+    mid = len(pos_dts) // 2
+    dt_ms = pos_dts[mid] if len(pos_dts) % 2 == 1 else 0.5 * (pos_dts[mid - 1] + pos_dts[mid])
+    if dt_ms <= 0.0 or not math.isfinite(dt_ms):
+        return raw
+
+    radius = max(1, int(round((float(window_ms) / 2.0) / dt_ms)))
+    if radius >= n:
+        radius = n - 1
+
+    dilated = _rolling_extrema_centered(raw, radius, find_max=True)
+    return _rolling_extrema_centered(dilated, radius, find_max=False)
+
+
+def build_geomean_composite_waveform(
+    traces: Sequence[dict[str, Any]],
+    *,
+    dedip: bool = False,
+    dedip_window_ms: float = 1.0,
+    max_grid_points: int = 800,
+) -> dict[str, Any] | None:
+    """Build a display-only onset-aligned Geomean Composite waveform (pointwise median across valid traces).
+
+    Each valid, non-excluded, non-faulted trace with a positive finite `onset_ms` (or `stock_ms`)
+    is shifted horizontally by `geomean_onset_ms - onset_ms` so rising edges align at the exact
+    geometric mean onset, preserving sharp Frame Gen staircase shelves instead of smearing them.
+    """
+    valid: list[dict[str, Any]] = []
+    sample_dts: list[float] = []
+
+    for tr in traces or ():
+        if not isinstance(tr, dict):
+            continue
+        if tr.get("is_excluded"):
+            continue
+        if tr.get("flags"):
+            continue
+
+        onset_raw = tr.get("onset_ms")
+        if onset_raw is None:
+            onset_raw = tr.get("stock_ms")
+        try:
+            onset_ms = float(onset_raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(onset_ms) or onset_ms <= 0.0:
+            continue
+
+        if "times_ms" in tr and "values" in tr:
+            t_seq = tr.get("times_ms") or ()
+            v_seq = tr.get("values") or ()
+            if len(t_seq) != len(v_seq) or len(t_seq) < 2:
+                continue
+            ts = [float(x) for x in t_seq]
+            vs = [float(y) for y in v_seq]
+        else:
+            pts = tr.get("points") or ()
+            if len(pts) < 2:
+                continue
+            ts = [float(p[0]) for p in pts]
+            vs = [float(p[1]) for p in pts]
+
+        if dedip:
+            vs = apply_oled_dedip_filter(ts, vs, window_ms=dedip_window_ms)
+
+        # Keep strictly finite (t, v) pairs sorted by timestamp
+        pairs = [(t, v) for t, v in zip(ts, vs) if math.isfinite(t) and math.isfinite(v)]
+        if len(pairs) < 2:
+            continue
+        pairs.sort(key=lambda pair: pair[0])
+
+        t_arr = np.asarray([p[0] for p in pairs], dtype=np.float64)
+        v_arr = np.asarray([p[1] for p in pairs], dtype=np.float64)
+        diffs = np.diff(t_arr)
+        pos_diffs = diffs[diffs > 0.0]
+        if pos_diffs.size == 0:
+            continue
+        sample_dts.append(float(np.median(pos_diffs)))
+
+        valid.append({"onset_ms": onset_ms, "t": t_arr, "v": v_arr})
+
+    if not valid:
+        return None
+
+    m = len(valid)
+    geomean_onset_ms = math.exp(sum(math.log(item["onset_ms"]) for item in valid) / float(m))
+
+    if m == 1:
+        t0 = valid[0]["t"]
+        v0 = valid[0]["v"]
+        return {
+            "times_ms": [round(float(x), 4) for x in t0],
+            "values": [round(float(y), 4) for y in v0],
+            "geomean_onset_ms": float(geomean_onset_ms),
+            "trace_count": 1,
+        }
+
+    dt_ms = float(np.median(sample_dts))
+    if not math.isfinite(dt_ms) or dt_ms <= 0.0:
+        return None
+
+    shifted_traces: list[tuple[np.ndarray, np.ndarray]] = []
+    min_t = math.inf
+    max_t = -math.inf
+    for item in valid:
+        delta = geomean_onset_ms - item["onset_ms"]
+        st = item["t"] + delta
+        s0 = float(st[0])
+        s1 = float(st[-1])
+        if s0 < min_t:
+            min_t = s0
+        if s1 > max_t:
+            max_t = s1
+        shifted_traces.append((st, item["v"]))
+
+    grid_start = max(0.0, min_t)
+    grid_end = max_t
+    if not (math.isfinite(grid_start) and math.isfinite(grid_end)) or grid_end <= grid_start:
+        return None
+
+    raw_steps = int(round((grid_end - grid_start) / dt_ms)) + 1
+    n_grid = max(2, min(int(max_grid_points), raw_steps))
+    grid_t = np.linspace(grid_start, grid_end, n_grid, dtype=np.float64)
+
+    mat = np.full((m, n_grid), np.nan, dtype=np.float64)
+    for idx, (st, sv) in enumerate(shifted_traces):
+        mat[idx, :] = np.interp(grid_t, st, sv, left=np.nan, right=np.nan)
+
+    min_overlap = max(1, int(math.ceil(m * 0.5)))
+    finite_counts = np.sum(np.isfinite(mat), axis=0)
+    mask = finite_counts >= min_overlap
+    if not bool(np.any(mask)):
+        mask = finite_counts >= 1
+    if not bool(np.any(mask)):
+        return None
+
+    med_vals = np.nanmedian(mat[:, mask], axis=0)
+    out_t = grid_t[mask]
+    return {
+        "times_ms": [round(float(x), 4) for x in out_t],
+        "values": [round(float(y), 4) for y in med_vals],
+        "geomean_onset_ms": float(geomean_onset_ms),
+        "trace_count": m,
+    }
