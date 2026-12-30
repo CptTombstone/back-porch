@@ -146,6 +146,7 @@ from ui.workbench_helpers import (
     filter_warnings_for_view,
     format_outliner_case_kpi,
     format_outliner_run_kpi,
+    format_run_note_preview,
     map_confound_kind_to_warning_code,
     partition_run_metadata,
     render_pairwise_matrix_html,
@@ -1443,6 +1444,7 @@ def _case_matches_filters(
         str(tc.get("status") or ""),
         " ".join(sorted(fv["app_version"] | fv["upscaling"] | fv["settings"] | fv["version"] | fv["mode"] | fv["qt"])),
         " ".join(rs.get("title", "") for rs in (tc.get("run_summaries") or [])),
+        " ".join(str(rs.get("note") or "") for rs in (tc.get("run_summaries") or [])),
     ]
     return q in " ".join(parts).lower()
 
@@ -2379,6 +2381,84 @@ def render_workbench(
         _notify_case_mutated({src_cid, tgt_cid}, structural=False)
         safe_notify("Move undone", client=client, type="info")
 
+    def open_run_note_dialog(
+        case_id: int,
+        run_id: int,
+        *,
+        run_label: str = "",
+        current_note: str | None = None,
+    ) -> None:
+        cid_n = int(case_id)
+        rid_n = int(run_id)
+        # Resolve latest note from in-memory wb_data if caller passed None explicitly or stale text
+        resolved_note = current_note
+        if resolved_note is None:
+            tc_n = wb_data["cases_by_id"].get(cid_n)
+            if isinstance(tc_n, dict):
+                rs_n = next((x for x in (tc_n.get("run_summaries") or ()) if int(x["id"]) == rid_n), None)
+                if isinstance(rs_n, dict):
+                    resolved_note = rs_n.get("note")
+        prev_info = format_run_note_preview(resolved_note)
+        title_run = run_label or f"Run #{rid_n}"
+        saving_flag: dict[str, bool] = {"busy": False}
+
+        with ui.dialog() as dlg, ui.card().classes("ll-dialog w-full max-w-md p-4 gap-3"):
+            with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+                with ui.row().classes("items-center gap-1.5 min-w-0"):
+                    ui.icon("edit_note", size="18px").classes("ll-text-accent shrink-0")
+                    ui.label(f"{title_run} Note · #{cid_n}").classes("text-sm font-semibold ll-text truncate")
+                ui.button(icon="close", color=None, on_click=dlg.close).props("flat round dense size=xs").classes(
+                    "ll-btn-ghost"
+                )
+
+            note_in = ui.textarea(
+                value=prev_info["tooltip"],
+                placeholder="Add context for this run (e.g., thermal soak, background app, scene detail)...",
+            ).props("outlined autofocus rows=4 autogrow").classes("w-full text-xs")
+
+            async def _commit_note(new_val: str | None) -> None:
+                if saving_flag["busy"]:
+                    return
+                saving_flag["busy"] = True
+                client = current_client()
+                try:
+                    res = await run.io_bound(services.update_run_note, rid_n, new_val)
+                except Exception as exc:
+                    saving_flag["busy"] = False
+                    safe_notify(f"Could not save run note: {exc}", client=client, type="negative")
+                    return
+                dlg.close()
+                _notify_case_mutated({cid_n}, structural=False)
+                safe_notify(
+                    "Run note saved" if res.get("has_note") else "Run note cleared",
+                    client=client,
+                    type="positive" if res.get("has_note") else "info",
+                )
+
+            note_in.on("keydown.ctrl.enter.prevent", lambda: _commit_note(note_in.value))
+            note_in.on("keydown.meta.enter.prevent", lambda: _commit_note(note_in.value))
+
+            with ui.row().classes("w-full items-center justify-between pt-1"):
+                if prev_info["has_note"]:
+                    ui.button(
+                        "Clear Note",
+                        color=None,
+                        on_click=lambda: _commit_note(None),
+                    ).props("flat dense no-caps").classes("ll-btn-ghost ll-text-danger text-xs px-2")
+                else:
+                    ui.label("Ctrl+Enter to save").classes("text-[0.6875rem] ll-text-subtle")
+                with ui.row().classes("items-center gap-1.5"):
+                    ui.button("Cancel", color=None, on_click=dlg.close).props("flat dense no-caps").classes(
+                        "ll-btn-ghost text-xs px-2.5"
+                    )
+                    ui.button(
+                        "Save",
+                        color=None,
+                        on_click=lambda: _commit_note(note_in.value),
+                    ).props("dense no-caps").classes("ll-btn-primary text-xs px-3")
+
+        dlg.open()
+
     def open_move_run_dialog(
         source_case_id: int,
         run_id: int,
@@ -2934,7 +3014,61 @@ def render_workbench(
                 if tok:
                     await undo_run_move(tok)
 
-            def _on_outliner_run_move_open(e: Any) -> None:
+            # Single shared anchored overflow menu for Outliner run rows (zero per-row NiceGUI overhead)
+            run_menu_ctx: dict[str, Any] = {"case_id": None, "run_id": None, "run_index": None}
+            run_menu_anchor = ui.element("div").props('id="ll-ol-run-menu-anchor"').style(
+                "position: fixed; left: 0; top: 0; width: 1px; height: 1px; pointer-events: none; z-index: 9999;"
+            )
+            with run_menu_anchor:
+                run_overflow_menu = ui.menu().props('no-parent-event anchor="bottom right" self="top right"')
+                with run_overflow_menu:
+                    @ui.refreshable
+                    def _render_run_overflow_menu_items() -> None:
+                        mcid = run_menu_ctx.get("case_id")
+                        mrid = run_menu_ctx.get("run_id")
+                        mridx = run_menu_ctx.get("run_index")
+                        if mcid is None or mrid is None:
+                            return
+                        tc_m = wb_data["cases_by_id"].get(int(mcid))
+                        rs_m = (
+                            next((x for x in (tc_m.get("run_summaries") or ()) if int(x["id"]) == int(mrid)), None)
+                            if isinstance(tc_m, dict)
+                            else None
+                        )
+                        note_prev_m = format_run_note_preview(rs_m.get("note") if isinstance(rs_m, dict) else None)
+                        mis_m = (tc_m.get("misplaced_runs") or {}).get(int(mrid)) if isinstance(tc_m, dict) else None
+                        rlbl_m = f"Run {mridx}" if mridx else f"Run #{mrid}"
+
+                        with ui.menu_item(
+                            on_click=lambda xcid=int(mcid), xrid=int(mrid), xlbl=rlbl_m, xnote=(rs_m.get("note") if isinstance(rs_m, dict) else None): open_run_note_dialog(
+                                xcid, xrid, run_label=xlbl, current_note=xnote
+                            )
+                        ):
+                            with ui.row().classes("items-center gap-2 text-xs"):
+                                ui.icon("edit_note", size="15px").classes("ll-text-muted")
+                                ui.label(note_prev_m["menu_label"])
+
+                        with ui.menu_item(
+                            on_click=lambda xcid=int(mcid), xrid=int(mrid), xlbl=rlbl_m, xmis=mis_m: open_move_run_dialog(
+                                xcid, xrid, run_label=xlbl, misplaced=xmis
+                            )
+                        ):
+                            with ui.row().classes("items-center gap-2 text-xs"):
+                                ui.icon("drive_file_move", size="15px").classes("ll-text-muted")
+                                ui.label("Move to Case…")
+
+                        ui.separator()
+
+                        with ui.menu_item(
+                            on_click=lambda xcid=int(mcid), xrid=int(mrid): discard_run(xcid, xrid, rearm=False)
+                        ).classes("ll-text-danger"):
+                            with ui.row().classes("items-center gap-2 text-xs"):
+                                ui.icon("delete_outline", size="15px")
+                                ui.label("Delete Run")
+
+                    _render_run_overflow_menu_items()
+
+            def _on_outliner_run_menu_open(e: Any) -> None:
                 detail = (e.args or {}).get("detail") if isinstance(e.args, dict) else None
                 if not isinstance(detail, dict):
                     return
@@ -2944,14 +3078,12 @@ def render_workbench(
                 except (KeyError, TypeError, ValueError):
                     return
                 ridx_m = detail.get("run_index")
-                tc_m = wb_data["cases_by_id"].get(cid_m)
-                mis_m = (tc_m.get("misplaced_runs") or {}).get(rid_m) if isinstance(tc_m, dict) else None
-                open_move_run_dialog(
-                    cid_m,
-                    rid_m,
-                    run_label=f"Run {ridx_m}" if ridx_m else f"Run #{rid_m}",
-                    misplaced=mis_m,
-                )
+                run_menu_ctx["case_id"] = cid_m
+                run_menu_ctx["run_id"] = rid_m
+                run_menu_ctx["run_index"] = int(ridx_m) if ridx_m else None
+                _render_run_overflow_menu_items.refresh()
+                run_overflow_menu.open()
+                run_overflow_menu.run_method("updatePosition")
 
             def _on_outliner_run_select(e: Any) -> None:
                 detail = (e.args or {}).get("detail") if isinstance(e.args, dict) else None
@@ -2964,23 +3096,11 @@ def render_workbench(
                     return
                 select_level3(cid_s, rid_s)
 
-            async def _on_outliner_run_discard(e: Any) -> None:
-                detail = (e.args or {}).get("detail") if isinstance(e.args, dict) else None
-                if not isinstance(detail, dict):
-                    return
-                try:
-                    cid_d = int(detail["case_id"])
-                    rid_d = int(detail["run_id"])
-                except (KeyError, TypeError, ValueError):
-                    return
-                await discard_run(cid_d, rid_d, rearm=False)
-
             tree_scroll = ui.element("div").classes("ll-ol-tree").props('id="ll-ol-tree-scroll"')
             tree_scroll.on("ll_run_drop", _on_outliner_run_drop, ["detail"])
             tree_scroll.on("ll_undo_move", _on_undo_move_event, ["detail"])
             tree_scroll.on("ll_run_select", _on_outliner_run_select, ["detail"])
-            tree_scroll.on("ll_run_move_open", _on_outliner_run_move_open, ["detail"])
-            tree_scroll.on("ll_run_discard", _on_outliner_run_discard, ["detail"])
+            tree_scroll.on("ll_run_menu_open", _on_outliner_run_menu_open, ["detail"])
             with tree_scroll:
                 @ui.refreshable
                 def outliner_tree() -> None:
@@ -3372,12 +3492,22 @@ def render_workbench(
                                                                             f'<span class="material-icons" style="font-size:12px;line-height:1;">flag</span>{o_lbl}</span>'
                                                                         )
                                                                     right_bits.append(
-                                                                        '<button type="button" class="ll-ol-icon-btn ll-ol-run-action material-icons" '
-                                                                        'data-run-move-btn="1" title="Move to Case…">drive_file_move</button>'
-                                                                        '<button type="button" class="ll-ol-icon-btn ll-ol-icon-btn--danger ll-ol-run-trash material-icons" '
-                                                                        'data-run-discard-btn="1" title="Discard run">close</button>'
+                                                                        '<button type="button" class="ll-ol-icon-btn ll-ol-run-menu-btn material-icons" '
+                                                                        'data-run-menu-btn="1" title="Run actions">more_vert</button>'
                                                                     )
+                                                                    note_prev = format_run_note_preview(rs.get("note"))
+                                                                    note_html = ""
+                                                                    if note_prev["has_note"]:
+                                                                        esc_note_inline = _html.escape(note_prev["inline_text"], quote=False)
+                                                                        esc_note_tip = _html.escape(note_prev["tooltip"], quote=True)
+                                                                        note_html = (
+                                                                            f'<div class="ll-ol-run-note" title="{esc_note_tip}">'
+                                                                            '<span class="material-icons shrink-0 ll-text-subtle" style="font-size:12px;line-height:1.35;">notes</span>'
+                                                                            f'<span class="ll-ol-run-note-text">{esc_note_inline}</span>'
+                                                                            '</div>'
+                                                                        )
                                                                     ui.html(
+                                                                        '<div class="ll-ol-run-top">'
                                                                         '<span class="flex items-center gap-1 ll-num min-w-0 truncate flex-nowrap">'
                                                                         '<span class="ll-ol-run-grip material-icons" data-run-drag-grip="1" '
                                                                         'title="Drag to another case to reassign">drag_indicator</span>'
@@ -3385,7 +3515,9 @@ def render_workbench(
                                                                         f'<span class="{run_kpi_cls}"{run_kpi_title}>{_html.escape(run_kpi["primary"])}</span>'
                                                                         f"{auth_html}"
                                                                         "</span>"
-                                                                        f'<span class="inline-flex items-center gap-1 shrink-0 flex-nowrap">{"".join(right_bits)}</span>',
+                                                                        f'<span class="inline-flex items-center gap-1 shrink-0 flex-nowrap">{"".join(right_bits)}</span>'
+                                                                        "</div>"
+                                                                        f"{note_html}",
                                                                         sanitize=False,
                                                                         tag="div",
                                                                     ).classes(r_cls).props(
@@ -3461,6 +3593,10 @@ def render_workbench(
                         }};
 
                         el.addEventListener('mousedown', (e) => {{
+                            if (e.target && e.target.closest && e.target.closest('[data-run-menu-btn]')) {{
+                                e.stopPropagation();
+                                return;
+                            }}
                             const grip = e.target && e.target.closest ? e.target.closest('[data-run-drag-grip]') : null;
                             if (!grip) return;
                             const row = grip.closest('.ll-ol-run[data-capture-id]');
@@ -3559,31 +3695,23 @@ def render_workbench(
                                 e.stopPropagation();
                                 return;
                             }}
-                            const mvBtn = tgt.closest('[data-run-move-btn]');
-                            if (mvBtn) {{
+                            const menuBtn = tgt.closest('[data-run-menu-btn]');
+                            if (menuBtn) {{
                                 e.stopPropagation();
                                 e.preventDefault();
-                                const row = mvBtn.closest('.ll-ol-run[data-capture-id]');
+                                const row = menuBtn.closest('.ll-ol-run[data-capture-id]');
                                 if (!row) return;
-                                el.dispatchEvent(new CustomEvent('ll_run_move_open', {{
+                                const anchor = document.getElementById('ll-ol-run-menu-anchor');
+                                if (anchor) {{
+                                    const rect = menuBtn.getBoundingClientRect();
+                                    anchor.style.left = Math.round(rect.right) + 'px';
+                                    anchor.style.top = Math.round(rect.bottom) + 'px';
+                                }}
+                                el.dispatchEvent(new CustomEvent('ll_run_menu_open', {{
                                     detail: {{
                                         case_id: Number(row.dataset.sourceCaseId),
                                         run_id: Number(row.dataset.captureId),
                                         run_index: Number(row.dataset.runIndex || 0)
-                                    }}
-                                }}));
-                                return;
-                            }}
-                            const delBtn = tgt.closest('[data-run-discard-btn]');
-                            if (delBtn) {{
-                                e.stopPropagation();
-                                e.preventDefault();
-                                const row = delBtn.closest('.ll-ol-run[data-capture-id]');
-                                if (!row) return;
-                                el.dispatchEvent(new CustomEvent('ll_run_discard', {{
-                                    detail: {{
-                                        case_id: Number(row.dataset.sourceCaseId),
-                                        run_id: Number(row.dataset.captureId)
                                     }}
                                 }}));
                                 return;
@@ -6229,12 +6357,24 @@ def render_workbench(
                                                         "tone": "neutral",
                                                         "tooltip": "Unpaired PresentMon/CapFrameX run kept separate from OSLTT HW E2E aggregate",
                                                     })
+                                                r_note_prev = format_run_note_preview(r.get("note"))
                                                 with ui.element("div").classes(
                                                     "flex-1 min-w-[190px] max-w-[260px] flex flex-col gap-0.5 overflow-hidden"
                                                 ):
-                                                    ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
-                                                        "truncate ll-num text-[0.6875rem] ll-text-muted w-full"
-                                                    ).props(f"title={json.dumps(cap_tip)}")
+                                                    with ui.row().classes("w-full items-center gap-1 flex-nowrap min-w-0"):
+                                                        ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
+                                                            "truncate ll-num text-[0.6875rem] ll-text-muted flex-1 min-w-0"
+                                                        ).props(f"title={json.dumps(cap_tip)}")
+                                                        if r_note_prev["has_note"]:
+                                                            ui.button(
+                                                                icon="sticky_note_2",
+                                                                color=None,
+                                                                on_click=lambda _e, xcid=cid, xrid=rid, xidx=idx + 1, xnote=r.get("note"): open_run_note_dialog(
+                                                                    xcid, xrid, run_label=f"Run {xidx}", current_note=xnote
+                                                                ),
+                                                            ).props("flat round dense size=xs").classes(
+                                                                "ll-btn-ghost ll-text-muted shrink-0"
+                                                            ).on("click.stop", lambda: None).tooltip(r_note_prev["tooltip"])
                                                     if varying_badges or show_mis_l2:
                                                         with ui.row().classes("w-full items-center gap-1 flex-wrap overflow-hidden"):
                                                             if show_mis_l2:
@@ -7130,6 +7270,7 @@ def render_workbench(
                                     ui.icon("query_stats", size="12px")
                                     ui.label("Metric outlier")
 
+                        l3_note_prev = format_run_note_preview(r.get("note"))
                         with ui.row().classes("items-center gap-1.5 text-[0.72rem] ll-num ll-text-muted flex-wrap"):
                             ui.label(f"Case #{cid} ({fg_title(tc)}) · Geomean")
                             ui.label(f"{fmt(r['stats']['geomean'])} ms").classes("ll-text font-semibold")
@@ -7141,6 +7282,32 @@ def render_workbench(
                             ui.label(str(soft_cnt)).classes(
                                 "font-semibold " + ("ll-text-warning" if soft_cnt > 0 else "ll-text-subtle")
                             )
+                            if not l3_note_prev["has_note"]:
+                                ui.button(
+                                    "+ Add note",
+                                    color=None,
+                                    on_click=lambda xcid=cid, xrid=run_id, xlbl=l3_run_lbl: open_run_note_dialog(
+                                        xcid, xrid, run_label=xlbl, current_note=None
+                                    ),
+                                ).props("flat dense no-caps size=xs").classes(
+                                    "ll-btn-ghost text-[0.6875rem] px-1.5 py-0 min-h-0"
+                                ).tooltip("Add a post-hoc note or comment to this run")
+
+                        if l3_note_prev["has_note"]:
+                            with ui.element("div").classes("ll-run-note-callout w-full max-w-2xl"):
+                                ui.icon("notes", size="14px").classes("ll-text-accent shrink-0 mt-0.5")
+                                ui.label(l3_note_prev["tooltip"]).classes(
+                                    "whitespace-pre-line break-words flex-1 min-w-0 ll-text-muted"
+                                )
+                                ui.button(
+                                    icon="edit",
+                                    color=None,
+                                    on_click=lambda xcid=cid, xrid=run_id, xlbl=l3_run_lbl, xnote=r.get("note"): open_run_note_dialog(
+                                        xcid, xrid, run_label=xlbl, current_note=xnote
+                                    ),
+                                ).props("flat round dense size=xs").classes(
+                                    "ll-btn-ghost shrink-0"
+                                ).tooltip("Edit run note")
 
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
                         r_fps_samples = list(r.get("framerate_samples") or [])

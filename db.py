@@ -586,6 +586,93 @@ def _update_case_status_and_ts(
         )
 
 
+def _resolve_logical_run_captures(
+    conn: sqlite3.Connection,
+    run_id: int,
+) -> tuple[list[int], list[str]]:
+    """Return ``(linked_capture_ids, linked_sources)`` for a logical ``test_run`` via ``lnk_run_capture``."""
+    cap_rows = conn.execute(
+        """
+        SELECT lrc.capture_id, hc.source_system
+        FROM lnk_run_capture lrc
+        JOIN hub_capture hc ON hc.id = lrc.capture_id
+        WHERE lrc.test_run_id = ?
+        ORDER BY lrc.capture_id ASC;
+        """,
+        (int(run_id),),
+    ).fetchall()
+    return [int(r["capture_id"]) for r in cap_rows], [str(r["source_system"]) for r in cap_rows]
+
+
+def update_run_note(
+    conn: sqlite3.Connection,
+    capture_id: int,
+    note: str | None,
+    *,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """Atomically update ``test_run.note`` (and ``updated_at``) for a logical run and its companion captures.
+
+    Outer whitespace is trimmed while preserving intentional internal line breaks; empty or
+    whitespace-only strings are stored as ``NULL`` matching ``_finalize_run_capture()``.
+    """
+    run_id = int(capture_id)
+    now = str(updated_at or "").strip() or _identity_utc_now_iso()
+    if note is None:
+        normalized_note: str | None = None
+    else:
+        cleaned = str(note).replace("\r\n", "\n").replace("\r", "\n").strip()
+        normalized_note = cleaned if cleaned else None
+
+    conn.execute("SAVEPOINT bp_update_run_note;")
+    try:
+        run_row = conn.execute(
+            """
+            SELECT tr.id, tr.test_case_id, tc.project_id
+            FROM test_run tr
+            JOIN test_case tc ON tc.id = tr.test_case_id
+            WHERE tr.id = ?;
+            """,
+            (run_id,),
+        ).fetchone()
+        if run_row is None:
+            raise ValueError(f"Test run #{run_id} not found.")
+
+        case_id = int(run_row["test_case_id"])
+        proj_id = int(run_row["project_id"])
+        linked_capture_ids, linked_sources = _resolve_logical_run_captures(conn, run_id)
+
+        has_run_updated = "updated_at" in set(table_columns(conn, "test_run"))
+        if has_run_updated:
+            conn.execute(
+                "UPDATE test_run SET note = ?, updated_at = ? WHERE id = ?;",
+                (normalized_note, now, run_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE test_run SET note = ? WHERE id = ?;",
+                (normalized_note, run_id),
+            )
+
+        conn.execute("UPDATE project SET ts_last_modified = ? WHERE id = ?;", (now, proj_id))
+        conn.execute("RELEASE SAVEPOINT bp_update_run_note;")
+        return {
+            "run_id": run_id,
+            "test_case_id": case_id,
+            "project_id": proj_id,
+            "updated_capture_ids": linked_capture_ids if linked_capture_ids else [run_id],
+            "linked_capture_ids": linked_capture_ids,
+            "linked_sources": linked_sources,
+            "note": normalized_note,
+            "has_note": bool(normalized_note),
+            "updated_at": now,
+        }
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT bp_update_run_note;")
+        conn.execute("RELEASE SAVEPOINT bp_update_run_note;")
+        raise
+
+
 def reassign_run_to_case(
     conn: sqlite3.Connection,
     capture_id: int,
@@ -656,18 +743,7 @@ def reassign_run_to_case(
         run_label = f"Run {run_index}"
 
         # All companion hub_capture rows linked to this logical run move atomically with test_run
-        cap_rows = conn.execute(
-            """
-            SELECT lrc.capture_id, hc.source_system
-            FROM lnk_run_capture lrc
-            JOIN hub_capture hc ON hc.id = lrc.capture_id
-            WHERE lrc.test_run_id = ?
-            ORDER BY lrc.capture_id ASC;
-            """,
-            (run_id,),
-        ).fetchall()
-        linked_capture_ids = [int(r["capture_id"]) for r in cap_rows]
-        linked_sources = [str(r["source_system"]) for r in cap_rows]
+        linked_capture_ids, linked_sources = _resolve_logical_run_captures(conn, run_id)
         companion_count = max(0, len(linked_capture_ids) - 1)
 
         src_case_label = _format_case_brief_label(conn, src_cid)

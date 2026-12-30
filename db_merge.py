@@ -1634,17 +1634,21 @@ def _merge_tier3_observational(
 
     has_run_updated_main = "updated_at" in run_main_cols
     has_run_updated_src = "updated_at" in run_src_cols
-    existing_run_by_uid: dict[str, tuple[int, int, str | None]] = {}
+    has_run_note_main = "note" in run_main_cols
+    has_run_note_src = "note" in run_src_cols
+    existing_run_by_uid: dict[str, tuple[int, int, str | None, str | None]] = {}
     if has_run_updated_main:
+        note_sel = ", note" if has_run_note_main else ", NULL AS note"
         for r in conn.execute(
-            "SELECT id, uid, test_case_id, updated_at FROM main.test_run WHERE uid IS NOT NULL;"
+            f"SELECT id, uid, test_case_id, updated_at{note_sel} FROM main.test_run WHERE uid IS NOT NULL;"
         ).fetchall():
-            existing_run_by_uid[str(r["uid"])] = (int(r["id"]), int(r["test_case_id"]), r["updated_at"])
+            existing_run_by_uid[str(r["uid"])] = (int(r["id"]), int(r["test_case_id"]), r["updated_at"], r["note"])
     else:
+        note_sel = ", note" if has_run_note_main else ", NULL AS note"
         for r in conn.execute(
-            "SELECT id, uid, test_case_id FROM main.test_run WHERE uid IS NOT NULL;"
+            f"SELECT id, uid, test_case_id{note_sel} FROM main.test_run WHERE uid IS NOT NULL;"
         ).fetchall():
-            existing_run_by_uid[str(r["uid"])] = (int(r["id"]), int(r["test_case_id"]), None)
+            existing_run_by_uid[str(r["uid"])] = (int(r["id"]), int(r["test_case_id"]), None, r["note"])
     run_map: dict[int, int] = {}
     src_runs = _select_src_rows(
         conn,
@@ -1656,17 +1660,16 @@ def _merge_tier3_observational(
         uid = str(row["uid"]).strip()
         existing_entry = existing_run_by_uid.get(uid)
         if existing_entry is not None:
-            local_id, local_tc_id, local_upd = existing_entry
+            local_id, local_tc_id, local_upd, local_note = existing_entry
             run_map[src_id] = local_id
             src_tc_id = int(row["test_case_id"])
             src_upd = row.get("updated_at") if has_run_updated_src else None
-            # Sync reassigned test_case_id when incoming updated_at is strictly newer
-            if (
-                has_run_updated_main
-                and src_upd
-                and src_tc_id in case_map
-                and case_map[src_tc_id] != local_tc_id
-            ):
+            src_note = row.get("note") if has_run_note_src else local_note
+            # Sync reassigned test_case_id and/or updated note when incoming updated_at is strictly newer
+            mapped_tc_id = case_map.get(src_tc_id, local_tc_id)
+            case_changed = (src_tc_id in case_map) and (mapped_tc_id != local_tc_id)
+            note_changed = has_run_note_main and has_run_note_src and (src_note != local_note)
+            if has_run_updated_main and src_upd and (case_changed or note_changed):
                 in_ts = parse_timestamp_utc(str(src_upd))
                 ex_ts = parse_timestamp_utc(str(local_upd)) if local_upd else None
                 is_newer = (
@@ -1674,12 +1677,19 @@ def _merge_tier3_observational(
                     or (in_ts is None and ex_ts is None and str(src_upd) > str(local_upd or ""))
                 )
                 if is_newer:
-                    new_tc_id = case_map[src_tc_id]
-                    conn.execute(
-                        "UPDATE main.test_run SET test_case_id = ?, updated_at = ? WHERE id = ?;",
-                        (new_tc_id, str(src_upd), local_id),
-                    )
-                    existing_run_by_uid[uid] = (local_id, new_tc_id, str(src_upd))
+                    new_tc_id = mapped_tc_id if case_changed else local_tc_id
+                    new_note = src_note if note_changed else local_note
+                    if has_run_note_main:
+                        conn.execute(
+                            "UPDATE main.test_run SET test_case_id = ?, note = ?, updated_at = ? WHERE id = ?;",
+                            (new_tc_id, new_note, str(src_upd), local_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE main.test_run SET test_case_id = ?, updated_at = ? WHERE id = ?;",
+                            (new_tc_id, str(src_upd), local_id),
+                        )
+                    existing_run_by_uid[uid] = (local_id, new_tc_id, str(src_upd), new_note)
             report.runs_skipped += 1
             continue
 
@@ -1693,7 +1703,12 @@ def _merge_tier3_observational(
                 conn, payload.get("author_id"), known_authors, report
             )
         new_run_id = _insert_row_returning_id(conn, "test_run", payload)
-        existing_run_by_uid[uid] = (new_run_id, int(payload["test_case_id"]), payload.get("updated_at"))
+        existing_run_by_uid[uid] = (
+            new_run_id,
+            int(payload["test_case_id"]),
+            payload.get("updated_at"),
+            payload.get("note"),
+        )
         run_map[src_id] = new_run_id
         report.runs_added += 1
 

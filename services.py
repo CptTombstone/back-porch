@@ -162,6 +162,7 @@ from db import (
     undo_run_reassignment as _undo_run_reassignment_conn,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
+    update_run_note as _update_run_note_conn,
     upsert_author,
     upsert_component_profile as _upsert_component_profile_conn,
     upsert_hardware_snapshot,
@@ -3998,7 +3999,7 @@ def list_test_cases_with_stats(
         hw_snap_sel = ", tr.hw_snapshot_hash" if has_hw_snap_col else ", NULL AS hw_snapshot_hash"
         for rr in conn.execute(
             f"""
-            SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp,
+            SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp, tr.note,
                    tr.author_id, rha.display_name AS author_name,
                    tr.game_exe, tr.game_pid, tr.game_start_time_ms, tr.game_session_key{hw_snap_sel}
             FROM test_run tr
@@ -4227,6 +4228,7 @@ def list_test_cases_with_stats(
                     "id": rid,
                     "index": idx,
                     "title": str(rm.get("title") or f"Run {idx}"),
+                    "note": rm.get("note"),
                     "run_timestamp": ts_raw,
                     "time_str": time_str or "—",
                     "geomean": r_st["geomean"],
@@ -7632,6 +7634,15 @@ def reset_suppressed_warnings(project_id: int, author_id: str | None = None) -> 
     with get_connection() as conn:
         _reset_suppressed_warnings_conn(conn, int(project_id), author_id)
         return _get_suppressed_warnings_conn(conn, int(project_id), author_id)
+
+
+def update_run_note(capture_id: int, note: str | None) -> dict[str, Any]:
+    """Atomically update ``test_run.note`` (and ``updated_at``) and invalidate affected caches."""
+    with get_connection() as conn:
+        res = _update_run_note_conn(conn, int(capture_id), note)
+    pid = res.get("project_id")
+    _mark_services_mutation(affected_project_ids=[int(pid)] if pid is not None else None)
+    return res
 
 
 def reassign_run_to_case(capture_id: int, target_case_id: int) -> dict[str, Any]:

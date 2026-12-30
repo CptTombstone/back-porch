@@ -1613,3 +1613,35 @@ def count_project_active_warnings(
         counts["hw_mismatch"] += 1
 
     return counts
+
+
+# ---------------------------------------------------------------------------
+# Run Note / Comment Preview Formatting
+# ---------------------------------------------------------------------------
+
+def format_run_note_preview(note: str | None) -> dict[str, Any]:
+    """Normalize a run note for Outliner line-clamp display, tooltips, and overflow menu labels."""
+    if note is None:
+        cleaned = ""
+    else:
+        cleaned = str(note).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    if not cleaned:
+        return {
+            "has_note": False,
+            "inline_text": "",
+            "tooltip": "",
+            "menu_label": "Add Note",
+        }
+
+    # Collapse consecutive blank lines for compact 2-line Outliner clamping while keeping full text in tooltip
+    lines = [ln.strip() for ln in cleaned.split("\n")]
+    compact_lines = [ln for ln in lines if ln]
+    inline_text = "\n".join(compact_lines) if compact_lines else cleaned
+
+    return {
+        "has_note": True,
+        "inline_text": inline_text,
+        "tooltip": cleaned,
+        "menu_label": "Edit Note",
+    }

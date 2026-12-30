@@ -1188,9 +1188,8 @@ body.ll-resizing-col * {
 .ll-ol-run {
     position: relative;
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.375rem;
+    flex-direction: column;
+    gap: 0;
     padding: 0.25rem 0.5rem;
     background-color: var(--ll-ol-l3-bg);
     border: 1px solid var(--ll-ol-l3-border);
@@ -1201,11 +1200,58 @@ body.ll-resizing-col * {
     color: var(--ll-text-muted);
     width: 100%;
 }
+.ll-ol-run-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.375rem;
+    width: 100%;
+    min-width: 0;
+}
+.ll-ol-run-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.3rem;
+    margin-top: 0.25rem;
+    padding-top: 0.25rem;
+    padding-left: 1.05rem;
+    border-top: 1px solid var(--ll-ol-l3-border);
+    font-size: 0.6875rem;
+    line-height: 1.35;
+    color: var(--ll-text-muted);
+    width: 100%;
+    min-width: 0;
+}
+.ll-ol-run-note-text {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+    white-space: pre-line;
+    flex: 1;
+    min-width: 0;
+    opacity: 0.88;
+}
+.ll-run-note-callout {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.375rem;
+    margin-top: 0.35rem;
+    padding: 0.3rem 0.5rem;
+    background-color: var(--ll-surface-alt);
+    border: 1px solid var(--ll-border-subtle, var(--ll-border));
+    border-left: 2px solid var(--ll-accent);
+    border-radius: 3px;
+    font-size: 0.72rem;
+    line-height: 1.4;
+    color: var(--ll-text-muted);
+}
 .ll-ol-run::before {
     content: '';
     position: absolute;
     left: -14px;
-    top: 50%;
+    top: 14px;
     width: 12px;
     height: 1px;
     background-color: var(--ll-ol-rail);
@@ -1292,13 +1338,12 @@ button.material-icons,
     border-left: 2px solid var(--ll-accent) !important;
     color: var(--ll-text) !important;
 }
-.ll-ol-run-action,
-.ll-ol-run-trash {
-    opacity: 0;
-    transition: opacity 0.1s ease;
+.ll-ol-run-menu-btn {
+    opacity: 0.48;
+    transition: opacity 0.1s ease, background-color 0.1s ease, color 0.1s ease;
 }
-.ll-ol-run:hover .ll-ol-run-action,
-.ll-ol-run:hover .ll-ol-run-trash {
+.ll-ol-run:hover .ll-ol-run-menu-btn,
+.ll-ol-run--selected .ll-ol-run-menu-btn {
     opacity: 1;
 }
 
