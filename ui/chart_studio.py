@@ -12,7 +12,14 @@ from typing import Any
 from matplotlib.figure import Figure
 from nicegui import background_tasks, run, ui
 
-from analysis.pareto import PARETO_AXIS_METRICS
+from analysis.laft import (
+    DEFAULT_LAFT_PRESET,
+    LAFT_PRESETS,
+    LAFT_PRESET_ORDER,
+    is_laft_contour_pair,
+    normalize_laft_preset,
+)
+from analysis.pareto import PARETO_AXIS_METRICS, build_pareto_point_tooltip
 from analysis.settings import sort_cases_by_setting_order
 import services
 from ui.chart_renderers import (
@@ -252,6 +259,9 @@ _PARETO_TITLE_NAMES: dict[str, str] = {
     "mj_per_frame": "Energy per Frame",
     "fps_per_watt": "FPS / Watt",
     "weighted_score": "Weighted Score",
+    "laft_ms": "LAFT",
+    "effective_display_ft_ms": "Effective Display FT",
+    "effective_latency_ms": "Effective Latency",
 }
 
 
@@ -272,11 +282,16 @@ def _metric_title_name(metric_key: str, latency_stage: str = "AUTO") -> str:
     return str((spec or {}).get("label") or metric_key)
 
 
-def _pareto_metric_title_name(metric_key: str, latency_stage: str = "AUTO") -> str:
+def _pareto_metric_title_name(metric_key: str, latency_stage: str = "AUTO", *, laft_preset: str = DEFAULT_LAFT_PRESET) -> str:
     if metric_key in ("latency_geomean_ms", "latency_median_ms"):
         return "PC Latency" if latency_stage == "PC_LATENCY" else "Latency"
     if metric_key == "latency_p95_ms":
         return "P95 PC Latency" if latency_stage == "PC_LATENCY" else "P95 Latency"
+    if metric_key == "laft_ms":
+        p_short = str(LAFT_PRESETS[normalize_laft_preset(laft_preset)]["short"])
+        return f"LAFT ({p_short})"
+    if metric_key == "effective_latency_ms":
+        return "Effective PC Latency" if latency_stage == "PC_LATENCY" else "Effective Latency"
     if metric_key in _PARETO_TITLE_NAMES:
         return _PARETO_TITLE_NAMES[metric_key]
     spec = PARETO_AXIS_METRICS.get(metric_key) or {}
@@ -292,8 +307,8 @@ def build_default_chart_title(proj_name: str, cfg: ChartConfig) -> str:
     if ct == "waterfall":
         suffix = "Pipeline Waterfall" if cfg.waterfall_layout == "stepped" else "Pipeline Breakdown"
     elif ct == "pareto":
-        y_name = _pareto_metric_title_name(cfg.pareto_y_metric, stage)
-        x_name = _pareto_metric_title_name(cfg.pareto_x_metric, stage)
+        y_name = _pareto_metric_title_name(cfg.pareto_y_metric, stage, laft_preset=cfg.pareto_laft_preset)
+        x_name = _pareto_metric_title_name(cfg.pareto_x_metric, stage, laft_preset=cfg.pareto_laft_preset)
         suffix = f"{y_name} vs. {x_name} Pareto Frontier"
     elif ct == "scaling":
         primary_name = _metric_title_name(cfg.metric, stage)
@@ -371,6 +386,9 @@ def restore_or_init_studio_session(
 
     _, header_labels = get_combined_common_props(measured, ref_data)
     init_type = initial_chart_type if initial_chart_type in valid_chart_types else "bars"
+    init_laft_preset = normalize_laft_preset(
+        session_store.get("laft_preset") if isinstance(session_store, dict) else DEFAULT_LAFT_PRESET
+    )
     cfg = ChartConfig(
         chart_type=init_type,
         title="",
@@ -378,6 +396,7 @@ def restore_or_init_studio_session(
         waterfall_case_id=default_wf_case["id"] if default_wf_case else None,
         dark_mode=dark_mode,
         ui_density=ui_density,
+        pareto_laft_preset=init_laft_preset,
         custom_colors={int(c["id"]): bar_color_for_case(c) for c in measured},
     )
     cfg.title = build_default_chart_title(proj["name"], cfg)
@@ -942,6 +961,12 @@ def render_chart_studio_workspace(
                         "weighted_score" in (cfg.pareto_x_metric, cfg.pareto_y_metric)
                         or cfg.pareto_third_dim == "weighted_score"
                     )
+                    can_show_contours = is_laft_contour_pair(cfg.pareto_x_metric, cfg.pareto_y_metric)
+                    uses_laft = (
+                        "laft_ms" in (cfg.pareto_x_metric, cfg.pareto_y_metric)
+                        or (bool(cfg.pareto_show_laft_contours) and can_show_contours)
+                    )
+                    laft_opts = {pk: str(LAFT_PRESETS[pk]["label"]) for pk in LAFT_PRESET_ORDER}
 
                     with ui.column().classes("w-full gap-2 p-2.5 rounded ll-surface-inset ll-border"):
                         ui.label("Pareto Frontier Axes & Encoding").classes("ll-section-label")
@@ -965,6 +990,14 @@ def render_chart_studio_workspace(
                             label="3rd-Dimension Encoding",
                             on_change=lambda e: _update("pareto_third_dim", e.value),
                         ).props("dense outlined").classes("w-full")
+
+                        if uses_laft:
+                            ui.select(
+                                laft_opts,
+                                value=normalize_laft_preset(cfg.pareto_laft_preset),
+                                label="LAFT Weight",
+                                on_change=lambda e: _update("pareto_laft_preset", normalize_laft_preset(e.value)),
+                            ).props("dense outlined").classes("w-full")
 
                         if uses_weighted:
                             def _norm_pct_text(wl: int, wf: int, wp: int) -> str:
@@ -1048,6 +1081,12 @@ def render_chart_studio_workspace(
                             ).props("dense outlined").classes("w-full")
 
                         with ui.column().classes("w-full gap-1 pt-1"):
+                            if can_show_contours:
+                                ui.switch(
+                                    "Show LAFT Iso-Contours",
+                                    value=bool(cfg.pareto_show_laft_contours),
+                                    on_change=lambda e: _update("pareto_show_laft_contours", bool(e.value)),
+                                ).props("dense size=xs").classes("text-xs ll-text")
                             ui.checkbox(
                                 "Show Family Trajectories",
                                 value=cfg.pareto_show_trajectories,
@@ -1483,9 +1522,17 @@ def render_chart_studio_workspace(
                                         (state["excluded_ids"].discard if e.value else state["excluded_ids"].add)(case_id)
                                         _sync()
 
-                                    ui.checkbox(
+                                    cb_el = ui.checkbox(
                                         f"#{cid} {fg_title(tc)} ({m_str})", value=included, on_change=on_toggle
                                     ).props("dense").classes("text-xs ll-text min-w-0 truncate")
+                                    if cfg.chart_type == "pareto":
+                                        pt_tip = build_pareto_point_tooltip(
+                                            tc,
+                                            laft_preset=cfg.pareto_laft_preset,
+                                            latency_stage=cfg.latency_stage,
+                                        )
+                                        if pt_tip:
+                                            cb_el.tooltip(pt_tip)
 
                                     if "author" not in c_set and tc.get("author_name"):
                                         ui.label(str(tc["author_name"])).classes(
@@ -1621,6 +1668,8 @@ def render_chart_studio_workspace(
                 state["sort_order"] = value
             else:
                 setattr(cfg, key, value)
+                if key == "pareto_laft_preset" and isinstance(session_store, dict):
+                    session_store["laft_preset"] = normalize_laft_preset(value)
 
             if key == "title":
                 auto_title = build_default_chart_title(proj["name"], cfg)
@@ -1628,7 +1677,7 @@ def render_chart_studio_workspace(
                 state["title_is_custom"] = is_custom
                 reset_title_btn.set_visibility(is_custom)
 
-            if key in {"chart_type", "metric", "latency_stage", "pareto_x_metric", "pareto_y_metric"}:
+            if key in {"chart_type", "metric", "latency_stage", "pareto_x_metric", "pareto_y_metric", "pareto_laft_preset"}:
                 cfg.y_min = None
                 cfg.y_max = None
 
@@ -1652,6 +1701,7 @@ def render_chart_studio_workspace(
                 "waterfall_layout",
                 "pareto_x_metric",
                 "pareto_y_metric",
+                "pareto_laft_preset",
             }:
                 auto_title = build_default_chart_title(proj["name"], cfg)
                 if cfg.title != auto_title:
@@ -1666,7 +1716,15 @@ def render_chart_studio_workspace(
 
             if key == "subtitle_mode":
                 pill_groups_section.refresh()
-            if key in {"chart_type", "pareto_x_metric", "pareto_y_metric", "pareto_third_dim", "pareto_error_bars"}:
+            if key in {
+                "chart_type",
+                "pareto_x_metric",
+                "pareto_y_metric",
+                "pareto_third_dim",
+                "pareto_error_bars",
+                "pareto_show_laft_contours",
+                "pareto_laft_preset",
+            }:
                 pareto_controls_section.refresh()
             if key in {
                 "chart_type",
@@ -1699,9 +1757,19 @@ def render_chart_studio_workspace(
                 "pareto_y_metric",
                 "pareto_error_bars",
                 "pareto_error_bar_type",
+                "pareto_laft_preset",
             }:
                 y_axis_range_section.refresh()
-            if key in {"chart_type", "waterfall_layout", "waterfall_case_id", "bar_style", "sort_order", "metric", "latency_stage"}:
+            if key in {
+                "chart_type",
+                "waterfall_layout",
+                "waterfall_case_id",
+                "bar_style",
+                "sort_order",
+                "metric",
+                "latency_stage",
+                "pareto_laft_preset",
+            }:
                 cases_editor.refresh()
             schedule_preview(debounce=key in {"title", "subtitle"})
 

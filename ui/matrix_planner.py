@@ -832,7 +832,7 @@ def render_matrix_planner_workspace(
                             ui.label("Varying (Swept across cases):").classes("ll-facet-label shrink-0")
                             with ui.row().classes("items-center gap-1.5 flex-wrap"):
                                 ui.checkbox(
-                                    "Include Baseline (no variable layer)",
+                                    "Include Empty Pipeline (no variable layer)",
                                     value=bool(ax0["include_none"]),
                                     on_change=lambda e: _toggle_axis_none(0, bool(e.value)),
                                 ).props("dense").classes("text-[0.6875rem] ll-text-muted")
@@ -850,12 +850,12 @@ def render_matrix_planner_workspace(
                                 empty_msg = (
                                     "Pinned only (Constant across all cases)"
                                     if pinned
-                                    else "Select Baseline above or click Vary on any config below"
+                                    else "Select Empty Pipeline above or click Vary on any config below"
                                 )
                                 ui.label(empty_msg).classes("text-[0.6875rem] ll-text-subtle")
                             else:
                                 if ax0["include_none"]:
-                                    v_lbl = "Baseline (Pinned only)" if pinned else "Pure Baseline"
+                                    v_lbl = "Pinned only" if pinned else "No Pipeline Tech"
                                     with ui.row().classes("ll-badge ll-axis-badge-0 items-center gap-0.5"):
                                         ui.label(v_lbl)
                                         ui.button(
@@ -897,7 +897,7 @@ def render_matrix_planner_workspace(
                                 card_cls = f"w-full ll-axis-card ll-axis-card-active-{i % 3}" if is_act else "w-full ll-axis-card"
                                 opt_cnt = (1 if ax["include_none"] else 0) + len(ax["config_ids"]) + len(ax["extra_stacks"])
                                 title_lbl = ax["name"] if i == 0 else f"{ax['name']} (× Cross)"
-                                none_lbl = "Include Baseline" if i == 0 else "Include None (without)"
+                                none_lbl = "Include None (empty)" if i == 0 else "Include None (without)"
 
                                 with ui.column().classes(f"{card_cls} gap-1").on(
                                     "click", lambda idx=i: _select_axis(idx)

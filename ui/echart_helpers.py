@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 
+from analysis.laft import DEFAULT_LAFT_PRESET, LAFT_PRESETS, extract_case_laft
 from analysis.metrics import classify_delta, compute_energy_per_frame_mj, get_metric_spec
 from analysis.pareto import compute_pareto_frontier
 from analysis.waveform import apply_oled_dedip_filter, build_geomean_composite_waveform
@@ -1200,6 +1201,7 @@ def build_group_tradeoff_option(
         p95 = float(st["p95"]) if st.get("p95") is not None else gm
         vis_clr = _contrast_series_color(colors_by_id[cid], pal)
 
+        laft_d = extract_case_laft(c, preset=DEFAULT_LAFT_PRESET)
         plotted.append(
             {
                 "case_id": cid,
@@ -1210,6 +1212,11 @@ def build_group_tradeoff_option(
                 "p95": round(p95, 2),
                 "fps": fps_val,
                 "gpu_power_w": pwr_val,
+                "laft_ms": round(float(laft_d["laft_ms"]), 2) if laft_d else None,
+                "laft_preset_short": laft_d["preset_short"] if laft_d else LAFT_PRESETS[DEFAULT_LAFT_PRESET]["short"],
+                "ft_eff_ms": round(float(laft_d["ft_eff_ms"]), 2) if laft_d else None,
+                "ft_eff_fps": round(float(laft_d["ft_eff_fps"]), 1) if laft_d else None,
+                "l_eff_ms": round(float(laft_d["l_eff_ms"]), 2) if laft_d else None,
                 "color": vis_clr,
             }
         )
@@ -1279,6 +1286,11 @@ def build_group_tradeoff_option(
             "p95": p["p95"],
             "fps": p["fps"],
             "gpuPowerW": p["gpu_power_w"],
+            "laftMs": p.get("laft_ms"),
+            "laftShort": p.get("laft_preset_short"),
+            "ftEffMs": p.get("ft_eff_ms"),
+            "ftEffFps": p.get("ft_eff_fps"),
+            "lEffMs": p.get("l_eff_ms"),
             "isPareto": is_opt,
             "dominatedById": dom_id,
             "dominatedByLabel": dom_lbl,
@@ -1318,6 +1330,9 @@ def build_group_tradeoff_option(
         "  if (!d.caseId) return '';"
         "  const fpsTxt = (d.fps !== null && d.fps !== undefined) ? (Number(d.fps).toFixed(1) + ' FPS') : '—';"
         "  const pwrTxt = (d.gpuPowerW !== null && d.gpuPowerW !== undefined) ? (Number(d.gpuPowerW).toFixed(0) + ' W') : '—';"
+        "  const laftLine = (d.laftMs !== null && d.laftMs !== undefined)"
+        "    ? ('LAFT (' + (d.laftShort || '2:1') + '): <b>' + Number(d.laftMs).toFixed(2) + ' ms</b> · FT_eff ' + Number(d.ftEffMs).toFixed(1) + ' ms (' + Number(d.ftEffFps).toFixed(0) + ' FPS) · L_eff ' + Number(d.lEffMs).toFixed(1) + ' ms<br/>')"
+        "    : '';"
         f"  const statusHtml = d.isPareto"
         f"    ? '<span style=\"color:{pal['positive']};font-weight:600\">★ Pareto Optimal</span>'"
         f"    : '<span style=\"color:{pal['warning']}\">Dominated by #' + d.dominatedById + '</span>';"
@@ -1326,6 +1341,7 @@ def build_group_tradeoff_option(
         "    + 'Geomean: <b>' + Number(d.geomean).toFixed(2) + ' ms</b> (±' + Number(d.sd || 0).toFixed(2) + ')<br/>'"
         "    + 'P95:&nbsp;&nbsp;&nbsp;&nbsp; ' + Number(d.p95).toFixed(2) + ' ms<br/>'"
         "    + 'FPS:&nbsp;&nbsp;&nbsp;&nbsp; ' + fpsTxt + ' · GPU: ' + pwrTxt + '<br/>'"
+        "    + laftLine"
         "    + statusHtml + '<br/>'"
         f"    + '<span style=\"color:{pal['text_muted']}\">Click point to inspect case</span></div>';"
         "}"

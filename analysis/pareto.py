@@ -4,6 +4,16 @@ from collections.abc import Sequence
 import math
 from typing import Any, NamedTuple
 
+from analysis.laft import (
+    DEFAULT_LAFT_PRESET,
+    LAFT_METRIC_META,
+    LAFT_PRESETS,
+    compute_laft,
+    extract_case_ft_stats,
+    extract_case_latency_stats,
+    latency_source_short_label,
+    normalize_laft_preset,
+)
 from analysis.metrics import compute_energy_per_frame_mj, get_metric_spec
 
 
@@ -113,6 +123,30 @@ PARETO_AXIS_METRICS: dict[str, dict[str, Any]] = {
         "fmt": "{:.1f}",
         "is_latency": False,
     },
+    "laft_ms": {
+        "key": "laft_ms",
+        "metric_id": None,
+        "label": "LAFT (ms)",
+        "short_label": "LAFT",
+        "unit": LAFT_METRIC_META["unit"],
+        "direction": LAFT_METRIC_META["direction"],
+        "higher_is_better": LAFT_METRIC_META["higher_is_better"],
+        "direction_hint": LAFT_METRIC_META["direction_hint"],
+        "fmt": LAFT_METRIC_META["fmt"],
+        "is_latency": True,
+    },
+    "effective_display_ft_ms": _pareto_from_spec(
+        "effective_display_ft_ms",
+        "pm_effective_display_ft_ms",
+        label="Effective Display FT (ms)",
+        short_label="FT_eff",
+    ),
+    "effective_latency_ms": _pareto_from_spec(
+        "effective_latency_ms",
+        "osltt_stock_ms",
+        label="Effective Latency (ms)",
+        short_label="L_eff",
+    ),
 }
 
 
@@ -161,12 +195,57 @@ def extract_effective_fps(tc: dict[str, Any]) -> float | None:
     return None
 
 
+def resolve_pareto_laft_latency_stage(
+    cases: Sequence[dict[str, Any]],
+    requested_stage: str = "AUTO",
+) -> tuple[str, str, int]:
+    """Resolve a single consistent latency stage for LAFT / Effective Latency Pareto plots.
+
+    Never silently mixes HW E2E and SW PC cases on the same axis:
+      - Explicit stage (``END_TO_END*`` or ``PC_LATENCY``) is honored verbatim.
+      - In ``AUTO`` mode, if any case has HW E2E data, resolves to ``"END_TO_END"``
+        (counting any SW-only cases that would be excluded); if all cases are SW-only,
+        resolves to ``"PC_LATENCY"``.
+
+    Returns ``(effective_stage, source_label, excluded_mixed_count)``.
+    """
+    req = str(requested_stage or "AUTO").strip().upper()
+    if req != "AUTO":
+        lbl = "SW PC" if req == "PC_LATENCY" else "HW E2E"
+        return req, lbl, 0
+
+    hw_count = 0
+    sw_only_count = 0
+    for tc in cases:
+        ss = tc.get("stage_stats") if isinstance(tc.get("stage_stats"), dict) else {}
+        has_hw_stage = isinstance(ss.get("END_TO_END"), dict) and bool(ss["END_TO_END"].get("count"))
+        has_sw_stage = isinstance(ss.get("PC_LATENCY"), dict) and bool(ss["PC_LATENCY"].get("count"))
+        lat_meta = tc.get("latency_source") if isinstance(tc.get("latency_source"), dict) else {}
+        m_cls = str(lat_meta.get("measurement_class") or "").upper()
+        has_stats = isinstance(tc.get("stats"), dict) and bool(tc["stats"].get("count"))
+
+        is_hw = has_hw_stage or (has_stats and m_cls != "SOFTWARE_ESTIMATE")
+        is_sw = has_sw_stage or (has_stats and m_cls == "SOFTWARE_ESTIMATE")
+        if is_hw:
+            hw_count += 1
+        elif is_sw:
+            sw_only_count += 1
+
+    if hw_count > 0 and sw_only_count > 0:
+        return "END_TO_END", "HW E2E", sw_only_count
+    if hw_count == 0 and sw_only_count > 0:
+        return "PC_LATENCY", "SW PC", 0
+    return "AUTO", "HW E2E", 0
+
+
 def extract_case_pareto_metrics(
     tc: dict[str, Any],
     *,
     latency_stage: str = "AUTO",
+    laft_preset: str = DEFAULT_LAFT_PRESET,
+    clamp_to_refresh: bool = True,
 ) -> dict[str, float | None]:
-    """Extract base Pareto metrics (latency stats, effective FPS, GPU power, FPS/W) for a single case."""
+    """Extract base Pareto metrics (latency stats, effective FPS, GPU power, FPS/W, LAFT) for a single case."""
     st = _active_stats_for_stage(tc, latency_stage) or {}
 
     def _pos_float(raw: Any) -> float | None:
@@ -217,6 +296,10 @@ def extract_case_pareto_metrics(
     if mj_frame is None and pwr is not None and fps is not None and fps > 0.0:
         mj_frame = compute_energy_per_frame_mj(pwr, 1000.0 / fps)
 
+    ft_st = extract_case_ft_stats(tc, clamp_to_refresh=clamp_to_refresh)
+    lat_st = extract_case_latency_stats(tc, latency_stage=latency_stage)
+    laft_res = compute_laft(ft_st, lat_st, preset=laft_preset)
+
     return {
         "latency_geomean_ms": lat_gm,
         "latency_median_ms": lat_med,
@@ -230,7 +313,53 @@ def extract_case_pareto_metrics(
         "gpu_work_index_pct": gpu_work_idx,
         "mj_per_frame": mj_frame,
         "fps_per_watt": fps_per_w,
+        "effective_display_ft_ms": ft_st["ft_eff_ms"] if ft_st else None,
+        "effective_display_ft_fps": ft_st["ft_eff_fps"] if ft_st else None,
+        "effective_latency_ms": lat_st["l_eff_ms"] if lat_st else None,
+        "laft_ms": laft_res["laft_ms"] if laft_res else None,
     }
+
+
+def build_pareto_point_tooltip(
+    tc: dict[str, Any],
+    metrics: dict[str, float | None] | None = None,
+    *,
+    laft_preset: str = DEFAULT_LAFT_PRESET,
+    latency_stage: str = "AUTO",
+) -> str:
+    """Build a rich multi-line Pareto point tooltip including LAFT, FT_eff, and L_eff when available."""
+    norm_p = normalize_laft_preset(laft_preset)
+    p_short = str(LAFT_PRESETS[norm_p]["short"])
+    m = metrics if metrics is not None else extract_case_pareto_metrics(
+        tc, latency_stage=latency_stage, laft_preset=norm_p
+    )
+    ft_st = extract_case_ft_stats(tc, clamp_to_refresh=True)
+    lat_st = extract_case_latency_stats(tc, latency_stage=latency_stage)
+    laft_res = compute_laft(ft_st, lat_st, preset=norm_p)
+
+    lines: list[str] = []
+    if laft_res is not None:
+        src_lbl = latency_source_short_label(laft_res["latency_source"])
+        lines.append(f"LAFT ({p_short}, {src_lbl}): {laft_res['laft_ms']:.2f} ms")
+        lines.append(
+            f"FT_eff: {laft_res['ft_eff_ms']:.2f} ms ({laft_res['ft_eff_fps']:.1f} FPS)"
+        )
+        lines.append(f"L_eff: {laft_res['l_eff_ms']:.2f} ms")
+    else:
+        if m.get("effective_display_ft_ms") is not None:
+            ft_v = float(m["effective_display_ft_ms"])
+            ft_fps = float(m.get("effective_display_ft_fps") or (1000.0 / ft_v))
+            lines.append(f"FT_eff: {ft_v:.2f} ms ({ft_fps:.1f} FPS)")
+        if m.get("effective_latency_ms") is not None:
+            lines.append(f"L_eff: {float(m['effective_latency_ms']):.2f} ms")
+
+    if m.get("effective_fps") is not None:
+        lines.append(f"Effective FPS: {float(m['effective_fps']):.1f} FPS")
+    if m.get("latency_geomean_ms") is not None:
+        lines.append(f"Latency Geomean: {float(m['latency_geomean_ms']):.2f} ms")
+    if m.get("gpu_power_w") is not None:
+        lines.append(f"GPU Power: {float(m['gpu_power_w']):.0f} W")
+    return "\n".join(lines)
 
 
 def compute_weighted_scores(

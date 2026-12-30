@@ -722,6 +722,7 @@ def build_case_pill_specs(
     dark_mode: bool = True,
     show_scene_tag: bool = True,
     hoisted_dimensions: set[str] | frozenset[str] | None = None,
+    varying_hw_profile_pills: Sequence[Mapping[str, Any]] | None = None,
     include_run_counter: bool = False,
     run_count: int | None = None,
     target_runs: int | None = None,
@@ -843,14 +844,29 @@ def build_case_pill_specs(
             full_sc_tip = f"{full_sc_tip}\n{sc_notes}"
         _add_tone_pill(scene_name, "ll-badge-info", tooltip=full_sc_tip if (sc_tip or sc_notes) else None)
 
-    if visible_comp_domains:
+    dom_tones = {
+        "motherboard": "ll-tag-neutral",
+        "ram": "ll-tag-qt1",
+        "cpu": "ll-tag-qt2",
+        "gpu": "ll-tag-qt0",
+        "default": "ll-tag-neutral",
+    }
+    if varying_hw_profile_pills and "hw_profile" not in hoisted:
+        for vp in varying_hw_profile_pills:
+            p_txt = str(vp.get("text") or "").strip()
+            if not p_txt:
+                continue
+            p_dom = str(vp.get("domain") or "default").strip().lower()
+            p_tip = str(vp.get("tooltip") or "").strip() or None
+            _add_tone_pill(
+                p_txt,
+                dom_tones.get(p_dom, "ll-tag-neutral"),
+                extra_cls="ll-tag-mono",
+                tooltip=p_tip,
+                group="hardware",
+            )
+    elif visible_comp_domains:
         dom_short = {"motherboard": "MB", "ram": "RAM", "cpu": "CPU", "gpu": "GPU"}
-        dom_tones = {
-            "motherboard": "ll-tag-neutral",
-            "ram": "ll-tag-qt1",
-            "cpu": "ll-tag-qt2",
-            "gpu": "ll-tag-qt0",
-        }
         interactions = tc.get("profile_interactions") if isinstance(tc.get("profile_interactions"), list) else []
         comp_profs = tc.get("component_profiles") if isinstance(tc.get("component_profiles"), dict) else {}
         for dom in visible_comp_domains:
@@ -886,10 +902,6 @@ def build_case_pill_specs(
             pill_txt = format_upscaling_stage_label(st, invariants=invariants)
             full_tip = format_upscaling_stage_label(st, invariants=None)
             _add_color_pill(pill_txt, clrs, tooltip=full_tip or None)
-
-    if not fg_stages and not show_ups and not setting_diff_tokens:
-        b_clrs = resolve_tech_pill_colors(None, "baseline", dark_mode=dark_mode)
-        _add_color_pill("Baseline", b_clrs)
 
     for st in fg_stages:
         role = tech_role_for_stage(st)

@@ -30,6 +30,13 @@ from analysis.invariants import (
 )
 from analysis.settings import format_setting_token, parse_json_dict
 from analysis.metrics import get_metric_spec
+from analysis.laft import (
+    DEFAULT_LAFT_PRESET,
+    LAFT_PRESETS,
+    generate_laft_iso_contours,
+    is_laft_contour_pair,
+    normalize_laft_preset,
+)
 from analysis.pareto import (
     PARETO_AXIS_METRICS,
     compute_pareto_frontier_2d,
@@ -38,6 +45,7 @@ from analysis.pareto import (
     extract_case_pareto_metrics,
     extract_effective_fps,
     format_pareto_metric,
+    resolve_pareto_laft_latency_stage,
 )
 from analysis.sc_telemetry import build_sc_chart_studio_pill
 from stats import (
@@ -298,6 +306,8 @@ class ChartConfig:
     pareto_show_trajectories: bool = True
     pareto_show_baseline: bool = True
     pareto_show_labels: bool = True
+    pareto_laft_preset: str = DEFAULT_LAFT_PRESET  # 'latency_first' | 'balanced' | 'smoothness_first'
+    pareto_show_laft_contours: bool = False
     ui_density: str = "comfortable"
     y_min: float | None = None
     y_max: float | None = None
@@ -909,12 +919,38 @@ def build_grouped_subtitle_pills(
             pills.append(sc_pill)
 
     # 6. stats: Combined Kruskal-Wallis stats pill (latency sample+run KW, or run-level KW for telemetry metrics)
+    _pareto_uses_laft_axis = cfg.chart_type == "pareto" and (
+        cfg.pareto_x_metric in ("laft_ms", "effective_latency_ms")
+        or cfg.pareto_y_metric in ("laft_ms", "effective_latency_ms")
+        or (cfg.pareto_show_laft_contours and is_laft_contour_pair(cfg.pareto_x_metric, cfg.pareto_y_metric))
+    )
+    if _pareto_uses_laft_axis:
+        _eff_st, _src_lbl, _ = resolve_pareto_laft_latency_stage(cases, cfg.latency_stage)
+        _p_key = normalize_laft_preset(cfg.pareto_laft_preset)
+        _p_short = str(LAFT_PRESETS[_p_key]["short"])
+        if "laft_ms" in (cfg.pareto_x_metric, cfg.pareto_y_metric) or cfg.pareto_show_laft_contours:
+            _laft_pill_txt = f"LAFT {_p_short} · {_src_lbl}"
+        else:
+            _laft_pill_txt = f"Effective Latency · {_src_lbl}"
+        _pal_laft = get_chart_palette(cfg.dark_mode)
+        pills.append(
+            (
+                _laft_pill_txt,
+                {
+                    "fc": _pal_laft["chip_bg"],
+                    "ec": _pal_laft["chip_ec"],
+                    "color": _pal_laft["chip_text"],
+                },
+            )
+        )
+
     _pareto_has_latency = cfg.chart_type == "pareto" and (
         PARETO_AXIS_METRICS.get(cfg.pareto_x_metric, {}).get("is_latency", False)
         or PARETO_AXIS_METRICS.get(cfg.pareto_y_metric, {}).get("is_latency", False)
         or cfg.pareto_x_metric == "weighted_score"
         or cfg.pareto_y_metric == "weighted_score"
         or cfg.pareto_third_dim in ("weighted_score", "pareto_3d")
+        or (cfg.pareto_show_laft_contours and is_laft_contour_pair(cfg.pareto_x_metric, cfg.pareto_y_metric))
     )
     if "stats" in enabled and cfg.chart_type != "waterfall":
         om_cases = omnibus_cases if omnibus_cases is not None else cases
@@ -2860,12 +2896,13 @@ def _pareto_latency_ci95(
 
 
 def pareto_uses_latency(cfg: ChartConfig) -> bool:
-    """Return True if the active Pareto configuration uses any latency dimension or weighted score."""
+    """Return True if the active Pareto configuration uses any latency dimension, LAFT, or weighted score."""
     return (
         PARETO_AXIS_METRICS.get(cfg.pareto_x_metric, {}).get("is_latency", False)
         or PARETO_AXIS_METRICS.get(cfg.pareto_y_metric, {}).get("is_latency", False)
         or "weighted_score" in (cfg.pareto_x_metric, cfg.pareto_y_metric)
         or cfg.pareto_third_dim in ("weighted_score", "pareto_3d")
+        or (bool(cfg.pareto_show_laft_contours) and is_laft_contour_pair(cfg.pareto_x_metric, cfg.pareto_y_metric))
     )
 
 
@@ -2881,11 +2918,21 @@ def compute_auto_y_limits(
     if cfg.chart_type == "pareto":
         y_key = cfg.pareto_y_metric if cfg.pareto_y_metric in PARETO_AXIS_METRICS else "latency_geomean_ms"
         x_key = cfg.pareto_x_metric if cfg.pareto_x_metric in PARETO_AXIS_METRICS else "effective_fps"
+        laft_preset = normalize_laft_preset(cfg.pareto_laft_preset)
+        uses_strict_laft = (
+            x_key in ("laft_ms", "effective_latency_ms")
+            or y_key in ("laft_ms", "effective_latency_ms")
+        )
+        eff_stage, _src_lbl, _excl_cnt = (
+            resolve_pareto_laft_latency_stage(cases, cfg.latency_stage)
+            if uses_strict_laft
+            else (cfg.latency_stage, "", 0)
+        )
         need_ws = "weighted_score" in (x_key, y_key)
         ws_map = (
             compute_weighted_scores(
                 cases,
-                latency_stage=cfg.latency_stage,
+                latency_stage=eff_stage,
                 w_latency=float(cfg.pareto_w_latency),
                 w_fps=float(cfg.pareto_w_fps),
                 w_power=float(cfg.pareto_w_power),
@@ -2897,15 +2944,17 @@ def compute_auto_y_limits(
         y_exts: list[tuple[float, float]] = []
         p_err_type = cfg.pareto_error_bar_type if cfg.pareto_error_bar_type in ("ci95", "sd", "both") else "ci95"
         for tc in cases:
-            m = extract_case_pareto_metrics(tc, latency_stage=cfg.latency_stage)
+            m = extract_case_pareto_metrics(
+                tc, latency_stage=eff_stage, laft_preset=laft_preset
+            )
             xv = ws_map.get(tc["id"]) if x_key == "weighted_score" else m.get(x_key)
             yv = ws_map.get(tc["id"]) if y_key == "weighted_score" else m.get(y_key)
             if xv is None or yv is None:
                 continue
             ys.append(float(yv))
-            if cfg.pareto_error_bars != "off" and PARETO_AXIS_METRICS[y_key].get("is_latency"):
+            if cfg.pareto_error_bars != "off" and y_key in ("latency_geomean_ms", "latency_median_ms", "latency_p95_ms"):
                 sd = float(m.get("latency_stddev_ms") or 0.0)
-                ci = _pareto_latency_ci95(tc, m, y_key, cfg.latency_stage)
+                ci = _pareto_latency_ci95(tc, m, y_key, eff_stage)
                 y_exts.append(_bar_whisker_extents(sd, ci, p_err_type))
             else:
                 y_exts.append((0.0, 0.0))
@@ -4049,6 +4098,13 @@ def _pareto_callout_subtitle(
             tokens.append(f"{val:.0f}W")
         elif k == "weighted_score":
             tokens.append(f"Score {val:.0f}")
+        elif k == "effective_display_ft_ms":
+            fps_eq = metrics.get("effective_display_ft_fps") or (1000.0 / float(val) if float(val) > 0 else None)
+            tokens.append(
+                f"{val:.2f} ms ({fps_eq:.0f} FPS)" if fps_eq is not None else format_pareto_metric(val, k)
+            )
+        elif k == "laft_ms":
+            tokens.append(f"LAFT {val:.2f} ms")
         else:
             tokens.append(format_pareto_metric(val, k))
     return " · ".join(tokens)
@@ -4211,12 +4267,24 @@ def _draw_pareto_frontier(
     x_spec = PARETO_AXIS_METRICS[x_key]
     y_spec = PARETO_AXIS_METRICS[y_key]
     font_scale = 0.90 if cfg.ui_density == "compact" else 1.0
+    laft_preset = normalize_laft_preset(cfg.pareto_laft_preset)
+    laft_meta = LAFT_PRESETS[laft_preset]
+    uses_strict_laft = (
+        x_key in ("laft_ms", "effective_latency_ms")
+        or y_key in ("laft_ms", "effective_latency_ms")
+        or (bool(cfg.pareto_show_laft_contours) and is_laft_contour_pair(x_key, y_key))
+    )
+    eff_stage, resolved_src_lbl, excluded_mixed_cnt = (
+        resolve_pareto_laft_latency_stage(cases, cfg.latency_stage)
+        if uses_strict_laft
+        else (cfg.latency_stage, "", 0)
+    )
 
     need_ws = "weighted_score" in (x_key, y_key) or cfg.pareto_third_dim == "weighted_score"
     ws_map = (
         compute_weighted_scores(
             cases,
-            latency_stage=cfg.latency_stage,
+            latency_stage=eff_stage,
             w_latency=float(cfg.pareto_w_latency),
             w_fps=float(cfg.pareto_w_fps),
             w_power=float(cfg.pareto_w_power),
@@ -4228,7 +4296,9 @@ def _draw_pareto_frontier(
     # Extract plottable cases
     plotted_raw: list[dict[str, Any]] = []
     for tc in cases:
-        m = extract_case_pareto_metrics(tc, latency_stage=cfg.latency_stage)
+        m = extract_case_pareto_metrics(
+            tc, latency_stage=eff_stage, laft_preset=laft_preset
+        )
         xv = ws_map.get(tc["id"]) if x_key == "weighted_score" else m.get(x_key)
         yv = ws_map.get(tc["id"]) if y_key == "weighted_score" else m.get(y_key)
         if xv is None or yv is None:
@@ -4240,7 +4310,7 @@ def _draw_pareto_frontier(
                 "x": float(xv),
                 "y": float(yv),
                 "weighted_score": ws_map.get(tc["id"]),
-                "is_baseline": not bool(tc.get("fg_technology")),
+                "is_baseline": bool(tc.get("is_baseline")) or (not bool(tc.get("fg_technology"))),
                 "fg_mult": _extract_fg_multiplier(tc),
             }
         )
@@ -4324,15 +4394,16 @@ def _draw_pareto_frontier(
     p_err_type = cfg.pareto_error_bar_type if cfg.pareto_error_bar_type in ("ci95", "sd", "both") else "ci95"
     x_exts: list[tuple[float, float]] = []
     y_exts: list[tuple[float, float]] = []
+    _raw_lat_err_keys = {"latency_geomean_ms", "latency_median_ms", "latency_p95_ms"}
     for p in plotted_raw:
         sd = float(p["metrics"].get("latency_stddev_ms") or 0.0)
-        p["x_ci95"] = _pareto_latency_ci95(p["tc"], p["metrics"], x_key, cfg.latency_stage) if x_spec.get("is_latency") else None
-        p["y_ci95"] = _pareto_latency_ci95(p["tc"], p["metrics"], y_key, cfg.latency_stage) if y_spec.get("is_latency") else None
-        if cfg.pareto_error_bars != "off" and x_spec.get("is_latency"):
+        p["x_ci95"] = _pareto_latency_ci95(p["tc"], p["metrics"], x_key, eff_stage) if x_key in _raw_lat_err_keys else None
+        p["y_ci95"] = _pareto_latency_ci95(p["tc"], p["metrics"], y_key, eff_stage) if y_key in _raw_lat_err_keys else None
+        if cfg.pareto_error_bars != "off" and x_key in _raw_lat_err_keys:
             x_exts.append(_bar_whisker_extents(sd, p["x_ci95"], p_err_type))
         else:
             x_exts.append((0.0, 0.0))
-        if cfg.pareto_error_bars != "off" and y_spec.get("is_latency"):
+        if cfg.pareto_error_bars != "off" and y_key in _raw_lat_err_keys:
             y_exts.append(_bar_whisker_extents(sd, p["y_ci95"], p_err_type))
         else:
             y_exts.append((0.0, 0.0))
@@ -4361,6 +4432,58 @@ def _draw_pareto_frontier(
 
     # 1. Baseline reference crosshairs + inline axis value pills
     baseline_pts = [p for p in plotted_raw if p["is_baseline"]]
+    drew_laft_contours = False
+    laft_contours_exact = False
+    if bool(cfg.pareto_show_laft_contours) and is_laft_contour_pair(x_key, y_key):
+        anchor_laft: float | None = None
+        if baseline_pts:
+            b_lafts = [
+                float(bp["metrics"]["laft_ms"])
+                for bp in baseline_pts
+                if bp["metrics"].get("laft_ms") is not None
+            ]
+            if b_lafts:
+                anchor_laft = float(np.mean(b_lafts))
+        contours = generate_laft_iso_contours(
+            x_key,
+            y_key,
+            (x_lo, x_hi),
+            (y_lo, y_hi),
+            w=float(laft_meta["w"]),
+            anchor_laft_ms=anchor_laft,
+            num_levels=5,
+        )
+        for c_item in contours:
+            pts = c_item["points"]
+            cxs = [pt[0] for pt in pts]
+            cys = [pt[1] for pt in pts]
+            is_b = bool(c_item.get("is_baseline"))
+            ax.plot(
+                cxs,
+                cys,
+                color=pal["text_muted"] if is_b else pal["text_subtle"],
+                linestyle="--" if is_b else ":",
+                linewidth=1.35 if is_b else 1.0,
+                alpha=0.72 if is_b else 0.42,
+                zorder=2.4 if is_b else 2.1,
+            )
+            # Place subtle inline contour value label near the upper-right segment end
+            lx, ly = cxs[-1], cys[-1]
+            ax.text(
+                lx,
+                ly,
+                c_item["label"] if is_b else f"{c_item['laft_ms']:.1f} ms",
+                color=pal["text_muted"] if is_b else pal["text_subtle"],
+                fontsize=(7.2 if is_b else 6.6) * font_scale,
+                fontweight="bold" if is_b else "normal",
+                ha="right",
+                va="bottom",
+                alpha=0.88 if is_b else 0.68,
+                zorder=2.6,
+            )
+            drew_laft_contours = True
+            laft_contours_exact = bool(c_item.get("exact_axes"))
+
     if cfg.pareto_show_baseline and baseline_pts:
         bx = float(np.mean([p["x"] for p in baseline_pts]))
         by = float(np.mean([p["y"] for p in baseline_pts]))
@@ -4484,7 +4607,7 @@ def _draw_pareto_frontier(
     # 5. Optional latency error bars (95% CI, ±1 SD, or both)
     drew_pareto_sd = False
     drew_pareto_ci = False
-    if cfg.pareto_error_bars in ("frontier", "all") and (x_spec.get("is_latency") or y_spec.get("is_latency")):
+    if cfg.pareto_error_bars in ("frontier", "all") and (x_key in _raw_lat_err_keys or y_key in _raw_lat_err_keys):
         for p in plotted_raw:
             if cfg.pareto_error_bars == "frontier" and not p["is_frontier_2d"]:
                 continue
@@ -4496,8 +4619,8 @@ def _draw_pareto_frontier(
                     ax.errorbar(
                         p["x"],
                         p["y"],
-                        xerr=sd if x_spec.get("is_latency") else None,
-                        yerr=sd if y_spec.get("is_latency") else None,
+                        xerr=sd if x_key in _raw_lat_err_keys else None,
+                        yerr=sd if y_key in _raw_lat_err_keys else None,
                         fmt="none",
                         ecolor=sd_clr,
                         elinewidth=1.05 if p_err_type == "both" else 1.2,
@@ -4735,6 +4858,23 @@ def _draw_pareto_frontier(
                 label="±1 SD",
             )
         )
+    if drew_laft_contours:
+        c_note = (
+            f"LAFT {laft_meta['short']} Iso-Contours (exact)"
+            if laft_contours_exact
+            else f"LAFT {laft_meta['short']} Iso-Contours (approx. vs Med/Geomean)"
+        )
+        legend_handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=pal["text_muted"],
+                linestyle="--",
+                linewidth=1.25,
+                alpha=0.75,
+                label=c_note,
+            )
+        )
 
     if legend_handles:
         leg = ax.legend(
@@ -4763,10 +4903,16 @@ def _draw_pareto_frontier(
 
     def _pareto_axis_label(m_key: str, spec_d: dict[str, Any]) -> str:
         lbl = str(spec_d["label"])
+        if m_key == "laft_ms":
+            src_txt = resolved_src_lbl or ("SW PC" if eff_stage == "PC_LATENCY" else "HW E2E")
+            return f"LAFT ({laft_meta['short']}, {src_txt}) (ms)"
+        if m_key == "effective_latency_ms":
+            src_txt = resolved_src_lbl or ("SW PC" if eff_stage == "PC_LATENCY" else "HW E2E")
+            return f"Effective Latency ({src_txt}) (ms)"
         if spec_d.get("is_latency"):
-            if cfg.latency_stage == "PC_LATENCY":
+            if eff_stage == "PC_LATENCY":
                 return lbl.replace("E2E Latency", "PC Latency")
-            if cfg.latency_stage == "AUTO":
+            if eff_stage == "AUTO":
                 classes = {
                     (pt["tc"].get("latency_source") or {}).get("measurement_class")
                     for pt in plotted_raw
@@ -4783,9 +4929,17 @@ def _draw_pareto_frontier(
     ax.set_xlabel(f"{_pareto_axis_label(x_key, x_spec)} — {x_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
     ax.set_ylabel(f"{_pareto_axis_label(y_key, y_spec)} — {y_dir_txt}", color=pal["text_muted"], fontsize=9.8 * font_scale, labelpad=8)
 
-    footer_note = None
-    if omitted > 0:
-        footer_note = f"{omitted} case(s) omitted: missing {x_spec['short_label']} or {y_spec['short_label']} telemetry"
+    footer_bits: list[str] = []
+    if excluded_mixed_cnt > 0:
+        footer_bits.append(
+            f"{excluded_mixed_cnt} SW-only case(s) excluded to prevent HW E2E / SW PC mixing"
+        )
+    other_omitted = max(0, omitted - excluded_mixed_cnt)
+    if other_omitted > 0:
+        footer_bits.append(
+            f"{other_omitted} case(s) omitted: missing {x_spec['short_label']} or {y_spec['short_label']} telemetry"
+        )
+    footer_note = " · ".join(footer_bits) if footer_bits else None
     _finalize_figure(fig, ax, cfg, auto_pills, pal, footer_note=footer_note)
 
 

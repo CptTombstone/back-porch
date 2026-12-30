@@ -12,6 +12,16 @@ import html as _html
 import math
 from typing import Any
 
+from analysis.laft import (
+    DEFAULT_LAFT_PRESET,
+    LAFT_METRIC_META,
+    LAFT_PRESETS,
+    compute_effective_display_frametime,
+    compute_effective_latency,
+    compute_laft,
+    extract_case_laft,
+    normalize_laft_preset,
+)
 from analysis.metrics import (
     METRIC_REGISTRY,
     classify_delta,
@@ -28,7 +38,7 @@ from analysis.sc_telemetry import (
 )
 
 
-KPI_CARD_ORDER: tuple[str, ...] = ("latency", "framerate", "frametime", "efficiency")
+KPI_CARD_ORDER: tuple[str, ...] = ("latency", "framerate", "frametime", "efficiency", "laft")
 
 
 def _finite(val: Any, *, positive: bool = False, nonneg: bool = False) -> float | None:
@@ -359,8 +369,121 @@ def _build_efficiency_card(data: dict[str, Any], has_any_runs: bool) -> dict[str
     }
 
 
-def build_case_kpi_cards(data: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Build the 4 ordered KPI rail card payloads for Workbench Case View (L2).
+def _build_laft_card(
+    data: dict[str, Any],
+    runs: list[dict[str, Any]],
+    has_any_runs: bool,
+    *,
+    laft_preset: str = DEFAULT_LAFT_PRESET,
+) -> dict[str, Any]:
+    norm_preset = normalize_laft_preset(laft_preset)
+    p_meta = LAFT_PRESETS[norm_preset]
+
+    # 1. Display frametime component (MsBetweenDisplayChange only)
+    ft_stats = data.get("laft_display_ft_stats") if isinstance(data.get("laft_display_ft_stats"), dict) else None
+    if ft_stats is None:
+        d_raw = data.get("aggregate_display_framerate_stats")
+        if not isinstance(d_raw, dict):
+            f_raw = data.get("aggregate_framerate_stats")
+            if isinstance(f_raw, dict) and str(f_raw.get("source") or "").lower() == "display":
+                d_raw = f_raw
+        if isinstance(d_raw, dict):
+            ft_med = _finite(d_raw.get("median_ft_ms"), positive=True) or _finite(d_raw.get("avg_ft_ms"), positive=True)
+            ft_p99 = _finite(d_raw.get("p99_ft_ms"), positive=True) or ft_med
+            hz = _finite(data.get("effective_refresh_hz"), positive=True)
+            ft_stats = compute_effective_display_frametime(
+                None,
+                ft_median_ms=ft_med,
+                ft_p99_ms=ft_p99,
+                refresh_hz=hz,
+                clamp_to_refresh=True,
+            )
+
+    # 2. Latency component (prefer HW E2E; explicitly tagged if SW PC)
+    lat_id = _resolve_latency_metric_id(data, runs)
+    lat_spec = get_metric_spec(lat_id)
+    is_hw = lat_spec.source == "osltt"
+    lat_src_key = "hw_e2e" if is_hw else "sw_pc"
+    src_short = "HW E2E" if is_hw else "SW PC"
+    src_full = "Hardware E2E (OSLTT)" if is_hw else "Software PC Latency (PresentMon)"
+
+    agg = data.get("aggregate_stats") if isinstance(data.get("aggregate_stats"), dict) else {}
+    cnt = int(agg.get("count") or 0)
+    lat_stats: dict[str, Any] | None = None
+    if cnt > 0:
+        l_med = _finite(agg.get("median"), positive=True) or _finite(agg.get("geomean"), positive=True)
+        l_p95 = _finite(agg.get("p95"), positive=True) or l_med
+        lat_stats = compute_effective_latency(
+            None,
+            l_median_ms=l_med,
+            l_p95_ms=l_p95,
+            latency_source=lat_src_key,
+        )
+
+    laft = compute_laft(ft_stats, lat_stats, preset=norm_preset)
+    if laft is not None:
+        primary_value = f"{LAFT_METRIC_META['fmt'].format(laft['laft_ms'])} {LAFT_METRIC_META['unit']}"
+        ft_ms = laft["ft_eff_ms"]
+        ft_fps = laft["ft_eff_fps"]
+        l_comp = laft["latency_component_ms"]
+        w_val = laft["w"]
+
+        sec_lines = [
+            f"FT {ft_ms:.2f} ms ({round(ft_fps)} FPS)",
+            f"+ {l_comp:.2f} ms ({laft['preset_short']} · L)",
+        ]
+        tip_lines = [
+            "LAFT = FT_eff + w · L_eff (lower is better)",
+            f"Preset: {p_meta['label']} (w = {w_val:.2f} · {p_meta['desc']})",
+            f"FT_eff: {ft_ms:.2f} ms ({ft_fps:.1f} FPS) [70% Med {laft['ft_median_ms']:.2f} + 30% P99 {laft['ft_p99_ms']:.2f}]",
+            f"L_eff: {laft['l_eff_ms']:.2f} ms [70% Med {laft['l_median_ms']:.2f} + 30% P95 {laft['l_p95_ms']:.2f}]",
+            f"Weighted latency (w · L_eff): +{l_comp:.2f} ms",
+            f"Source: {src_full}",
+        ]
+        if laft.get("refresh_clamped") and laft.get("refresh_floor_ms"):
+            fl = float(laft["refresh_floor_ms"])
+            tip_lines.append(f"Refresh clamp active: sub-refresh frames floored at {fl:.2f} ms ({1000.0 / fl:.0f} Hz)")
+
+        return {
+            "key": "laft",
+            "title": "LAFT",
+            "available": True,
+            "primary_value": primary_value,
+            "secondary_lines": sec_lines,
+            "source_tag": src_short,
+            "latency_source": lat_src_key,
+            "preset": norm_preset,
+            "preset_short": p_meta["short"],
+            "laft": laft,
+            "tooltip": "\n".join(tip_lines),
+        }
+
+    empty_msg = "No runs yet" if not has_any_runs else "Needs Display FT + Latency"
+    return {
+        "key": "laft",
+        "title": "LAFT",
+        "available": False,
+        "primary_value": "—",
+        "secondary_lines": [empty_msg],
+        "source_tag": "",
+        "latency_source": None,
+        "preset": norm_preset,
+        "preset_short": p_meta["short"],
+        "laft": None,
+        "tooltip": (
+            "LAFT = FT_eff + w · L_eff (lower is better)\n"
+            f"Preset: {p_meta['label']} ({p_meta['desc']})\n"
+            "Requires both Display Frametime (MsBetweenDisplayChange) and Latency samples."
+        ),
+    }
+
+
+def build_case_kpi_cards(
+    data: dict[str, Any] | None,
+    *,
+    laft_preset: str = DEFAULT_LAFT_PRESET,
+) -> list[dict[str, Any]]:
+    """Build the 5 ordered KPI rail card payloads for Workbench Case View (L2).
 
     Consumes the already-fetched ``services.list_test_runs(...)`` payload with
     zero additional DB queries. Missing domains degrade cleanly to ``"—"`` with
@@ -374,6 +497,7 @@ def build_case_kpi_cards(data: dict[str, Any] | None) -> list[dict[str, Any]]:
         _build_framerate_card(safe_data, has_any_runs),
         _build_frametime_card(safe_data, has_any_runs),
         _build_efficiency_card(safe_data, has_any_runs),
+        _build_laft_card(safe_data, runs, has_any_runs, laft_preset=laft_preset),
     ]
 
 
@@ -1261,8 +1385,32 @@ def format_outliner_run_kpi(
     }
 
 
-def resolve_group_view_metric_spec(primary_domain: str | None) -> dict[str, Any]:
-    """Return Group View visualization & comparison-table metadata for ``primary_domain``."""
+def resolve_group_view_metric_spec(
+    primary_domain: str | None,
+    *,
+    laft_preset: str = DEFAULT_LAFT_PRESET,
+) -> dict[str, Any]:
+    """Return Group View visualization & comparison-table metadata for ``primary_domain`` (including ``'laft'``)."""
+    raw_dom = str(primary_domain or "").strip().lower()
+    if raw_dom == "laft":
+        p_key = normalize_laft_preset(laft_preset)
+        p_meta = LAFT_PRESETS[p_key]
+        return {
+            "domain": "laft",
+            "metric_id": "laft_ms",
+            "label": f"LAFT ({p_meta['short']})",
+            "axis_label": f"LAFT {p_meta['short']} ({LAFT_METRIC_META['unit']}) · {LAFT_METRIC_META['direction_hint']}",
+            "direction_cue": LAFT_METRIC_META["direction_hint"],
+            "higher_is_better": LAFT_METRIC_META["higher_is_better"],
+            "primary_col": f"LAFT {p_meta['short']}",
+            "secondary_col": "FT / L",
+            "unit": LAFT_METRIC_META["unit"],
+            "decimals": int(LAFT_METRIC_META["decimals"]),
+            "delta_tol": 0.5,
+            "positive_delta_is_good": False,
+            "laft_preset": p_key,
+            "laft_short": p_meta["short"],
+        }
     dom = normalize_project_domain(primary_domain)
     if dom == "framerate":
         spec = get_metric_spec("pm_fps_display")
@@ -1330,10 +1478,34 @@ def resolve_group_view_metric_spec(primary_domain: str | None) -> dict[str, Any]
     }
 
 
-def extract_case_group_metric(case_dict: Mapping[str, Any] | None, domain: str | None) -> dict[str, Any]:
+def extract_case_group_metric(
+    case_dict: Mapping[str, Any] | None,
+    domain: str | None,
+    *,
+    laft_preset: str = DEFAULT_LAFT_PRESET,
+) -> dict[str, Any]:
     """Extract primary value, spread, range endpoints, and secondary column text for Group View."""
-    dom = normalize_project_domain(domain)
+    raw_dom = str(domain or "").strip().lower()
     tc = case_dict if isinstance(case_dict, Mapping) else {}
+    if raw_dom == "laft":
+        laft = extract_case_laft(tc, preset=laft_preset)
+        if laft is None:
+            return {"value": None, "secondary_text": "—", "laft": None, "latency_source": None}
+        v = float(laft["laft_ms"])
+        return {
+            "value": v,
+            "median": v,
+            "min": v,
+            "max": v,
+            "p5": v,
+            "p95": v,
+            "sd": 0.0,
+            "secondary_text": f"{laft['ft_eff_ms']:.1f} / {laft['l_eff_ms']:.1f}",
+            "laft": laft,
+            "latency_source": laft["latency_source"],
+        }
+
+    dom = normalize_project_domain(domain)
     vals = _extract_case_domain_values(tc)
     tel = tc.get("telemetry_stats") if isinstance(tc.get("telemetry_stats"), Mapping) else {}
     st = tc.get("stats") if isinstance(tc.get("stats"), Mapping) else {}
@@ -1861,9 +2033,181 @@ def _extract_case_hw_profile_key(tc: Mapping[str, Any]) -> tuple[str, dict[str, 
     return key, doms
 
 
+def is_empty_pipeline_case(tc: Mapping[str, Any]) -> bool:
+    """Return True iff ``tc`` has no active rendering/latency pipeline tech enabled.
+
+    Strictly evaluates canonical pipeline tech fields and ignores hardware tuning
+    profiles, scenes, settings presets, and display/rig metadata.
+    """
+    if not isinstance(tc, Mapping):
+        return True
+
+    stack = tc.get("tech_stack")
+    if isinstance(stack, Sequence) and not isinstance(stack, (str, bytes)):
+        if any(isinstance(st, Mapping) and bool(st) for st in stack):
+            return False
+
+    cfg_ids = tc.get("tech_config_ids")
+    if isinstance(cfg_ids, Sequence) and not isinstance(cfg_ids, (str, bytes)):
+        if len(cfg_ids) > 0:
+            return False
+
+    if str(tc.get("tech_stack_key") or "").strip():
+        return False
+
+    if bool(tc.get("has_frame_gen")):
+        return False
+
+    for field_name in (
+        "fg_technology",
+        "tested_latency_reduction_tech",
+        "reconstruction_technology",
+        "upscaling_technology",
+        "denoiser_technology",
+    ):
+        val = str(tc.get(field_name) or "").strip()
+        if val and val.upper() not in ("NONE", "OFF"):
+            return False
+
+    for shorthand_name in ("tested_frame_generation_tech", "tech_label"):
+        val = str(tc.get(shorthand_name) or "").strip()
+        if val and val.upper() not in ("NONE", "OFF", "BASELINE", "PURE BASELINE", "NO PIPELINE TECH"):
+            return False
+
+    return True
+
+
+def resolve_group_baseline(cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Resolve the comparison baseline for a group of test cases without fabricating false references.
+
+    Resolution priority:
+      1. **Explicit (``source="explicit"``):** Any case with ``bool(c.get("is_baseline"))``.
+         If multiple exist (e.g. parent group spanning sub-groups), picks the earliest by ID
+         and reports all explicit IDs in ``all_explicit_ids``.
+      2. **Self-Evident Auto (``source="auto"``):** Zero explicit baselines, ``len(cases) >= 2``,
+         and **exactly 1** case with an empty pipeline tech stack.
+      3. **Unset (``source="none"``):** Otherwise leaves baseline unset with a clear ``reason``.
+    """
+    case_list = [c for c in (cases or ()) if isinstance(c, Mapping)]
+    explicit_cases = [c for c in case_list if bool(c.get("is_baseline"))]
+    if explicit_cases:
+        explicit_sorted = sorted(
+            explicit_cases,
+            key=lambda c: int(c["id"]) if c.get("id") is not None else 0,
+        )
+        all_explicit_ids = [int(c["id"]) for c in explicit_sorted if c.get("id") is not None]
+        chosen_id = all_explicit_ids[0] if all_explicit_ids else None
+        return {
+            "baseline_case_id": chosen_id,
+            "source": "explicit",
+            "all_explicit_ids": all_explicit_ids,
+            "reason": "multiple_explicit" if len(all_explicit_ids) > 1 else "explicit",
+        }
+
+    if len(case_list) < 2:
+        return {
+            "baseline_case_id": None,
+            "source": "none",
+            "all_explicit_ids": [],
+            "reason": "single_case",
+        }
+
+    empty_cases = [c for c in case_list if is_empty_pipeline_case(c)]
+    if len(empty_cases) == 1:
+        cid = int(empty_cases[0]["id"]) if empty_cases[0].get("id") is not None else None
+        return {
+            "baseline_case_id": cid,
+            "source": "auto",
+            "all_explicit_ids": [],
+            "reason": "sole_empty_pipeline",
+        }
+    if len(empty_cases) >= 2:
+        return {
+            "baseline_case_id": None,
+            "source": "none",
+            "all_explicit_ids": [],
+            "reason": "ambiguous_empty_pipelines",
+        }
+    return {
+        "baseline_case_id": None,
+        "source": "none",
+        "all_explicit_ids": [],
+        "reason": "no_empty_pipeline",
+    }
+
+
+def compute_varying_hw_profile_pills(
+    cases: Sequence[Mapping[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    """Compute per-case varying 4-domain Data Vault pills (``MB``, ``RAM``, ``CPU``, ``GPU``)
+    across sibling cases whenever their hardware profiles differ without being hoisted.
+    """
+    case_list = [c for c in (cases or ()) if isinstance(c, Mapping) and c.get("id") is not None]
+    if len(case_list) < 2:
+        return {}
+
+    key_by_cid: dict[int, str] = {}
+    doms_by_key: dict[str, dict[str, str]] = {}
+    for tc in case_list:
+        cid = int(tc["id"])
+        bkey, doms = _extract_case_hw_profile_key(tc)
+        key_by_cid[cid] = bkey
+        if bkey not in doms_by_key:
+            doms_by_key[bkey] = doms
+
+    if len(doms_by_key) < 2:
+        return {}
+
+    diffed = _format_hw_profile_sibling_labels(doms_by_key)
+    out: dict[int, list[dict[str, Any]]] = {}
+    for cid, bkey in key_by_cid.items():
+        d_info = diffed[bkey]
+        full_tip = str(d_info.get("tooltip") or "")
+        out[cid] = [
+            {
+                **p,
+                "tooltip": full_tip,
+            }
+            for p in (d_info.get("pills") or ())
+        ]
+    return out
+
+
+def format_case_short_label(
+    tc: Mapping[str, Any],
+    *,
+    varying_hw_pills: Sequence[Mapping[str, Any]] | None = None,
+    include_app: bool = False,
+) -> str:
+    """Format a clean human-readable label for a test case without synthesizing ``Baseline``."""
+    parts: list[str] = []
+    if include_app:
+        app_txt = str(tc.get("tested_app") or tc.get("app_title") or "").strip()
+        if app_txt:
+            parts.append(app_txt)
+
+    if not is_empty_pipeline_case(tc):
+        _k, tech_lbl, _tip = _extract_case_tech(tc)
+        if tech_lbl and tech_lbl.lower() not in ("no pipeline tech", "baseline"):
+            parts.append(tech_lbl)
+
+    if varying_hw_pills:
+        hw_txt = " · ".join(str(p.get("text") or "").strip() for p in varying_hw_pills if str(p.get("text") or "").strip())
+        if hw_txt:
+            parts.append(hw_txt)
+    elif not parts:
+        for fallback_key in ("component_profiles_summary", "scene_name", "app_preset_name", "gpu_driver_version"):
+            fb = str(tc.get(fallback_key) or "").strip()
+            if fb:
+                parts.append(fb)
+                break
+
+    return " · ".join(parts)
+
+
 def _extract_case_tech(tc: Mapping[str, Any]) -> tuple[str, str, str]:
     explicit = str(tc.get("tech_label") or "").strip()
-    if explicit:
+    if explicit and explicit.lower() not in ("baseline", "pure baseline", "no pipeline tech"):
         return explicit.lower(), explicit, explicit
     stack = tc.get("tech_stack")
     if isinstance(stack, Sequence) and not isinstance(stack, (str, bytes)):
@@ -1879,9 +2223,9 @@ def _extract_case_tech(tc: Mapping[str, Any]) -> tuple[str, str, str]:
             lbl = " + ".join(names)
             return lbl.lower(), lbl, lbl
     fg = str(tc.get("tested_frame_generation_tech") or "").strip()
-    if fg and fg.upper() not in ("NONE", "OFF"):
+    if fg and fg.upper() not in ("NONE", "OFF", "BASELINE", "PURE BASELINE"):
         return fg.lower(), fg, fg
-    return "__baseline__", "Baseline / Native", "Baseline / Native"
+    return "__empty_pipeline__", "No Pipeline Tech", "No pipeline technologies active"
 
 
 def _format_hw_profile_sibling_labels(
@@ -2039,11 +2383,18 @@ def build_outliner_tree(
         for idx, level_type in enumerate(remaining_levels):
             buckets = _partition_by_level(branch_cases, level_type)
             tail_levels = remaining_levels[idx + 1 :]
+            is_singleton_split = (
+                depth >= 1
+                and len(buckets) >= 2
+                and max((len(b["cases"]) for b in buckets), default=0) == 1
+            )
             can_skip = (
                 eff_collapse
-                and len(buckets) < 2
                 and level_type != "app_cap"
-                and (depth >= 1 or len(tail_levels) > 0)
+                and (
+                    (len(buckets) < 2 and (depth >= 1 or len(tail_levels) > 0))
+                    or is_singleton_split
+                )
             )
             if can_skip:
                 continue
@@ -2077,6 +2428,13 @@ def build_outliner_tree(
                     desc_ids = [int(c["id"]) for c in b_cases if c.get("id") is not None]
                     direct_cases = list(b_cases)  # type: ignore[arg-type]
 
+                varying_hw_pills = (
+                    compute_varying_hw_profile_pills(direct_cases)
+                    if (direct_cases and "hw_profile" not in hoisted)
+                    else {}
+                )
+                baseline_res = resolve_group_baseline(b_cases)
+
                 node: dict[str, Any] = {
                     "node_id": node_id,
                     "parent_id": parent_id,
@@ -2093,6 +2451,8 @@ def build_outliner_tree(
                     "case_ids": desc_ids,
                     "all_cases": list(b_cases),
                     "hoisted_dimensions": hoisted,
+                    "varying_hw_profile_pills": varying_hw_pills,
+                    "baseline_resolution": baseline_res,
                     "children": children,
                     "cases": direct_cases,
                 }

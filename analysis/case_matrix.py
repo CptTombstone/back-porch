@@ -1048,7 +1048,7 @@ def decompose_tech_stacks(
 def format_tech_stack_label(stack_ids: Sequence[int] | None, ref_data: dict[str, Any] | None) -> str:
     ids = normalize_tech_stack(stack_ids)
     if not ids:
-        return "Baseline"
+        return "None"
     cfgs = {int(c["id"]): c for c in ((ref_data or {}).get("pipeline_tech_configs") or [])}
 
     def _stage_rank(cid: int) -> int:
@@ -1250,7 +1250,7 @@ def _format_domain_profile_entity(val: Any, ref_data: dict[str, Any] | None, dom
 
 
 def _load_tech_configs(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
-    out: list[tuple[Any, str]] = [((), "Pure Baseline")]
+    out: list[tuple[Any, str]] = [((), "None (Empty Pipeline)")]
     for c in ref_data.get("pipeline_tech_configs") or []:
         cid = int(c["id"])
         out.append(((cid,), format_tech_stack_label((cid,), ref_data)))

@@ -299,7 +299,8 @@ def _target_needs_init(target_path: Path) -> bool:
                 return True
             if "hw_snapshot_hash" not in set(_table_columns(conn, "test_run", "main")):
                 return True
-            if "hw_tuning_id" in set(_table_columns(conn, "test_case", "main")):
+            tc_cols = set(_table_columns(conn, "test_case", "main"))
+            if "hw_tuning_id" in tc_cols or "is_baseline" not in tc_cols:
                 return True
             return False
     except Exception:
@@ -1367,9 +1368,18 @@ def _merge_tier3_observational(
     tc_src_cols = set(_table_columns(conn, "test_case", "src"))
     tc_copy_cols = [c for c in tc_main_cols if c in tc_src_cols]
 
-    existing_tc_by_uid = {
-        str(r["uid"]): int(r["id"])
-        for r in conn.execute("SELECT id, uid FROM main.test_case WHERE uid IS NOT NULL;").fetchall()
+    has_tc_baseline_main = "is_baseline" in tc_main_cols
+    has_tc_baseline_src = "is_baseline" in tc_src_cols
+    has_tc_updated_main = "updated_at" in tc_main_cols
+    has_tc_updated_src = "updated_at" in tc_src_cols
+
+    tc_base_sel = ", is_baseline" if has_tc_baseline_main else ", 0 AS is_baseline"
+    tc_upd_sel = ", updated_at" if has_tc_updated_main else ", NULL AS updated_at"
+    existing_tc_by_uid: dict[str, tuple[int, int, str | None]] = {
+        str(r["uid"]): (int(r["id"]), int(r["is_baseline"] or 0), r["updated_at"])
+        for r in conn.execute(
+            f"SELECT id, uid{tc_base_sel}{tc_upd_sel} FROM main.test_case WHERE uid IS NOT NULL;"
+        ).fetchall()
     }
     case_map: dict[int, int] = {}
     src_cases = _select_src_rows(
@@ -1442,9 +1452,26 @@ def _merge_tier3_observational(
     for row in src_cases:
         src_id = int(row["id"])
         uid = str(row["uid"]).strip()
-        local_id = existing_tc_by_uid.get(uid)
-        if local_id is not None:
+        existing_tc_entry = existing_tc_by_uid.get(uid)
+        if existing_tc_entry is not None:
+            local_id, local_is_base, local_upd = existing_tc_entry
             case_map[src_id] = local_id
+            if has_tc_baseline_main and has_tc_baseline_src and has_tc_updated_main and has_tc_updated_src:
+                src_is_base = 1 if int(row.get("is_baseline") or 0) else 0
+                src_upd = row.get("updated_at")
+                if src_upd and src_is_base != local_is_base:
+                    in_ts = parse_timestamp_utc(str(src_upd))
+                    ex_ts = parse_timestamp_utc(str(local_upd)) if local_upd else None
+                    is_newer = (
+                        (in_ts is not None and (ex_ts is None or in_ts > ex_ts))
+                        or (in_ts is None and ex_ts is None and str(src_upd) > str(local_upd or ""))
+                    )
+                    if is_newer:
+                        conn.execute(
+                            "UPDATE main.test_case SET is_baseline = ?, updated_at = ? WHERE id = ?;",
+                            (src_is_base, str(src_upd), local_id),
+                        )
+                        existing_tc_by_uid[uid] = (local_id, src_is_base, str(src_upd))
             report.cases_skipped += 1
             continue
 
@@ -1507,7 +1534,11 @@ def _merge_tier3_observational(
                 """,
                 remapped_prof_links,
             )
-        existing_tc_by_uid[uid] = new_case_id
+        existing_tc_by_uid[uid] = (
+            new_case_id,
+            1 if int(payload.get("is_baseline") or 0) else 0,
+            payload.get("updated_at"),
+        )
         case_map[src_id] = new_case_id
         report.cases_added += 1
 

@@ -10,8 +10,10 @@ from typing import Any, Callable, Literal
 
 from analysis.case_matrix import EXCLUDED_FROM_PUBLISH_STATUSES
 from analysis.invariants import (
+    denoiser_stages_for_case,
     fg_factor_label,
     fg_stages_for_case,
+    format_upscaling_stage_label,
     lat_stages_for_case,
     reconstruction_stages_for_case,
     stimulus_label,
@@ -670,23 +672,28 @@ def compute_step_transition(
 
 def _base_tech_label_for_case(case: dict[str, Any]) -> str:
     pre = str(case.get("tech_label") or "").strip()
-    if pre:
+    if pre and pre.lower() not in ("baseline", "pure baseline", "no pipeline tech"):
         return pre
-    fg_items = fg_stages_for_case(case)
-    lat_items = lat_stages_for_case(case)
-    if fg_items:
-        fg_parts: list[str] = []
-        for s in fg_items:
-            t_name = str(s.get("technology_name") or s.get("name") or "").strip()
-            fac = fg_factor_label(s.get("mode"), s.get("multiplier"), s.get("target_fps"))
-            fg_parts.append(f"{t_name} {fac}".strip() if fac else t_name)
-        fg_txt = " + ".join(p for p in fg_parts if p) or "Baseline"
-    else:
-        fg_txt = "Baseline"
-    if lat_items:
-        lat_txt = " + ".join(str(s.get("technology_name") or s.get("name") or "") for s in lat_items)
-        return f"{fg_txt} + {lat_txt}" if fg_items else f"Baseline ({lat_txt})"
-    return fg_txt
+    parts: list[str] = []
+    for s in reconstruction_stages_for_case(case):
+        lbl = format_upscaling_stage_label(s)
+        if lbl:
+            parts.append(lbl)
+    for s in denoiser_stages_for_case(case):
+        lbl = format_upscaling_stage_label(s)
+        if lbl and lbl not in parts:
+            parts.append(lbl)
+    for s in fg_stages_for_case(case):
+        t_name = str(s.get("technology_name") or s.get("name") or "").strip()
+        fac = fg_factor_label(s.get("mode"), s.get("multiplier"), s.get("target_fps"))
+        fg_lbl = f"{t_name} {fac}".strip() if fac else t_name
+        if fg_lbl:
+            parts.append(fg_lbl)
+    for s in lat_stages_for_case(case):
+        lat_lbl = str(s.get("technology_name") or s.get("name") or "").strip()
+        if lat_lbl:
+            parts.append(lat_lbl)
+    return " + ".join(parts)
 
 
 def _format_disambiguation_token(
@@ -760,11 +767,11 @@ def format_queue_step_label(
     def _base_key(c: dict[str, Any]) -> str:
         tech_txt = _base_tech_label_for_case(c)
         cap = c.get("tested_framerate_cap")
-        cap_bit = f" · {int(cap)}cap" if cap else ""
+        cap_bit = f"{int(cap)}cap" if cap else ""
         sc_name = str(c.get("scene_name") or "").strip()
-        sc_bit = f"{sc_name} · " if (sc_name and (multi_scene or include_app_if_multi)) else ""
-        app_bit = f"{str(c.get('app_title') or '').strip()} · " if (multi_app and str(c.get("app_title") or "").strip()) else ""
-        return f"{app_bit}{sc_bit}{tech_txt}{cap_bit}"
+        sc_bit = sc_name if (sc_name and (multi_scene or include_app_if_multi)) else ""
+        app_bit = str(c.get("app_title") or "").strip() if multi_app else ""
+        return " · ".join(p for p in (app_bit, sc_bit, tech_txt, cap_bit) if p)
 
     my_base = _base_key(case)
     peers = [c for c in all_cases if _base_key(c) == my_base]
@@ -828,13 +835,17 @@ def format_queue_step_label(
                 if val != "None" and val not in my_base and val not in extra_tokens:
                     extra_tokens.append(val)
 
-    suffix = f" · {' · '.join(extra_tokens)}" if extra_tokens else ""
+    body_parts = [p for p in (my_base, *extra_tokens) if p]
+    if not body_parts:
+        for fb_key in ("component_profiles_summary", "scene_name", "app_preset_name", "app_title"):
+            fb_val = str(case.get(fb_key) or "").strip()
+            if fb_val:
+                body_parts.append(fb_val)
+                break
+    body = " · ".join(body_parts)
     if include_case_id and cid:
-        # Preserve compact "#ID Tech" when no leading app/scene prefix
-        if " · " in my_base and (multi_scene or multi_app or (include_app_if_multi and case.get("scene_name"))):
-            return f"#{cid} {my_base}{suffix}"
-        return f"#{cid} {my_base}{suffix}"
-    return f"{my_base}{suffix}"
+        return f"#{cid} {body}" if body else f"#{cid}"
+    return body or (f"#{cid}" if cid else "")
 
 
 # ---------------------------------------------------------------------------

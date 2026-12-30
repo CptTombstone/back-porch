@@ -32,6 +32,7 @@ def _make_case(
     gpu_prof: str = "Stock",
     no_profile: bool = False,
     tech: str = "DLSS-SR Quality",
+    tech_stack: list[dict] | None = None,
 ) -> dict:
     badges = (
         {}
@@ -44,6 +45,12 @@ def _make_case(
         }
     )
     summary = " · ".join(v for v in (mb, ram, cpu_prof, gpu_prof) if v) if not no_profile else ""
+    if tech_stack is not None:
+        eff_stack = list(tech_stack)
+    elif tech and tech.strip().lower() not in ("", "none", "baseline"):
+        eff_stack = [{"technology_name": tech, "generates_frames": 1, "mode": "ON"}]
+    else:
+        eff_stack = []
     return {
         "id": cid,
         "tested_app": app,
@@ -60,6 +67,7 @@ def _make_case(
         "component_profile_badges": badges,
         "component_profiles_summary": summary,
         "resolved_profiles": {"domain_badges": badges, "summary_badge": summary, "interactions": []},
+        "tech_stack": eff_stack,
         "tech_label": tech,
         "tested_frame_generation_tech": tech,
         "input_stimulus": "CLICK",
@@ -110,15 +118,16 @@ class TestOutlinerHierarchyAutoAndCustom(unittest.TestCase):
 
     def test_auto_mode_multi_rig_multi_scene_multi_profile_materializes_all_four_levels(self) -> None:
         cases = [
-            _make_case(1, cpu="9800X3D", gpu="RTX 5090", scene="Hurston", ram="DDR5-6200 CL28"),
-            _make_case(2, cpu="9800X3D", gpu="RTX 5090", scene="Hurston", ram="DDR5-6400 CL30"),
-            _make_case(3, cpu="9800X3D", gpu="RTX 5090", scene="Orison", ram="DDR5-6200 CL28"),
-            _make_case(4, cpu="9950X3D", gpu="RTX 5090", scene="Hurston", ram="DDR5-6200 CL28"),
+            _make_case(1, cpu="9800X3D", gpu="RTX 5090", scene="Hurston", ram="DDR5-6200 CL28", tech=""),
+            _make_case(5, cpu="9800X3D", gpu="RTX 5090", scene="Hurston", ram="DDR5-6200 CL28", tech="Smooth Motion"),
+            _make_case(2, cpu="9800X3D", gpu="RTX 5090", scene="Hurston", ram="DDR5-6400 CL30", tech=""),
+            _make_case(3, cpu="9800X3D", gpu="RTX 5090", scene="Orison", ram="DDR5-6200 CL28", tech=""),
+            _make_case(4, cpu="9950X3D", gpu="RTX 5090", scene="Hurston", ram="DDR5-6200 CL28", tech=""),
         ]
         tree = build_outliner_tree(cases, mode="auto")
         self.assertEqual(tree["max_group_depth"], 4)
         self.assertEqual([r["level_type"] for r in tree["roots"]], ["hw_config", "hw_config"])
-        self.assertEqual(tree["roots"][0]["case_ids"], [1, 2, 3])
+        self.assertEqual(tree["roots"][0]["case_ids"], [1, 5, 2, 3])
         self.assertEqual(tree["roots"][1]["case_ids"], [4])
 
         # Depth 0 (hw_config) -> Depth 1 (app_cap) -> Depth 2 (scene) -> Depth 3 (hw_profile)
@@ -154,12 +163,13 @@ class TestOutlinerHierarchyAutoAndCustom(unittest.TestCase):
 
     def test_custom_mode_arbitrary_ordering_and_smart_collapse_toggle(self) -> None:
         cases = [
-            _make_case(21, scene="Hurston", ram="DDR5-6200 CL28"),
-            _make_case(22, scene="Orison", ram="DDR5-6200 CL28"),
-            _make_case(23, scene="Hurston", ram="DDR5-6400 CL30"),
+            _make_case(21, scene="Hurston", ram="DDR5-6200 CL28", tech=""),
+            _make_case(24, scene="Hurston", ram="DDR5-6200 CL28", tech="Smooth Motion"),
+            _make_case(22, scene="Orison", ram="DDR5-6200 CL28", tech=""),
+            _make_case(23, scene="Hurston", ram="DDR5-6400 CL30", tech=""),
         ]
 
-        # Custom order: hw_profile -> scene
+        # Custom order: hw_profile -> scene (Hurston has 2 cases so scene tier materializes)
         t_custom = build_outliner_tree(cases, mode="custom", custom_levels=["hw_profile", "scene"], smart_collapse=True)
         self.assertEqual(t_custom["max_group_depth"], 2)
         self.assertEqual([r["level_type"] for r in t_custom["roots"]], ["hw_profile", "hw_profile"])
@@ -192,13 +202,106 @@ class TestOutlinerHierarchyAutoAndCustom(unittest.TestCase):
     def test_deterministic_node_ids_and_unassigned_defaults(self) -> None:
         cases = [
             _make_case(41, scene=None, no_profile=True),
-            _make_case(42, scene="Hurston", ram="DDR5-6000"),
+            _make_case(42, scene="Hurston", ram="DDR5-6000", tech=""),
+            _make_case(43, scene="Hurston", ram="DDR5-6000", tech="Smooth Motion"),
         ]
         t1 = build_outliner_tree(cases, mode="auto")
         t2 = build_outliner_tree(cases, mode="auto")
         self.assertEqual(list(t1["nodes_by_id"].keys()), list(t2["nodes_by_id"].keys()))
         scene_labels = [ch["label"] for ch in t1["roots"][0]["children"]]
         self.assertEqual(scene_labels, ["Unassigned Scene", "Hurston"])
+
+    def test_singleton_split_guard_keeps_two_case_ram_comparison_flat_with_varying_pills(self) -> None:
+        cases = [
+            _make_case(
+                174,
+                app="Death Stranding 2",
+                cap=None,
+                scene=None,
+                mb="X870E Hero",
+                ram="DDR5-4800 JEDEC",
+                cpu_prof="Stock",
+                gpu_prof="Stock",
+                tech="",
+            ),
+            _make_case(
+                175,
+                app="Death Stranding 2",
+                cap=None,
+                scene=None,
+                mb="X870E Hero",
+                ram="DDR5-6200 1:1 CL28 · FCLK 2200",
+                cpu_prof="Stock",
+                gpu_prof="Stock",
+                tech="",
+            ),
+        ]
+        tree = build_outliner_tree(cases, mode="auto")
+        self.assertEqual(tree["max_group_depth"], 1)
+        self.assertEqual(len(tree["roots"]), 1)
+        root = tree["roots"][0]
+        self.assertEqual(root["level_type"], "app_cap")
+        self.assertEqual(root["children"], [])
+        self.assertEqual(root["case_ids"], [174, 175])
+        self.assertNotIn("hw_profile", root["hoisted_dimensions"])
+
+        # Varying HW profile pills expose ONLY the differing RAM domain on each card
+        vp = root["varying_hw_profile_pills"]
+        self.assertEqual([p["text"] for p in vp[174]], ["RAM: DDR5-4800 JEDEC"])
+        self.assertEqual([p["domain"] for p in vp[174]], ["ram"])
+        self.assertEqual([p["text"] for p in vp[175]], ["RAM: DDR5-6200 1:1 CL28 · FCLK 2200"])
+        self.assertEqual([p["domain"] for p in vp[175]], ["ram"])
+
+        # Adding a 3rd case sharing DDR5-6200 (bucket sizes 1 & 2, max == 2) promotes hw_profile into sub-groups
+        cases_3 = cases + [
+            _make_case(
+                176,
+                app="Death Stranding 2",
+                cap=None,
+                scene=None,
+                mb="X870E Hero",
+                ram="DDR5-6200 1:1 CL28 · FCLK 2200",
+                cpu_prof="Stock",
+                gpu_prof="Stock",
+                tech="DLSS-FG X2",
+            )
+        ]
+        tree_3 = build_outliner_tree(cases_3, mode="auto")
+        self.assertEqual(tree_3["max_group_depth"], 2)
+        root_3 = tree_3["roots"][0]
+        self.assertEqual([ch["level_type"] for ch in root_3["children"]], ["hw_profile", "hw_profile"])
+        self.assertEqual([ch["label"] for ch in root_3["children"]], [
+            "RAM: DDR5-4800 JEDEC",
+            "RAM: DDR5-6200 1:1 CL28 · FCLK 2200",
+        ])
+        for ch in root_3["children"]:
+            self.assertIn("hw_profile", ch["hoisted_dimensions"])
+            self.assertEqual(ch["varying_hw_profile_pills"], {})
+
+    def test_singleton_split_guard_preserves_mixed_scene_groups_and_custom_non_collapse(self) -> None:
+        # Multi-scene Star Citizen mix: Nyx has 2 cases, Orison has 1 case -> max == 2 -> Scene sub-groups materialize
+        sc_cases = [
+            _make_case(61, scene="Nyx I Surface", tech=""),
+            _make_case(62, scene="Nyx I Surface", tech="Smooth Motion"),
+            _make_case(63, scene="Orison Rooftop", tech=""),
+        ]
+        tree_sc = build_outliner_tree(sc_cases, mode="auto")
+        self.assertEqual(tree_sc["max_group_depth"], 2)
+        self.assertEqual([ch["label"] for ch in tree_sc["roots"][0]["children"]], ["Nyx I Surface", "Orison Rooftop"])
+
+        # Custom mode with smart_collapse=False explicitly allows 1-case sub-folders
+        two_ram = [
+            _make_case(174, app="Death Stranding 2", ram="DDR5-4800 JEDEC", tech=""),
+            _make_case(175, app="Death Stranding 2", ram="DDR5-6200 1:1 CL28", tech=""),
+        ]
+        tree_custom_off = build_outliner_tree(
+            two_ram,
+            mode="custom",
+            custom_levels=["app_cap", "hw_profile"],
+            smart_collapse=False,
+        )
+        self.assertEqual(tree_custom_off["max_group_depth"], 2)
+        self.assertEqual(len(tree_custom_off["roots"][0]["children"]), 2)
 
     def test_pill_hoisting_strips_scene_and_hw_profile_from_case_pills(self) -> None:
         tc = _make_case(50, scene="Nyx I Surface", ram="DDR5-6200 CL28", tech="Smooth Motion")

@@ -581,19 +581,24 @@ def render_pipeline_tech_tags(
     dark_mode: bool = True,
     show_scene_tag: bool = True,
     hoisted_dimensions: set[str] | frozenset[str] | None = None,
+    varying_hw_profile_pills: Sequence[Mapping[str, Any]] | None = None,
     split_groups: bool = False,
-) -> None:
-    """Render compact, flat vendor-colored tags with group invariant collapsing and version shading."""
+) -> bool:
+    """Render compact, flat vendor-colored tags with group invariant collapsing and version shading.
+
+    Returns ``True`` if at least one pill was rendered, ``False`` when cleanly empty.
+    """
     pills = build_case_pill_specs(
         tc,
         invariants=invariants,
         dark_mode=dark_mode,
         show_scene_tag=show_scene_tag,
         hoisted_dimensions=hoisted_dimensions,
+        varying_hw_profile_pills=varying_hw_profile_pills,
         include_run_counter=False,
     )
     if not pills:
-        return
+        return False
 
     def _emit_pill(pill: dict[str, Any]) -> None:
         lbl = ui.label(pill["text"]).classes(pill["css_class"])
@@ -616,6 +621,7 @@ def render_pipeline_tech_tags(
         else:
             for pill in pills:
                 _emit_pill(pill)
+    return True
 
 
 async def read_upload_bytes(e: Any) -> tuple[bytes, str]:

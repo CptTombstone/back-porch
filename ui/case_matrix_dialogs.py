@@ -1622,7 +1622,7 @@ def open_bulk_edit_group_dialog(
                         def bulk_stack_chips() -> None:
                             with ui.row().classes("w-full items-center gap-1 flex-wrap"):
                                 if not state["tech_stack"]:
-                                    ui.label("Pure Baseline (no pipeline stages)").classes("text-[0.6875rem] ll-text-subtle")
+                                    ui.label("No pipeline stages active (empty tech stack)").classes("text-[0.6875rem] ll-text-subtle")
                                 else:
                                     for tid in list(state["tech_stack"]):
                                         with ui.row().classes("ll-badge ll-badge-info items-center gap-1"):

@@ -482,6 +482,20 @@ METRIC_REGISTRY: dict[str, MetricSpec] = {
         default_ci_target=0.05,
         min_practical_ci_floor=0.01,
     ),
+    # --- Effective Display Frametime (PresentMon) ---
+    "pm_effective_display_ft_ms": MetricSpec(
+        id="pm_effective_display_ft_ms",
+        domain="frametime",
+        source="presentmon",
+        label="Effective Display FT",
+        short_label="FT_eff",
+        unit="ms",
+        higher_is_better=False,
+        estimator="median",
+        decimals=2,
+        default_ci_target=DEFAULT_CI_TARGET_FRAMETIME_MS,
+        min_practical_ci_floor=FLOOR_CI_FRAMETIME_MS,
+    ),
 }
 
 

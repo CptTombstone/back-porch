@@ -224,6 +224,7 @@ class CaptureSettings:
     outliner_group_mode: str = "auto"  # 'auto' | 'custom'
     outliner_custom_levels: list[str] = field(default_factory=lambda: ["hw_config", "app_cap", "scene", "hw_profile"])
     outliner_smart_collapse: bool = True
+    laft_preset: str = "balanced"  # 'latency_first' | 'balanced' | 'smoothness_first'
     author_id: str = ""
     author_name: str = ""
 
@@ -285,6 +286,12 @@ class CaptureSettings:
         clean_cl = [str(x).strip().lower() for x in raw_cl if str(x).strip().lower() in valid_dims]
         self.outliner_custom_levels = list(dict.fromkeys(clean_cl)) or ["app_cap"]
         self.outliner_smart_collapse = bool(self.outliner_smart_collapse)
+        raw_laft = str(self.laft_preset or "balanced").strip().lower()
+        self.laft_preset = (
+            raw_laft
+            if raw_laft in ("latency_first", "balanced", "smoothness_first")
+            else "balanced"
+        )
 
         # Keep legacy target_precision_ms and ci_target_latency_ms synchronized & clamped
         try:

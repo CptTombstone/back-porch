@@ -25,6 +25,13 @@ from analysis.settings import (
     parse_json_dict,
     sort_cases_by_setting_order,
 )
+from analysis.laft import (
+    DEFAULT_LAFT_PRESET,
+    LAFT_PRESETS,
+    LAFT_PRESET_ORDER,
+    compare_laft_to_baseline,
+    normalize_laft_preset,
+)
 from analysis.metrics import (
     DEFAULT_CI_TARGET_PCT,
     DEFAULT_PROJECT_DOMAIN,
@@ -146,16 +153,20 @@ from ui.workbench_helpers import (
     build_outliner_tree,
     build_pairwise_matrix,
     compute_outliner_min_width,
+    compute_varying_hw_profile_pills,
     count_project_active_warnings,
     extract_case_group_metric,
     filter_warnings_for_view,
+    format_case_short_label,
     format_outliner_case_kpi,
     format_outliner_run_kpi,
     format_run_note_preview,
+    is_empty_pipeline_case,
     map_confound_kind_to_warning_code,
     normalize_outliner_grouping,
     partition_run_metadata,
     render_pairwise_matrix_html,
+    resolve_group_baseline,
     resolve_group_view_metric_spec,
 )
 
@@ -1291,8 +1302,8 @@ def _case_facet_values(
 
     fg_stages = fg_stages_for_case(tc)
     if not fg_stages:
-        if not ups_stages:
-            techs.add("Baseline")
+        if not ups_stages and is_empty_pipeline_case(tc):
+            techs.add("No Pipeline Tech")
     else:
         techs.add(fg_title(tc))
         for st in fg_stages:
@@ -1455,7 +1466,7 @@ def _case_matches_filters(
         str(tc.get("component_profiles_summary") or ""),
         " ".join(str(v or "") for v in (tc.get("component_profile_badges") or {}).values()),
         str(tc.get("author_name") or ""),
-        fg_title(tc),
+        format_case_short_label(tc),
         str(tc.get("tested_latency_reduction_tech") or ""),
         format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider")),
         str(tc.get("display_model") or ""),
@@ -1481,8 +1492,9 @@ def _group_cases(
             key = f"app-scene:{tc['tested_app']}|{sc_name}|{cap_str}|{hz}"
             label = f"{tc['tested_app']} · {sc_name}" if sc_name else f"{tc['tested_app']}"
         elif group_by == "tech-version":
-            key = f"tech:{fg_title(tc)}"
-            label = fg_title(tc)
+            t_lbl = format_case_short_label(tc) or "No Pipeline Tech"
+            key = f"tech:{t_lbl}"
+            label = t_lbl
         elif group_by == "status":
             st = str(tc.get("status") or "PLANNED")
             key = f"status:{st}"
@@ -1516,7 +1528,8 @@ def _compare_case_label(tc: dict[str, Any]) -> str:
     app_short = str(tc.get("tested_app") or "").split("(")[0].strip()
     sc_name = str(tc.get("scene_name") or "").strip()
     cp_sum = str(tc.get("component_profiles_summary") or "").strip()
-    bits = [p for p in (app_short, sc_name, cp_sum, fg_title(tc)) if p]
+    pipe_lbl = "" if is_empty_pipeline_case(tc) else format_case_short_label(tc)
+    bits = [p for p in (app_short, sc_name, cp_sum, pipe_lbl) if p]
     return f"#{cid} {' · '.join(bits)}" if bits else f"#{cid}"
 
 
@@ -1524,7 +1537,8 @@ def _compare_run_label(tc: dict[str, Any], run_tag: str) -> str:
     cid = int(tc["id"])
     sc_name = str(tc.get("scene_name") or "").strip()
     cp_sum = str(tc.get("component_profiles_summary") or "").strip()
-    bits = [p for p in (sc_name, cp_sum, fg_title(tc)) if p]
+    pipe_lbl = "" if is_empty_pipeline_case(tc) else format_case_short_label(tc)
+    bits = [p for p in (sc_name, cp_sum, pipe_lbl) if p]
     return f"#{cid} {run_tag} · {' · '.join(bits)}" if bits else f"#{cid} {run_tag}"
 
 
@@ -1977,6 +1991,9 @@ def render_workbench(
         "suppressed_warnings": set(init_suppressed_warnings),
         "group_invariants": {},
         "node_hoisted": {},
+        "node_varying_hw_pills": {},
+        "node_baseline": {},
+        "node_case_ids": {},
         "last_max_depth": 1,
         "last_synced_depth": None,
         "tree_layout_sig": None,
@@ -2076,6 +2093,24 @@ def render_workbench(
         wb["custom_levels"] = list(g_norm_init["custom_levels"])
         wb["smart_collapse"] = bool(g_norm_init["smart_collapse"])
         wb["_grouping_hydrated"] = True
+
+    def _active_laft_preset() -> str:
+        raw = ui_state.get("laft_preset") or wb.get("laft_preset") or getattr(capture_mgr.settings, "laft_preset", DEFAULT_LAFT_PRESET)
+        norm = normalize_laft_preset(raw)
+        wb["laft_preset"] = norm
+        ui_state["laft_preset"] = norm
+        return norm
+
+    def _set_laft_preset(new_preset: str) -> str:
+        norm = normalize_laft_preset(new_preset)
+        wb["laft_preset"] = norm
+        ui_state["laft_preset"] = norm
+        capture_mgr.settings.laft_preset = norm
+        try:
+            capture_mgr.save_settings()
+        except Exception:
+            pass
+        return norm
 
     def _persist_outliner_grouping() -> None:
         g_norm = normalize_outliner_grouping(
@@ -2721,10 +2756,65 @@ def render_workbench(
             safe_notify(f"Deleted test case #{cid_del}", client=client, type="info")
             on_data_changed()
 
+        del_detail = format_case_short_label(tc)
+        del_sub = f"{tc['tested_app']} · {del_detail}" if del_detail else str(tc["tested_app"])
         confirm_dialog(
-            f'Delete test case #{tc["id"]} ({tc["tested_app"]} · {fg_title(tc)}) and all its runs?',
+            f'Delete test case #{tc["id"]} ({del_sub}) and all its runs?',
             _do_delete,
         )
+
+    def _render_baseline_badge(is_explicit: bool, is_auto: bool) -> None:
+        if is_explicit:
+            ui.html(
+                '<span class="ll-base-badge ll-base-badge--explicit" title="Explicit baseline">'
+                '<span class="material-icons" style="font-size:10px;line-height:1;">anchor</span>BASE</span>',
+                sanitize=False,
+            )
+        elif is_auto:
+            ui.html(
+                '<span class="ll-base-badge ll-base-badge--auto" '
+                'title="Auto-detected baseline (sole empty-pipeline case in group)">'
+                '<span class="material-icons" style="font-size:10px;line-height:1;">anchor</span>BASE</span>',
+                sanitize=False,
+            )
+
+    async def set_baseline_for_case(case_id: int, sibling_case_ids: tuple[int, ...] | list[int] | None = None) -> None:
+        cid_b = int(case_id)
+        m_key = f"baseline:{cid_b}"
+        if m_key in pending_mutations:
+            return
+        pending_mutations.add(m_key)
+        client = current_client()
+        sib_list = [int(s) for s in (sibling_case_ids or ())]
+        try:
+            res = await run.io_bound(services.set_case_baseline, cid_b, sib_list)
+        except Exception as exc:
+            safe_notify(f"Failed to set baseline: {exc}", client=client, type="negative")
+            return
+        finally:
+            pending_mutations.discard(m_key)
+        affected = {cid_b, *sib_list, *(int(x) for x in (res.get("cleared_case_ids") or ()))}
+        _notify_case_mutated(affected, structural=False)
+        safe_notify(f"Set #{cid_b} as baseline", client=client, type="positive")
+
+    async def clear_baseline_for_case(case_id: int, sibling_case_ids: tuple[int, ...] | list[int] | None = None) -> None:
+        cid_b = int(case_id)
+        m_key = f"baseline:{cid_b}"
+        if m_key in pending_mutations:
+            return
+        pending_mutations.add(m_key)
+        client = current_client()
+        sib_list = [int(s) for s in (sibling_case_ids or ())]
+        try:
+            await run.io_bound(services.clear_case_baseline, cid_b)
+        except Exception as exc:
+            safe_notify(f"Failed to clear baseline: {exc}", client=client, type="negative")
+            return
+        finally:
+            pending_mutations.discard(m_key)
+        affected = {cid_b, *sib_list}
+        _notify_case_mutated(affected, structural=False)
+        safe_notify(f"Cleared explicit baseline on #{cid_b}", client=client, type="info")
 
     # =========================================================================
     # MASTER-DETAIL SPLIT PANE
@@ -3309,6 +3399,109 @@ def render_workbench(
                 run_overflow_menu.open()
                 run_overflow_menu.run_method("updatePosition")
 
+            # Single shared anchored overflow menu for Outliner case rows (zero per-row NiceGUI menu overhead)
+            case_menu_ctx: dict[str, Any] = {"case_id": None, "group_key": None}
+            case_menu_anchor = ui.element("div").props('id="ll-ol-case-menu-anchor"').style(
+                "position: fixed; left: 0; top: 0; width: 1px; height: 1px; pointer-events: none; z-index: 9999;"
+            )
+            with case_menu_anchor:
+                case_ol_menu = ui.menu().props('no-parent-event anchor="bottom right" self="top right"')
+                with case_ol_menu:
+                    @ui.refreshable
+                    def _render_case_ol_menu_items() -> None:
+                        mcid = case_menu_ctx.get("case_id")
+                        mgk = str(case_menu_ctx.get("group_key") or "")
+                        if mcid is None:
+                            return
+                        tc_m = wb_data["cases_by_id"].get(int(mcid))
+                        if not isinstance(tc_m, dict):
+                            return
+                        cid_m = int(mcid)
+                        cur_proj_m = wb_data["proj"]
+                        sib_ids_m = wb_data["node_case_ids"].get(mgk) or (cid_m,)
+                        osltt_lbl_m = build_osltt_label(tc_m)
+                        is_exp_m = bool(tc_m.get("is_baseline"))
+
+                        if is_exp_m:
+                            async def _ol_clear_base(xid: int = cid_m, sibs: tuple[int, ...] = sib_ids_m) -> None:
+                                case_ol_menu.close()
+                                await clear_baseline_for_case(xid, sibs)
+
+                            with ui.menu_item(on_click=_ol_clear_base):
+                                with ui.row().classes("items-center gap-2 text-xs"):
+                                    ui.icon("anchor", size="14px").classes("ll-text-accent")
+                                    ui.label("Clear Baseline")
+                        else:
+                            async def _ol_set_base(xid: int = cid_m, sibs: tuple[int, ...] = sib_ids_m) -> None:
+                                case_ol_menu.close()
+                                await set_baseline_for_case(xid, sibs)
+
+                            with ui.menu_item(on_click=_ol_set_base):
+                                with ui.row().classes("items-center gap-2 text-xs"):
+                                    ui.icon("anchor", size="14px").classes("ll-text-muted")
+                                    ui.label("Set as Baseline")
+                        ui.separator()
+                        with ui.menu_item(on_click=lambda lbl=osltt_lbl_m: (case_ol_menu.close(), copy_to_clipboard(lbl))):
+                            with ui.row().classes("items-center gap-2 text-xs"):
+                                ui.icon("content_copy", size="14px").classes("ll-text-muted")
+                                ui.label("Copy OSLTT Label")
+                        if on_add_to_compare is not None:
+                            with ui.menu_item(
+                                on_click=lambda cur=tc_m, xid=cid_m: (
+                                    case_ol_menu.close(),
+                                    on_add_to_compare(
+                                        kind="case",
+                                        item_id=xid,
+                                        label=_compare_case_label(cur),
+                                        case_meta=cur,
+                                        sublabel=f"{int(cur.get('run_count') or 0)} runs",
+                                        project_name=str(cur_proj_m.get("name") or ""),
+                                        jump=True,
+                                    ),
+                                )
+                            ):
+                                with ui.row().classes("items-center gap-2 text-xs"):
+                                    ui.icon("compare_arrows", size="14px").classes("ll-text-accent")
+                                    ui.label("Add to Compare & Open")
+                        with ui.menu_item(
+                            on_click=lambda cur=tc_m: (
+                                case_ol_menu.close(),
+                                open_case_dialog(
+                                    pid_int,
+                                    wb_data["ref_data"],
+                                    on_saved=on_case_saved,
+                                    editing_case=cur,
+                                    primary_domain=wb_data["proj"].get("primary_domain"),
+                                ),
+                            )
+                        ):
+                            with ui.row().classes("items-center gap-2 text-xs"):
+                                ui.icon("edit", size="14px").classes("ll-text-muted")
+                                ui.label("Edit Test Case")
+                        ui.separator()
+                        with ui.menu_item(
+                            on_click=lambda cur=tc_m: (case_ol_menu.close(), delete_case(cur))
+                        ).classes("ll-text-danger"):
+                            with ui.row().classes("items-center gap-2 text-xs"):
+                                ui.icon("delete_outline", size="14px")
+                                ui.label("Delete Test Case")
+
+                    _render_case_ol_menu_items()
+
+            def _on_outliner_case_menu_open(e: Any) -> None:
+                detail = (e.args or {}).get("detail") if isinstance(e.args, dict) else None
+                if not isinstance(detail, dict):
+                    return
+                try:
+                    cid_m = int(detail["case_id"])
+                except (KeyError, TypeError, ValueError):
+                    return
+                case_menu_ctx["case_id"] = cid_m
+                case_menu_ctx["group_key"] = str(detail.get("group_key") or "")
+                _render_case_ol_menu_items.refresh()
+                case_ol_menu.open()
+                case_ol_menu.run_method("updatePosition")
+
             def _on_outliner_run_select(e: Any) -> None:
                 detail = (e.args or {}).get("detail") if isinstance(e.args, dict) else None
                 if not isinstance(detail, dict):
@@ -3334,6 +3527,7 @@ def render_workbench(
             tree_scroll.on("ll_undo_move", _on_undo_move_event, ["detail"])
             tree_scroll.on("ll_run_select", _on_outliner_run_select, ["detail"])
             tree_scroll.on("ll_run_menu_open", _on_outliner_run_menu_open, ["detail"])
+            tree_scroll.on("ll_case_menu_open", _on_outliner_case_menu_open, ["detail"])
             tree_scroll.on("ll_group_auto_expand", _on_outliner_group_auto_expand, ["detail"])
             with tree_scroll:
                 @ui.refreshable
@@ -3379,6 +3573,15 @@ def render_workbench(
                                 sel_now = wb["sel"]
                                 cur_inv = wb_data["group_invariants"].get(gk)
                                 cur_hoisted = wb_data["node_hoisted"].get(gk) or frozenset()
+                                cur_varying_hw = (wb_data["node_varying_hw_pills"].get(gk) or {}).get(cid)
+                                cur_base_res = wb_data["node_baseline"].get(gk) or {}
+                                cur_sib_ids = wb_data["node_case_ids"].get(gk) or (cid,)
+                                is_explicit_base = bool(tc.get("is_baseline"))
+                                is_auto_base = (
+                                    (not is_explicit_base)
+                                    and cur_base_res.get("source") == "auto"
+                                    and cur_base_res.get("baseline_case_id") == cid
+                                )
                                 cur_proj = wb_data["proj"]
                                 c_collapsed = cid in wb["collapsed_cases"]
                                 c_selected = sel_now["level"] == 2 and sel_now.get("case_id") == cid
@@ -3418,12 +3621,14 @@ def render_workbench(
                                                     ui.icon("fiber_manual_record", size="6px").classes("opacity-40")
 
                                             ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
+                                            _render_baseline_badge(is_explicit_base, is_auto_base)
                                             with ui.element("div").classes("flex-1 min-w-0 overflow-hidden"):
                                                 render_pipeline_tech_tags(
                                                     tc,
                                                     invariants=cur_inv,
                                                     dark_mode=dark_mode,
                                                     hoisted_dimensions=cur_hoisted,
+                                                    varying_hw_profile_pills=cur_varying_hw,
                                                 )
                                             wb_local_aid = str(wb_data["ref_data"].get("local_author_id") or "")
                                             tc_aid = str(tc.get("author_id") or "")
@@ -3524,48 +3729,13 @@ def render_workbench(
                                                     on_click=lambda xid=cid, armed=is_armed: guarded_arm_case(None if armed else xid),
                                                 ).props("dense no-caps").classes(arm_cls)
 
-                                                with ui.button(icon="more_vert").props(
-                                                    "flat round dense size=xs"
-                                                ).classes("ll-btn-ghost ll-ol-case-arm").tooltip("Case actions"):
-                                                    with ui.menu():
-                                                        with ui.menu_item(on_click=lambda lbl=osltt_lbl: copy_to_clipboard(lbl)):
-                                                            with ui.row().classes("items-center gap-2 text-xs"):
-                                                                ui.icon("content_copy", size="14px").classes("ll-text-muted")
-                                                                ui.label("Copy OSLTT Label")
-                                                        if on_add_to_compare is not None:
-                                                            with ui.menu_item(
-                                                                on_click=lambda cur=tc, xid=cid: on_add_to_compare(
-                                                                    kind="case",
-                                                                    item_id=xid,
-                                                                    label=_compare_case_label(cur),
-                                                                    case_meta=cur,
-                                                                    sublabel=f"{int(cur.get('run_count') or 0)} runs",
-                                                                    project_name=str(cur_proj.get("name") or ""),
-                                                                    jump=True,
-                                                                )
-                                                            ):
-                                                                with ui.row().classes("items-center gap-2 text-xs"):
-                                                                    ui.icon("compare_arrows", size="14px").classes("ll-text-accent")
-                                                                    ui.label("Add to Compare & Open")
-                                                        with ui.menu_item(
-                                                            on_click=lambda cur=tc: open_case_dialog(
-                                                                pid_int,
-                                                                wb_data["ref_data"],
-                                                                on_saved=on_case_saved,
-                                                                editing_case=cur,
-                                                                primary_domain=wb_data["proj"].get("primary_domain"),
-                                                            )
-                                                        ):
-                                                            with ui.row().classes("items-center gap-2 text-xs"):
-                                                                ui.icon("edit", size="14px").classes("ll-text-muted")
-                                                                ui.label("Edit Test Case")
-                                                        ui.separator()
-                                                        with ui.menu_item(
-                                                            on_click=lambda cur=tc: delete_case(cur)
-                                                        ).classes("ll-text-danger"):
-                                                            with ui.row().classes("items-center gap-2 text-xs"):
-                                                                ui.icon("delete_outline", size="14px")
-                                                                ui.label("Delete Test Case")
+                                                ui.html(
+                                                    f'<button type="button" class="ll-ol-icon-btn ll-ol-case-arm material-icons" '
+                                                    f'data-case-menu-btn="1" data-case-id="{cid}" '
+                                                    f'data-group-key="{_html.escape(gk, quote=True)}" '
+                                                    f'title="Case actions">more_vert</button>',
+                                                    sanitize=False,
+                                                )
 
                                     # Level 3: Individual Runs
                                     if not c_collapsed and runs_list:
@@ -3709,6 +3879,9 @@ def render_workbench(
                             )
                             wb_data["group_invariants"][g_key] = grp_inv
                             wb_data["node_hoisted"][g_key] = node["hoisted_dimensions"]
+                            wb_data["node_varying_hw_pills"][g_key] = node.get("varying_hw_profile_pills") or {}
+                            wb_data["node_baseline"][g_key] = node.get("baseline_resolution") or {}
+                            wb_data["node_case_ids"][g_key] = tuple(int(c["id"]) for c in g_all_cases)
 
                             grp_tip_parts = [str(node.get("tooltip") or g_label)]
                             if grp_inv["summary_items"]:
@@ -3919,7 +4092,7 @@ def render_workbench(
                         }};
 
                         el.addEventListener('mousedown', (e) => {{
-                            if (e.target && e.target.closest && e.target.closest('[data-run-menu-btn]')) {{
+                            if (e.target && e.target.closest && e.target.closest('[data-run-menu-btn], [data-case-menu-btn]')) {{
                                 e.stopPropagation();
                                 return;
                             }}
@@ -4042,6 +4215,24 @@ def render_workbench(
                             if (!tgt || !tgt.closest) return;
                             if (tgt.closest('[data-run-drag-grip]')) {{
                                 e.stopPropagation();
+                                return;
+                            }}
+                            const caseMenuBtn = tgt.closest('[data-case-menu-btn]');
+                            if (caseMenuBtn) {{
+                                e.stopPropagation();
+                                e.preventDefault();
+                                const anchor = document.getElementById('ll-ol-case-menu-anchor');
+                                if (anchor) {{
+                                    const rect = caseMenuBtn.getBoundingClientRect();
+                                    anchor.style.left = Math.round(rect.right) + 'px';
+                                    anchor.style.top = Math.round(rect.bottom) + 'px';
+                                }}
+                                el.dispatchEvent(new CustomEvent('ll_case_menu_open', {{
+                                    detail: {{
+                                        case_id: Number(caseMenuBtn.dataset.caseId),
+                                        group_key: String(caseMenuBtn.dataset.groupKey || '')
+                                    }}
+                                }}));
                                 return;
                             }}
                             const menuBtn = tgt.closest('[data-run-menu-btn]');
@@ -4740,14 +4931,18 @@ def render_workbench(
             hoisted_dims = grp_node["hoisted_dimensions"] if grp_node else frozenset()
 
             proj_domain = normalize_project_domain(cur_proj.get("primary_domain"))
-            req_group_domain = normalize_project_domain(wb.get("group_display_metric") or proj_domain)
+            cur_laft_preset = _active_laft_preset()
+            cur_laft_short = str(LAFT_PRESETS[cur_laft_preset]["short"])
+            raw_req_dom = str(wb.get("group_display_metric") or proj_domain).strip().lower()
+            req_group_domain = "laft" if raw_req_dom == "laft" else normalize_project_domain(raw_req_dom)
             measured_all = [c for c in visible_cases if is_case_measured(c)]
 
             # Check which domains actually have data in this group; fall back cleanly if requested has none
             domain_vals_cache: dict[str, dict[int, dict[str, Any]]] = {}
-            for dom_k in ("framerate", "frametime", "latency", "efficiency"):
+            for dom_k in ("framerate", "frametime", "latency", "efficiency", "laft"):
                 domain_vals_cache[dom_k] = {
-                    int(c["id"]): extract_case_group_metric(c, dom_k) for c in measured_all
+                    int(c["id"]): extract_case_group_metric(c, dom_k, laft_preset=cur_laft_preset)
+                    for c in measured_all
                 }
 
             def _domain_has_data(dom_k: str) -> bool:
@@ -4755,12 +4950,12 @@ def render_workbench(
 
             active_group_domain = req_group_domain
             if measured_all and not _domain_has_data(active_group_domain):
-                for fb_dom in ("framerate", "frametime", "latency", "efficiency"):
+                for fb_dom in ("framerate", "frametime", "latency", "efficiency", "laft"):
                     if _domain_has_data(fb_dom):
                         active_group_domain = fb_dom
                         break
 
-            grp_spec = resolve_group_view_metric_spec(active_group_domain)
+            grp_spec = resolve_group_view_metric_spec(active_group_domain, laft_preset=cur_laft_preset)
             grp_vals_by_case = domain_vals_cache[active_group_domain]
             higher_better = bool(grp_spec["higher_is_better"])
             measured = sorted(
@@ -4931,7 +5126,7 @@ def render_workbench(
                     with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
                         if measured:
                             def set_group_display_metric(dom_val: str) -> None:
-                                norm_d = normalize_project_domain(dom_val)
+                                norm_d = "laft" if str(dom_val).strip().lower() == "laft" else normalize_project_domain(dom_val)
                                 if wb.get("group_display_metric") != norm_d:
                                     wb["group_display_metric"] = norm_d
                                     _refresh_detail_safe()
@@ -4943,11 +5138,24 @@ def render_workbench(
                                     ("frametime", "Frametime", "timeline"),
                                     ("latency", "Latency", "timer"),
                                     ("efficiency", "Efficiency", "bolt"),
+                                    ("laft", f"LAFT {cur_laft_short}", "balance"),
                                 )
                                 if _domain_has_data(dk) or dk == active_group_domain
                             ]
                             if len(metric_opts) >= 2:
                                 segmented_toggle(metric_opts, active_group_domain, set_group_display_metric)
+
+                            if active_group_domain == "laft":
+                                def _on_grp_laft_preset(new_p: str) -> None:
+                                    if _active_laft_preset() != normalize_laft_preset(new_p):
+                                        _set_laft_preset(new_p)
+                                        _refresh_detail_safe()
+
+                                segmented_toggle(
+                                    [(pk, str(LAFT_PRESETS[pk]["short"]), None) for pk in LAFT_PRESET_ORDER],
+                                    cur_laft_preset,
+                                    _on_grp_laft_preset,
+                                )
 
                         group_mode = wb.get("group_chart_mode", "range")
                         if group_mode not in ("bars", "range"):
@@ -4990,20 +5198,33 @@ def render_workbench(
                 return
 
             # Upper ECharts Pane (~47%): Bars | Range
+            grp_varying_hw = (
+                compute_varying_hw_profile_pills(visible_cases)
+                if "hw_profile" not in hoisted_dims
+                else {}
+            )
             rev = list(reversed(measured))
             labels = []
             colors_by_id: dict[int, str] = {}
             for c in rev:
+                cid_r = int(c["id"])
+                short_lbl = format_case_short_label(
+                    c,
+                    varying_hw_pills=grp_varying_hw.get(cid_r),
+                    include_app=("tested_app" not in common_set),
+                )
                 extra_tag = ""
-                if "tested_app" not in common_set:
-                    extra_tag = f" ({c['tested_app']})"
-                elif c.get("fg_app_version"):
-                    extra_tag = f" ({c['fg_app_version']})"
-                elif c.get("tested_latency_reduction_tech"):
-                    extra_tag = f" ({c['tested_latency_reduction_tech']})"
-                lbl = f"#{c['id']} {fg_title(c)}{extra_tag}"
+                if not is_empty_pipeline_case(c):
+                    if c.get("fg_app_version") and str(c["fg_app_version"]) not in short_lbl:
+                        extra_tag = f" ({c['fg_app_version']})"
+                    elif (
+                        c.get("tested_latency_reduction_tech")
+                        and str(c["tested_latency_reduction_tech"]) not in short_lbl
+                    ):
+                        extra_tag = f" ({c['tested_latency_reduction_tech']})"
+                lbl = f"#{cid_r} {short_lbl}{extra_tag}".strip()
                 labels.append(lbl)
-                colors_by_id[int(c["id"])] = bar_color_for_case(c)
+                colors_by_id[cid_r] = bar_color_for_case(c)
 
             group_mode = wb.get("group_chart_mode", "range")
             if group_mode not in ("bars", "range"):
@@ -5052,24 +5273,34 @@ def render_workbench(
                     ui.echart(bars_opt, on_point_click=on_bar_click, renderer="svg").classes("ll-echart-box")
 
             # Lower 2-Column Split (~53%): Left Comparison Table (65%) + Right Group Diagnostics (35%)
-            baseline = next(
-                (c for c in chart_measured if not c.get("has_frame_gen")),
-                chart_measured[0] if chart_measured else measured[0],
-            )
-            base_val_raw = grp_vals_by_case.get(int(baseline["id"]), {}).get("value")
+            grp_baseline_res = resolve_group_baseline(visible_cases)
+            base_cid: int | None = grp_baseline_res["baseline_case_id"]
+            base_source: str = str(grp_baseline_res["source"])
+            all_explicit_ids: list[int] = list(grp_baseline_res["all_explicit_ids"])
+            group_case_ids = tuple(int(c["id"]) for c in visible_cases)
+            base_val_raw = grp_vals_by_case.get(base_cid, {}).get("value") if base_cid is not None else None
             base_val: float | None = float(base_val_raw) if base_val_raw is not None else None
             g_dec = int(grp_spec["decimals"])
             g_unit = str(grp_spec["unit"])
             g_tol = float(grp_spec["delta_tol"])
             g_pos_good = bool(grp_spec["positive_delta_is_good"])
             is_lat_group = active_group_domain == "latency"
+            is_laft_group = active_group_domain == "laft"
+            base_laft_dict = grp_vals_by_case.get(base_cid, {}).get("laft") if (is_laft_group and base_cid is not None) else None
+            mixed_laft_sources = is_laft_group and len(
+                {
+                    str(v.get("latency_source"))
+                    for v in grp_vals_by_case.values()
+                    if v.get("latency_source")
+                }
+            ) > 1
 
             # Secondary reference columns complement the active domain without duplicating it
             if active_group_domain == "framerate":
                 ref_col_a, ref_col_b = "Lat ms", "GPU W"
             elif active_group_domain == "frametime":
                 ref_col_a, ref_col_b = "FPS", "GPU W"
-            elif active_group_domain == "efficiency":
+            elif active_group_domain in ("efficiency", "laft"):
                 ref_col_a, ref_col_b = "FPS", "Lat ms"
             else:
                 ref_col_a, ref_col_b = "FPS", "GPU W"
@@ -5077,33 +5308,81 @@ def render_workbench(
             with ui.element("div").classes("ll-lower-split"):
                 # Left 65%: Group Comparison Table
                 with ui.element("div").classes("ll-lower-col ll-lower-col-left").style("flex: 0 0 65%;"):
-                    with ui.row().classes("w-full items-center justify-between ll-col-head"):
+                    with ui.row().classes("w-full items-center justify-between gap-2 ll-col-head flex-wrap"):
                         ui.label("Group Comparison Table (click row to inspect case)").classes("ll-section-label")
-                        base_lbl = (
-                            f"Baseline: #{baseline['id']} ({base_val:.{g_dec}f} {g_unit})"
-                            if base_val is not None
-                            else f"Baseline: #{baseline['id']}"
-                        )
-                        ui.label(base_lbl).classes("ll-num text-[0.6875rem] ll-text-subtle")
+                        if base_cid is not None:
+                            src_tag = "Explicit" if base_source == "explicit" else "Auto"
+                            extra_exp = (
+                                f" · +{len(all_explicit_ids) - 1} in sub-groups"
+                                if len(all_explicit_ids) > 1
+                                else ""
+                            )
+                            base_lbl = (
+                                f"Baseline: #{base_cid} ({base_val:.{g_dec}f} {g_unit}) ({src_tag}){extra_exp}"
+                                if base_val is not None
+                                else f"Baseline: #{base_cid} ({src_tag}){extra_exp}"
+                            )
+                            ui.label(base_lbl).classes("ll-num text-[0.6875rem] ll-text-subtle")
+                        else:
+                            with ui.row().classes("items-center gap-1.5 text-[0.6875rem] ll-text-subtle flex-nowrap"):
+                                ui.label("Baseline: Not set").classes("font-medium")
+                                ui.label("·").classes("opacity-60")
+                                ui.label("Click ⚓ on any row to set baseline").classes("opacity-85")
 
                     with ui.element("div").classes("ll-col-scroll"):
                         with ui.row().classes("w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"):
-                            ui.label("Case").classes("w-11 shrink-0")
+                            ui.label("Case").classes("w-16 shrink-0")
                             ui.label("Tech Stack").classes("flex-1 min-w-0")
                             ui.label("Runs").classes("w-11 text-right shrink-0")
                             ui.label(str(grp_spec["primary_col"])).classes("w-20 text-right shrink-0")
-                            ui.label("Δ Base").classes("w-20 text-right shrink-0")
+                            ui.label("Δ Base").classes(("w-28" if is_laft_group else "w-20") + " text-right shrink-0")
                             ui.label(str(grp_spec["secondary_col"])).classes("w-16 text-right shrink-0")
                             ui.label(ref_col_a).classes("w-14 text-right shrink-0")
                             ui.label(ref_col_b).classes("w-14 text-right shrink-0")
 
                         for c in measured:
                             cid = int(c["id"])
+                            row_is_explicit = bool(c.get("is_baseline"))
+                            row_is_auto = (
+                                (not row_is_explicit)
+                                and (base_source == "auto")
+                                and (base_cid == cid)
+                            )
                             c_gm = grp_vals_by_case.get(cid, {})
                             raw_v = c_gm.get("value")
                             val_f = float(raw_v) if raw_v is not None else None
-                            if val_f is None or base_val is None or cid == int(baseline["id"]) or (is_lat_group and mixed_cls):
+                            d_tip: str | None = None
+                            if is_laft_group:
+                                if base_cid is None or cid == base_cid or base_laft_dict is None or c_gm.get("laft") is None:
+                                    d_txt, d_cls = "—", "ll-text-muted"
+                                else:
+                                    cmp_res = compare_laft_to_baseline(c_gm.get("laft"), base_laft_dict)
+                                    if cmp_res is None:
+                                        d_txt, d_cls = "—", "ll-text-muted"
+                                    elif not cmp_res.get("compatible"):
+                                        d_txt, d_cls = "—", "ll-text-muted"
+                                        d_tip = "N/A (mixed HW E2E & SW PC latency sources)"
+                                    else:
+                                        delta = float(cmp_res["delta_ms"])
+                                        ratio = float(cmp_res["ratio"])
+                                        d_txt = f"{delta:+.2f} ms ({ratio:.2f}×)"
+                                        if abs(delta) <= g_tol:
+                                            d_cls = "ll-text-muted"
+                                        elif delta < 0.0:
+                                            d_cls = "ll-text-positive"
+                                        else:
+                                            d_cls = "ll-text-danger"
+                                        d_tip = f"Δ = {delta:+.2f} ms ({cmp_res['pct_change']:+.1f}%) · Baseline / Case = {ratio:.2f}×"
+                            elif (
+                                base_cid is None
+                                or val_f is None
+                                or base_val is None
+                                or cid == base_cid
+                                or (is_lat_group and mixed_cls)
+                            ):
                                 d_txt, d_cls = "—", "ll-text-muted"
+                                if is_lat_group and mixed_cls and base_cid is not None and cid != base_cid:
+                                    d_tip = "N/A (mixed HW/SW)"
                             else:
                                 delta = val_f - base_val
                                 d_txt = f"{delta:+.{g_dec}f} {g_unit}"
@@ -5122,7 +5401,7 @@ def render_workbench(
                                 ref_a_txt, ref_b_txt = lat_txt, gpu_w
                             elif active_group_domain == "frametime":
                                 ref_a_txt, ref_b_txt = (str(fps_i) if fps_i else "—"), gpu_w
-                            elif active_group_domain == "efficiency":
+                            elif active_group_domain in ("efficiency", "laft"):
                                 ref_a_txt, ref_b_txt = (str(fps_i) if fps_i else "—"), lat_txt
                             else:
                                 ref_a_txt, ref_b_txt = (str(fps_i) if fps_i else "—"), gpu_w
@@ -5130,14 +5409,46 @@ def render_workbench(
                             with ui.row().classes(
                                 "w-full ll-flat-row items-center px-2.5 py-1.5 flex-nowrap gap-2 text-xs cursor-pointer"
                             ).on("click", lambda _e, xid=cid: select_level2(xid)):
-                                ui.label(f"#{cid}").classes("w-11 shrink-0 ll-num ll-text-muted")
+                                with ui.row().classes("w-16 shrink-0 items-center gap-0.5 flex-nowrap"):
+                                    anchor_cls = "ll-base-anchor-btn"
+                                    if row_is_explicit:
+                                        anchor_cls += " ll-base-anchor-btn--explicit"
+                                        anchor_tip = "Explicit baseline — click to clear"
+                                    elif row_is_auto:
+                                        anchor_cls += " ll-base-anchor-btn--auto"
+                                        anchor_tip = "Auto-detected baseline — click to pin explicitly"
+                                    else:
+                                        anchor_tip = "Set as group baseline"
+
+                                    async def _toggle_row_baseline(
+                                        _e: Any = None,
+                                        xid: int = cid,
+                                        was_exp: bool = row_is_explicit,
+                                        sibs: tuple[int, ...] = group_case_ids,
+                                    ) -> None:
+                                        if was_exp:
+                                            await clear_baseline_for_case(xid, sibs)
+                                        else:
+                                            await set_baseline_for_case(xid, sibs)
+
+                                    ui.button(
+                                        icon="anchor",
+                                        color=None,
+                                    ).props(
+                                        f'flat round dense size=xs title={json.dumps(anchor_tip)}'
+                                    ).classes(f"{anchor_cls} shrink-0").on("click.stop", _toggle_row_baseline)
+                                    ui.label(f"#{cid}").classes("ll-num ll-text-muted")
+
                                 with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-wrap"):
-                                    render_pipeline_tech_tags(
+                                    rendered_pills = render_pipeline_tech_tags(
                                         c,
                                         invariants=grp_invariants,
                                         dark_mode=dark_mode,
                                         hoisted_dimensions=hoisted_dims,
+                                        varying_hw_profile_pills=grp_varying_hw.get(cid),
                                     )
+                                    if not rendered_pills:
+                                        ui.label("—").classes("ll-text-subtle")
                                     c_sw = c.get("session_warning")
                                     if (
                                         "same_session" not in sup_w_l1
@@ -5167,9 +5478,11 @@ def render_workbench(
                                                 ui.label(str(sc1_vis[0].get("badge") or "SC Confound"))
                                 ui.label(str(c["run_count"])).classes("w-11 text-right shrink-0 ll-num")
                                 ui.label(f"{val_f:.{g_dec}f} {g_unit}" if val_f is not None else "—").classes("w-20 text-right shrink-0 ll-num font-semibold ll-text")
-                                d_lbl = ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
-                                if is_lat_group and mixed_cls and cid != int(baseline["id"]):
-                                    d_lbl.tooltip("N/A (mixed HW/SW)")
+                                d_lbl = ui.label(d_txt).classes(
+                                    ("w-28" if is_laft_group else "w-20") + f" text-right shrink-0 ll-num {d_cls}"
+                                )
+                                if d_tip:
+                                    d_lbl.tooltip(d_tip)
                                 ui.label(str(c_gm.get("secondary_text") or "—")).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
                                 ui.label(ref_a_txt).classes("w-14 text-right shrink-0 ll-num")
                                 ui.label(ref_b_txt).classes("w-14 text-right shrink-0 ll-num ll-text-muted")
@@ -5179,12 +5492,16 @@ def render_workbench(
                     with ui.row().classes("w-full items-center justify-between ll-col-head"):
                         ui.label("Group Diagnostics").classes("ll-section-label")
                     with ui.column().classes("ll-col-scroll p-3 gap-3"):
-                        if mixed_cls:
+                        if mixed_cls or mixed_laft_sources:
                             with ui.row().classes("w-full items-start gap-2 ll-callout ll-callout-warn text-xs"):
                                 ui.icon("warning_amber", size="15px").classes("ll-text-warning shrink-0 mt-0.5")
                                 ui.label(
                                     "Mixed HW E2E (OSLTT) and SW PC Latency (PresentMon/CFX) in this group. "
-                                    "Use Chart Studio stage filter for apples-to-apples comparisons."
+                                    + (
+                                        "Cross-source LAFT Δ Base deltas are disabled; use Chart Studio Latency Source filter for apples-to-apples comparisons."
+                                        if mixed_laft_sources
+                                        else "Use Chart Studio stage filter for apples-to-apples comparisons."
+                                    )
                                 ).classes("ll-text")
 
                         if grp_om.get("advisory"):
@@ -5428,9 +5745,16 @@ def render_workbench(
                         ).props("flat dense round size=sm").classes("ll-btn-ghost shrink-0").tooltip(
                             "Back to Group"
                         )
-                        ui.label(f"#{cid} {tc['tested_app']} — {fg_title(tc)}").classes(
+                        l2_pipe_title = "" if is_empty_pipeline_case(tc) else format_case_short_label(tc)
+                        l2_title_txt = (
+                            f"#{cid} {tc['tested_app']} — {l2_pipe_title}"
+                            if l2_pipe_title
+                            else f"#{cid} {tc['tested_app']}"
+                        )
+                        ui.label(l2_title_txt).classes(
                             "text-[0.9rem] font-semibold ll-text min-w-0"
                         )
+                        _render_baseline_badge(bool(tc.get("is_baseline")), False)
                         sc_name_l2 = str(tc.get("scene_name") or "").strip()
                         if sc_name_l2:
                             sc_lp_l2 = str(tc.get("scene_load_profile") or "").strip()
@@ -5724,7 +6048,8 @@ def render_workbench(
                         ui.label("KPIs").classes("ll-kpi-rail-vert-label")
                     return
 
-                cards = build_case_kpi_cards(l2_ctx["data"])
+                cur_laft_preset_l2 = _active_laft_preset()
+                cards = build_case_kpi_cards(l2_ctx["data"], laft_preset=cur_laft_preset_l2)
                 cur_metric = str(l2_ctx.get("display_metric") or "latency")
                 with ui.element("div").classes("ll-kpi-rail"):
                     with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap pb-0.5"):
@@ -5739,9 +6064,10 @@ def render_workbench(
 
                     for card in cards:
                         ckey = str(card["key"])
-                        is_active = ckey == cur_metric
+                        is_laft_card = ckey == "laft"
+                        is_active = (not is_laft_card) and (ckey == cur_metric)
                         is_avail = bool(card.get("available"))
-                        can_switch = is_avail and (
+                        can_switch = is_avail and (not is_laft_card) and (
                             ckey == "latency"
                             or (ckey in ("framerate", "frametime") and has_fps_data)
                             or (ckey == "efficiency" and has_eff_data)
@@ -5764,20 +6090,53 @@ def render_workbench(
                                 if is_active
                                 else "text-[0.6875rem] font-medium ll-text-muted"
                             )
-                            ui.label(str(card["title"])).classes(title_cls)
+                            src_tag_txt = str(card.get("source_tag") or "").strip()
+                            src_prefix_lbl: Any = None
+                            src_tag_lbl: Any = None
+                            if is_laft_card:
+                                with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap"):
+                                    with ui.row().classes("items-center gap-1 flex-nowrap min-w-0"):
+                                        ui.label(str(card["title"])).classes(title_cls)
+                                        with ui.button(
+                                            f"{card.get('preset_short') or '2:1'} ▾",
+                                            color=None,
+                                        ).props("flat dense no-caps").classes("ll-laft-preset-btn shrink-0").on(
+                                            "click.stop", lambda: None
+                                        ):
+                                            with ui.menu():
+                                                for pk in LAFT_PRESET_ORDER:
+                                                    pm = LAFT_PRESETS[pk]
+                                                    is_cur_p = pk == cur_laft_preset_l2
+                                                    with ui.menu_item(
+                                                        on_click=lambda xp=pk: (
+                                                            _set_laft_preset(xp),
+                                                            safe_l2_kpi_rail(),
+                                                        )
+                                                    ):
+                                                        ui.label(pm["label"]).classes(
+                                                            "text-xs "
+                                                            + ("font-semibold ll-text-accent" if is_cur_p else "ll-text")
+                                                        )
+                                    if is_avail and src_tag_txt:
+                                        src_cls = (
+                                            "ll-badge ll-badge-warn text-[0.58rem] px-1 py-0 shrink-0"
+                                            if card.get("latency_source") == "sw_pc"
+                                            else "ll-badge ll-badge-ok text-[0.58rem] px-1 py-0 shrink-0"
+                                        )
+                                        src_tag_lbl = ui.label(src_tag_txt).classes(src_cls)
+                            else:
+                                ui.label(str(card["title"])).classes(title_cls)
+
                             val_cls = (
                                 "ll-num text-[0.95rem] font-semibold leading-tight "
                                 + ("ll-text" if is_avail else "ll-text-subtle")
                             )
                             val_lbl = ui.label(str(card["primary_value"])).classes(val_cls)
                             sec_lines = list(card.get("secondary_lines") or ())
-                            src_tag_txt = str(card.get("source_tag") or "").strip()
-                            src_prefix_lbl: Any = None
-                            src_tag_lbl: Any = None
                             sec_lbls: list[Any] = []
                             n_sec_slots = 3 if ckey in ("latency", "framerate", "frametime") else 2
                             for idx_s in range(n_sec_slots):
-                                if idx_s == 0 and src_tag_txt:
+                                if idx_s == 0 and src_tag_txt and not is_laft_card:
                                     with ui.row().classes("items-baseline gap-1 flex-nowrap min-w-0"):
                                         src_prefix_lbl = ui.label(str(card.get("source_prefix") or "Geomean")).classes(
                                             "ll-num text-[0.65rem] leading-snug ll-text-subtle"
@@ -5796,6 +6155,8 @@ def render_workbench(
                         l2_kpi_refs[ckey] = {
                             "available": is_avail,
                             "has_source_tag": bool(src_tag_txt),
+                            "latency_source": card.get("latency_source"),
+                            "preset": card.get("preset"),
                             "src_prefix": src_prefix_lbl,
                             "src_tag": src_tag_lbl,
                             "val": val_lbl,
@@ -5808,7 +6169,7 @@ def render_workbench(
             def _sync_l2_kpi_rail_in_place(fresh_data_in: dict[str, Any]) -> None:
                 if bool(wb.get("kpi_rail_collapsed", False)):
                     return
-                fresh_cards = build_case_kpi_cards(fresh_data_in)
+                fresh_cards = build_case_kpi_cards(fresh_data_in, laft_preset=_active_laft_preset())
                 if len(l2_kpi_refs) != len(fresh_cards):
                     safe_l2_kpi_rail()
                     return
@@ -5818,6 +6179,8 @@ def render_workbench(
                         ref is None
                         or bool(ref["available"]) != bool(card.get("available"))
                         or bool(ref.get("has_source_tag")) != bool(str(card.get("source_tag") or "").strip())
+                        or ref.get("latency_source") != card.get("latency_source")
+                        or ref.get("preset") != card.get("preset")
                         or getattr(ref["val"], "is_deleted", False)
                     ):
                         safe_l2_kpi_rail()
@@ -7177,7 +7540,11 @@ def render_workbench(
                         ),
                         {
                             "level": 2,
-                            "title": f"Case #{cid} · {fg_title(cur_tc)}",
+                            "title": (
+                                f"Case #{cid} · {format_case_short_label(cur_tc)}"
+                                if format_case_short_label(cur_tc)
+                                else f"Case #{cid}"
+                            ),
                             "subtitle": f"{len(runs)} run{'s' if len(runs) != 1 else ''}",
                             "env_confounds": cur_data.get("env_confounds"),
                             "run_environment": None,
@@ -7687,8 +8054,13 @@ def render_workbench(
                                     ui.label("Metric outlier")
 
                         l3_note_prev = format_run_note_preview(r.get("note"))
+                        l3_case_sub = format_case_short_label(tc)
                         with ui.row().classes("items-center gap-1.5 text-[0.72rem] ll-num ll-text-muted flex-wrap"):
-                            ui.label(f"Case #{cid} ({fg_title(tc)}) · Geomean")
+                            ui.label(
+                                f"Case #{cid} ({l3_case_sub}) · Geomean"
+                                if l3_case_sub
+                                else f"Case #{cid} · Geomean"
+                            )
                             ui.label(f"{fmt(r['stats']['geomean'])} ms").classes("ll-text font-semibold")
                             ui.label(f"· Median {fmt(r['stats']['median'])} ms · SD ±{fmt(r['stats']['stddev'])} · Hard:")
                             ui.label(str(hard_cnt)).classes(
@@ -8742,6 +9114,9 @@ def render_workbench(
                 group_by="app-cap-tech",
             )
             wb_data["node_hoisted"][nid_k] = nd["hoisted_dimensions"]
+            wb_data["node_varying_hw_pills"][nid_k] = nd.get("varying_hw_profile_pills") or {}
+            wb_data["node_baseline"][nid_k] = nd.get("baseline_resolution") or {}
+            wb_data["node_case_ids"][nid_k] = tuple(int(c["id"]) for c in (nd.get("all_cases") or ()))
 
         target_ids = {int(x) for x in (affected_case_ids or ())}
         for c in wb_data.get("cases") or ():

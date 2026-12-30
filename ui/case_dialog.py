@@ -495,6 +495,13 @@ def open_case_dialog(
                     placeholder="Auto (Observed) — pin only for Driver A/B",
                 ).props("dense outlined").classes("ll-num")
                 os_sel = ui.select(os_opts, value=_selected("operating_system_id", os_opts), label="Operating System").props("dense outlined")
+                with ui.row().classes("items-center"):
+                    baseline_chk = ui.checkbox(
+                        "Set as Baseline",
+                        value=bool(src.get("is_baseline")) if is_edit else False,
+                    ).props("dense").classes("text-xs ll-text-muted").tooltip(
+                        "Explicitly designate this test case as the comparison baseline (Δ BASE reference)"
+                    )
 
             # 4-Domain Component Profiles (Motherboard, RAM, CPU, GPU) + live interaction preview
             with ui.column().classes("w-full ll-surface-inset ll-border p-2.5 gap-2").style("border-radius: 2px;"):
@@ -596,7 +603,7 @@ def open_case_dialog(
                     ui.label("Pipeline Tech Stack (Reconstruction · Frame Gen · Frame Warp · Latency)").classes(
                         "ll-section-label"
                     )
-                    ui.label("Empty = Pure Baseline").classes("text-[0.6875rem] ll-text-subtle")
+                    ui.label("Empty = No Pipeline Tech").classes("text-[0.6875rem] ll-text-subtle")
 
                 if tech_opts:
                     with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
@@ -651,7 +658,7 @@ def open_case_dialog(
                 @ui.refreshable
                 def stack_list() -> None:
                     if not active_stack_ids:
-                        ui.label("Pure Baseline (no latency tech, frame gen, or frame warp active)").classes(
+                        ui.label("No pipeline stages active (empty tech stack)").classes(
                             "text-xs ll-text-subtle py-1"
                         )
                         return
@@ -762,6 +769,7 @@ def open_case_dialog(
                 "input_action": ((action_in.value or "").strip() or None) if show_lat_state["open"] else None,
                 "tech_config_ids": list(active_stack_ids),
                 "status": status_sel.value,
+                "is_baseline": bool(baseline_chk.value),
             }
 
             try:

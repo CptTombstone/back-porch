@@ -34,6 +34,7 @@ from analysis.frametime_series import (
     encode_float32_series,
 )
 from analysis.misplaced_runs import detect_misplaced_runs
+from analysis.laft import compute_effective_display_frametime
 from analysis.metrics import (
     DEFAULT_CI_TARGET_MODE,
     DEFAULT_CI_TARGET_PCT,
@@ -121,6 +122,7 @@ from catalog_sync import (
 from db import (
     COMPONENT_PROFILE_DOMAINS,
     build_pipeline_config_slug,
+    clear_case_baseline as _clear_case_baseline_conn,
     compact_database_file,
     deduplicate_catalog_slug,
     delete_component_profile as _delete_component_profile_conn,
@@ -129,6 +131,7 @@ from db import (
     get_cfx_frame_count,
     get_component_profile as _get_component_profile_conn,
     get_connection,
+    set_case_baseline as _set_case_baseline_conn,
     get_database_storage_stats,
     get_db_cache_token,
     get_db_instance_id,
@@ -4146,6 +4149,7 @@ def list_test_cases_with_stats(
     for r in rows:
         tc = dict(r)
         cid = int(tc["id"])
+        tc["is_baseline"] = bool(int(tc.get("is_baseline") or 0))
         tc.update(case_hw_ft_agg.get(cid, {}))
         _attach_component_profiles_summary(tc, profiles_by_case.get(cid, {}))
         _attach_stack_summary(tc, stacks_by_case.get(cid, []))
@@ -4658,8 +4662,17 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         "tech_stack_key": stack_key,
         "status": data.get("status", "PLANNED"),
     }
+    if "is_baseline" in data:
+        fields["is_baseline"] = 1 if bool(data.get("is_baseline")) else 0
+    elif test_case_id is None:
+        fields["is_baseline"] = 0
 
     with get_connection() as conn:
+        tc_cols = set(table_columns(conn, "test_case"))
+        if "is_baseline" not in tc_cols:
+            fields.pop("is_baseline", None)
+        if "updated_at" in tc_cols:
+            fields["updated_at"] = _now_iso()
         if version_id is not None:
             v_row = conn.execute(
                 "SELECT application_id FROM application_version WHERE id = ?;", (version_id,)
@@ -4810,6 +4823,59 @@ def update_test_case_status(test_case_id: int, status: str) -> None:
             _touch_project(conn, proj_id)
     if proj_id is not None:
         _mark_services_mutation(affected_project_ids=[proj_id])
+
+
+def set_case_baseline(
+    conn_or_case_id: sqlite3.Connection | int,
+    case_id_or_siblings: int | Sequence[int] | None = None,
+    sibling_case_ids: Sequence[int] | None = None,
+    *,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """Set explicit baseline on a test case, clearing any prior baseline in ``sibling_case_ids``.
+
+    Accepts either ``(conn, case_id, sibling_case_ids=None)`` or ``(case_id, sibling_case_ids=None)``.
+    """
+    if isinstance(conn_or_case_id, sqlite3.Connection):
+        if case_id_or_siblings is None or isinstance(case_id_or_siblings, Sequence):
+            raise TypeError("case_id must be an integer when passing an open sqlite3.Connection.")
+        return _set_case_baseline_conn(
+            conn_or_case_id,
+            int(case_id_or_siblings),
+            sibling_case_ids,
+            updated_at=updated_at,
+        )
+    cid = int(conn_or_case_id)
+    sibs = case_id_or_siblings if not isinstance(case_id_or_siblings, int) else sibling_case_ids
+    with get_connection() as conn:
+        res = _set_case_baseline_conn(conn, cid, sibs, updated_at=updated_at)
+    proj_id = res.get("project_id")
+    if proj_id is not None:
+        _mark_services_mutation(affected_project_ids=[int(proj_id)])
+    return res
+
+
+def clear_case_baseline(
+    conn_or_case_id: sqlite3.Connection | int,
+    case_id: int | None = None,
+    *,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """Clear explicit baseline on a test case.
+
+    Accepts either ``(conn, case_id)`` or ``(case_id,)``.
+    """
+    if isinstance(conn_or_case_id, sqlite3.Connection):
+        if case_id is None:
+            raise TypeError("case_id is required when passing an open sqlite3.Connection.")
+        return _clear_case_baseline_conn(conn_or_case_id, int(case_id), updated_at=updated_at)
+    cid = int(conn_or_case_id)
+    with get_connection() as conn:
+        res = _clear_case_baseline_conn(conn, cid, updated_at=updated_at)
+    proj_id = res.get("project_id")
+    if proj_id is not None:
+        _mark_services_mutation(affected_project_ids=[int(proj_id)])
+    return res
 
 
 def delete_test_case(test_case_id: int) -> None:
@@ -6127,6 +6193,45 @@ def list_test_runs(
 
     agg_display_fps_stats = _compute_agg_source_stats("display")
     agg_present_fps_stats = _compute_agg_source_stats("present")
+
+    # Resolve effective monitor refresh rate for LAFT sub-refresh tearing floor clamping
+    env_hz_vals = [
+        float(r["run_environment"]["display_refresh_hz"])
+        for r in (agg_runs or runs)
+        if isinstance(r.get("run_environment"), dict)
+        and r["run_environment"].get("display_refresh_hz") is not None
+        and float(r["run_environment"]["display_refresh_hz"]) > 0.0
+    ]
+    effective_refresh_hz: float | None = (
+        float(np.median(env_hz_vals))
+        if env_hz_vals
+        else (
+            float(tc_dict["tested_refresh_rate_hz"])
+            if (tc_dict and tc_dict.get("tested_refresh_rate_hz") and float(tc_dict["tested_refresh_rate_hz"]) > 0.0)
+            else None
+        )
+    )
+    disp_chunks_for_laft = [
+        r["display_frametime_array"]
+        for r in fps_source_runs
+        if isinstance(r.get("display_frametime_array"), np.ndarray) and r["display_frametime_array"].size > 0
+    ]
+    if disp_chunks_for_laft:
+        laft_display_ft_stats = compute_effective_display_frametime(
+            np.concatenate(disp_chunks_for_laft),
+            refresh_hz=effective_refresh_hz,
+            clamp_to_refresh=True,
+        )
+    elif isinstance(agg_display_fps_stats, dict):
+        laft_display_ft_stats = compute_effective_display_frametime(
+            None,
+            ft_median_ms=agg_display_fps_stats.get("median_ft_ms") or agg_display_fps_stats.get("avg_ft_ms"),
+            ft_p99_ms=agg_display_fps_stats.get("p99_ft_ms") or agg_display_fps_stats.get("avg_ft_ms"),
+            refresh_hz=effective_refresh_hz,
+            clamp_to_refresh=True,
+        )
+    else:
+        laft_display_ft_stats = None
     has_framerate_data = bool(all_fps_vals or pooled_avg_fps is not None)
     has_efficiency_data = any(
         isinstance(r.get("hw_telemetry"), dict)
@@ -6343,6 +6448,8 @@ def list_test_runs(
         "aggregate_framerate_stats": agg_fps_stats,
         "aggregate_display_framerate_stats": agg_display_fps_stats,
         "aggregate_present_framerate_stats": agg_present_fps_stats,
+        "effective_refresh_hz": effective_refresh_hz,
+        "laft_display_ft_stats": laft_display_ft_stats,
         "has_framerate_data": has_framerate_data,
         "has_efficiency_data": has_efficiency_data,
         "framerate_source": agg_fps_stats["source"],

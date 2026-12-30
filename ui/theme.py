@@ -925,6 +925,51 @@ body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-c
     flex-shrink: 0;
 }
 
+/* Honest Experimental Baseline Badges & 1-Click Anchor Toggle */
+.ll-base-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 4px;
+    height: 16px;
+    border-radius: 2px;
+    font-size: 0.58rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    line-height: 1;
+    text-transform: uppercase;
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+.ll-base-badge--explicit {
+    border: 1px solid var(--ll-accent);
+    color: var(--ll-accent);
+    background-color: transparent;
+}
+.ll-base-badge--auto {
+    border: 1px dashed var(--ll-border-strong);
+    color: var(--ll-text-muted);
+    background-color: transparent;
+}
+.ll-base-anchor-btn {
+    color: var(--ll-text-subtle) !important;
+    opacity: 0.45;
+    transition: opacity 0.12s ease, color 0.12s ease;
+}
+.ll-flat-row:hover .ll-base-anchor-btn,
+.ll-base-anchor-btn:hover {
+    opacity: 1;
+    color: var(--ll-text) !important;
+}
+.ll-base-anchor-btn--explicit {
+    opacity: 1 !important;
+    color: var(--ll-accent) !important;
+}
+.ll-base-anchor-btn--auto {
+    opacity: 0.85 !important;
+    color: var(--ll-text-muted) !important;
+}
+
 /* ==========================================================================
    TAB 2: MASTER-DETAIL WORKBENCH (Outliner + Context-Sensitive ECharts Pane)
    ========================================================================== */
@@ -1599,6 +1644,22 @@ body.body--light .ll-kpi-card-active {
 }
 .ll-kpi-card-empty {
     opacity: 0.56;
+}
+.ll-laft-preset-btn {
+    padding: 0 5px !important;
+    min-height: 17px !important;
+    height: 17px !important;
+    font-size: 0.625rem !important;
+    font-weight: 600;
+    line-height: 1 !important;
+    border-radius: 3px !important;
+    border: 1px solid var(--ll-border-strong) !important;
+    color: var(--ll-text-muted) !important;
+    background-color: var(--ll-surface) !important;
+}
+.ll-laft-preset-btn:hover {
+    border-color: var(--ll-accent) !important;
+    color: var(--ll-text) !important;
 }
 .ll-chart-footer {
     display: flex;

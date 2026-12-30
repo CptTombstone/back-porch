@@ -433,6 +433,128 @@ def ensure_reassignment_timestamps_schema(conn: sqlite3.Connection) -> bool:
     return changed
 
 
+def ensure_test_case_baseline_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently add ``is_baseline`` flag to ``test_case`` for explicit experimental baselines."""
+    tables = table_names(conn)
+    if "test_case" not in tables:
+        return False
+    cols = set(table_columns(conn, "test_case"))
+    if "is_baseline" not in cols:
+        conn.execute(
+            "ALTER TABLE test_case ADD COLUMN is_baseline INTEGER NOT NULL DEFAULT 0 CHECK (is_baseline IN (0, 1));"
+        )
+        return True
+    return False
+
+
+def set_case_baseline(
+    conn: sqlite3.Connection,
+    case_id: int,
+    sibling_case_ids: Sequence[int] | None = None,
+    *,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """Atomically mark ``case_id`` as explicit baseline and clear any prior baseline among ``sibling_case_ids``.
+
+    Bumps ``updated_at`` on every modified ``test_case`` row so ``db_merge.py`` propagates
+    baseline changes cleanly via LWW.
+    """
+    cid = int(case_id)
+    now = str(updated_at or "").strip() or _identity_utc_now_iso()
+    ensure_test_case_baseline_schema(conn)
+    ensure_reassignment_timestamps_schema(conn)
+
+    conn.execute("SAVEPOINT bp_set_case_baseline;")
+    try:
+        row = conn.execute(
+            "SELECT id, project_id, is_baseline FROM test_case WHERE id = ?;",
+            (cid,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Test case #{cid} not found.")
+        proj_id = int(row["project_id"])
+
+        other_sibs = sorted({int(s) for s in (sibling_case_ids or ()) if int(s) != cid})
+        cleared_ids: list[int] = []
+        if other_sibs:
+            for chunk in iter_id_chunks(other_sibs):
+                ph = ", ".join("?" for _ in chunk)
+                to_clear = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        f"SELECT id FROM test_case WHERE id IN ({ph}) AND COALESCE(is_baseline, 0) != 0 ORDER BY id ASC;",
+                        chunk,
+                    ).fetchall()
+                ]
+                if to_clear:
+                    c_ph = ", ".join("?" for _ in to_clear)
+                    conn.execute(
+                        f"UPDATE test_case SET is_baseline = 0, updated_at = ? WHERE id IN ({c_ph});",
+                        [now, *to_clear],
+                    )
+                    cleared_ids.extend(to_clear)
+            cleared_ids.sort()
+
+        conn.execute(
+            "UPDATE test_case SET is_baseline = 1, updated_at = ? WHERE id = ?;",
+            (now, cid),
+        )
+        conn.execute("UPDATE project SET ts_last_modified = ? WHERE id = ?;", (now, proj_id))
+        conn.execute("RELEASE SAVEPOINT bp_set_case_baseline;")
+        return {
+            "baseline_case_id": cid,
+            "cleared_case_ids": cleared_ids,
+            "project_id": proj_id,
+            "updated_at": now,
+        }
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT bp_set_case_baseline;")
+        conn.execute("RELEASE SAVEPOINT bp_set_case_baseline;")
+        raise
+
+
+def clear_case_baseline(
+    conn: sqlite3.Connection,
+    case_id: int,
+    *,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """Atomically clear ``is_baseline`` on ``case_id`` and bump ``updated_at``."""
+    cid = int(case_id)
+    now = str(updated_at or "").strip() or _identity_utc_now_iso()
+    ensure_test_case_baseline_schema(conn)
+    ensure_reassignment_timestamps_schema(conn)
+
+    conn.execute("SAVEPOINT bp_clear_case_baseline;")
+    try:
+        row = conn.execute(
+            "SELECT id, project_id, is_baseline FROM test_case WHERE id = ?;",
+            (cid,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Test case #{cid} not found.")
+        proj_id = int(row["project_id"])
+        was_base = bool(int(row["is_baseline"] or 0))
+
+        conn.execute(
+            "UPDATE test_case SET is_baseline = 0, updated_at = ? WHERE id = ?;",
+            (now, cid),
+        )
+        conn.execute("UPDATE project SET ts_last_modified = ? WHERE id = ?;", (now, proj_id))
+        conn.execute("RELEASE SAVEPOINT bp_clear_case_baseline;")
+        return {
+            "baseline_case_id": None,
+            "cleared_case_ids": [cid] if was_base else [],
+            "case_id": cid,
+            "project_id": proj_id,
+            "updated_at": now,
+        }
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT bp_clear_case_baseline;")
+        conn.execute("RELEASE SAVEPOINT bp_clear_case_baseline;")
+        raise
+
+
 def ensure_warning_prefs_schema(conn: sqlite3.Connection) -> bool:
     """Idempotently create ``project_author_warning_prefs`` for per-(project, author) warning suppression."""
     tables = table_names(conn)
@@ -2448,7 +2570,9 @@ CREATE TABLE test_case__new (
     tech_stack_key                TEXT NOT NULL DEFAULT '',
     status                        TEXT NOT NULL DEFAULT 'PLANNED' CHECK (
         status IN ('PLANNED', 'IN-PROGRESS', 'COMPLETED', 'COMPLETED-PRIVATE')
-    )
+    ),
+    is_baseline                   INTEGER NOT NULL DEFAULT 0 CHECK (is_baseline IN (0, 1)),
+    updated_at                    TEXT
 );
 """
 
@@ -4618,6 +4742,7 @@ def migrate_db(
         ensure_run_environment_schema(conn)
         ensure_hardware_snapshots_schema(conn)
         ensure_reassignment_timestamps_schema(conn)
+        ensure_test_case_baseline_schema(conn)
         ensure_warning_prefs_schema(conn)
         ensure_component_profiles_schema(conn)
         ensure_pipeline_upscaling_schema(conn)

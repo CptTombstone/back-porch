@@ -346,6 +346,7 @@ CREATE TABLE IF NOT EXISTS test_case (
     status                        TEXT NOT NULL DEFAULT 'PLANNED' CHECK (
         status IN ('PLANNED', 'IN-PROGRESS', 'COMPLETED', 'COMPLETED-PRIVATE')
     ),
+    is_baseline                   INTEGER NOT NULL DEFAULT 0 CHECK (is_baseline IN (0, 1)),
     updated_at                    TEXT
 );
 
