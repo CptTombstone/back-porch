@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
+import hashlib
 import json
 import logging
 import os
@@ -388,6 +389,1079 @@ def ensure_run_environment_schema(conn: sqlite3.Connection) -> bool:
     return True
 
 
+def ensure_hardware_snapshots_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently add ``hardware_snapshots`` table and ``test_run.hw_snapshot_hash`` FK column."""
+    tables = table_names(conn)
+    if "test_run" not in tables:
+        return False
+    changed = False
+    if "hardware_snapshots" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hardware_snapshots (
+                snapshot_hash    TEXT PRIMARY KEY,
+                schema_version   INTEGER NOT NULL DEFAULT 1,
+                created_at       TEXT NOT NULL,
+                summary_label    TEXT,
+                config_json      TEXT NOT NULL,
+                raw_sources_json TEXT NOT NULL
+            );
+            """
+        )
+        changed = True
+    run_cols = set(table_columns(conn, "test_run"))
+    if "hw_snapshot_hash" not in run_cols:
+        conn.execute(
+            "ALTER TABLE test_run ADD COLUMN hw_snapshot_hash TEXT REFERENCES hardware_snapshots(snapshot_hash);"
+        )
+        changed = True
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_test_run_hw_snapshot ON test_run(hw_snapshot_hash);")
+    return changed
+
+
+COMPONENT_PROFILE_DOMAINS: tuple[str, ...] = ("motherboard", "ram", "cpu", "gpu")
+
+COMPONENT_SATELLITE_TABLES: dict[str, str] = {
+    "motherboard": "sat_motherboard_profile",
+    "ram": "sat_ram_profile",
+    "cpu": "sat_cpu_profile",
+    "gpu": "sat_gpu_profile",
+}
+
+COMPONENT_SATELLITE_FIELDS: dict[str, tuple[str, ...]] = {
+    "motherboard": ("bios_version", "agesa_version", "bclk_mhz", "bclk_mode", "rebar_enabled", "spread_spectrum"),
+    "ram": ("ram_mts", "mclk_mhz", "uclk_mclk_ratio", "fclk_mhz", "primary_timings", "secondary_timings"),
+    "cpu": ("pbo_mode", "boost_override_mhz", "co_summary", "ppt_w", "tdc_a", "edc_a", "smt_enabled"),
+    "gpu": ("core_offset_mhz", "core_vf_cap_mhz", "mem_offset_mhz", "power_limit_pct", "voltage_mv"),
+}
+
+
+def _norm_domain(domain: Any) -> str:
+    d = str(domain or "").strip().lower()
+    if d not in COMPONENT_SATELLITE_TABLES:
+        raise ValueError(f"Invalid component profile domain: {domain!r}")
+    return d
+
+
+def _norm_opt_text(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s or None
+
+
+def _norm_opt_int(val: Any) -> int | None:
+    if val in (None, "") or isinstance(val, bool):
+        return None
+    iv = int(round(float(val)))
+    return iv if iv > 0 else None
+
+
+def _norm_opt_signed_int(val: Any) -> int | None:
+    if val in (None, "") or isinstance(val, bool):
+        return None
+    return int(round(float(val)))
+
+
+def _norm_opt_float(val: Any) -> float | None:
+    if val in (None, "") or isinstance(val, bool):
+        return None
+    fv = float(val)
+    return round(fv, 3) if fv > 0.0 else None
+
+
+def _norm_opt_flag(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, (int, float)):
+        iv = int(val)
+        if iv in (0, 1):
+            return iv
+        raise ValueError(f"Boolean flag must be 0 or 1, got {val!r}")
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on", "enabled"):
+        return 1
+    if s in ("0", "false", "no", "off", "disabled"):
+        return 0
+    raise ValueError(f"Invalid boolean flag value: {val!r}")
+
+
+def _norm_extra_json(raw: Any) -> str | None:
+    if raw in (None, ""):
+        return None
+    if isinstance(raw, Mapping):
+        clean = {str(k).strip(): v for k, v in raw.items() if str(k).strip() and v not in (None, "")}
+        return json.dumps(clean, sort_keys=True, separators=(",", ":")) if clean else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        parsed = json.loads(s)
+        if not isinstance(parsed, dict):
+            raise ValueError("extra_json must be a JSON object.")
+        clean = {str(k).strip(): v for k, v in parsed.items() if str(k).strip() and v not in (None, "")}
+        return json.dumps(clean, sort_keys=True, separators=(",", ":")) if clean else None
+    raise ValueError("extra_json must be a JSON object or JSON string.")
+
+
+def normalize_component_satellite(domain: str, raw_fields: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Normalize domain-specific satellite fields, preserving explicit ``None`` for absent values."""
+    d = _norm_domain(domain)
+    src = dict(raw_fields) if isinstance(raw_fields, Mapping) else {}
+    if d == "motherboard":
+        bclk_mode = _norm_opt_text(src.get("bclk_mode"))
+        if bclk_mode is not None:
+            bclk_mode = bclk_mode.lower()
+            if bclk_mode not in ("sync", "async_eclk"):
+                raise ValueError(f"Invalid bclk_mode: {bclk_mode!r}")
+        return {
+            "bios_version": _norm_opt_text(src.get("bios_version")),
+            "agesa_version": _norm_opt_text(src.get("agesa_version")),
+            "bclk_mhz": _norm_opt_float(src.get("bclk_mhz")),
+            "bclk_mode": bclk_mode,
+            "rebar_enabled": _norm_opt_flag(src.get("rebar_enabled")),
+            "spread_spectrum": _norm_opt_flag(src.get("spread_spectrum")),
+        }
+    if d == "ram":
+        return {
+            "ram_mts": _norm_opt_int(src.get("ram_mts")),
+            "mclk_mhz": _norm_opt_float(src.get("mclk_mhz")),
+            "uclk_mclk_ratio": _norm_opt_text(src.get("uclk_mclk_ratio")),
+            "fclk_mhz": _norm_opt_float(src.get("fclk_mhz")),
+            "primary_timings": _norm_opt_text(src.get("primary_timings")),
+            "secondary_timings": _norm_opt_text(src.get("secondary_timings")),
+        }
+    if d == "cpu":
+        return {
+            "pbo_mode": _norm_opt_text(src.get("pbo_mode")),
+            "boost_override_mhz": _norm_opt_signed_int(src.get("boost_override_mhz")),
+            "co_summary": _norm_opt_text(src.get("co_summary")),
+            "ppt_w": _norm_opt_float(src.get("ppt_w")),
+            "tdc_a": _norm_opt_float(src.get("tdc_a")),
+            "edc_a": _norm_opt_float(src.get("edc_a")),
+            "smt_enabled": _norm_opt_flag(src.get("smt_enabled")),
+        }
+    return {
+        "core_offset_mhz": _norm_opt_signed_int(src.get("core_offset_mhz")),
+        "core_vf_cap_mhz": _norm_opt_int(src.get("core_vf_cap_mhz")),
+        "mem_offset_mhz": _norm_opt_signed_int(src.get("mem_offset_mhz")),
+        "power_limit_pct": _norm_opt_float(src.get("power_limit_pct")),
+        "voltage_mv": _norm_opt_float(src.get("voltage_mv")),
+    }
+
+
+def compute_component_profile_hash(
+    domain: str,
+    satellite_fields: Mapping[str, Any] | None,
+    extra_json: Any = None,
+) -> str:
+    """Canonical SHA-256 hash over ``(domain, satellite_fields, extra_json)`` for idempotent deduplication."""
+    d = _norm_domain(domain)
+    sat = normalize_component_satellite(d, satellite_fields)
+    canon_sat: dict[str, Any] = {}
+    for k, v in sat.items():
+        if isinstance(v, str):
+            canon_sat[k] = v.strip().lower()
+        elif isinstance(v, float):
+            canon_sat[k] = round(v, 2)
+        else:
+            canon_sat[k] = v
+    ex_str = _norm_extra_json(extra_json)
+    ex_obj = json.loads(ex_str) if ex_str else None
+    payload = {"domain": d, "satellite": canon_sat, "extra": ex_obj}
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def split_legacy_hw_tuning_row(row: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Split a legacy monolithic ``hardware_tuning_profiles`` row into 4-domain component profile specs."""
+    out: dict[str, dict[str, Any]] = {}
+    base_name = _norm_opt_text(row.get("name")) or "Legacy Profile"
+    hw_id = int(row["hardware_id"]) if row.get("hardware_id") not in (None, "") else None
+    notes = _norm_opt_text(row.get("notes"))
+    try:
+        extra_str = _norm_extra_json(row.get("extra_json"))
+    except ValueError:
+        extra_str = None
+    extra_claimed = False
+
+    ram_mts = _norm_opt_int(row.get("ram_mts"))
+    mclk_mhz = _norm_opt_float(row.get("mclk_mhz"))
+    uclk_ratio = _norm_opt_text(row.get("uclk_mclk_ratio"))
+    fclk_mhz = _norm_opt_float(row.get("fclk_mhz"))
+    primary_timings = _norm_opt_text(row.get("primary_timings"))
+    secondary_timings = _norm_opt_text(row.get("secondary_timings"))
+    bios_version = _norm_opt_text(row.get("bios_version"))
+    bclk_mhz = _norm_opt_float(row.get("bclk_mhz"))
+    cpu_tuning = _norm_opt_text(row.get("cpu_tuning"))
+    gpu_tuning = _norm_opt_text(row.get("gpu_tuning"))
+
+    if any(v is not None for v in (ram_mts, mclk_mhz, uclk_ratio, fclk_mhz, primary_timings, secondary_timings)):
+        ram_sat = normalize_component_satellite(
+            "ram",
+            {
+                "ram_mts": ram_mts,
+                "mclk_mhz": mclk_mhz,
+                "uclk_mclk_ratio": uclk_ratio,
+                "fclk_mhz": fclk_mhz,
+                "primary_timings": primary_timings,
+                "secondary_timings": secondary_timings,
+            },
+        )
+        ram_name_bits: list[str] = []
+        if ram_mts:
+            ram_name_bits.append(f"DDR5-{ram_mts}" if ram_mts >= 4400 else f"RAM-{ram_mts}")
+        if uclk_ratio:
+            ram_name_bits.append(uclk_ratio)
+        if primary_timings:
+            digits = re.findall(r"\d+", primary_timings)
+            if digits:
+                ram_name_bits.append(f"CL{digits[0]}")
+        ram_name = base_name if not any(v is not None for v in (bios_version, bclk_mhz, cpu_tuning, gpu_tuning)) else (
+            " ".join(ram_name_bits) or f"{base_name} (RAM)"
+        )
+        out["ram"] = {
+            "domain": "ram",
+            "name": ram_name,
+            "hardware_id": hw_id,
+            "satellite": ram_sat,
+            "extra_json": extra_str,
+            "notes": notes,
+        }
+        extra_claimed = True
+
+    if bios_version is not None or bclk_mhz is not None:
+        bclk_mode: str | None = None
+        if bclk_mhz is not None:
+            if abs(bclk_mhz - 100.0) >= 0.5:
+                if ram_mts is not None and mclk_mhz is not None:
+                    nom_mclk = ram_mts / 2.0
+                    if abs(mclk_mhz - nom_mclk) <= 15.0:
+                        bclk_mode = "async_eclk"
+                    elif abs(mclk_mhz - nom_mclk * (bclk_mhz / 100.0)) <= 20.0:
+                        bclk_mode = "sync"
+                elif mclk_mhz is None and ram_mts is None:
+                    bclk_mode = "sync"
+            else:
+                bclk_mode = "sync"
+        mb_sat = normalize_component_satellite(
+            "motherboard",
+            {
+                "bios_version": bios_version,
+                "bclk_mhz": bclk_mhz,
+                "bclk_mode": bclk_mode,
+            },
+        )
+        mb_bits: list[str] = []
+        if bios_version:
+            mb_bits.append(f"BIOS {bios_version}")
+        if bclk_mhz is not None and abs(bclk_mhz - 100.0) >= 0.5:
+            lbl = "eCLK" if bclk_mode == "async_eclk" else "BCLK"
+            mb_bits.append(f"{lbl} {bclk_mhz:g}")
+        mb_name = base_name if (not out and cpu_tuning is None and gpu_tuning is None) else (
+            " · ".join(mb_bits) or f"{base_name} (Motherboard)"
+        )
+        out["motherboard"] = {
+            "domain": "motherboard",
+            "name": mb_name,
+            "hardware_id": hw_id,
+            "satellite": mb_sat,
+            "extra_json": None if extra_claimed else extra_str,
+            "notes": None if out else notes,
+        }
+        extra_claimed = True
+
+    if cpu_tuning is not None:
+        is_stock = cpu_tuning.lower() == "stock"
+        cpu_sat = normalize_component_satellite(
+            "cpu",
+            {
+                "pbo_mode": "Stock" if is_stock else None,
+                "co_summary": None if is_stock else cpu_tuning,
+            },
+        )
+        out["cpu"] = {
+            "domain": "cpu",
+            "name": cpu_tuning,
+            "hardware_id": hw_id,
+            "satellite": cpu_sat,
+            "extra_json": None if extra_claimed else extra_str,
+            "notes": cpu_tuning if not is_stock else None,
+        }
+        extra_claimed = True
+
+    if gpu_tuning is not None:
+        core_off: int | None = None
+        mem_off: int | None = None
+        cm = re.search(r"([+-]?\d+)\s*(?:mhz\s*)?core", gpu_tuning, re.IGNORECASE)
+        mm = re.search(r"([+-]?\d+)\s*(?:mhz\s*)?mem", gpu_tuning, re.IGNORECASE)
+        if cm:
+            core_off = int(cm.group(1))
+        if mm:
+            mem_off = int(mm.group(1))
+        gpu_sat = normalize_component_satellite(
+            "gpu",
+            {
+                "core_offset_mhz": core_off,
+                "mem_offset_mhz": mem_off,
+            },
+        )
+        out["gpu"] = {
+            "domain": "gpu",
+            "name": gpu_tuning,
+            "hardware_id": hw_id,
+            "satellite": gpu_sat,
+            "extra_json": None if extra_claimed else extra_str,
+            "notes": gpu_tuning if (core_off is None and mem_off is None) else None,
+        }
+        extra_claimed = True
+
+    if not out:
+        # Preserve name-only / extra_json-only legacy records without data loss
+        out["motherboard"] = {
+            "domain": "motherboard",
+            "name": base_name,
+            "hardware_id": hw_id,
+            "satellite": normalize_component_satellite("motherboard", {}),
+            "extra_json": extra_str,
+            "notes": notes,
+        }
+    return out
+
+
+def _populate_profile_provenance(conn: sqlite3.Connection, fields: dict[str, Any]) -> dict[str, Any]:
+    out = dict(fields)
+    if not str(out.get("uid") or "").strip():
+        out["uid"] = generate_uuid7()
+    meta = get_db_meta(conn)
+    tables = table_names(conn)
+    if not str(out.get("origin_instance_id") or "").strip():
+        inst_id = str(meta.get("instance_id") or "").strip() or generate_uuid4()
+        if "db_meta" in tables and not meta.get("instance_id"):
+            set_db_meta(conn, "instance_id", inst_id)
+        out["origin_instance_id"] = inst_id
+    if not str(out.get("author_id") or "").strip():
+        auth_id = str(meta.get("local_author_id") or "").strip()
+        if not auth_id:
+            auth_id, auth_name = load_or_create_local_author()
+            if "hub_author" in tables:
+                upsert_author(conn, auth_id, auth_name)
+            if "db_meta" in tables:
+                set_db_meta(conn, "local_author_id", auth_id)
+        elif "hub_author" in tables:
+            if conn.execute("SELECT 1 FROM hub_author WHERE author_id = ?;", (auth_id,)).fetchone() is None:
+                s_id, s_name = load_or_create_local_author(persist=False)
+                upsert_author(conn, auth_id, s_name if s_id == auth_id else default_author_name())
+        out["author_id"] = auth_id
+    return out
+
+
+def _write_component_satellite(
+    conn: sqlite3.Connection,
+    profile_id: int,
+    domain: str,
+    sat_fields: Mapping[str, Any],
+) -> None:
+    d = _norm_domain(domain)
+    sat_tbl = COMPONENT_SATELLITE_TABLES[d]
+    cols = COMPONENT_SATELLITE_FIELDS[d]
+    norm_sat = normalize_component_satellite(d, sat_fields)
+    all_cols = ("component_profile_id",) + cols
+    ph = ", ".join("?" for _ in all_cols)
+    upd_sql = ", ".join(f"{c} = excluded.{c}" for c in cols)
+    conn.execute(
+        f"""
+        INSERT INTO {sat_tbl} ({', '.join(all_cols)})
+        VALUES ({ph})
+        ON CONFLICT(component_profile_id) DO UPDATE SET {upd_sql};
+        """,
+        [int(profile_id)] + [norm_sat[c] for c in cols],
+    )
+
+
+def create_component_profile(
+    conn: sqlite3.Connection,
+    domain: str,
+    name: str,
+    satellite_fields: Mapping[str, Any] | None = None,
+    *,
+    hardware_id: int | None = None,
+    extra_json: Any = None,
+    notes: str | None = None,
+    uid: str | None = None,
+    author_id: str | None = None,
+    origin_instance_id: str | None = None,
+    created_at: str | None = None,
+) -> int:
+    """Insert a new Hub + Domain Satellite component profile row."""
+    d = _norm_domain(domain)
+    clean_name = _norm_opt_text(name)
+    if not clean_name:
+        raise ValueError("Component Profile name is required.")
+    hw_id = int(hardware_id) if hardware_id not in (None, "") else None
+    ex_str = _norm_extra_json(extra_json)
+    norm_sat = normalize_component_satellite(d, satellite_fields)
+    cfg_hash = compute_component_profile_hash(d, norm_sat, ex_str)
+    now = _identity_utc_now_iso()
+
+    fields: dict[str, Any] = {
+        "domain": d,
+        "name": clean_name,
+        "hardware_id": hw_id,
+        "config_hash": cfg_hash,
+        "extra_json": ex_str,
+        "notes": _norm_opt_text(notes),
+        "created_at": str(created_at or "").strip() or now,
+        "updated_at": now,
+    }
+    if uid:
+        fields["uid"] = uid
+    if author_id:
+        fields["author_id"] = author_id
+    if origin_instance_id:
+        fields["origin_instance_id"] = origin_instance_id
+    fields = _populate_profile_provenance(conn, fields)
+
+    cols = list(fields.keys())
+    ph = ", ".join("?" for _ in cols)
+    cur = conn.execute(
+        f"INSERT INTO component_profiles ({', '.join(cols)}) VALUES ({ph});",
+        [fields[c] for c in cols],
+    )
+    pid = int(cur.lastrowid)
+    _write_component_satellite(conn, pid, d, norm_sat)
+    return pid
+
+
+def update_component_profile(
+    conn: sqlite3.Connection,
+    profile_id: int,
+    *,
+    name: str | None = None,
+    satellite_fields: Mapping[str, Any] | None = None,
+    hardware_id: Any = ...,
+    extra_json: Any = ...,
+    notes: Any = ...,
+) -> int:
+    """Update an existing component profile Hub + Satellite row and recompute ``config_hash``."""
+    cur_prof = get_component_profile(conn, int(profile_id))
+    if cur_prof is None:
+        raise ValueError(f"Component Profile #{profile_id} does not exist.")
+    d = str(cur_prof["domain"])
+    new_name = _norm_opt_text(name) if name is not None else str(cur_prof["name"])
+    if not new_name:
+        raise ValueError("Component Profile name is required.")
+    new_hw = cur_prof.get("hardware_id") if hardware_id is ... else (
+        int(hardware_id) if hardware_id not in (None, "") else None
+    )
+    new_ex = cur_prof.get("extra_json") if extra_json is ... else _norm_extra_json(extra_json)
+    new_notes = cur_prof.get("notes") if notes is ... else _norm_opt_text(notes)
+    new_sat = normalize_component_satellite(
+        d,
+        cur_prof.get("satellite") if satellite_fields is None else satellite_fields,
+    )
+    cfg_hash = compute_component_profile_hash(d, new_sat, new_ex)
+    now = _identity_utc_now_iso()
+
+    conn.execute(
+        """
+        UPDATE component_profiles
+        SET name = ?, hardware_id = ?, config_hash = ?, extra_json = ?, notes = ?, updated_at = ?
+        WHERE id = ?;
+        """,
+        (new_name, new_hw, cfg_hash, new_ex, new_notes, now, int(profile_id)),
+    )
+    _write_component_satellite(conn, int(profile_id), d, new_sat)
+    return int(profile_id)
+
+
+def upsert_component_profile(
+    conn: sqlite3.Connection,
+    data: Mapping[str, Any],
+    profile_id: int | None = None,
+) -> int:
+    """Create or update a component profile from a dict containing hub fields and either a
+    ``satellite`` sub-dict or flat domain columns."""
+    domain = _norm_domain(data.get("domain"))
+    sat_in = data.get("satellite") if isinstance(data.get("satellite"), Mapping) else data
+    if profile_id is not None:
+        existing = get_component_profile(conn, int(profile_id))
+        if existing is None:
+            raise ValueError(f"Component Profile #{profile_id} does not exist.")
+        if str(existing["domain"]) != domain:
+            raise ValueError(
+                f"Cannot change Component Profile #{profile_id} domain from {existing['domain']!r} to {domain!r}."
+            )
+        return update_component_profile(
+            conn,
+            int(profile_id),
+            name=str(data.get("name") or ""),
+            satellite_fields=sat_in,
+            hardware_id=data.get("hardware_id"),
+            extra_json=data.get("extra_json"),
+            notes=data.get("notes"),
+        )
+    return create_component_profile(
+        conn,
+        domain,
+        str(data.get("name") or ""),
+        sat_in,
+        hardware_id=data.get("hardware_id"),
+        extra_json=data.get("extra_json"),
+        notes=data.get("notes"),
+        uid=data.get("uid"),
+        author_id=data.get("author_id"),
+        origin_instance_id=data.get("origin_instance_id"),
+        created_at=data.get("created_at"),
+    )
+
+
+def find_or_create_component_profile(
+    conn: sqlite3.Connection,
+    domain: str,
+    name: str,
+    satellite_fields: Mapping[str, Any] | None = None,
+    *,
+    hardware_id: int | None = None,
+    extra_json: Any = None,
+    notes: str | None = None,
+) -> tuple[int, bool]:
+    """Return ``(profile_id, created)``, matching an existing profile on ``(domain, config_hash)`` first."""
+    d = _norm_domain(domain)
+    ex_str = _norm_extra_json(extra_json)
+    norm_sat = normalize_component_satellite(d, satellite_fields)
+    cfg_hash = compute_component_profile_hash(d, norm_sat, ex_str)
+    hit = conn.execute(
+        "SELECT id FROM component_profiles WHERE domain = ? AND config_hash = ? ORDER BY id ASC LIMIT 1;",
+        (d, cfg_hash),
+    ).fetchone()
+    if hit is not None:
+        return int(hit["id"]), False
+    pid = create_component_profile(
+        conn,
+        d,
+        name,
+        norm_sat,
+        hardware_id=hardware_id,
+        extra_json=ex_str,
+        notes=notes,
+    )
+    return pid, True
+
+
+def delete_component_profile(conn: sqlite3.Connection, profile_id: int) -> None:
+    conn.execute("DELETE FROM component_profiles WHERE id = ?;", (int(profile_id),))
+
+
+def _attach_satellites_bulk(
+    conn: sqlite3.Connection,
+    hub_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not hub_rows:
+        return []
+    ids_by_domain: dict[str, list[int]] = defaultdict(list)
+    for row in hub_rows:
+        ids_by_domain[str(row["domain"])].append(int(row["id"]))
+
+    sat_by_id: dict[int, dict[str, Any]] = {}
+    for d, pids in ids_by_domain.items():
+        sat_tbl = COMPONENT_SATELLITE_TABLES.get(d)
+        if not sat_tbl:
+            continue
+        fields = COMPONENT_SATELLITE_FIELDS[d]
+        for i in range(0, len(pids), 500):
+            chunk = pids[i : i + 500]
+            ph = ", ".join("?" for _ in chunk)
+            for srow in conn.execute(
+                f"SELECT * FROM {sat_tbl} WHERE component_profile_id IN ({ph});",
+                chunk,
+            ):
+                sd = dict(srow)
+                cid = int(sd.pop("component_profile_id"))
+                sat_by_id[cid] = {f: sd.get(f) for f in fields}
+
+    out: list[dict[str, Any]] = []
+    for row in hub_rows:
+        d = str(row["domain"])
+        pid = int(row["id"])
+        fields = COMPONENT_SATELLITE_FIELDS.get(d, ())
+        sat = sat_by_id.get(pid) or {f: None for f in fields}
+        enriched = dict(row)
+        enriched["satellite"] = sat
+        out.append(enriched)
+    return out
+
+
+def get_component_profile(
+    conn: sqlite3.Connection,
+    profile_id: int | None,
+) -> dict[str, Any] | None:
+    if profile_id is None or "component_profiles" not in table_names(conn):
+        return None
+    row = conn.execute(
+        """
+        SELECT cp.*,
+               sp.cpu AS hardware_cpu,
+               sp.gpu AS hardware_gpu,
+               (SELECT COUNT(*) FROM lnk_test_case_profile l WHERE l.component_profile_id = cp.id) AS case_count
+        FROM component_profiles cp
+        LEFT JOIN system_profile sp ON sp.id = cp.hardware_id
+        WHERE cp.id = ?;
+        """,
+        (int(profile_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    return _attach_satellites_bulk(conn, [dict(row)])[0]
+
+
+def list_component_profiles(
+    conn: sqlite3.Connection,
+    *,
+    domain: str | None = None,
+    hardware_id: int | None = None,
+) -> list[dict[str, Any]]:
+    if "component_profiles" not in table_names(conn):
+        return []
+    where: list[str] = []
+    params: list[Any] = []
+    if domain is not None:
+        where.append("cp.domain = ?")
+        params.append(_norm_domain(domain))
+    if hardware_id is not None:
+        where.append("(cp.hardware_id IS NULL OR cp.hardware_id = ?)")
+        params.append(int(hardware_id))
+    where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+    has_auth = schema_has_author_provenance(conn, "component_profiles")
+    auth_sel = "ha.display_name AS author_name," if has_auth else "NULL AS author_name,"
+    auth_join = "LEFT JOIN hub_author ha ON ha.author_id = cp.author_id" if has_auth else ""
+    rows = conn.execute(
+        f"""
+        SELECT cp.*,
+               {auth_sel}
+               sp.cpu AS hardware_cpu,
+               sp.gpu AS hardware_gpu,
+               (SELECT COUNT(*) FROM lnk_test_case_profile l WHERE l.component_profile_id = cp.id) AS case_count
+        FROM component_profiles cp
+        {auth_join}
+        LEFT JOIN system_profile sp ON sp.id = cp.hardware_id
+        {where_sql}
+        ORDER BY CASE cp.domain
+                     WHEN 'motherboard' THEN 0
+                     WHEN 'ram' THEN 1
+                     WHEN 'cpu' THEN 2
+                     WHEN 'gpu' THEN 3
+                     ELSE 4
+                 END ASC,
+                 LOWER(cp.name) ASC,
+                 cp.id ASC;
+        """,
+        params,
+    ).fetchall()
+    return _attach_satellites_bulk(conn, [dict(r) for r in rows])
+
+
+def set_test_case_profiles(
+    conn: sqlite3.Connection,
+    test_case_id: int,
+    domain_to_profile_id: Mapping[str, int | None],
+    *,
+    replace_all: bool = False,
+) -> None:
+    """Set or clear linked component profiles for ``test_case_id`` with strict domain integrity checks.
+
+    When ``replace_all=False`` (default), only domains present as keys in ``domain_to_profile_id``
+    are updated or cleared (leaving omitted domains untouched, ideal for bulk patching).
+    """
+    tc_id = int(test_case_id)
+    target_map: dict[str, int | None] = {}
+    if replace_all:
+        for d in COMPONENT_PROFILE_DOMAINS:
+            target_map[d] = None
+    for k, v in domain_to_profile_id.items():
+        d = _norm_domain(k)
+        target_map[d] = int(v) if v not in (None, "") else None
+
+    for d, pid in target_map.items():
+        if pid is None:
+            conn.execute(
+                "DELETE FROM lnk_test_case_profile WHERE test_case_id = ? AND domain = ?;",
+                (tc_id, d),
+            )
+            continue
+        hit = conn.execute(
+            "SELECT id, domain FROM component_profiles WHERE id = ?;",
+            (pid,),
+        ).fetchone()
+        if hit is None:
+            raise ValueError(f"Component Profile #{pid} does not exist.")
+        actual_domain = str(hit["domain"])
+        if actual_domain != d:
+            raise ValueError(
+                f"Domain mismatch: cannot link {actual_domain!r} profile #{pid} into {d!r} slot."
+            )
+        conn.execute(
+            """
+            INSERT INTO lnk_test_case_profile (test_case_id, domain, component_profile_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(test_case_id, domain) DO UPDATE SET component_profile_id = excluded.component_profile_id;
+            """,
+            (tc_id, d, pid),
+        )
+
+
+def get_profiles_for_cases(
+    conn: sqlite3.Connection,
+    case_ids: Sequence[int],
+) -> dict[int, dict[str, dict[str, Any]]]:
+    """Batch-load linked component profiles (with satellites) for many test cases (zero N+1)."""
+    uniq_ids = sorted({int(cid) for cid in case_ids if cid is not None})
+    out: dict[int, dict[str, dict[str, Any]]] = {cid: {} for cid in uniq_ids}
+    if not uniq_ids or "lnk_test_case_profile" not in table_names(conn):
+        return out
+
+    links: list[tuple[int, str, int]] = []
+    prof_ids: set[int] = set()
+    for i in range(0, len(uniq_ids), 500):
+        chunk = uniq_ids[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"""
+            SELECT test_case_id, domain, component_profile_id
+            FROM lnk_test_case_profile
+            WHERE test_case_id IN ({ph});
+            """,
+            chunk,
+        ):
+            cid = int(r["test_case_id"])
+            dom = str(r["domain"])
+            pid = int(r["component_profile_id"])
+            links.append((cid, dom, pid))
+            prof_ids.add(pid)
+
+    if not prof_ids:
+        return out
+
+    hub_rows: list[dict[str, Any]] = []
+    sorted_pids = sorted(prof_ids)
+    for i in range(0, len(sorted_pids), 500):
+        chunk = sorted_pids[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"""
+            SELECT cp.*,
+                   sp.cpu AS hardware_cpu,
+                   sp.gpu AS hardware_gpu
+            FROM component_profiles cp
+            LEFT JOIN system_profile sp ON sp.id = cp.hardware_id
+            WHERE cp.id IN ({ph});
+            """,
+            chunk,
+        ):
+            hub_rows.append(dict(r))
+
+    prof_by_id = {int(p["id"]): p for p in _attach_satellites_bulk(conn, hub_rows)}
+    for cid, dom, pid in links:
+        prof = prof_by_id.get(pid)
+        if prof is not None:
+            out[cid][dom] = prof
+    return out
+
+
+def get_test_case_profiles(
+    conn: sqlite3.Connection,
+    test_case_id: int,
+) -> dict[str, dict[str, Any]]:
+    return get_profiles_for_cases(conn, [int(test_case_id)]).get(int(test_case_id), {})
+
+
+def ensure_component_profiles_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently create the 4-domain Component Profiles vault (Hub + 4 Satellites + Link)
+    and non-destructively migrate any legacy ``hardware_tuning_profiles`` rows & ``test_case.hw_tuning_id`` links."""
+    tables = table_names(conn)
+    if "test_case" not in tables:
+        return False
+    changed = False
+
+    if "component_profiles" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS component_profiles (
+                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                uid                TEXT,
+                author_id          TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+                origin_instance_id TEXT,
+                domain             TEXT NOT NULL CHECK (domain IN ('motherboard', 'ram', 'cpu', 'gpu')),
+                name               TEXT NOT NULL,
+                hardware_id        INTEGER REFERENCES system_profile(id) ON DELETE SET NULL,
+                config_hash        TEXT NOT NULL,
+                extra_json         TEXT,
+                notes              TEXT,
+                created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            """
+        )
+        changed = True
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_component_profiles_uid ON component_profiles(uid);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_component_profiles_author ON component_profiles(author_id);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_component_profiles_hw ON component_profiles(hardware_id);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_component_profiles_domain_hash ON component_profiles(domain, config_hash);"
+    )
+
+    sat_ddls: tuple[tuple[str, str], ...] = (
+        (
+            "sat_motherboard_profile",
+            """
+            CREATE TABLE IF NOT EXISTS sat_motherboard_profile (
+                component_profile_id INTEGER PRIMARY KEY REFERENCES component_profiles(id) ON DELETE CASCADE,
+                bios_version         TEXT,
+                agesa_version        TEXT,
+                bclk_mhz             REAL CHECK (bclk_mhz IS NULL OR bclk_mhz > 0),
+                bclk_mode            TEXT CHECK (bclk_mode IS NULL OR bclk_mode IN ('sync', 'async_eclk')),
+                rebar_enabled        INTEGER CHECK (rebar_enabled IS NULL OR rebar_enabled IN (0, 1)),
+                spread_spectrum      INTEGER CHECK (spread_spectrum IS NULL OR spread_spectrum IN (0, 1))
+            );
+            """,
+        ),
+        (
+            "sat_ram_profile",
+            """
+            CREATE TABLE IF NOT EXISTS sat_ram_profile (
+                component_profile_id INTEGER PRIMARY KEY REFERENCES component_profiles(id) ON DELETE CASCADE,
+                ram_mts              INTEGER CHECK (ram_mts IS NULL OR ram_mts > 0),
+                mclk_mhz             REAL CHECK (mclk_mhz IS NULL OR mclk_mhz > 0),
+                uclk_mclk_ratio      TEXT,
+                fclk_mhz             REAL CHECK (fclk_mhz IS NULL OR fclk_mhz > 0),
+                primary_timings      TEXT,
+                secondary_timings    TEXT
+            );
+            """,
+        ),
+        (
+            "sat_cpu_profile",
+            """
+            CREATE TABLE IF NOT EXISTS sat_cpu_profile (
+                component_profile_id INTEGER PRIMARY KEY REFERENCES component_profiles(id) ON DELETE CASCADE,
+                pbo_mode             TEXT,
+                boost_override_mhz   INTEGER,
+                co_summary           TEXT,
+                ppt_w                REAL CHECK (ppt_w IS NULL OR ppt_w > 0),
+                tdc_a                REAL CHECK (tdc_a IS NULL OR tdc_a > 0),
+                edc_a                REAL CHECK (edc_a IS NULL OR edc_a > 0),
+                smt_enabled          INTEGER CHECK (smt_enabled IS NULL OR smt_enabled IN (0, 1))
+            );
+            """,
+        ),
+        (
+            "sat_gpu_profile",
+            """
+            CREATE TABLE IF NOT EXISTS sat_gpu_profile (
+                component_profile_id INTEGER PRIMARY KEY REFERENCES component_profiles(id) ON DELETE CASCADE,
+                core_offset_mhz      INTEGER,
+                core_vf_cap_mhz      INTEGER CHECK (core_vf_cap_mhz IS NULL OR core_vf_cap_mhz > 0),
+                mem_offset_mhz       INTEGER,
+                power_limit_pct      REAL CHECK (power_limit_pct IS NULL OR power_limit_pct > 0),
+                voltage_mv           REAL CHECK (voltage_mv IS NULL OR voltage_mv > 0)
+            );
+            """,
+        ),
+    )
+    for tbl_n, ddl in sat_ddls:
+        if tbl_n not in tables:
+            conn.execute(ddl)
+            changed = True
+
+    if "lnk_test_case_profile" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lnk_test_case_profile (
+                test_case_id         INTEGER NOT NULL REFERENCES test_case(id) ON DELETE CASCADE,
+                domain               TEXT NOT NULL CHECK (domain IN ('motherboard', 'ram', 'cpu', 'gpu')),
+                component_profile_id INTEGER NOT NULL REFERENCES component_profiles(id) ON DELETE CASCADE,
+                PRIMARY KEY (test_case_id, domain)
+            );
+            """
+        )
+        changed = True
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_lnk_test_case_profile_prof ON lnk_test_case_profile(component_profile_id);"
+    )
+
+    # Non-destructive migration from legacy monolithic hardware_tuning_profiles -> 4-domain vault
+    tables_now = table_names(conn)
+    tc_cols = set(table_columns(conn, "test_case"))
+    if "hardware_tuning_profiles" in tables_now:
+        legacy_rows = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM hardware_tuning_profiles ORDER BY id ASC;").fetchall()
+        ]
+        legacy_id_to_domains: dict[int, dict[str, int]] = {}
+        for lrow in legacy_rows:
+            lid = int(lrow["id"])
+            split_specs = split_legacy_hw_tuning_row(lrow)
+            dom_ids: dict[str, int] = {}
+            for dom, spec in split_specs.items():
+                pid, _ = find_or_create_component_profile(
+                    conn,
+                    dom,
+                    spec["name"],
+                    spec["satellite"],
+                    hardware_id=spec.get("hardware_id"),
+                    extra_json=spec.get("extra_json"),
+                    notes=spec.get("notes"),
+                )
+                dom_ids[dom] = pid
+            legacy_id_to_domains[lid] = dom_ids
+
+        if "hw_tuning_id" in tc_cols:
+            for tc_r in conn.execute(
+                "SELECT id, hw_tuning_id FROM test_case WHERE hw_tuning_id IS NOT NULL;"
+            ).fetchall():
+                tc_id = int(tc_r["id"])
+                lid = int(tc_r["hw_tuning_id"])
+                dom_map = legacy_id_to_domains.get(lid)
+                if dom_map:
+                    set_test_case_profiles(conn, tc_id, dom_map, replace_all=False)
+
+        changed = True
+
+    if "hw_tuning_id" in tc_cols:
+        conn.execute("DROP INDEX IF EXISTS idx_test_case_hw_tuning;")
+        _rebuild_table_preserve_data(
+            conn,
+            "test_case",
+            "test_case__new",
+            _TEST_CASE_NEW_DDL,
+            post_indexes=(
+                "CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_scene ON test_case(scene_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);",
+                "CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);",
+            ),
+        )
+        changed = True
+
+    if "hardware_tuning_profiles" in table_names(conn):
+        conn.execute("DROP TABLE IF EXISTS hardware_tuning_profiles;")
+        changed = True
+
+    return changed
+
+
+def upsert_hardware_snapshot(
+    conn: sqlite3.Connection,
+    snapshot: Mapping[str, Any],
+) -> str:
+    """Content-addressed idempotent insert into ``hardware_snapshots`` (``INSERT OR IGNORE``).
+
+    Accepts the dictionary returned by ``capture.hw_snapshot.build_hardware_snapshot()``
+    and returns its ``snapshot_hash``.
+    """
+    snap_hash = str(snapshot.get("snapshot_hash") or "").strip()
+    if not snap_hash:
+        raise ValueError("hardware snapshot requires a non-empty 'snapshot_hash'.")
+    schema_ver = int(snapshot.get("schema_version") or 1)
+    created_at = str(snapshot.get("created_at") or "").strip() or _identity_utc_now_iso()
+    summary_raw = snapshot.get("summary_label")
+    summary_label = str(summary_raw).strip() if summary_raw not in (None, "") else None
+
+    config_json = snapshot.get("config_json")
+    if not isinstance(config_json, str):
+        config_obj = snapshot.get("config")
+        if config_obj is None:
+            raise ValueError("hardware snapshot requires 'config_json' or 'config'.")
+        config_json = json.dumps(config_obj, sort_keys=True, separators=(",", ":"))
+
+    raw_sources_json = snapshot.get("raw_sources_json")
+    if not isinstance(raw_sources_json, str):
+        raw_obj = snapshot.get("raw_sources")
+        if raw_obj is None:
+            raw_obj = {}
+        raw_sources_json = json.dumps(raw_obj, sort_keys=True, separators=(",", ":"))
+
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO hardware_snapshots (
+            snapshot_hash, schema_version, created_at, summary_label, config_json, raw_sources_json
+        ) VALUES (?, ?, ?, ?, ?, ?);
+        """,
+        (snap_hash, schema_ver, created_at, summary_label, config_json, raw_sources_json),
+    )
+    return snap_hash
+
+
+def _hydrate_hardware_snapshot_row(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        d["config"] = json.loads(d["config_json"]) if d.get("config_json") else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        d["config"] = {}
+    try:
+        d["raw_sources"] = json.loads(d["raw_sources_json"]) if d.get("raw_sources_json") else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        d["raw_sources"] = {}
+    return d
+
+
+def get_hardware_snapshot(
+    conn: sqlite3.Connection,
+    snapshot_hash: str | None,
+) -> dict[str, Any] | None:
+    """Fetch a single ``hardware_snapshots`` row (with decoded ``config`` and ``raw_sources``)."""
+    clean = str(snapshot_hash or "").strip()
+    if not clean or "hardware_snapshots" not in table_names(conn):
+        return None
+    row = conn.execute(
+        """
+        SELECT snapshot_hash, schema_version, created_at, summary_label, config_json, raw_sources_json
+        FROM hardware_snapshots
+        WHERE snapshot_hash = ?;
+        """,
+        (clean,),
+    ).fetchone()
+    return _hydrate_hardware_snapshot_row(row) if row is not None else None
+
+
+def get_hardware_snapshots_bulk(
+    conn: sqlite3.Connection,
+    snapshot_hashes: Iterable[str],
+) -> dict[str, dict[str, Any]]:
+    """Batch-fetch ``hardware_snapshots`` rows keyed by ``snapshot_hash``."""
+    clean_hashes = [str(h).strip() for h in snapshot_hashes if str(h or "").strip()]
+    if not clean_hashes or "hardware_snapshots" not in table_names(conn):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for chunk in iter_id_chunks(clean_hashes, chunk_size=500):
+        ph = ", ".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"""
+            SELECT snapshot_hash, schema_version, created_at, summary_label, config_json, raw_sources_json
+            FROM hardware_snapshots
+            WHERE snapshot_hash IN ({ph});
+            """,
+            chunk,
+        ).fetchall():
+            out[str(row["snapshot_hash"])] = _hydrate_hardware_snapshot_row(row)
+    return out
+
+
 def ensure_project_target_ci_column(conn: sqlite3.Connection) -> bool:
     """Idempotently add project CI precision columns (`target_ci_moe_ms`, `ci_target_mode`, `ci_target_pct`)."""
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(project);")}
@@ -760,6 +1834,7 @@ def ensure_performance_indexes(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);",
         "CREATE INDEX IF NOT EXISTS idx_test_run_case ON test_run(test_case_id);",
         "CREATE INDEX IF NOT EXISTS idx_test_run_game_session ON test_run(game_session_key);",
+        "CREATE INDEX IF NOT EXISTS idx_test_run_hw_snapshot ON test_run(hw_snapshot_hash);",
         "CREATE INDEX IF NOT EXISTS idx_project_run_queue_proj_block_pos ON project_run_queue(project_id, block_index, position);",
         "CREATE INDEX IF NOT EXISTS idx_project_run_queue_case ON project_run_queue(test_case_id);",
         "CREATE INDEX IF NOT EXISTS idx_project_run_queue_completed_run ON project_run_queue(completed_run_id);",
@@ -2983,6 +4058,8 @@ def migrate_db(
         ensure_frametime_series_schema(conn)
         ensure_compressed_frame_series_schema(conn)
         ensure_run_environment_schema(conn)
+        ensure_hardware_snapshots_schema(conn)
+        ensure_component_profiles_schema(conn)
         ensure_pipeline_upscaling_schema(conn)
         ensure_application_scene_schema(conn)
     ensure_pipeline_tech_config_mode_schema(resolved)

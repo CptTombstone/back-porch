@@ -749,6 +749,17 @@ def build_case_pill_specs(
         and (invariants is None or bool(invariants.get("scene_varies")))
     )
 
+    comp_badges = tc.get("component_profile_badges") if isinstance(tc.get("component_profile_badges"), dict) else {}
+    varying_doms = (
+        set(invariants.get("varying_component_domains") or ())
+        if invariants is not None
+        else {"motherboard", "ram", "cpu", "gpu"}
+    )
+    visible_comp_domains = [
+        dom for dom in ("motherboard", "ram", "cpu", "gpu")
+        if str(comp_badges.get(dom) or "").strip() and (invariants is None or dom in varying_doms)
+    ]
+
     show_ups = bool(ups_stages) and (invariants is None or bool(invariants.get("upscaling_varies")))
     show_den = bool(den_stages) and (invariants is None or bool(invariants.get("denoiser_varies")))
 
@@ -774,6 +785,7 @@ def build_case_pill_specs(
         *,
         extra_cls: str = "",
         tooltip: str | None = None,
+        group: str = "pipeline",
     ) -> None:
         tone = OVERLAY_TAG_TONES_DARK.get(tone_key, OVERLAY_TAG_TONES_DARK["ll-tag-neutral"])
         cls_parts = ["ll-tag"]
@@ -789,10 +801,17 @@ def build_case_pill_specs(
                 "css_class": " ".join(cls_parts),
                 "css_style": None,
                 "tooltip": tooltip,
+                "group": group,
             }
         )
 
-    def _add_color_pill(text: str, clrs: dict[str, str], *, tooltip: str | None = None) -> None:
+    def _add_color_pill(
+        text: str,
+        clrs: dict[str, str],
+        *,
+        tooltip: str | None = None,
+        group: str = "pipeline",
+    ) -> None:
         pills.append(
             {
                 "text": text,
@@ -802,6 +821,7 @@ def build_case_pill_specs(
                 "css_class": "ll-tag",
                 "css_style": pill_style_css(clrs),
                 "tooltip": tooltip,
+                "group": group,
             }
         )
 
@@ -815,6 +835,35 @@ def build_case_pill_specs(
         if sc_notes:
             full_sc_tip = f"{full_sc_tip}\n{sc_notes}"
         _add_tone_pill(scene_name, "ll-badge-info", tooltip=full_sc_tip if (sc_tip or sc_notes) else None)
+
+    if visible_comp_domains:
+        dom_short = {"motherboard": "MB", "ram": "RAM", "cpu": "CPU", "gpu": "GPU"}
+        dom_tones = {
+            "motherboard": "ll-tag-neutral",
+            "ram": "ll-tag-qt1",
+            "cpu": "ll-tag-qt2",
+            "gpu": "ll-tag-qt0",
+        }
+        interactions = tc.get("profile_interactions") if isinstance(tc.get("profile_interactions"), list) else []
+        comp_profs = tc.get("component_profiles") if isinstance(tc.get("component_profiles"), dict) else {}
+        for dom in visible_comp_domains:
+            badge_txt = str(comp_badges.get(dom) or "").strip()
+            p_obj = comp_profs.get(dom) if isinstance(comp_profs.get(dom), dict) else {}
+            sat_d = p_obj.get("satellite") if isinstance(p_obj.get("satellite"), dict) else {}
+            tip_bits: list[str] = [f"{dom_short[dom]}: {badge_txt}"]
+            if dom == "ram" and sat_d.get("primary_timings"):
+                tip_bits.append(f"Timings: {sat_d['primary_timings']}")
+            if dom == "motherboard" and sat_d.get("bclk_mhz"):
+                tip_bits.append(f"BCLK: {sat_d['bclk_mhz']} MHz ({sat_d.get('bclk_mode') or 'unspecified'})")
+            if interactions and dom in ("motherboard", "ram"):
+                tip_bits.extend(str(ix) for ix in interactions)
+            _add_tone_pill(
+                f"{dom_short[dom]}: {badge_txt}" if len(visible_comp_domains) > 1 else badge_txt,
+                dom_tones.get(dom, "ll-tag-qt1"),
+                extra_cls="ll-tag-mono",
+                tooltip="\n".join(tip_bits) if len(tip_bits) > 1 else None,
+                group="hardware",
+            )
 
     if show_ups:
         for st in ups_stages:

@@ -25,7 +25,14 @@ from analysis.settings import (
     is_reconstruction_tech,
     parse_json_dict,
 )
-from db import iter_id_chunks, populate_provenance_fields
+from capture.hw_snapshot import format_component_profile_badge
+from db import (
+    COMPONENT_PROFILE_DOMAINS,
+    get_profiles_for_cases,
+    iter_id_chunks,
+    populate_provenance_fields,
+    set_test_case_profiles,
+)
 from identity import format_hardware_owner_label
 
 
@@ -1204,6 +1211,44 @@ def _load_peripherals(ref_data: dict[str, Any], _parent: Any = None) -> list[tup
     ]
 
 
+PROFILE_FIELD_TO_DOMAIN: dict[str, str] = {
+    "mb_profile_id": "motherboard",
+    "ram_profile_id": "ram",
+    "cpu_profile_id": "cpu",
+    "gpu_profile_id": "gpu",
+}
+DOMAIN_TO_PROFILE_FIELD: dict[str, str] = {v: k for k, v in PROFILE_FIELD_TO_DOMAIN.items()}
+
+
+def _make_domain_profile_loader(domain: str) -> Callable[[dict[str, Any], Any], list[tuple[Any, str]]]:
+    def _loader(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
+        profs = [
+            p
+            for p in (ref_data.get("component_profiles") or [])
+            if str(p.get("domain") or "").lower() == domain
+        ]
+        return [(None, "Untracked (None)")] + [
+            (int(p["id"]), format_component_profile_badge(p, domain=domain) or f"Profile #{p['id']}")
+            for p in profs
+        ]
+
+    return _loader
+
+
+def _format_domain_profile_entity(val: Any, ref_data: dict[str, Any] | None, domain: str) -> str:
+    profs = [
+        p
+        for p in ((ref_data or {}).get("component_profiles") or [])
+        if str(p.get("domain") or "").lower() == domain
+    ]
+    return _format_entity(
+        val,
+        profs,
+        lambda p: format_component_profile_badge(p, domain=domain) or f"Profile #{p['id']}",
+        none_txt="Untracked",
+    )
+
+
 def _load_tech_configs(ref_data: dict[str, Any], _parent: Any = None) -> list[tuple[Any, str]]:
     out: list[tuple[Any, str]] = [((), "Pure Baseline")]
     for c in ref_data.get("pipeline_tech_configs") or []:
@@ -1353,6 +1398,42 @@ CASE_FIELD_REGISTRY: tuple[CaseFieldSpec, ...] = (
         ),
     ),
     CaseFieldSpec(
+        key="mb_profile_id",
+        label="Motherboard Profile",
+        kind="entity",
+        default_mode="const",
+        nullable=True,
+        options_loader=_make_domain_profile_loader("motherboard"),
+        formatter=lambda v, rd: _format_domain_profile_entity(v, rd, "motherboard"),
+    ),
+    CaseFieldSpec(
+        key="ram_profile_id",
+        label="RAM Profile",
+        kind="entity",
+        default_mode="const",
+        nullable=True,
+        options_loader=_make_domain_profile_loader("ram"),
+        formatter=lambda v, rd: _format_domain_profile_entity(v, rd, "ram"),
+    ),
+    CaseFieldSpec(
+        key="cpu_profile_id",
+        label="CPU Profile",
+        kind="entity",
+        default_mode="const",
+        nullable=True,
+        options_loader=_make_domain_profile_loader("cpu"),
+        formatter=lambda v, rd: _format_domain_profile_entity(v, rd, "cpu"),
+    ),
+    CaseFieldSpec(
+        key="gpu_profile_id",
+        label="GPU Profile",
+        kind="entity",
+        default_mode="const",
+        nullable=True,
+        options_loader=_make_domain_profile_loader("gpu"),
+        formatter=lambda v, rd: _format_domain_profile_entity(v, rd, "gpu"),
+    ),
+    CaseFieldSpec(
         key="gpu_driver_version",
         label="GPU Driver Version",
         kind="text",
@@ -1433,6 +1514,17 @@ def _extract_case_field_value(tc: dict[str, Any], key: str) -> Any:
         v = tc.get("gpu_driver_version")
         s = str(v).strip() if v is not None else ""
         return s or None
+    if key in PROFILE_FIELD_TO_DOMAIN:
+        dom = PROFILE_FIELD_TO_DOMAIN[key]
+        v = tc.get(key)
+        if v is None:
+            cp_ids = tc.get("component_profile_ids")
+            if isinstance(cp_ids, dict):
+                v = cp_ids.get(dom)
+            elif isinstance(tc.get("component_profiles"), dict):
+                prof = tc["component_profiles"].get(dom)
+                v = prof.get("id") if isinstance(prof, dict) else None
+        return int(v) if v not in (None, "") else None
     if key in (
         "application_id",
         "application_version_id",
@@ -1465,6 +1557,7 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
     os_id = int(os_raw) if os_raw not in (None, "") else None
     sys_raw = row.get("system_profile_id")
     sys_id = int(sys_raw) if sys_raw not in (None, "") else None
+    prof_sig = tuple(_extract_case_field_value(row, DOMAIN_TO_PROFILE_FIELD[d]) for d in COMPONENT_PROFILE_DOMAINS)
     drv_raw = row.get("gpu_driver_version")
     drv_norm = (str(drv_raw).strip() or None) if drv_raw is not None else None
     periph_raw = row.get("peripheral_id")
@@ -1486,6 +1579,7 @@ def case_condition_signature(row: dict[str, Any]) -> tuple[Any, ...]:
         overrides_str,
         os_id,
         sys_id,
+        prof_sig,
         drv_norm,
         int(row["display_id"]),
         periph_id,
@@ -1601,6 +1695,10 @@ def build_bulk_patch(
             "scene_id",
             "display_id",
             "system_profile_id",
+            "mb_profile_id",
+            "ram_profile_id",
+            "cpu_profile_id",
+            "gpu_profile_id",
             "operating_system_id",
             "peripheral_id",
         ):
@@ -1704,8 +1802,9 @@ def build_bulk_patch(
         if "tested_v_sync_provider" not in changed_keys and initial_summary.get("tested_v_sync_provider") is not None:
             changed_keys.append("tested_v_sync_provider")
 
-    # --- Translate to SQL columns + human-readable patch summary ---
+    # --- Translate to SQL columns + link-table patches + human-readable patch summary ---
     db_fields: dict[str, Any] = {}
+    component_profile_updates: dict[str, int | None] = {}
     tech_config_ids: tuple[int, ...] | None = None
     summary_lines: list[str] = []
 
@@ -1724,6 +1823,8 @@ def build_bulk_patch(
             tech_config_ids = val
         elif k == "tested_vrr_condition":
             db_fields["tested_vrr_condition"] = 1 if val else 0
+        elif k in PROFILE_FIELD_TO_DOMAIN:
+            component_profile_updates[PROFILE_FIELD_TO_DOMAIN[k]] = val
         else:
             db_fields[k] = val
 
@@ -1732,6 +1833,7 @@ def build_bulk_patch(
 
     return {
         "fields": db_fields,
+        "component_profile_updates": component_profile_updates,
         "tech_config_ids": tech_config_ids,
         "changed_keys": changed_keys,
         "summary_lines": summary_lines,
@@ -1967,6 +2069,10 @@ def generate_matrix_permutations(
             "display_id": int(disp_raw),
             "operating_system_id": int(merged["operating_system_id"]) if merged.get("operating_system_id") not in (None, "") else None,
             "system_profile_id": int(merged["system_profile_id"]) if merged.get("system_profile_id") not in (None, "") else None,
+            "mb_profile_id": int(merged["mb_profile_id"]) if merged.get("mb_profile_id") not in (None, "") else None,
+            "ram_profile_id": int(merged["ram_profile_id"]) if merged.get("ram_profile_id") not in (None, "") else None,
+            "cpu_profile_id": int(merged["cpu_profile_id"]) if merged.get("cpu_profile_id") not in (None, "") else None,
+            "gpu_profile_id": int(merged["gpu_profile_id"]) if merged.get("gpu_profile_id") not in (None, "") else None,
             "gpu_driver_version": drv_val,
             "peripheral_id": int(merged["peripheral_id"]) if merged.get("peripheral_id") not in (None, "") else None,
             "tested_resolution_w": res_w,
@@ -2019,10 +2125,15 @@ def load_project_case_signatures(conn: sqlite3.Connection, project_id: int) -> s
         ):
             stack_by_case[int(lnk["test_case_id"])].append(int(lnk["tech_config_id"]))
 
+    profs_by_case = get_profiles_for_cases(conn, cids)
     sigs: set[tuple[Any, ...]] = set()
     for r in rows:
         d = dict(r)
-        d["tech_config_ids"] = stack_by_case.get(int(d["id"]), [])
+        cid = int(d["id"])
+        d["tech_config_ids"] = stack_by_case.get(cid, [])
+        c_profs = profs_by_case.get(cid, {})
+        for dom, fkey in DOMAIN_TO_PROFILE_FIELD.items():
+            d[fkey] = int(c_profs[dom]["id"]) if dom in c_profs else None
         sigs.add(case_condition_signature(d))
     return sigs
 
@@ -2034,12 +2145,18 @@ def apply_bulk_patch(
 ) -> int:
     """
     Atomically apply an explicit bulk patch to `case_ids` on an open SQLite connection.
-    Only columns present in `patch['fields']` (and optional `tech_config_ids`) are modified.
+    Only columns present in `patch['fields']`, optional `tech_config_ids`, and optional
+    per-domain `component_profile_updates` are modified (untouched domains are never clobbered).
     """
     unique_ids = sorted({int(cid) for cid in case_ids})
     fields = dict(patch.get("fields") or {})
     tech_ids = patch.get("tech_config_ids")
-    if not unique_ids or (not fields and tech_ids is None):
+    profile_updates: dict[str, int | None] = dict(patch.get("component_profile_updates") or {})
+    for p_fkey, dom in PROFILE_FIELD_TO_DOMAIN.items():
+        if p_fkey in fields:
+            raw_v = fields.pop(p_fkey)
+            profile_updates[dom] = int(raw_v) if raw_v not in (None, "") else None
+    if not unique_ids or (not fields and tech_ids is None and not profile_updates):
         return 0
 
     rows: list[sqlite3.Row] = []
@@ -2169,6 +2286,10 @@ def apply_bulk_patch(
                 "INSERT INTO lnk_case_tech_config (test_case_id, tech_config_id, pipeline_order) VALUES (?, ?, ?);",
                 link_rows,
             )
+
+    if profile_updates:
+        for cid in unique_ids:
+            set_test_case_profiles(conn, cid, profile_updates, replace_all=False)
 
     now = _now_iso()
     for pid_proj in {int(r["project_id"]) for r in rows}:
@@ -2306,6 +2427,12 @@ def create_planned_cases(
                 "INSERT INTO lnk_case_tech_config (test_case_id, tech_config_id, pipeline_order) VALUES (?, ?, ?);",
                 [(new_id, cfg_id, idx) for idx, cfg_id in enumerate(tech_ids, start=1)],
             )
+        prof_map_row = {
+            dom: _extract_case_field_value(row, fkey)
+            for dom, fkey in DOMAIN_TO_PROFILE_FIELD.items()
+        }
+        if any(v is not None for v in prof_map_row.values()):
+            set_test_case_profiles(conn, new_id, prof_map_row, replace_all=True)
         existing_sigs.add(sig)
         created_ids.append(new_id)
 

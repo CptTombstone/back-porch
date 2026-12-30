@@ -89,6 +89,66 @@ CREATE TABLE IF NOT EXISTS system_profile (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_system_profile_uid ON system_profile(uid);
 CREATE INDEX IF NOT EXISTS idx_system_profile_author ON system_profile(author_id);
 
+CREATE TABLE IF NOT EXISTS component_profiles (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                TEXT,
+    author_id          TEXT REFERENCES hub_author(author_id) ON DELETE SET NULL,
+    origin_instance_id TEXT,
+    domain             TEXT NOT NULL CHECK (domain IN ('motherboard', 'ram', 'cpu', 'gpu')),
+    name               TEXT NOT NULL,
+    hardware_id        INTEGER REFERENCES system_profile(id) ON DELETE SET NULL,
+    config_hash        TEXT NOT NULL,
+    extra_json         TEXT,
+    notes              TEXT,
+    created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_component_profiles_uid ON component_profiles(uid);
+CREATE INDEX IF NOT EXISTS idx_component_profiles_author ON component_profiles(author_id);
+CREATE INDEX IF NOT EXISTS idx_component_profiles_hw ON component_profiles(hardware_id);
+CREATE INDEX IF NOT EXISTS idx_component_profiles_domain_hash ON component_profiles(domain, config_hash);
+
+CREATE TABLE IF NOT EXISTS sat_motherboard_profile (
+    component_profile_id INTEGER PRIMARY KEY REFERENCES component_profiles(id) ON DELETE CASCADE,
+    bios_version         TEXT,
+    agesa_version        TEXT,
+    bclk_mhz             REAL CHECK (bclk_mhz IS NULL OR bclk_mhz > 0),
+    bclk_mode            TEXT CHECK (bclk_mode IS NULL OR bclk_mode IN ('sync', 'async_eclk')),
+    rebar_enabled        INTEGER CHECK (rebar_enabled IS NULL OR rebar_enabled IN (0, 1)),
+    spread_spectrum      INTEGER CHECK (spread_spectrum IS NULL OR spread_spectrum IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS sat_ram_profile (
+    component_profile_id INTEGER PRIMARY KEY REFERENCES component_profiles(id) ON DELETE CASCADE,
+    ram_mts              INTEGER CHECK (ram_mts IS NULL OR ram_mts > 0),
+    mclk_mhz             REAL CHECK (mclk_mhz IS NULL OR mclk_mhz > 0),
+    uclk_mclk_ratio      TEXT,
+    fclk_mhz             REAL CHECK (fclk_mhz IS NULL OR fclk_mhz > 0),
+    primary_timings      TEXT,
+    secondary_timings    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sat_cpu_profile (
+    component_profile_id INTEGER PRIMARY KEY REFERENCES component_profiles(id) ON DELETE CASCADE,
+    pbo_mode             TEXT,
+    boost_override_mhz   INTEGER,
+    co_summary           TEXT,
+    ppt_w                REAL CHECK (ppt_w IS NULL OR ppt_w > 0),
+    tdc_a                REAL CHECK (tdc_a IS NULL OR tdc_a > 0),
+    edc_a                REAL CHECK (edc_a IS NULL OR edc_a > 0),
+    smt_enabled          INTEGER CHECK (smt_enabled IS NULL OR smt_enabled IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS sat_gpu_profile (
+    component_profile_id INTEGER PRIMARY KEY REFERENCES component_profiles(id) ON DELETE CASCADE,
+    core_offset_mhz      INTEGER,
+    core_vf_cap_mhz      INTEGER CHECK (core_vf_cap_mhz IS NULL OR core_vf_cap_mhz > 0),
+    mem_offset_mhz       INTEGER,
+    power_limit_pct      REAL CHECK (power_limit_pct IS NULL OR power_limit_pct > 0),
+    voltage_mv           REAL CHECK (voltage_mv IS NULL OR voltage_mv > 0)
+);
+
 CREATE TABLE IF NOT EXISTS display (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     uid                TEXT,
@@ -311,10 +371,29 @@ CREATE TABLE IF NOT EXISTS lnk_case_tech_config (
 
 CREATE INDEX IF NOT EXISTS idx_lnk_case_tech_cfg ON lnk_case_tech_config(tech_config_id);
 
+CREATE TABLE IF NOT EXISTS lnk_test_case_profile (
+    test_case_id         INTEGER NOT NULL REFERENCES test_case(id) ON DELETE CASCADE,
+    domain               TEXT NOT NULL CHECK (domain IN ('motherboard', 'ram', 'cpu', 'gpu')),
+    component_profile_id INTEGER NOT NULL REFERENCES component_profiles(id) ON DELETE CASCADE,
+    PRIMARY KEY (test_case_id, domain)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lnk_test_case_profile_prof ON lnk_test_case_profile(component_profile_id);
+
 
 -- ============================================================================
 -- 2. EXECUTION & LINKING (Logical Run Grouping + Cross-Project Capture Sharing)
 -- ============================================================================
+
+-- Content-addressed immutable hardware & tuning configuration snapshots (SMBIOS + HWiNFO64)
+CREATE TABLE IF NOT EXISTS hardware_snapshots (
+    snapshot_hash    TEXT PRIMARY KEY,
+    schema_version   INTEGER NOT NULL DEFAULT 1,
+    created_at       TEXT NOT NULL,
+    summary_label    TEXT,
+    config_json      TEXT NOT NULL,
+    raw_sources_json TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS test_run (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -332,13 +411,15 @@ CREATE TABLE IF NOT EXISTS test_run (
     scaler_exe           TEXT,
     scaler_pid           INTEGER,
     scaler_start_time_ms INTEGER,
-    scaler_session_key   TEXT
+    scaler_session_key   TEXT,
+    hw_snapshot_hash     TEXT REFERENCES hardware_snapshots(snapshot_hash)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_test_run_uid ON test_run(uid);
 CREATE INDEX IF NOT EXISTS idx_test_run_author ON test_run(author_id);
 CREATE INDEX IF NOT EXISTS idx_test_run_case ON test_run(test_case_id);
 CREATE INDEX IF NOT EXISTS idx_test_run_game_session ON test_run(game_session_key);
+CREATE INDEX IF NOT EXISTS idx_test_run_hw_snapshot ON test_run(hw_snapshot_hash);
 
 CREATE TABLE IF NOT EXISTS project_run_queue (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,

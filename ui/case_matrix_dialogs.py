@@ -41,6 +41,11 @@ from analysis.settings import (
     model_preset_suggestions_for_tech,
     suggest_model_variant_for_preset,
 )
+from capture.hw_snapshot import (
+    COMPONENT_DOMAIN_LABELS,
+    format_component_profile_badge,
+    resolve_effective_profiles,
+)
 import services
 from ui.colors import VENDOR_COLORS, vendor_family_for_tech
 from ui.helpers import (
@@ -54,7 +59,7 @@ from ui.helpers import (
     safe_notify,
     segmented_toggle,
 )
-from ui.refs_dialog import open_preset_editor_dialog
+from ui.refs_dialog import open_component_profile_dialog, open_preset_editor_dialog
 
 
 _TECH_MODES: list[str] = list(TECH_MODES)
@@ -1027,6 +1032,24 @@ def build_bulk_edit_select_options(
         allow_mixed=(initial_summary.get("system_profile_id") is MIXED_SENTINEL),
         allow_none=True,
     )
+    all_cp = rd.get("component_profiles") or []
+    cp_opts_by_key: dict[str, dict[Any, str]] = {}
+    for fk, dom in (
+        ("mb_profile_id", "motherboard"),
+        ("ram_profile_id", "ram"),
+        ("cpu_profile_id", "cpu"),
+        ("gpu_profile_id", "gpu"),
+    ):
+        cp_opts_by_key[fk] = _bulk_select_opts(
+            [
+                (int(p["id"]), format_component_profile_badge(p, domain=dom) or f"Profile #{p['id']}")
+                for p in all_cp
+                if str(p.get("domain") or "").lower() == dom
+            ],
+            allow_mixed=(initial_summary.get(fk) is MIXED_SENTINEL),
+            allow_none=True,
+            none_label="Untracked (None)",
+        )
     os_opts = _bulk_select_opts(
         hw_maps["os"],
         allow_mixed=(initial_summary.get("operating_system_id") is MIXED_SENTINEL),
@@ -1068,6 +1091,10 @@ def build_bulk_edit_select_options(
         "scene_id": scene_opts,
         "display_id": disp_opts,
         "system_profile_id": sys_opts,
+        "mb_profile_id": cp_opts_by_key["mb_profile_id"],
+        "ram_profile_id": cp_opts_by_key["ram_profile_id"],
+        "cpu_profile_id": cp_opts_by_key["cpu_profile_id"],
+        "gpu_profile_id": cp_opts_by_key["gpu_profile_id"],
         "operating_system_id": os_opts,
         "peripheral_id": periph_opts,
         "tested_v_sync_condition": vsync_opts,
@@ -1165,6 +1192,10 @@ def open_bulk_edit_group_dialog(
             scene_opts, sc_sel_val = sel_specs["scene_id"]
             disp_opts, disp_sel_val = sel_specs["display_id"]
             sys_opts, sys_sel_val = sel_specs["system_profile_id"]
+            mb_opts, mb_sel_val = sel_specs["mb_profile_id"]
+            ram_opts, ram_sel_val = sel_specs["ram_profile_id"]
+            cpu_opts, cpu_sel_val = sel_specs["cpu_profile_id"]
+            gpu_opts, gpu_sel_val = sel_specs["gpu_profile_id"]
             os_opts, os_sel_val = sel_specs["operating_system_id"]
             periph_opts, periph_sel_val = sel_specs["peripheral_id"]
             vsync_opts, vsync_sel_val = sel_specs["tested_v_sync_condition"]
@@ -1501,7 +1532,61 @@ def open_bulk_edit_group_dialog(
                         value=periph_sel_val,
                         label="Peripheral",
                         on_change=lambda e: (ed.__setitem__("peripheral_id", _from_sel(e.value)), patch_footer.refresh()),
-                    ).props("dense outlined").classes("col-span-2")
+                    ).props("dense outlined")
+
+                # 4-Domain Component Profiles (independent per-domain bulk patching)
+                with ui.column().classes("w-full ll-surface-inset ll-border p-2.5 gap-2").style("border-radius: 2px;"):
+                    ui.label("Component Profiles (Patch domains independently; Mixed domains stay untouched)").classes("ll-facet-label")
+                    with ui.grid(columns=2).classes("w-full gap-2"):
+                        for fk_cp, dom_cp, opts_cp, val_cp in (
+                            ("mb_profile_id", "motherboard", mb_opts, mb_sel_val),
+                            ("ram_profile_id", "ram", ram_opts, ram_sel_val),
+                            ("cpu_profile_id", "cpu", cpu_opts, cpu_sel_val),
+                            ("gpu_profile_id", "gpu", gpu_opts, gpu_sel_val),
+                        ):
+                            with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
+                                ui.select(
+                                    opts_cp,
+                                    value=val_cp,
+                                    label=COMPONENT_DOMAIN_LABELS[dom_cp],
+                                    on_change=lambda e, xk=fk_cp: (
+                                        ed.__setitem__(xk, _from_sel(e.value)),
+                                        form_body.refresh(),
+                                        patch_footer.refresh(),
+                                    ),
+                                ).props("dense outlined").classes("flex-1 min-w-0")
+
+                                def _make_bulk_cp_cb(xk: str = fk_cp) -> Callable[[int], None]:
+                                    def _cb(new_pid: int) -> None:
+                                        state["ref_data"] = services.get_reference_data()
+                                        ed[xk] = int(new_pid)
+                                        form_body.refresh()
+                                        patch_footer.refresh()
+                                    return _cb
+
+                                ui.button(
+                                    "+",
+                                    color=None,
+                                    on_click=lambda d_n=dom_cp, cb=_make_bulk_cp_cb(): open_component_profile_dialog(
+                                        state["ref_data"], domain=d_n, on_saved=cb
+                                    ),
+                                ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2 shrink-0").tooltip(
+                                    f"Create new {COMPONENT_DOMAIN_LABELS[dom_cp]} Profile"
+                                )
+                    cp_by_id = {int(p["id"]): p for p in (rd.get("component_profiles") or [])}
+                    preview_linked = {
+                        dom_cp: cp_by_id[int(ed[fk_cp])]
+                        for fk_cp, dom_cp in (
+                            ("mb_profile_id", "motherboard"),
+                            ("ram_profile_id", "ram"),
+                            ("cpu_profile_id", "cpu"),
+                            ("gpu_profile_id", "gpu"),
+                        )
+                        if ed.get(fk_cp) not in (None, MIXED_SENTINEL) and int(ed[fk_cp]) in cp_by_id
+                    }
+                    bulk_inters = resolve_effective_profiles(preview_linked).get("interactions") or []
+                    if bulk_inters:
+                        ui.label(" · ".join(bulk_inters)).classes("text-[0.6875rem] ll-num ll-text-info")
 
                 # Pipeline Tech Stack (optional bulk replace)
                 with ui.column().classes("w-full ll-surface-inset ll-border p-2.5 gap-2").style("border-radius: 2px;"):

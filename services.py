@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import hashlib
 import json
 import logging
@@ -104,6 +104,11 @@ from analysis.waveform import (
     normalize_waveform,
     parse_waveform_flags,
 )
+from capture.hw_snapshot import (
+    build_component_profiles_from_snapshot,
+    format_component_profile_badge,
+    resolve_effective_profiles,
+)
 from capture.process_identity import CaptureProcessSnapshot, format_start_time_local
 from catalog_sync import (
     DEFAULT_CATALOG_DIR,
@@ -113,19 +118,28 @@ from catalog_sync import (
     sync_catalog as _sync_catalog_conn,
 )
 from db import (
+    COMPONENT_PROFILE_DOMAINS,
     build_pipeline_config_slug,
     compact_database_file,
     deduplicate_catalog_slug,
+    delete_component_profile as _delete_component_profile_conn,
+    find_or_create_component_profile as _find_or_create_component_profile_conn,
     format_hardware_owner_label,
     get_cfx_frame_count,
+    get_component_profile as _get_component_profile_conn,
     get_connection,
     get_database_storage_stats,
     get_db_cache_token,
     get_db_instance_id,
     get_db_local_author_id,
     get_env_bool,
+    get_hardware_snapshot,
+    get_hardware_snapshots_bulk,
     get_pm_frame_count,
+    get_profiles_for_cases as _get_profiles_for_cases_conn,
+    get_test_case_profiles as _get_test_case_profiles_conn,
     iter_id_chunks,
+    list_component_profiles as _list_component_profiles_conn,
     load_or_create_local_author,
     make_frame_sample_id,
     populate_provenance_fields,
@@ -134,13 +148,17 @@ from db import (
     read_pm_frame_series_bulk,
     save_local_author,
     schema_has_author_provenance,
+    set_test_case_profiles as _set_test_case_profiles_conn,
     slugify_catalog_key,
     sort_hardware_local_first,
     split_frame_sample_id,
+    table_columns,
     table_names,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
     upsert_author,
+    upsert_component_profile as _upsert_component_profile_conn,
+    upsert_hardware_snapshot,
     write_cfx_latency_rows,
     write_hwinfo_series,
     write_pm_latency_rows,
@@ -173,6 +191,7 @@ _REF_TABLES = {
     "application_presets",
     "operating_system",
     "system_profile",
+    "component_profiles",
     "display",
     "peripheral",
     "pipeline_technology",
@@ -415,6 +434,44 @@ def _normalize_tech_ids(tech_config_ids: list[int] | None) -> list[int]:
 
 def _tech_stack_key(tech_config_ids: list[int]) -> str:
     return tech_stack_key(tech_config_ids)
+
+
+def _extract_profile_id_map(data: Mapping[str, Any]) -> dict[str, int | None]:
+    """Extract normalized ``{domain: profile_id | None}`` from either ``component_profile_ids``
+    or flat domain keys (``mb_profile_id`` / ``motherboard_profile_id``, ``ram_profile_id``, etc.)."""
+    out: dict[str, int | None] = {d: None for d in COMPONENT_PROFILE_DOMAINS}
+    nested = data.get("component_profile_ids")
+    if isinstance(nested, Mapping):
+        for d in COMPONENT_PROFILE_DOMAINS:
+            raw = nested.get(d)
+            out[d] = int(raw) if raw not in (None, "") else None
+    else:
+        linked = data.get("component_profiles")
+        if isinstance(linked, Mapping):
+            for d in COMPONENT_PROFILE_DOMAINS:
+                p = linked.get(d)
+                if isinstance(p, Mapping) and p.get("id") not in (None, ""):
+                    out[d] = int(p["id"])
+    key_aliases: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("motherboard", ("mb_profile_id", "motherboard_profile_id")),
+        ("ram", ("ram_profile_id",)),
+        ("cpu", ("cpu_profile_id",)),
+        ("gpu", ("gpu_profile_id",)),
+    )
+    for dom, aliases in key_aliases:
+        for ak in aliases:
+            if ak in data:
+                raw = data.get(ak)
+                out[dom] = int(raw) if raw not in (None, "") else None
+                break
+    return out
+
+
+def _profile_id_tuple(profile_map: Mapping[str, int | None]) -> tuple[int | None, ...]:
+    return tuple(
+        int(profile_map[d]) if profile_map.get(d) not in (None, "") else None
+        for d in COMPONENT_PROFILE_DOMAINS
+    )
 
 
 def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, list[Any]]:
@@ -1482,6 +1539,58 @@ def get_case_run_environments(test_case_id: int) -> dict[int, dict[str, Any]]:
         return _load_run_environments_for_runs(conn, run_ids)
 
 
+def _persist_hardware_snapshot_conn(
+    conn: sqlite3.Connection,
+    hardware_snapshot: Mapping[str, Any] | str | None,
+) -> str | None:
+    """Fail-soft, savepoint-isolated content-addressed upsert into ``hardware_snapshots``."""
+    if hardware_snapshot is None:
+        return None
+    if isinstance(hardware_snapshot, str):
+        clean = hardware_snapshot.strip()
+        return clean or None
+    if not isinstance(hardware_snapshot, Mapping):
+        return None
+    if "hardware_snapshots" not in table_names(conn):
+        return None
+    try:
+        conn.execute("SAVEPOINT hw_snap_sp;")
+        try:
+            snap_hash = upsert_hardware_snapshot(conn, hardware_snapshot)
+            conn.execute("RELEASE SAVEPOINT hw_snap_sp;")
+            return snap_hash
+        except Exception:
+            conn.execute("ROLLBACK TO SAVEPOINT hw_snap_sp;")
+            conn.execute("RELEASE SAVEPOINT hw_snap_sp;")
+            return None
+    except Exception:
+        return None
+
+
+def _snapshot_has_hwinfo_tuning(snapshot: Mapping[str, Any] | None) -> bool:
+    if not isinstance(snapshot, Mapping):
+        return False
+    raw = snapshot.get("raw_sources")
+    if isinstance(raw, Mapping):
+        ht = raw.get("hwinfo_tuning")
+        if isinstance(ht, Mapping) and ht.get("available"):
+            return True
+    cfg = snapshot.get("config")
+    if isinstance(cfg, Mapping):
+        tc = cfg.get("tuning_config")
+        if isinstance(tc, Mapping) and any(v is not None for v in tc.values()):
+            return True
+    return False
+
+
+def get_hardware_snapshot_by_hash(snapshot_hash: str | None) -> dict[str, Any] | None:
+    """Fetch a single ``hardware_snapshots`` record by its SHA-256 ``snapshot_hash``."""
+    if not snapshot_hash:
+        return None
+    with get_connection() as conn:
+        return get_hardware_snapshot(conn, snapshot_hash)
+
+
 def _load_sc_meta_for_runs(
     conn: sqlite3.Connection,
     run_ids: Sequence[int],
@@ -2037,6 +2146,12 @@ def get_reference_data() -> dict[str, Any]:
         fresh: dict[str, Any] = {
             key: [dict(r) for r in conn.execute(sql)]
             for key, sql in queries.items()
+        }
+        all_comp_profs = _list_component_profiles_conn(conn)
+        fresh["component_profiles"] = all_comp_profs
+        fresh["component_profiles_by_domain"] = {
+            d: [p for p in all_comp_profs if p.get("domain") == d]
+            for d in COMPONENT_PROFILE_DOMAINS
         }
         local_author_id = get_db_local_author_id(conn) or ""
         authors_list = (
@@ -2884,6 +2999,117 @@ def delete_reference_item(table: str, item_id: int) -> None:
     with get_connection() as conn:
         conn.execute(f"DELETE FROM {table} WHERE id = ?;", (item_id,))
     _mark_services_mutation(ref_data_changed=True)
+
+
+def list_component_profiles(
+    *,
+    domain: str | None = None,
+    hardware_id: int | None = None,
+) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        return _list_component_profiles_conn(conn, domain=domain, hardware_id=hardware_id)
+
+
+def get_component_profile(profile_id: int) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        return _get_component_profile_conn(conn, int(profile_id))
+
+
+def save_component_profile(data: dict[str, Any], item_id: int | None = None) -> int:
+    with get_connection() as conn:
+        saved_id = _upsert_component_profile_conn(conn, data, profile_id=item_id)
+        affected_pids = [
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT tc.project_id
+                FROM lnk_test_case_profile l
+                JOIN test_case tc ON tc.id = l.test_case_id
+                WHERE l.component_profile_id = ?;
+                """,
+                (saved_id,),
+            ).fetchall()
+        ]
+    _mark_services_mutation(affected_project_ids=affected_pids or None, ref_data_changed=True)
+    return saved_id
+
+
+def delete_component_profile(item_id: int) -> None:
+    with get_connection() as conn:
+        affected_pids = [
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT tc.project_id
+                FROM lnk_test_case_profile l
+                JOIN test_case tc ON tc.id = l.test_case_id
+                WHERE l.component_profile_id = ?;
+                """,
+                (int(item_id),),
+            ).fetchall()
+        ]
+        _delete_component_profile_conn(conn, int(item_id))
+    _mark_services_mutation(affected_project_ids=affected_pids or None, ref_data_changed=True)
+
+
+def capture_rig_profiles_from_snapshot(
+    snapshot: Mapping[str, Any] | None,
+    *,
+    hardware_id: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Extract active Motherboard + RAM profiles from a Step 1 snapshot and match/create
+    deduplicated ``component_profiles`` rows by ``(domain, config_hash)``."""
+    extracted = build_component_profiles_from_snapshot(snapshot)
+    if not extracted:
+        return {}
+    results: dict[str, dict[str, Any]] = {}
+    any_created = False
+    with get_connection() as conn:
+        for dom, spec in extracted.items():
+            pid, created = _find_or_create_component_profile_conn(
+                conn,
+                dom,
+                spec["name"],
+                spec.get("satellite"),
+                hardware_id=hardware_id,
+                extra_json=spec.get("extra_json"),
+                notes=spec.get("notes"),
+            )
+            prof = _get_component_profile_conn(conn, pid)
+            results[dom] = {
+                "id": pid,
+                "created": created,
+                "name": str(prof["name"]) if prof else spec["name"],
+                "profile": prof,
+            }
+            if created:
+                any_created = True
+    if any_created:
+        _mark_services_mutation(ref_data_changed=True)
+    return results
+
+
+def _attach_component_profiles_summary(
+    tc: dict[str, Any],
+    linked_profiles: Mapping[str, dict[str, Any]] | None = None,
+) -> None:
+    """Attach 4-domain ``component_profiles``, flat domain IDs, Business Vault ``resolved_profiles``,
+    domain badges, and interaction notes onto a ``test_case`` dict."""
+    lp = dict(linked_profiles) if isinstance(linked_profiles, Mapping) else {}
+    resolved = resolve_effective_profiles(lp)
+    tc["component_profiles"] = lp
+    tc["component_profile_ids"] = {
+        d: (int(lp[d]["id"]) if d in lp and lp[d].get("id") is not None else None)
+        for d in COMPONENT_PROFILE_DOMAINS
+    }
+    tc["mb_profile_id"] = tc["component_profile_ids"]["motherboard"]
+    tc["ram_profile_id"] = tc["component_profile_ids"]["ram"]
+    tc["cpu_profile_id"] = tc["component_profile_ids"]["cpu"]
+    tc["gpu_profile_id"] = tc["component_profile_ids"]["gpu"]
+    tc["resolved_profiles"] = resolved
+    tc["component_profile_badges"] = dict(resolved["domain_badges"])
+    tc["component_profiles_summary"] = str(resolved["summary_badge"] or "")
+    tc["profile_interactions"] = list(resolved["interactions"])
 
 
 # --- Projects ---
@@ -3754,6 +3980,7 @@ def list_test_cases_with_stats(
 
         case_ids = [int(r["id"]) for r in rows]
         stacks_by_case = _load_tech_stacks_for_cases(conn, case_ids)
+        profiles_by_case = _get_profiles_for_cases_conn(conn, case_ids)
         samples_map = _load_project_latency_samples_fast(conn, pid)
 
         stimulus_by_case = {int(r["id"]): str(r["input_stimulus"] or "CLICK") for r in rows}
@@ -3867,6 +4094,7 @@ def list_test_cases_with_stats(
         tc = dict(r)
         cid = int(tc["id"])
         tc.update(case_hw_ft_agg.get(cid, {}))
+        _attach_component_profiles_summary(tc, profiles_by_case.get(cid, {}))
         _attach_stack_summary(tc, stacks_by_case.get(cid, []))
 
         case_metrics = samples_map.get(cid, {})
@@ -4222,11 +4450,20 @@ def _assert_not_duplicate_test_case(
     if exclude_id is not None:
         sql += " AND id != ?"
         query_params.append(exclude_id)
-    dup = conn.execute(sql + " LIMIT 1;", query_params).fetchone()
-    if dup:
-        raise ValueError(
-            f"An identical test case already exists in this project (Test Case #{dup['id']})."
-        )
+    cand_ids = [int(r["id"]) for r in conn.execute(sql + ";", query_params).fetchall()]
+    if not cand_ids:
+        return
+    target_prof_tuple = _profile_id_tuple(_extract_profile_id_map(data))
+    cand_profs = _get_profiles_for_cases_conn(conn, cand_ids)
+    for cid in cand_ids:
+        c_map = {
+            d: (int(cand_profs.get(cid, {})[d]["id"]) if d in cand_profs.get(cid, {}) else None)
+            for d in COMPONENT_PROFILE_DOMAINS
+        }
+        if _profile_id_tuple(c_map) == target_prof_tuple:
+            raise ValueError(
+                f"An identical test case already exists in this project (Test Case #{cid})."
+            )
 
 
 def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int:
@@ -4238,6 +4475,7 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
     preset_id = int(raw_preset_id) if raw_preset_id not in (None, "") else None
     raw_scene_id = data.get("scene_id")
     scene_id = int(raw_scene_id) if raw_scene_id not in (None, "") else None
+    profile_id_map = _extract_profile_id_map(data)
     overrides_str = canonical_overrides_json(data.get("setting_overrides_json"))
     app_id = int(data["application_id"])
     vsync_cond = str(data["tested_v_sync_condition"])
@@ -4257,6 +4495,7 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         "application_version_id": version_id,
         "application_preset_id": preset_id,
         "scene_id": scene_id,
+        "component_profile_ids": profile_id_map,
         "setting_overrides_json": overrides_str,
         "gpu_driver_version": drv_norm,
         "tested_v_sync_condition": vsync_cond,
@@ -4337,6 +4576,7 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
                 )
         _assert_not_duplicate_test_case(conn, payload_for_check, exclude_id=test_case_id)
         saved_id = _upsert_row(conn, "test_case", fields, test_case_id)
+        _set_test_case_profiles_conn(conn, saved_id, profile_id_map, replace_all=True)
 
         conn.execute("DELETE FROM lnk_case_tech_config WHERE test_case_id = ?;", (saved_id,))
         if tech_ids:
@@ -4514,6 +4754,21 @@ def _find_matching_cases_with_runs(
         """,
         [int(tc["project_id"]), *params],
     ).fetchall()
+
+    src_prof_map = _get_test_case_profiles_conn(conn, int(tc["id"]))
+    src_prof_sig = tuple(
+        (str(src_prof_map[d]["config_hash"]) if d in src_prof_map else None)
+        for d in COMPONENT_PROFILE_DOMAINS
+    )
+    cand_prof_map = _get_profiles_for_cases_conn(conn, [int(r["test_case_id"]) for r in rows]) if rows else {}
+    rows = [
+        r for r in rows
+        if tuple(
+            (str(cand_prof_map.get(int(r["test_case_id"]), {})[d]["config_hash"])
+             if d in cand_prof_map.get(int(r["test_case_id"]), {}) else None)
+            for d in COMPONENT_PROFILE_DOMAINS
+        ) == src_prof_sig
+    ]
 
     results: list[dict[str, Any]] = []
     for row in rows:
@@ -4934,16 +5189,24 @@ def _load_framerate_series_for_runs(
     *,
     framerate_source: str = "display",
     min_window_s: float = 0.05,
-) -> tuple[dict[int, list[dict[str, Any]]], dict[int, dict[str, Any]], set[str], dict[int, np.ndarray]]:
+) -> tuple[
+    dict[int, list[dict[str, Any]]],
+    dict[int, dict[str, Any]],
+    set[str],
+    dict[int, np.ndarray],
+    dict[int, dict[str, Any]],
+]:
     """Load true per-frame FPS series from ``sat_frametime_series`` (preferred) or fall back to
     50 ms anti-aliased ``Δframe_idx / Δtime_in_seconds`` from ``sat_pm_latency`` for legacy captures.
 
-    ``framerate_source`` selects ``'display'`` (MsBetweenDisplayChange) or ``'present'`` (MsBetweenPresents).
+    ``framerate_source`` selects ``'display'`` (MsBetweenDisplayChange) or ``'present'`` (MsBetweenPresents)
+    for the primary series while ``dual_ft_by_run`` always returns both Display and Present arrays/stats
+    when available so charts can overlay both on a single timeline.
     """
     src_mode = "present" if str(framerate_source or "").strip().lower() == "present" else "display"
     uniq_runs = sorted({int(r) for r in run_ids if r is not None})
     if not uniq_runs:
-        return {}, {}, set(), {}
+        return {}, {}, set(), {}, {}
 
     # 1. Preferred path: full per-frame compressed BLOBs from sat_frametime_series (PM > CFX priority)
     series_by_run: dict[int, dict[str, Any]] = {}
@@ -5013,18 +5276,47 @@ def _load_framerate_series_for_runs(
     samples_by_run: dict[int, list[dict[str, Any]]] = {}
     stats_by_run: dict[int, dict[str, Any]] = {}
     ft_arrays_by_run: dict[int, np.ndarray] = {}
+    dual_ft_by_run: dict[int, dict[str, Any]] = {}
+
+    def _build_source_series_stats(
+        raw_arr: np.ndarray,
+        src_name: str,
+        fallback_ms: float | None,
+    ) -> tuple[np.ndarray, dict[str, Any] | None]:
+        if raw_arr.size == 0:
+            return np.empty(0, dtype=np.float64), None
+        valid_ms = raw_arr[np.isfinite(raw_arr) & (raw_arr > 0.0) & (raw_arr < 10_000.0)]
+        if valid_ms.size == 0:
+            return np.empty(0, dtype=np.float64), None
+        all_fps = np.clip(1000.0 / valid_ms, 0.1, 2000.0)
+        metric_id = "pm_fps_present" if src_name == "present" else "pm_fps_display"
+        fb_fps = (1000.0 / float(fallback_ms)) if (fallback_ms is not None and float(fallback_ms) > 0.0) else None
+        exact_avg_fps = compute_metric_from_frametimes(valid_ms, metric_id)
+        if exact_avg_fps is None or not np.isfinite(exact_avg_fps):
+            exact_avg_fps = fb_fps
+        st_out = _compute_fps_stats(
+            all_fps.tolist(),
+            summary_avg_fps=exact_avg_fps or fb_fps,
+            frametimes_ms=valid_ms,
+        )
+        st_out["is_full_frame"] = True
+        st_out["source"] = src_name
+        return valid_ms, st_out
+
     for rid in uniq_runs:
         ft = ft_by_run.get(rid)
         ms_ref = None
+        disp_ms_ref = ft.get("avg_ms_between_display_change") if ft else None
+        pres_ms_ref = ft.get("avg_ms_between_presents") if ft else None
         if ft:
-            if ft.get("avg_ms_between_display_change"):
+            if disp_ms_ref:
                 avail_sources.add("display")
-            if ft.get("avg_ms_between_presents"):
+            if pres_ms_ref:
                 avail_sources.add("present")
             if src_mode == "present":
-                ms_ref = ft.get("avg_ms_between_presents") or ft.get("avg_ms_between_display_change")
+                ms_ref = pres_ms_ref or disp_ms_ref
             else:
-                ms_ref = ft.get("avg_ms_between_display_change") or ft.get("avg_ms_between_presents")
+                ms_ref = disp_ms_ref or pres_ms_ref
         summary_avg_fps = (1000.0 / float(ms_ref)) if (ms_ref is not None and float(ms_ref) > 0.0) else None
 
         s_rec = series_by_run.get(rid)
@@ -5032,28 +5324,24 @@ def _load_framerate_series_for_runs(
             enc = str(s_rec.get("encoding") or FRAMETIME_SERIES_ENCODING)
             disp_arr = decode_float32_series(s_rec.get("display_blob"), enc)
             pres_arr = decode_float32_series(s_rec.get("presents_blob"), enc)
+            disp_valid, disp_st = _build_source_series_stats(disp_arr, "display", disp_ms_ref)
+            pres_valid, pres_st = _build_source_series_stats(pres_arr, "present", pres_ms_ref)
+            dual_ft_by_run[rid] = {
+                "display_array": disp_valid if disp_valid.size > 0 else None,
+                "display_stats": disp_st,
+                "present_array": pres_valid if pres_valid.size > 0 else None,
+                "present_stats": pres_st,
+            }
             if src_mode == "present":
-                chosen_ms = pres_arr if pres_arr.size > 0 else disp_arr
-                used_src = "present" if pres_arr.size > 0 else "display"
+                valid_ms = pres_valid if pres_valid.size > 0 else disp_valid
+                chosen_st = pres_st if pres_valid.size > 0 else disp_st
             else:
-                chosen_ms = disp_arr if disp_arr.size > 0 else pres_arr
-                used_src = "display" if disp_arr.size > 0 else "present"
-            if chosen_ms.size > 0:
-                valid_ms = chosen_ms[np.isfinite(chosen_ms) & (chosen_ms > 0.0) & (chosen_ms < 10_000.0)]
-                all_fps = np.clip(1000.0 / valid_ms, 0.1, 2000.0) if valid_ms.size > 0 else np.empty(0, dtype=np.float64)
-                exact_avg_fps = compute_metric_from_frametimes(valid_ms, "pm_fps_display") if valid_ms.size > 0 else summary_avg_fps
-                if exact_avg_fps is not None and not np.isfinite(exact_avg_fps):
-                    exact_avg_fps = summary_avg_fps
+                valid_ms = disp_valid if disp_valid.size > 0 else pres_valid
+                chosen_st = disp_st if disp_valid.size > 0 else pres_st
+            if valid_ms.size > 0 and chosen_st is not None:
                 samples_by_run[rid] = build_per_frame_fps_samples(valid_ms, max_points=2000)
                 ft_arrays_by_run[rid] = valid_ms
-                st = _compute_fps_stats(
-                    all_fps.tolist(),
-                    summary_avg_fps=exact_avg_fps or summary_avg_fps,
-                    frametimes_ms=valid_ms,
-                )
-                st["is_full_frame"] = True
-                st["source"] = used_src
-                stats_by_run[rid] = st
+                stats_by_run[rid] = dict(chosen_st)
                 continue
 
         pts = rows_by_run.get(rid, [])
@@ -5113,7 +5401,7 @@ def _load_framerate_series_for_runs(
             st["is_full_frame"] = False
             st["source"] = src_mode
             stats_by_run[rid] = st
-    return samples_by_run, stats_by_run, avail_sources, ft_arrays_by_run
+    return samples_by_run, stats_by_run, avail_sources, ft_arrays_by_run, dual_ft_by_run
 
 
 def list_test_runs(
@@ -5334,11 +5622,19 @@ def list_test_runs(
 
         # Direct indexed HW telemetry & Frame Time fetch (no vw_run_hw_telemetry_coalesced / vw_run_frame_time scan)
         hw_by_run, _hw_src_by_run, ft_by_run, pm_ft_by_run = _load_hw_and_ft_for_runs(conn, run_ids)
-        fps_samples_by_run, fps_stats_by_run, fps_sources_avail, ft_arrays_by_run = _load_framerate_series_for_runs(
-            conn, run_ids, ft_by_run, framerate_source=framerate_source
+        fps_samples_by_run, fps_stats_by_run, fps_sources_avail, ft_arrays_by_run, dual_ft_by_run = (
+            _load_framerate_series_for_runs(
+                conn, run_ids, ft_by_run, framerate_source=framerate_source
+            )
         )
         sc_meta_by_run = _load_sc_meta_for_runs(conn, run_ids)
         run_env_by_run = _load_run_environments_for_runs(conn, run_ids)
+        hw_snap_hashes = [
+            str(rr["hw_snapshot_hash"]).strip()
+            for rr in run_rows
+            if "hw_snapshot_hash" in rr.keys() and rr["hw_snapshot_hash"]
+        ]
+        hw_snaps_by_hash = get_hardware_snapshots_bulk(conn, hw_snap_hashes) if hw_snap_hashes else {}
         session_warnings = (
             _get_project_session_warnings_conn(conn, int(tc_dict["project_id"]))
             if tc_dict
@@ -5485,8 +5781,23 @@ def list_test_runs(
         run["frametime_elapsed_s"] = (
             cumulative_seconds(raw_ft_arr) if (raw_ft_arr is not None and raw_ft_arr.size > 0) else None
         )
+        dual_ft = dual_ft_by_run.get(rid) or {}
+        d_arr = dual_ft.get("display_array")
+        p_arr = dual_ft.get("present_array")
+        run["display_frametime_array"] = d_arr if (d_arr is not None and d_arr.size > 0) else None
+        run["display_frametime_elapsed_s"] = (
+            cumulative_seconds(d_arr) if (d_arr is not None and d_arr.size > 0) else None
+        )
+        run["display_framerate_stats"] = dual_ft.get("display_stats")
+        run["present_frametime_array"] = p_arr if (p_arr is not None and p_arr.size > 0) else None
+        run["present_frametime_elapsed_s"] = (
+            cumulative_seconds(p_arr) if (p_arr is not None and p_arr.size > 0) else None
+        )
+        run["present_framerate_stats"] = dual_ft.get("present_stats")
         run["sc_telemetry"] = sc_meta_by_run.get(rid)
         run["run_environment"] = run_env_by_run.get(rid)
+        hw_h = str(run.get("hw_snapshot_hash") or "").strip()
+        run["hardware_snapshot"] = hw_snaps_by_hash.get(hw_h) if hw_h else None
         r_ft_d = run["frame_time"] or {}
         r_pm_d = run["pm_frametime"] or {}
         r_sc_d = run["sc_telemetry"] or {}
@@ -5652,6 +5963,43 @@ def list_test_runs(
         agg_fps_stats["count"] = sum(int((r.get("framerate_stats") or {}).get("count") or 0) for r in fps_source_runs)
     agg_fps_stats["is_full_frame"] = any_full_frame
     agg_fps_stats["source"] = "present" if str(framerate_source or "").strip().lower() == "present" else "display"
+
+    def _compute_agg_source_stats(source_key: str) -> dict[str, Any] | None:
+        arr_key = f"{source_key}_frametime_array"
+        ft_col = "avg_ms_between_presents" if source_key == "present" else "avg_ms_between_display_change"
+        metric_id = "pm_fps_present" if source_key == "present" else "pm_fps_display"
+        chunks = [
+            r[arr_key]
+            for r in fps_source_runs
+            if isinstance(r.get(arr_key), np.ndarray) and r[arr_key].size > 0
+        ]
+        if chunks:
+            pooled = np.concatenate(chunks)
+            avg_v = compute_metric_from_frametimes(pooled, metric_id)
+            if avg_v is None or not np.isfinite(avg_v):
+                avg_v = None
+            fps_vals = np.clip(1000.0 / pooled, 0.1, 2000.0).tolist()
+            st_src = _compute_fps_stats(fps_vals, summary_avg_fps=avg_v, frametimes_ms=pooled)
+            st_src["count"] = int(pooled.size)
+            st_src["is_full_frame"] = True
+            st_src["source"] = source_key
+            return st_src
+        ft_vals = [
+            float((r.get("frame_time") or {}).get(ft_col))
+            for r in fps_source_runs
+            if (r.get("frame_time") or {}).get(ft_col) is not None
+            and float((r.get("frame_time") or {}).get(ft_col)) > 0.0
+        ]
+        if ft_vals:
+            avg_v = 1000.0 / float(np.mean(ft_vals))
+            st_src = _compute_fps_stats([], summary_avg_fps=avg_v)
+            st_src["is_full_frame"] = False
+            st_src["source"] = source_key
+            return st_src
+        return None
+
+    agg_display_fps_stats = _compute_agg_source_stats("display")
+    agg_present_fps_stats = _compute_agg_source_stats("present")
     has_framerate_data = bool(all_fps_vals or pooled_avg_fps is not None)
     has_efficiency_data = any(
         isinstance(r.get("hw_telemetry"), dict)
@@ -5866,6 +6214,8 @@ def list_test_runs(
         "pooled_engine_telemetry": pooled_engine_telemetry,
         "pooled_bottleneck": pooled_bottleneck,
         "aggregate_framerate_stats": agg_fps_stats,
+        "aggregate_display_framerate_stats": agg_display_fps_stats,
+        "aggregate_present_framerate_stats": agg_present_fps_stats,
         "has_framerate_data": has_framerate_data,
         "has_efficiency_data": has_efficiency_data,
         "framerate_source": agg_fps_stats["source"],
@@ -5971,23 +6321,43 @@ def _finalize_run_capture(
     title: str = "",
     note: str = "",
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
+    hardware_snapshot: Mapping[str, Any] | str | None = None,
 ) -> tuple[int, list[int]]:
     session_fields = _normalize_session_fields(process_snapshot)
+    hw_snap_hash = _persist_hardware_snapshot_conn(conn, hardware_snapshot)
+    has_hw_snap_col = "hw_snapshot_hash" in set(table_columns(conn, "test_run"))
     is_new_run = run_id is None
     if is_new_run:
-        run_id = _upsert_row(
-            conn,
-            "test_run",
-            {
-                "test_case_id": test_case_id,
-                "title": title.strip() or Path(filename).stem,
-                "run_timestamp": _now_iso(),
-                "note": note.strip() or None,
-                **session_fields,
-            },
-        )
-    elif session_fields:
-        _enrich_run_session_fields_conn(conn, int(run_id), session_fields)
+        run_payload: dict[str, Any] = {
+            "test_case_id": test_case_id,
+            "title": title.strip() or Path(filename).stem,
+            "run_timestamp": _now_iso(),
+            "note": note.strip() or None,
+            **session_fields,
+        }
+        if has_hw_snap_col and hw_snap_hash:
+            run_payload["hw_snapshot_hash"] = hw_snap_hash
+        run_id = _upsert_row(conn, "test_run", run_payload)
+    else:
+        if session_fields:
+            _enrich_run_session_fields_conn(conn, int(run_id), session_fields)
+        if has_hw_snap_col and hw_snap_hash:
+            cur_row = conn.execute(
+                "SELECT hw_snapshot_hash FROM test_run WHERE id = ?;",
+                (int(run_id),),
+            ).fetchone()
+            existing_hash = str(cur_row["hw_snapshot_hash"]).strip() if (cur_row and cur_row["hw_snapshot_hash"]) else ""
+            should_set = not existing_hash
+            if not should_set and existing_hash != hw_snap_hash and isinstance(hardware_snapshot, Mapping):
+                if _snapshot_has_hwinfo_tuning(hardware_snapshot):
+                    existing_snap = get_hardware_snapshot(conn, existing_hash)
+                    if not _snapshot_has_hwinfo_tuning(existing_snap):
+                        should_set = True
+            if should_set:
+                conn.execute(
+                    "UPDATE test_run SET hw_snapshot_hash = ? WHERE id = ?;",
+                    (hw_snap_hash, int(run_id)),
+                )
     unlinked_caps = _replace_source_link(conn, run_id, source_system, capture_id)
     deleted_caps = _cleanup_orphan_captures(conn, unlinked_caps)
     _mark_case_in_progress(conn, test_case_id)
@@ -6056,6 +6426,7 @@ def _persist_osltt_capture(
     sc_telemetry: Any = None,
     hwinfo_telemetry: Any = None,
     run_environment: dict[str, Any] | None = None,
+    hardware_snapshot: Mapping[str, Any] | str | None = None,
 ) -> int:
     if not measurements:
         raise ValueError("Cannot save OSLTT capture with 0 valid shots.")
@@ -6208,6 +6579,7 @@ def _persist_osltt_capture(
             title=title,
             note=note,
             process_snapshot=process_snapshot,
+            hardware_snapshot=hardware_snapshot,
         )
     _mark_services_mutation(affected_project_ids=[proj_id], evicted_capture_ids=deleted_caps)
     return saved_run_id
@@ -6225,6 +6597,7 @@ def import_osltt_bytes(
     process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
     sc_telemetry: Any = None,
     hwinfo_telemetry: Any = None,
+    hardware_snapshot: Mapping[str, Any] | str | None = None,
 ) -> int:
     parsed = parse_osltt_csv(raw_bytes, filename=filename)
     file_hash = parsed.get("file_hash") or hashlib.sha256(raw_bytes).hexdigest()
@@ -6253,6 +6626,7 @@ def import_osltt_bytes(
         process_snapshot=process_snapshot,
         sc_telemetry=sc_telemetry,
         hwinfo_telemetry=hwinfo_telemetry,
+        hardware_snapshot=hardware_snapshot,
     )
 
 
@@ -6276,6 +6650,7 @@ def import_osltt_direct(
     sc_telemetry: Any = None,
     hwinfo_telemetry: Any = None,
     run_environment: dict[str, Any] | None = None,
+    hardware_snapshot: Mapping[str, Any] | str | None = None,
 ) -> int:
     """Persist a Tier 2 direct-serial OSLTT capture into hub_capture, sat_osltt_*, and test_run."""
     return _persist_osltt_capture(
@@ -6300,6 +6675,7 @@ def import_osltt_direct(
         sc_telemetry=sc_telemetry,
         hwinfo_telemetry=hwinfo_telemetry,
         run_environment=run_environment,
+        hardware_snapshot=hardware_snapshot,
     )
 
 
@@ -6933,6 +7309,7 @@ def import_presentmon_bytes(
     sc_telemetry: Any = None,
     hwinfo_telemetry: Any = None,
     run_environment: dict[str, Any] | None = None,
+    hardware_snapshot: Mapping[str, Any] | str | None = None,
 ) -> int:
     parsed = parse_presentmon_csv(raw_bytes, filename=filename)
     file_hash = parsed["file_hash"]
@@ -6965,6 +7342,7 @@ def import_presentmon_bytes(
             title=title,
             note=note,
             process_snapshot=process_snapshot,
+            hardware_snapshot=hardware_snapshot,
         )
     _mark_services_mutation(affected_project_ids=[proj_id], evicted_capture_ids=deleted_caps)
     return saved_run_id
@@ -7182,6 +7560,7 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
         if not row:
             return None
         tc = dict(row)
+        _attach_component_profiles_summary(tc, _get_test_case_profiles_conn(conn, int(test_case_id)))
         stacks = _load_tech_stacks_for_cases(conn, [int(test_case_id)])
         _attach_stack_summary(tc, stacks.get(int(test_case_id), []))
         return tc

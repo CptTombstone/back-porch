@@ -51,6 +51,7 @@ from ui.case_matrix_dialogs import (
     open_inline_new_version_dialog,
 )
 from ui.helpers import segmented_toggle
+from ui.refs_dialog import open_component_profile_dialog
 
 
 # Ordered dimensions exposed in the Experiment Matrix Planner
@@ -60,6 +61,10 @@ MATRIX_DIM_ORDER: tuple[str, ...] = (
     "application_preset_id",
     "scene_id",
     "tech_config_ids",
+    "mb_profile_id",
+    "ram_profile_id",
+    "cpu_profile_id",
+    "gpu_profile_id",
     "resolution",
     "framerate_cap_pair",
     "tested_v_sync_condition",
@@ -171,6 +176,10 @@ def build_matrix_planner_state(
             "input_stimulus": "CLICK" if is_latency_domain else None,
             "input_action": DEFAULT_ACTION_BY_STIMULUS["CLICK"] if is_latency_domain else None,
             "system_profile_id": default_sys,
+            "mb_profile_id": None,
+            "ram_profile_id": None,
+            "cpu_profile_id": None,
+            "gpu_profile_id": None,
             "gpu_driver_version": None,
             "operating_system_id": default_os,
             "peripheral_id": default_periph,
@@ -188,6 +197,10 @@ def build_matrix_planner_state(
         "framerate_cap_pair",
         "tested_v_sync_provider",
         "system_profile_id",
+        "mb_profile_id",
+        "ram_profile_id",
+        "cpu_profile_id",
+        "gpu_profile_id",
         "gpu_driver_version",
         "operating_system_id",
         "peripheral_id",
@@ -1071,6 +1084,38 @@ def render_matrix_planner_workspace(
                                 m_state["ref_data"],
                                 default_app_id=app_ids_active[0] if app_ids_active else None,
                                 on_created=_on_new_scene,
+                            ),
+                        ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
+                    elif k in ("mb_profile_id", "ram_profile_id", "cpu_profile_id", "gpu_profile_id"):
+                        _k_to_dom = {
+                            "mb_profile_id": "motherboard",
+                            "ram_profile_id": "ram",
+                            "cpu_profile_id": "cpu",
+                            "gpu_profile_id": "gpu",
+                        }
+                        dom_for_k = _k_to_dom[k]
+
+                        def _make_new_cp_handler(dim_k: str = k) -> Callable[[int], None]:
+                            def _on_new_cp(new_cp_id: int) -> None:
+                                m_state["ref_data"] = services.get_reference_data()
+                                if m_state["modes"][dim_k] == "var":
+                                    if m_state["var_vals"][dim_k] == [None]:
+                                        m_state["var_vals"][dim_k] = [new_cp_id]
+                                    elif new_cp_id not in m_state["var_vals"][dim_k]:
+                                        m_state["var_vals"][dim_k].append(new_cp_id)
+                                else:
+                                    m_state["const_vals"][dim_k] = new_cp_id
+                                left_pane.refresh()
+                                right_pane.refresh()
+                            return _on_new_cp
+
+                        extra_fn = lambda d_n=dom_for_k, cb=_make_new_cp_handler(): ui.button(
+                            "+ New",
+                            color=None,
+                            on_click=lambda: open_component_profile_dialog(
+                                m_state["ref_data"],
+                                domain=d_n,
+                                on_saved=cb,
                             ),
                         ).props("dense no-caps").classes("ll-btn-secondary text-[0.6875rem] px-1.5")
 

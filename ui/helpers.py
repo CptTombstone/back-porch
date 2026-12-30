@@ -532,7 +532,6 @@ def segmented_toggle(
     on_change: Callable[[str], None],
 ) -> None:
     """Render a flat CapFrameX-style segmented button group with seamless joined borders."""
-    last_idx = len(options) - 1
     buttons_by_key: dict[str, Any] = {}
 
     def _select(key: str) -> None:
@@ -545,15 +544,9 @@ def segmented_toggle(
                 btn_el.classes(add="ll-btn-secondary", remove="ll-btn-primary")
         on_change(key)
 
-    with ui.row().classes("items-center gap-0 flex-nowrap"):
-        for idx, (opt_key, opt_label, opt_icon) in enumerate(options):
+    with ui.row().classes("ll-seg-group items-center gap-0 flex-nowrap"):
+        for opt_key, opt_label, opt_icon in options:
             is_active = value == opt_key
-            styles: list[str] = []
-            if idx > 0:
-                styles.append("border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; border-left: none !important;")
-            if idx < last_idx:
-                styles.append("border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important;")
-
             kwargs: dict[str, Any] = {
                 "color": None,
                 "on_click": lambda k=opt_key: _select(k),
@@ -564,8 +557,6 @@ def segmented_toggle(
             btn = ui.button(opt_label, **kwargs).props("dense no-caps").classes(
                 ("ll-btn-primary" if is_active else "ll-btn-secondary") + " text-xs px-2"
             )
-            if styles:
-                btn.style(" ".join(styles))
             buttons_by_key[opt_key] = btn
 
 
@@ -589,6 +580,7 @@ def render_pipeline_tech_tags(
     invariants: dict[str, Any] | None = None,
     dark_mode: bool = True,
     show_scene_tag: bool = True,
+    split_groups: bool = False,
 ) -> None:
     """Render compact, flat vendor-colored tags with group invariant collapsing and version shading."""
     pills = build_case_pill_specs(
@@ -598,13 +590,30 @@ def render_pipeline_tech_tags(
         show_scene_tag=show_scene_tag,
         include_run_counter=False,
     )
-    with ui.row().classes("w-full min-w-0 gap-1 flex-wrap items-center"):
-        for pill in pills:
-            lbl = ui.label(pill["text"]).classes(pill["css_class"])
-            if pill.get("css_style"):
-                lbl.style(pill["css_style"])
-            if pill.get("tooltip"):
-                lbl.tooltip(pill["tooltip"])
+    if not pills:
+        return
+
+    def _emit_pill(pill: dict[str, Any]) -> None:
+        lbl = ui.label(pill["text"]).classes(pill["css_class"])
+        if pill.get("css_style"):
+            lbl.style(pill["css_style"])
+        if pill.get("tooltip"):
+            lbl.tooltip(pill["tooltip"])
+
+    row_cls = "w-full min-w-0 gap-1.5 flex-wrap items-center" if split_groups else "w-full min-w-0 gap-1 flex-wrap items-center"
+    with ui.row().classes(row_cls):
+        if split_groups:
+            hw_pills = [p for p in pills if p.get("group") == "hardware"]
+            pipe_pills = [p for p in pills if p.get("group") != "hardware"]
+            for pill in hw_pills:
+                _emit_pill(pill)
+            if hw_pills and pipe_pills:
+                ui.element("span").classes("ll-pill-sep")
+            for pill in pipe_pills:
+                _emit_pill(pill)
+        else:
+            for pill in pills:
+                _emit_pill(pill)
 
 
 async def read_upload_bytes(e: Any) -> tuple[bytes, str]:

@@ -117,6 +117,13 @@ def _build_case_label(
     short_app = app.split("(")[0].strip() if app else ""
     app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
     sc_name = str(tc.get("scene_name") or "").strip()
+    cp_summary = str(tc.get("component_profiles_summary") or "").strip()
+    res_p = tc.get("resolved_profiles") if isinstance(tc.get("resolved_profiles"), dict) else {}
+    eff_ram = (res_p.get("effective") or {}).get("ram_mts")
+    nom_ram = (res_p.get("nominal") or {}).get("ram_mts")
+    if eff_ram and nom_ram and eff_ram != nom_ram:
+        cp_summary = f"{cp_summary} (Eff {eff_ram} MT/s)" if cp_summary else f"Eff {eff_ram} MT/s"
+    ht_badge = cp_summary
     ups_stages = upscaling_stages_for_case(tc)
     ups_txt = " + ".join(format_upscaling_stage_label(s) for s in ups_stages) if ups_stages else ""
     fg_txt = fg_title(tc)
@@ -131,10 +138,12 @@ def _build_case_label(
         parts.append(f"v{app_ver}")
     if sc_name:
         parts.append(sc_name)
+    if ht_badge:
+        parts.append(ht_badge)
 
     if ups_txt:
         parts.append(ups_txt)
-    if fg_txt != "Baseline" or (not ups_txt and not ov_tokens):
+    if fg_txt != "Baseline" or (not ups_txt and not ov_tokens and not ht_badge):
         parts.append(fg_txt)
     if ov_tokens:
         parts.append(" · ".join(ov_tokens[:3]))

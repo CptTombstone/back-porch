@@ -25,12 +25,14 @@ from analysis.metrics import (
 )
 from capture.auto_converge import AutoConvergeConfig, AutoConvergeController, AutoConvergeSnapshot
 from capture.env_snapshot import capture_host_environment
+from capture.hw_snapshot import collect_hardware_snapshot, verify_profiles_against_snapshot
 from capture.hotkey import HotkeySender, parse_hotkey, send_hotkey
 from capture.hotkey_listener import GlobalHotkeyListener, HotkeyListenerStatus, parse_hotkey_spec
 from capture.overlay_client import (
     NativeOverlayClient,
     OverlayConfig,
     OverlayStatus,
+    build_hw_tuning_mismatch_banner,
     build_overlay_sources,
     build_overlay_state_payload,
     build_overlay_stats_and_warning_from_run,
@@ -634,6 +636,9 @@ class CaptureManager:
         self._overlay_saved_osltt_summary: dict[str, Any] | None = None
         self._overlay_saved_active: bool = False
         self._overlay_setup_cue: dict[str, str] | None = None
+        self._overlay_tuning_cue: dict[str, str] | None = None
+        self._tuning_verification_lock = threading.Lock()
+        self._armed_tuning_verification: dict[str, Any] | None = None
         self._overlay_sync_stop = threading.Event()
         self._overlay_sync_ev = threading.Event()
         self._overlay_sync_req_lock = threading.Lock()
@@ -1203,6 +1208,63 @@ class CaptureManager:
                 self._case_process_snapshots[int(case_id)] = merged
             return merged
 
+    def armed_tuning_verification(self) -> dict[str, Any] | None:
+        """Return the latest advisory Pre-Arm Hardware Tuning verification result (or None)."""
+        with self._tuning_verification_lock:
+            return dict(self._armed_tuning_verification) if isinstance(self._armed_tuning_verification, dict) else None
+
+    def verify_armed_tuning(self, case_id: int | None = None) -> dict[str, Any] | None:
+        """Verify the armed case's linked component profiles against live SMBIOS + HWiNFO64 once (fail-soft)."""
+        target_id = int(case_id) if case_id is not None else self.armed_case_id
+        if target_id is None:
+            with self._tuning_verification_lock:
+                self._armed_tuning_verification = None
+            with self._overlay_cache_lock:
+                self._overlay_tuning_cue = None
+            return None
+        try:
+            tc_brief = services.get_test_case_brief(target_id)
+            comp_profiles = tc_brief.get("component_profiles") if isinstance(tc_brief, dict) else None
+            if not isinstance(comp_profiles, dict) or not comp_profiles:
+                with self._tuning_verification_lock:
+                    self._armed_tuning_verification = None
+                with self._overlay_cache_lock:
+                    self._overlay_tuning_cue = None
+                return None
+
+            observed = self._collect_hardware_snapshot_safe()
+            res = verify_profiles_against_snapshot(comp_profiles, observed)
+            prof_summary = str((res.get("resolved") or {}).get("summary_badge") or "").strip()
+            full_res: dict[str, Any] = {
+                **res,
+                "case_id": target_id,
+                "profile_name": prof_summary or None,
+                "observed_summary": observed.get("summary_label") if isinstance(observed, dict) else None,
+                "observed_hash": observed.get("snapshot_hash") if isinstance(observed, dict) else None,
+            }
+            with self._tuning_verification_lock:
+                self._armed_tuning_verification = full_res
+            tuning_banner = build_hw_tuning_mismatch_banner(full_res)
+            with self._overlay_cache_lock:
+                self._overlay_tuning_cue = tuning_banner
+            if full_res["status"] == "mismatch":
+                self._log(
+                    "WARNING",
+                    f"Component Profile Mismatch on Case #{target_id} ({prof_summary}): {full_res['summary']}",
+                )
+            self.events.put(
+                {
+                    "source": "UI",
+                    "kind": "tuning_verification",
+                    "case_id": target_id,
+                    "verification": dict(full_res),
+                }
+            )
+            return full_res
+        except Exception as exc:
+            self._log("WARNING", f"Pre-arm profile check skipped (capture unaffected): {exc}")
+            return None
+
     def arm_case(self, test_case_id: int | None) -> None:
         norm_id = int(test_case_id) if test_case_id is not None else None
         if self.auto_converge.is_running() and norm_id != self.auto_converge.snapshot().case_id:
@@ -1223,12 +1285,19 @@ class CaptureManager:
         with self._overlay_cache_lock:
             self._overlay_brief_cache = (None, None)
             self._overlay_setup_cue = setup_cue
+            self._overlay_tuning_cue = None
             if norm_id != self._overlay_saved_case_id:
                 self._overlay_saved_case_id = None
                 self._overlay_saved_pm_summary = None
                 self._overlay_saved_pm_mode_counts = None
                 self._overlay_saved_osltt_summary = None
             self._overlay_saved_active = False
+        if norm_id is None:
+            with self._tuning_verification_lock:
+                self._armed_tuning_verification = None
+            self.events.put({"source": "UI", "kind": "tuning_verification", "case_id": None, "verification": None})
+        else:
+            self.verify_armed_tuning(norm_id)
         if test_case_id is not None and self.settings.auto_watch_on_arm and self.has_watch_folders() and not self.is_watching():
             self.start_watching()
         self._log("INFO", f"Armed Test Case #{test_case_id}" if test_case_id is not None else "Disarmed target test case")
@@ -1431,6 +1500,30 @@ class CaptureManager:
             return self.hwinfo.stop(timeout_s=1.5, discard=discard, anchor_epoch_s=anchor_epoch_s)
         except Exception as exc:
             self._log("WARNING", f"HWiNFO telemetry stop warning (capture unaffected): {exc}")
+            return None
+
+    def _collect_hardware_snapshot_safe(self) -> dict[str, Any] | None:
+        """Collect cached SMBIOS + latest HWiNFO64 tuning snapshot once per run (fail-soft)."""
+        try:
+            hwinfo_snap: Any = None
+            hwinfo_sdb: dict[str, SDBReading] | None = None
+            if self.settings.hwinfo_enabled:
+                try:
+                    hwinfo_snap, hwinfo_sdb = self.hwinfo.snapshot_full_once(
+                        base_url=self.settings.hwinfo_base_url,
+                        verify_tls=bool(self.settings.hwinfo_verify_tls),
+                        timeout_s=0.6,
+                        max_cache_age_s=30.0,
+                    )
+                except Exception as exc:
+                    self._log("WARNING", f"HWiNFO snapshot read skipped (capture unaffected): {exc}")
+                    hwinfo_snap, hwinfo_sdb = self.hwinfo.latest_full_snapshot()
+            return collect_hardware_snapshot(
+                hwinfo_sensors=hwinfo_snap,
+                hwinfo_sdb_by_id=hwinfo_sdb,
+            )
+        except Exception as exc:
+            self._log("WARNING", f"Hardware snapshot collection failed (capture unaffected): {exc}")
             return None
 
     # --- Global Hotkey Listener & Standalone PresentMon Bridge Controller ---
@@ -1930,8 +2023,11 @@ class CaptureManager:
                 )
             elif status == "ARMED" and warning_banner is None:
                 with self._overlay_cache_lock:
+                    tuning_cue_now = self._overlay_tuning_cue
                     setup_cue_now = self._overlay_setup_cue
-                if setup_cue_now is not None:
+                if tuning_cue_now is not None:
+                    warning_banner = dict(tuning_cue_now)
+                elif setup_cue_now is not None:
                     warning_banner = dict(setup_cue_now)
             elif is_capturing:
                 with self._overlay_cache_lock:
@@ -2507,6 +2603,7 @@ class CaptureManager:
             sc_result = self._stop_sc_telemetry_safe(discard=False, anchor_mono=anchor_mono)
             hwinfo_result = self._stop_hwinfo_safe(discard=False, anchor_epoch_s=anchor_epoch)
             run_env = capture_host_environment(capture_source="presentmon_bridge")
+            hw_snap = self._collect_hardware_snapshot_safe()
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "PRESENTMON")
                 run_id = services.import_presentmon_bytes(
@@ -2519,6 +2616,7 @@ class CaptureManager:
                     sc_telemetry=sc_result,
                     hwinfo_telemetry=hwinfo_result,
                     run_environment=run_env,
+                    hardware_snapshot=hw_snap,
                 )
                 self._record_run_activity(case_id, run_id, "PRESENTMON")
             pm_mode_counts = extract_present_mode_counts_from_csv(raw_csv)
@@ -2592,6 +2690,7 @@ class CaptureManager:
         sc_result = self._stop_sc_telemetry_safe(discard=False)
         hwinfo_result = None if bridge_active_for_case else self._stop_hwinfo_safe(discard=False)
         run_env = capture_host_environment(capture_source="osltt_direct")
+        hw_snap = self._collect_hardware_snapshot_safe()
         try:
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "OSLTT")
@@ -2614,6 +2713,7 @@ class CaptureManager:
                     sc_telemetry=sc_result,
                     hwinfo_telemetry=hwinfo_result,
                     run_environment=run_env,
+                    hardware_snapshot=hw_snap,
                 )
                 self._record_run_activity(case_id, run_id, "OSLTT")
             saved_ok = True

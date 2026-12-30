@@ -802,6 +802,9 @@ class HWiNFOTelemetryCollector:
         self._clock_offset_ms: float = 0.0
         self._clock_rtt_ms: float | None = None
         self._last_health: HWiNFOConnectionStatus | None = None
+        self._latest_full_snapshot: ReadSnapshot | None = None
+        self._latest_full_snapshot_ts: float = 0.0
+        self._latest_full_snapshot_url: str = ""
 
     def _make_client(self, base_url: str, verify_tls: bool, timeout_s: float = DEFAULT_HWINFO_TIMEOUT_S) -> HWiNFOClient:
         if self._client_factory is not None:
@@ -861,7 +864,70 @@ class HWiNFOTelemetryCollector:
         with self._lock:
             self._cached_sdb = {r.reading_id: r for r in sdb}
             self._cached_sdb_url = normalize_base_url(base_url)
+            if snap is not None:
+                self._latest_full_snapshot = snap
+                self._latest_full_snapshot_ts = time.monotonic()
+                self._latest_full_snapshot_url = self._cached_sdb_url
         return sdb, snap
+
+    def latest_full_snapshot(self) -> tuple[ReadSnapshot | None, dict[str, SDBReading]]:
+        """Return the most recent full ``ReadSnapshot`` and cached SDB without network I/O."""
+        with self._lock:
+            return self._latest_full_snapshot, dict(self._cached_sdb)
+
+    def snapshot_full_once(
+        self,
+        *,
+        base_url: str = DEFAULT_HWINFO_BASE_URL,
+        verify_tls: bool = False,
+        timeout_s: float = 0.6,
+        max_cache_age_s: float = 15.0,
+    ) -> tuple[ReadSnapshot | None, dict[str, SDBReading]]:
+        """Return a fresh full ``ReadSnapshot`` + SDB using cache first, else one read-only GET.
+
+        Strictly read-only (``GET /api/sensors/sdb`` if uncached + ``GET /api/sensors/read``).
+        Never raises; returns ``(None, cached_sdb)`` if HWiNFO64 is unreachable.
+        """
+        try:
+            norm_url = normalize_base_url(base_url)
+        except ValueError:
+            norm_url = DEFAULT_HWINFO_BASE_URL
+
+        with self._lock:
+            cached_snap = self._latest_full_snapshot
+            cached_ts = self._latest_full_snapshot_ts
+            cached_url = self._latest_full_snapshot_url
+            cached_sdb = dict(self._cached_sdb)
+            sdb_url = self._cached_sdb_url
+
+        if (
+            cached_snap is not None
+            and cached_url == norm_url
+            and (time.monotonic() - cached_ts) <= max(0.0, float(max_cache_age_s))
+        ):
+            return cached_snap, cached_sdb
+
+        client = self._make_client(norm_url, bool(verify_tls), max(0.2, float(timeout_s)))
+        try:
+            if not cached_sdb or sdb_url != norm_url:
+                try:
+                    sdb_list = client.get_sdb()
+                    cached_sdb = {r.reading_id: r for r in sdb_list}
+                    with self._lock:
+                        self._cached_sdb = dict(cached_sdb)
+                        self._cached_sdb_url = norm_url
+                except Exception:
+                    pass
+            snap = client.get_read()
+            with self._lock:
+                self._latest_full_snapshot = snap
+                self._latest_full_snapshot_ts = time.monotonic()
+                self._latest_full_snapshot_url = norm_url
+            return snap, cached_sdb
+        except Exception:
+            return cached_snap if cached_url == norm_url else None, cached_sdb
+        finally:
+            client.close()
 
     def last_health(self) -> HWiNFOConnectionStatus | None:
         with self._lock:
@@ -1024,6 +1090,10 @@ class HWiNFOTelemetryCollector:
                 loop_start = time.monotonic()
                 try:
                     snap = client.get_read()
+                    with self._lock:
+                        self._latest_full_snapshot = snap
+                        self._latest_full_snapshot_ts = time.monotonic()
+                        self._latest_full_snapshot_url = base_url
                     if consecutive_errors > 0 or warned_disconnect:
                         warned_disconnect = False
                         with self._lock:

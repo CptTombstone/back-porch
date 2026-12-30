@@ -4,6 +4,12 @@ import json
 from typing import Any, Callable
 
 from analysis.environment import format_system_profile_label
+from capture.hw_snapshot import (
+    COMPONENT_DOMAIN_LABELS,
+    COMPONENT_DOMAIN_ORDER,
+    COMPONENT_DOMAIN_SHORT,
+    format_component_profile_badge,
+)
 from analysis.settings import (
     _ACRONYM_TOKENS as _SHARED_SETTING_ACRONYMS,
     diff_case_settings,
@@ -628,6 +634,8 @@ def analyze_case_invariants(
             "common_stimulus_code": None,
             "common_gpu_driver": None,
             "gpu_driver_varies": False,
+            "common_hw_tuning": None,
+            "hw_tuning_varies": False,
             "common_app_version": None,
             "app_version_varies": False,
             "common_scene": None,
@@ -694,6 +702,15 @@ def analyze_case_invariants(
         v = str(tc.get("gpu_driver_version") or "").strip()
         return v or None
 
+    def _domain_profile_badge(tc: dict[str, Any], dom: str) -> str | None:
+        badges = tc.get("component_profile_badges")
+        if isinstance(badges, dict) and str(badges.get(dom) or "").strip():
+            return str(badges[dom]).strip()
+        cps = tc.get("component_profiles")
+        if isinstance(cps, dict) and isinstance(cps.get(dom), dict):
+            return format_component_profile_badge(cps[dom], domain=dom) or None
+        return None
+
     def _os(tc: dict[str, Any]) -> str | None:
         o = os_by_id.get(tc.get("operating_system_id"))
         return " ".join(p for p in (o.get("type"), o.get("distro"), o.get("version")) if p) if o else None
@@ -739,6 +756,10 @@ def analyze_case_invariants(
         ("lat_tech", "Lat-Tech", lambda tc: tc.get("tested_latency_reduction_tech") or "None"),
         ("input_stimulus", "Input", lambda tc: stimulus_label(tc.get("input_stimulus"), tc.get("input_action")) or None),
         ("sys_profile", "System", _sys),
+        ("mb_profile", "MB", lambda tc: _domain_profile_badge(tc, "motherboard")),
+        ("ram_profile", "RAM", lambda tc: _domain_profile_badge(tc, "ram")),
+        ("cpu_profile", "CPU", lambda tc: _domain_profile_badge(tc, "cpu")),
+        ("gpu_profile", "GPU", lambda tc: _domain_profile_badge(tc, "gpu")),
         ("gpu_driver", "Driver", _gpu_drv),
         ("os", "OS", _os),
     ]
@@ -863,6 +884,15 @@ def analyze_case_invariants(
     drv_vals = [_gpu_drv(tc) for tc in cases]
     common_gpu_driver = drv_vals[0] if (all(drv_vals) and len(set(drv_vals)) == 1) else None
     gpu_driver_varies = len({v or "" for v in drv_vals}) > 1
+
+    common_component_profiles: dict[str, str] = {}
+    varying_component_domains: set[str] = set()
+    for dom in COMPONENT_DOMAIN_ORDER:
+        d_vals = [_domain_profile_badge(tc, dom) for tc in cases]
+        if all(d_vals) and len(set(d_vals)) == 1 and d_vals[0]:
+            common_component_profiles[dom] = d_vals[0]
+        elif len({v or "" for v in d_vals}) > 1:
+            varying_component_domains.add(dom)
 
     # Per-technology invariants across all active stages (FG + Warp + Latency)
     stages_by_tech: dict[str, list[dict[str, Any]]] = {}
@@ -1077,6 +1107,9 @@ def analyze_case_invariants(
         header_bits.append(f"Cap: {cap_val}")
     if common_stim_lbl:
         header_bits.append(f"Input: {common_stim_lbl}")
+    for dom in COMPONENT_DOMAIN_ORDER:
+        if dom in common_component_profiles:
+            header_bits.append(f"{COMPONENT_DOMAIN_SHORT[dom]}: {common_component_profiles[dom]}")
     if common_gpu_driver:
         header_bits.append(f"Driver: {common_gpu_driver}")
 
@@ -1106,6 +1139,9 @@ def analyze_case_invariants(
         core_constants.append(f"Input: {common_stim_lbl}")
     if sys_val:
         core_constants.append(f"System: {sys_val}")
+    for dom in COMPONENT_DOMAIN_ORDER:
+        if dom in common_component_profiles:
+            core_constants.append(f"{COMPONENT_DOMAIN_LABELS[dom]}: {common_component_profiles[dom]}")
     if common_gpu_driver:
         core_constants.append(f"Driver: {common_gpu_driver}")
     if os_val:
@@ -1129,6 +1165,8 @@ def analyze_case_invariants(
         "common_stimulus_code": common_stim_code,
         "common_gpu_driver": common_gpu_driver,
         "gpu_driver_varies": gpu_driver_varies,
+        "common_component_profiles": common_component_profiles,
+        "varying_component_domains": sorted(varying_component_domains),
         "common_app_version": common_app_version,
         "app_version_varies": app_version_varies,
         "common_scene": common_scene,

@@ -122,6 +122,9 @@ _DARK_CHART_PALETTE: dict[str, Any] = {
     "ci_bar_edge": "#0F172A",
     "box_hw_bg": "rgba(32, 201, 151, 0.22)",
     "box_sw_bg": "rgba(33, 150, 243, 0.22)",
+    "display_trace": "#FFFFFF",
+    "display_box_bg": "rgba(255, 255, 255, 0.20)",
+    "mark_label_bg": "rgba(18, 18, 22, 0.92)",
     "iqr_band_bg": "rgba(33, 150, 243, 0.08)",
     "datazoom_fill": "rgba(33, 150, 243, 0.16)",
     "warn_band_bg": "rgba(245, 166, 35, 0.14)",
@@ -164,6 +167,9 @@ _LIGHT_CHART_PALETTE: dict[str, Any] = {
     "ci_bar_edge": "#FFFFFF",
     "box_hw_bg": "rgba(13, 148, 110, 0.18)",
     "box_sw_bg": "rgba(25, 118, 210, 0.18)",
+    "display_trace": "#1E1E22",
+    "display_box_bg": "rgba(30, 30, 34, 0.14)",
+    "mark_label_bg": "rgba(255, 255, 255, 0.94)",
     "iqr_band_bg": "rgba(25, 118, 210, 0.08)",
     "datazoom_fill": "rgba(25, 118, 210, 0.16)",
     "warn_band_bg": "rgba(217, 119, 6, 0.14)",
@@ -843,6 +849,17 @@ body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-c
     background-color: var(--ll-danger-bg);
 }
 
+/* Seamless joined segmented button group (replaces per-button inline styles) */
+.ll-seg-group > .q-btn:not(:first-child) {
+    border-top-left-radius: 0 !important;
+    border-bottom-left-radius: 0 !important;
+    border-left: none !important;
+}
+.ll-seg-group > .q-btn:not(:last-child) {
+    border-top-right-radius: 0 !important;
+    border-bottom-right-radius: 0 !important;
+}
+
 /* Filter toggle buttons (Chart Studio) */
 .ll-chip-on {
     background-color: var(--ll-accent-bg) !important;
@@ -1220,6 +1237,34 @@ body.ll-resizing-col * {
     border-bottom: 1px solid var(--ll-border);
     flex-shrink: 0;
 }
+.ll-case-identity-band {
+    padding: 8px 14px;
+    background-color: var(--ll-surface-alt);
+    border-bottom: 1px solid var(--ll-border);
+    flex-shrink: 0;
+}
+.ll-case-toolbar-band {
+    padding: 6px 14px;
+    background-color: var(--ll-surface);
+    border-bottom: 1px solid var(--ll-border);
+    flex-shrink: 0;
+}
+.ll-pill-sep {
+    display: inline-block;
+    width: 1px;
+    height: 14px;
+    background-color: var(--ll-border);
+    margin: 0 3px;
+    flex-shrink: 0;
+}
+.ll-toolbar-sep {
+    display: inline-block;
+    width: 1px;
+    height: 18px;
+    background-color: var(--ll-border);
+    margin: 0 4px;
+    flex-shrink: 0;
+}
 .ll-upper-chart {
     flex: 0 0 47%;
     min-height: 220px;
@@ -1228,6 +1273,91 @@ body.ll-resizing-col * {
     position: relative;
     width: 100%;
     overflow: hidden;
+}
+.ll-case-chart-workspace {
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    min-height: 270px;
+}
+.ll-kpi-rail {
+    width: 212px;
+    min-width: 212px;
+    flex-shrink: 0;
+    border-right: 1px solid var(--ll-border);
+    background-color: var(--ll-surface);
+    display: flex;
+    flex-direction: column;
+    padding: 8px 10px;
+    gap: 6px;
+    overflow-y: auto;
+}
+.ll-kpi-rail-collapsed {
+    width: 34px;
+    min-width: 34px;
+    flex-shrink: 0;
+    border-right: 1px solid var(--ll-border);
+    background-color: var(--ll-surface);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 8px 2px;
+    gap: 8px;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+}
+.ll-kpi-rail-collapsed:hover {
+    background-color: var(--ll-surface-alt);
+}
+.ll-kpi-rail-vert-label {
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    font-size: 0.625rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ll-text-subtle);
+    user-select: none;
+}
+.ll-kpi-card {
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--ll-border);
+    background-color: var(--ll-surface-alt);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+.ll-kpi-card-clickable {
+    cursor: pointer;
+}
+.ll-kpi-card-clickable:hover {
+    border-color: var(--ll-accent);
+}
+body.body--dark .ll-kpi-card-active {
+    border-color: rgba(56, 152, 255, 0.35);
+    border-left: 3px solid var(--ll-accent);
+    padding-left: 7px;
+    background-color: rgba(56, 152, 255, 0.09);
+}
+body.body--light .ll-kpi-card-active {
+    border-color: rgba(25, 118, 210, 0.35);
+    border-left: 3px solid var(--ll-accent);
+    padding-left: 7px;
+    background-color: rgba(25, 118, 210, 0.07);
+}
+.ll-kpi-card-empty {
+    opacity: 0.56;
+}
+.ll-chart-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 3px 12px 6px 12px;
+    flex-shrink: 0;
 }
 .ll-echart-box {
     width: 100% !important;
@@ -1239,6 +1369,277 @@ body.ll-resizing-col * {
     display: flex;
     width: 100%;
     overflow: hidden;
+}
+.ll-lower-split-l2 {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1.45fr) minmax(360px, 1fr);
+    width: 100%;
+    overflow: hidden;
+}
+.ll-lower-split-l2 > * {
+    min-width: 0;
+}
+.ll-summary-strip {
+    padding: 5px 10px;
+    background-color: var(--ll-surface);
+    border-bottom: 1px solid var(--ll-border);
+    flex-shrink: 0;
+}
+.ll-summary-drawer {
+    padding: 7px 12px;
+    background-color: var(--ll-surface-alt);
+    border-bottom: 1px solid var(--ll-border);
+    flex-shrink: 0;
+}
+.ll-pw-table {
+    border-collapse: separate;
+    border-spacing: 3px;
+    font-variant-numeric: tabular-nums;
+}
+.ll-pw-hdr {
+    padding: 3px 6px;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    color: var(--ll-text-muted);
+    text-align: center;
+    white-space: nowrap;
+    cursor: default;
+    transition: background-color 80ms ease, color 80ms ease;
+}
+.ll-pw-hdr-empty {
+    padding: 0;
+    min-width: 48px;
+}
+.ll-pw-diag-hdr {
+    vertical-align: bottom;
+    padding-bottom: 4px;
+}
+.ll-pw-row-hdr {
+    padding: 3px 8px 3px 4px;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    color: var(--ll-text-muted);
+    text-align: right;
+    white-space: nowrap;
+    position: sticky;
+    left: 0;
+    background-color: var(--ll-surface);
+    z-index: 2;
+    cursor: default;
+    transition: background-color 80ms ease, color 80ms ease;
+}
+.ll-pw-cell {
+    min-width: 48px;
+    height: 26px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    text-align: center;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: default;
+    transition: filter 70ms ease, background-color 70ms ease, border-color 70ms ease;
+}
+.ll-pw-cell-empty {
+    min-width: 48px;
+    height: 26px;
+}
+.ll-pw-cell-diag {
+    min-width: 48px;
+    height: 26px;
+    text-align: center;
+    font-size: 0.65rem;
+    color: var(--ll-text-subtle);
+    opacity: 0.42;
+}
+.ll-pw-cell-ns {
+    border: 1px solid var(--ll-border);
+    background-color: var(--ll-surface-alt);
+    color: var(--ll-text-subtle);
+    font-weight: 400;
+}
+/* Neutral diverging palette: warm amber (+Δ) vs. cool cyan/sky-blue (−Δ) */
+body.body--dark .ll-pw-cell-sig-pos  { background-color: rgba(245, 166, 35, 0.16); border: 1px solid rgba(245, 166, 35, 0.48); color: #FFD54F; }
+body.body--dark .ll-pw-cell-sig-neg  { background-color: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.46); color: #7DD3FC; }
+body.body--dark .ll-pw-cell-sig-zero { background-color: rgba(167, 139, 250, 0.15); border: 1px solid rgba(167, 139, 250, 0.42); color: #C4B5FD; }
+body.body--light .ll-pw-cell-sig-pos  { background-color: #FFF8E1; border: 1px solid #FFB74D; color: #8D5500; }
+body.body--light .ll-pw-cell-sig-neg  { background-color: #E0F2FE; border: 1px solid #38BDF8; color: #0369A1; }
+body.body--light .ll-pw-cell-sig-zero { background-color: #F3E8FF; border: 1px solid #A78BFA; color: #6D28D9; }
+body.body--dark .ll-pw-delta-pos  { color: #FFD54F; }
+body.body--dark .ll-pw-delta-neg  { color: #7DD3FC; }
+body.body--light .ll-pw-delta-pos { color: #B45309; }
+body.body--light .ll-pw-delta-neg { color: #0369A1; }
+/* Client-side crosshair highlight states */
+body.body--dark .ll-pw-table .ll-pw-cell-ns.is-xhair,
+body.body--dark .ll-pw-table .ll-pw-cell-diag.is-xhair {
+    background-color: rgba(148, 163, 184, 0.16);
+    border-color: rgba(148, 163, 184, 0.42);
+    color: var(--ll-text);
+    opacity: 1;
+}
+body.body--dark .ll-pw-table .ll-pw-cell.is-xhair {
+    outline: 1px solid rgba(226, 232, 240, 0.45);
+    outline-offset: -1px;
+    filter: brightness(1.16);
+}
+body.body--dark .ll-pw-table .is-xhair-hdr {
+    color: var(--ll-text) !important;
+    background-color: rgba(56, 189, 248, 0.16) !important;
+    border-radius: 3px;
+}
+body.body--light .ll-pw-table .ll-pw-cell-ns.is-xhair,
+body.body--light .ll-pw-table .ll-pw-cell-diag.is-xhair {
+    background-color: rgba(15, 23, 42, 0.08);
+    border-color: rgba(15, 23, 42, 0.25);
+    color: var(--ll-text);
+    opacity: 1;
+}
+body.body--light .ll-pw-table .ll-pw-cell.is-xhair {
+    outline: 1px solid rgba(15, 23, 42, 0.32);
+    outline-offset: -1px;
+    filter: brightness(0.96);
+}
+body.body--light .ll-pw-table .is-xhair-hdr {
+    color: var(--ll-accent) !important;
+    background-color: rgba(25, 118, 210, 0.12) !important;
+    border-radius: 3px;
+}
+.ll-pw-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    vertical-align: middle;
+}
+.ll-pw-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding-top: 6px;
+    font-size: 0.6875rem;
+    color: var(--ll-text-subtle);
+}
+.ll-pw-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.ll-pw-mirror-note {
+    color: var(--ll-text-muted);
+    font-weight: 500;
+}
+
+/* AdaptiveSplit Custom Vue Component (Intrinsic-Width Flow-Out / Flow-Back) */
+.bp-adaptive-split {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    width: 100%;
+    overflow: hidden;
+}
+.bp-adaptive-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    width: 100%;
+}
+.bp-adaptive-header-left,
+.bp-adaptive-header-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+.bp-adaptive-header-right {
+    flex-shrink: 0;
+}
+.bp-adaptive-tabs {
+    display: inline-flex;
+    align-items: center;
+}
+.bp-adaptive-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+.bp-adaptive-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    width: 100%;
+}
+.bp-adaptive-measure {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    width: 100%;
+}
+.bp-split-pane-header {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px 4px 0;
+    border-bottom: 1px solid var(--ll-border);
+    margin-bottom: 4px;
+}
+.bp-adaptive-split.split-disabled .bp-adaptive-secondary {
+    display: none;
+}
+.bp-adaptive-split:not(.is-split)[data-active-tab="primary"] .bp-adaptive-secondary,
+.bp-adaptive-split:not(.is-split)[data-active-tab="secondary"] .bp-adaptive-primary {
+    position: absolute;
+    top: 0;
+    left: 0;
+    visibility: hidden;
+    height: 0;
+    overflow: hidden;
+    pointer-events: none;
+    width: max-content;
+}
+.bp-adaptive-split.is-split .bp-adaptive-body {
+    display: grid;
+    grid-template-columns: minmax(min(100%, var(--bp-primary-min)), 1.25fr) minmax(min(100%, var(--bp-secondary-min)), 1fr);
+    gap: 16px;
+    align-items: start;
+    padding-right: 10px;
+}
+.bp-adaptive-split.is-split .bp-adaptive-primary,
+.bp-adaptive-split.is-split .bp-adaptive-secondary {
+    position: static;
+    visibility: visible;
+    height: auto;
+    overflow: visible;
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    width: 100%;
+}
+.bp-adaptive-split.is-split .bp-adaptive-secondary {
+    border-left: 1px solid var(--ll-border);
+    padding-left: 16px;
+}
+.bp-adaptive-split.is-split .bp-split-pane-header {
+    display: flex;
+}
+@keyframes bp-pane-flash {
+    0%   { box-shadow: inset 0 0 0 1px var(--ll-accent); background-color: var(--ll-accent-bg); }
+    100% { box-shadow: inset 0 0 0 1px transparent; background-color: transparent; }
+}
+.bp-adaptive-secondary.bp-pulse {
+    animation: bp-pane-flash 650ms ease-out;
 }
 .ll-lower-col {
     display: flex;
@@ -1490,6 +1891,26 @@ body.ll-resizing-col * {
     padding: 4px 8px;
 }
 
+@media (max-width: 1340px) {
+    .ll-lower-split-l2 {
+        grid-template-columns: minmax(0, 1fr);
+        overflow-y: auto;
+    }
+    .ll-lower-split-l2 > .ll-lower-col {
+        overflow: visible;
+        min-height: auto;
+    }
+    .ll-lower-split-l2 > .ll-lower-col > .ll-col-scroll,
+    .ll-lower-split-l2 > .ll-lower-col > .bp-adaptive-split,
+    .ll-lower-split-l2 > .ll-lower-col > .bp-adaptive-split > .bp-adaptive-body {
+        overflow-y: visible;
+    }
+    .ll-lower-split-l2 > .ll-lower-col-left {
+        border-right: none;
+        border-bottom: 1px solid var(--ll-border);
+    }
+}
+
 @media (max-width: 1020px) {
     .ll-lower-split {
         flex-direction: column;
@@ -1652,9 +2073,8 @@ _NEAREST_TOOLTIP_JS: str = (
     "      var fromDom = dom.closest('[_echarts_instance_]');\n"
     "      if (fromDom) return fromDom;\n"
     "    }\n"
-    "    if (st.chartEl && document.contains(st.chartEl)) {\n"
-    "      var r0 = st.chartEl.getBoundingClientRect();\n"
-    "      if (st.x >= r0.left && st.x <= r0.right && st.y >= r0.top && st.y <= r0.bottom) return st.chartEl;\n"
+    "    if (st.chartEl && (st.chartEl.isConnected || document.contains(st.chartEl))) {\n"
+    "      return st.chartEl;\n"
     "    }\n"
     "    var all = document.querySelectorAll('[_echarts_instance_]');\n"
     "    for (var i = 0; i < all.length; i++) {\n"
@@ -1740,55 +2160,68 @@ _NEAREST_TOOLTIP_JS: str = (
     "    if (ty + ch > vh - 8) ty = Math.max(8, vh - ch - 8);\n"
     "    return [tx, ty];\n"
     "  };\n"
-    "  function _extractXY(pt) {\n"
+    "  var _segCache = (typeof WeakMap === 'function') ? new WeakMap() : null;\n"
+    "  function _ptPair(pt) {\n"
     "    if (pt == null) return null;\n"
-    "    var v = (Array.isArray(pt) ? pt : (pt && Array.isArray(pt.value) ? pt.value : null));\n"
-    "    if (!v || v.length < 2 || v[0] == null || v[1] == null) return null;\n"
-    "    var x = Number(v[0]);\n"
-    "    var y = Number(v[1]);\n"
-    "    return (Number.isFinite(x) && Number.isFinite(y)) ? [x, y] : null;\n"
+    "    return Array.isArray(pt) ? pt : (pt && Array.isArray(pt.value) ? pt.value : null);\n"
     "  }\n"
-    "  function _sampleSeriesAtX(data, xTarget, isStep, endSnap) {\n"
-    "    if (!Array.isArray(data) || !data.length || !Number.isFinite(xTarget)) return null;\n"
-    "    var bestY = null;\n"
-    "    var bestSnapDist = Infinity;\n"
+    "  function _ptValid(v) {\n"
+    "    if (!v || v.length < 2 || v[0] == null || v[1] == null) return false;\n"
+    "    return Number.isFinite(Number(v[0])) && Number.isFinite(Number(v[1]));\n"
+    "  }\n"
+    "  function _getSegments(data) {\n"
+    "    if (_segCache && _segCache.has(data)) return _segCache.get(data);\n"
+    "    var segs = [];\n"
     "    var i = 0;\n"
     "    var n = data.length;\n"
     "    while (i < n) {\n"
-    "      while (i < n && _extractXY(data[i]) === null) i++;\n"
+    "      while (i < n && !_ptValid(_ptPair(data[i]))) i++;\n"
     "      if (i >= n) break;\n"
-    "      var segStart = i;\n"
-    "      while (i < n && _extractXY(data[i]) !== null) i++;\n"
-    "      var segEnd = i - 1;\n"
-    "      var first = _extractXY(data[segStart]);\n"
-    "      var last = _extractXY(data[segEnd]);\n"
-    "      if (!first || !last) continue;\n"
-    "      if (xTarget < first[0]) {\n"
-    "        var d0 = first[0] - xTarget;\n"
-    "        if (d0 <= endSnap && d0 < bestSnapDist) { bestSnapDist = d0; bestY = first[1]; }\n"
+    "      var s0 = i;\n"
+    "      while (i < n && _ptValid(_ptPair(data[i]))) i++;\n"
+    "      var s1 = i - 1;\n"
+    "      var v0 = _ptPair(data[s0]);\n"
+    "      var v1 = _ptPair(data[s1]);\n"
+    "      segs.push({ s: s0, e: s1, x0: Number(v0[0]), y0: Number(v0[1]), x1: Number(v1[0]), y1: Number(v1[1]) });\n"
+    "    }\n"
+    "    if (_segCache) _segCache.set(data, segs);\n"
+    "    return segs;\n"
+    "  }\n"
+    "  function _sampleSeriesAtX(data, xTarget, isStep, endSnap) {\n"
+    "    if (!Array.isArray(data) || !data.length || !Number.isFinite(xTarget)) return null;\n"
+    "    var segs = _getSegments(data);\n"
+    "    var bestY = null;\n"
+    "    var bestSnapDist = Infinity;\n"
+    "    for (var si = 0; si < segs.length; si++) {\n"
+    "      var seg = segs[si];\n"
+    "      if (xTarget < seg.x0) {\n"
+    "        var d0 = seg.x0 - xTarget;\n"
+    "        if (d0 <= endSnap && d0 < bestSnapDist) { bestSnapDist = d0; bestY = seg.y0; }\n"
     "        continue;\n"
     "      }\n"
-    "      if (xTarget > last[0]) {\n"
-    "        var d1 = xTarget - last[0];\n"
-    "        if (d1 <= endSnap && d1 < bestSnapDist) { bestSnapDist = d1; bestY = last[1]; }\n"
+    "      if (xTarget > seg.x1) {\n"
+    "        var d1 = xTarget - seg.x1;\n"
+    "        if (d1 <= endSnap && d1 < bestSnapDist) { bestSnapDist = d1; bestY = seg.y1; }\n"
     "        continue;\n"
     "      }\n"
-    "      if (segStart === segEnd) return first[1];\n"
-    "      var lo = segStart;\n"
-    "      var hi = segEnd;\n"
+    "      if (seg.s === seg.e) return seg.y0;\n"
+    "      var lo = seg.s;\n"
+    "      var hi = seg.e;\n"
     "      while (lo + 1 < hi) {\n"
     "        var mid = (lo + hi) >> 1;\n"
-    "        var mp = _extractXY(data[mid]);\n"
-    "        if (mp && mp[0] <= xTarget) lo = mid; else hi = mid;\n"
+    "        var mv = _ptPair(data[mid]);\n"
+    "        if (mv && Number(mv[0]) <= xTarget) lo = mid; else hi = mid;\n"
     "      }\n"
-    "      var p0 = _extractXY(data[lo]);\n"
-    "      var p1 = _extractXY(data[hi]);\n"
+    "      var p0 = _ptPair(data[lo]);\n"
+    "      var p1 = _ptPair(data[hi]);\n"
     "      if (!p0 || !p1) continue;\n"
-    "      if (isStep) return p0[1];\n"
-    "      var span = p1[0] - p0[0];\n"
-    "      if (Math.abs(span) <= 1e-12) return p0[1];\n"
-    "      var t = (xTarget - p0[0]) / span;\n"
-    "      return p0[1] + (p1[1] - p0[1]) * t;\n"
+    "      var y0 = Number(p0[1]);\n"
+    "      if (isStep) return y0;\n"
+    "      var x0 = Number(p0[0]);\n"
+    "      var span = Number(p1[0]) - x0;\n"
+    "      if (Math.abs(span) <= 1e-12) return y0;\n"
+    "      var t = (xTarget - x0) / span;\n"
+    "      return y0 + (Number(p1[1]) - y0) * t;\n"
     "    }\n"
     "    return bestY;\n"
     "  }\n"
@@ -1816,20 +2249,24 @@ _NEAREST_TOOLTIP_JS: str = (
     "    }\n"
     "    var el = _findActiveChartEl(null);\n"
     "    var chart = window.__llGetEChart(el);\n"
-    "    if (!chart || typeof chart.getOption !== 'function' || !Number.isFinite(xTarget)) {\n"
+    "    if (!chart || !Number.isFinite(xTarget)) {\n"
     "      var deduped = [];\n"
     "      for (var d = 0; d < paramOrder.length; d++) deduped.push(byName[paramOrder[d]].item);\n"
     "      return deduped;\n"
     "    }\n"
-    "    var opt = null;\n"
-    "    try { opt = chart.getOption(); } catch (_) { opt = null; }\n"
+    "    var model = (typeof chart.getModel === 'function') ? chart.getModel() : null;\n"
+    "    var opt = (model && model.option) ? model.option : null;\n"
+    "    if (!opt && typeof chart.getOption === 'function') {\n"
+    "      try { opt = chart.getOption(); } catch (_) { opt = null; }\n"
+    "    }\n"
     "    var seriesArr = (opt && Array.isArray(opt.series)) ? opt.series : [];\n"
     "    if (!seriesArr.length) {\n"
     "      var fallback = [];\n"
     "      for (var f = 0; f < paramOrder.length; f++) fallback.push(byName[paramOrder[f]].item);\n"
     "      return fallback;\n"
     "    }\n"
-    "    var legSel = (opt.legend && opt.legend[0] && opt.legend[0].selected) ? opt.legend[0].selected : null;\n"
+    "    var legModel = (model && typeof model.getComponent === 'function') ? model.getComponent('legend', 0) : null;\n"
+    "    var legSel = (!legModel && opt.legend && opt.legend[0] && opt.legend[0].selected) ? opt.legend[0].selected : null;\n"
     "    var out = [];\n"
     "    var emitted = Object.create(null);\n"
     "    for (var sIdx = 0; sIdx < seriesArr.length; sIdx++) {\n"
@@ -1837,6 +2274,7 @@ _NEAREST_TOOLTIP_JS: str = (
     "      if (!s || !s.name) continue;\n"
     "      var name = String(s.name);\n"
     "      if (name.charAt(0) === '_' || emitted[name]) continue;\n"
+    "      if (legModel && typeof legModel.isSelected === 'function' && !legModel.isSelected(name)) continue;\n"
     "      if (legSel && legSel[name] === false) continue;\n"
     "      if (byName[name]) {\n"
     "        out.push(byName[name].item);\n"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import json
 import math
 import time
 from typing import Any, Callable
@@ -35,6 +36,7 @@ from analysis.metrics import (
     resolve_workbench_metric_id,
 )
 from analysis.pareto import extract_effective_fps
+from capture.hw_snapshot import COMPONENT_DOMAIN_LABELS
 from capture.process_identity import list_candidate_game_processes
 from analysis.sc_telemetry import leaf_location as _sc_leaf_location, short_shard_id as _sc_short_shard
 from capture.watcher import CaptureManager
@@ -63,6 +65,7 @@ import services
 from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
 from ui.case_matrix_dialogs import open_bulk_edit_group_dialog
+from ui.components import AdaptiveSplit
 from ui.matrix_planner import open_matrix_planner_dialog
 from ui.colors import (
     INK_ON_DARK,
@@ -130,6 +133,13 @@ from ui.waveform_inspector import (
     render_run_waveform_pane,
     render_waveform_flag_pills,
 )
+from ui.workbench_helpers import (
+    build_case_kpi_cards,
+    build_consistency_layout_state,
+    build_pairwise_matrix,
+    partition_run_metadata,
+    render_pairwise_matrix_html,
+)
 
 
 @dataclass
@@ -175,6 +185,12 @@ def ensure_wb_state(
             "run_chart_mode": "scatter",
             "live_osltt_plot": True,
             "protocol_drawer_open": False,
+            "kpi_rail_collapsed": False,
+            "consistency_tab": "runs",
+            "pairwise_view": "matrix",
+            "pairwise_matrix_mode": "triangle",
+            "pairwise_sig_only": False,
+            "consistency_details_open": False,
             "sel": {"level": 1, "group_key": None, "case_id": None, "run_id": None},
         },
     )
@@ -197,6 +213,12 @@ def ensure_wb_state(
     wb.setdefault("run_chart_mode", "scatter")
     wb.setdefault("live_osltt_plot", True)
     wb.setdefault("protocol_drawer_open", False)
+    wb.setdefault("kpi_rail_collapsed", False)
+    wb.setdefault("consistency_tab", "runs")
+    wb.setdefault("pairwise_view", "matrix")
+    wb.setdefault("pairwise_matrix_mode", "triangle")
+    wb.setdefault("pairwise_sig_only", False)
+    wb.setdefault("consistency_details_open", False)
     return wb
 
 
@@ -1446,14 +1468,16 @@ def _compare_case_label(tc: dict[str, Any]) -> str:
     cid = int(tc["id"])
     app_short = str(tc.get("tested_app") or "").split("(")[0].strip()
     sc_name = str(tc.get("scene_name") or "").strip()
-    bits = [p for p in (app_short, sc_name, fg_title(tc)) if p]
+    cp_sum = str(tc.get("component_profiles_summary") or "").strip()
+    bits = [p for p in (app_short, sc_name, cp_sum, fg_title(tc)) if p]
     return f"#{cid} {' · '.join(bits)}" if bits else f"#{cid}"
 
 
 def _compare_run_label(tc: dict[str, Any], run_tag: str) -> str:
     cid = int(tc["id"])
     sc_name = str(tc.get("scene_name") or "").strip()
-    bits = [p for p in (sc_name, fg_title(tc)) if p]
+    cp_sum = str(tc.get("component_profiles_summary") or "").strip()
+    bits = [p for p in (sc_name, cp_sum, fg_title(tc)) if p]
     return f"#{cid} {run_tag} · {' · '.join(bits)}" if bits else f"#{cid} {run_tag}"
 
 
@@ -1838,6 +1862,38 @@ def _render_run_attach_menu_items(
         ui.label(f"{'Replace' if run_dict.get('has_presentmon') else 'Attach'} {pm_name}").classes("text-xs")
     with ui.menu_item(on_click=pick_cfx):
         ui.label(f"{'Replace' if run_dict.get('has_capframex') else 'Attach'} {cfx_name}").classes("text-xs")
+
+
+def _open_run_attach_dialog(
+    pickers: tuple[Callable[[], None] | None, Callable[[], None], Callable[[], None]],
+    run_dict: dict[str, Any],
+) -> None:
+    """Lazy Attach Files picker dialog for Runs table rows (avoids N hidden ui.menu trees)."""
+    pick_osltt, pick_pm, pick_cfx = pickers
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog p-3 gap-1.5").style("width: 17rem; max-width: 90vw;"):
+        with ui.row().classes("w-full items-center justify-between pb-1 ll-divider-b"):
+            ui.label(f"Attach Files · {run_dict.get('title') or 'Run'}").classes("ll-section-label truncate")
+            ui.button(icon="close", on_click=dlg.close).props("flat round dense size=xs").classes("ll-btn-ghost")
+        if pick_osltt is not None:
+            ui.button(
+                "Attach OSLTT CSV",
+                icon="upload_file",
+                color=None,
+                on_click=lambda: (dlg.close(), pick_osltt()),
+            ).props("flat dense no-caps align=left").classes("ll-btn-ghost text-xs w-full")
+        ui.button(
+            f"{'Replace' if run_dict.get('has_presentmon') else 'Attach'} PresentMon CSV",
+            icon="upload_file",
+            color=None,
+            on_click=lambda: (dlg.close(), pick_pm()),
+        ).props("flat dense no-caps align=left").classes("ll-btn-ghost text-xs w-full")
+        ui.button(
+            f"{'Replace' if run_dict.get('has_capframex') else 'Attach'} CapFrameX JSON",
+            icon="upload_file",
+            color=None,
+            on_click=lambda: (dlg.close(), pick_cfx()),
+        ).props("flat dense no-caps align=left").classes("ll-btn-ghost text-xs w-full")
+    dlg.open()
 
 
 def render_workbench(
@@ -3780,7 +3836,6 @@ def render_workbench(
 
             def _fetch_l2_data(
                 metric_mode: str,
-                fps_src: str,
                 eff_focus: str = "energy",
             ) -> tuple[dict[str, Any], str]:
                 p_mode, p_pct, p_abs = _project_precision_cfg()
@@ -3788,12 +3843,12 @@ def render_workbench(
                     want_energy = eff_focus != "power"
                     req_mid = resolve_workbench_metric_id(
                         metric_mode,
-                        fps_source=fps_src,
+                        fps_source="display",
                         has_energy_per_frame=want_energy,
                     )
                     d_out = services.list_test_runs(
                         cid,
-                        framerate_source=fps_src,
+                        framerate_source="display",
                         active_metric_id=req_mid,
                         ci_target_mode=p_mode,
                         ci_target_pct=p_pct,
@@ -3804,7 +3859,7 @@ def render_workbench(
                         if not has_mj:
                             d_out = services.list_test_runs(
                                 cid,
-                                framerate_source=fps_src,
+                                framerate_source="display",
                                 active_metric_id="pm_gpu_power_w",
                                 ci_target_mode=p_mode,
                                 ci_target_pct=p_pct,
@@ -3816,7 +3871,7 @@ def render_workbench(
                     ):
                         d_out = services.list_test_runs(
                             cid,
-                            framerate_source=fps_src,
+                            framerate_source="display",
                             ci_target_mode=p_mode,
                             ci_target_pct=p_pct,
                             ci_target_abs=p_abs,
@@ -3825,7 +3880,7 @@ def render_workbench(
                     return d_out, metric_mode
                 d_out = services.list_test_runs(
                     cid,
-                    framerate_source=fps_src,
+                    framerate_source="display",
                     ci_target_mode=p_mode,
                     ci_target_pct=p_pct,
                     ci_target_abs=p_abs,
@@ -3856,75 +3911,9 @@ def render_workbench(
                         out.append((idx, r, fps_samps))
                 return out
 
-            def _format_agg_summary(data_in: dict[str, Any], metric_mode: str) -> tuple[str, str]:
-                if metric_mode == "framerate":
-                    f_agg = data_in.get("aggregate_framerate_stats") or {}
-                    src_tag = "Present" if f_agg.get("source") == "present" else "Display"
-                    if f_agg.get("count", 0) > 0:
-                        unit_lbl = "frames" if f_agg.get("is_full_frame") else "framerate windows"
-                        p1_bit = f" · 1% Low {fmt(f_agg.get('p1_low_fps'), 1)} FPS" if f_agg.get("p1_low_fps") is not None else ""
-                        return (
-                            f"Combined {src_tag} ({int(f_agg['count']):,} {unit_lbl}): Avg {fmt(f_agg.get('avg_fps'), 1)} FPS{p1_bit} · "
-                            f"Median {fmt(f_agg.get('median'), 1)} FPS · SD ±{fmt(f_agg.get('stddev'), 1)}",
-                            "text-[0.72rem] ll-text-muted ll-num",
-                        )
-                    if f_agg.get("avg_fps") is not None:
-                        return (
-                            f"Combined {src_tag} Framerate: Avg {fmt(f_agg.get('avg_fps'), 1)} FPS (run-level summary)",
-                            "text-[0.72rem] ll-text-muted ll-num",
-                        )
-                    return (
-                        "No framerate telemetry recorded for this case yet.",
-                        "text-[0.72rem] ll-text-subtle",
-                    )
-                if metric_mode == "frametime":
-                    f_agg = data_in.get("aggregate_framerate_stats") or {}
-                    src_tag = "Present" if f_agg.get("source") == "present" else "Display"
-                    if f_agg.get("avg_ft_ms") is not None:
-                        cnt_lbl = f" ({int(f_agg['count']):,} frames)" if f_agg.get("count", 0) > 0 else ""
-                        bits = [f"Avg {fmt(f_agg.get('avg_ft_ms'), 2)} ms"]
-                        if f_agg.get("median_ft_ms") is not None:
-                            bits.append(f"Median {fmt(f_agg.get('median_ft_ms'), 2)} ms")
-                        if f_agg.get("stddev_ft_ms") is not None:
-                            bits.append(f"SD ±{fmt(f_agg.get('stddev_ft_ms'), 2)}")
-                        if f_agg.get("p99_ft_ms") is not None:
-                            bits.append(f"P99 {fmt(f_agg.get('p99_ft_ms'), 2)} ms")
-                        return (
-                            f"Combined {src_tag} Frametime{cnt_lbl}: " + " · ".join(bits),
-                            "text-[0.72rem] ll-text-muted ll-num",
-                        )
-                    return (
-                        "No frametime telemetry recorded for this case yet.",
-                        "text-[0.72rem] ll-text-subtle",
-                    )
-                if metric_mode == "efficiency":
-                    p_hw = data_in.get("pooled_hw_telemetry") or {}
-                    p_wm = data_in.get("pooled_gpu_work") or {}
-                    bits: list[str] = []
-                    if p_wm.get("mj_per_frame") is not None:
-                        bits.append(f"Energy/Frame {format_metric_value('pm_energy_per_frame_mj', p_wm['mj_per_frame'])}")
-                    if p_hw.get("avg_gpu_power_w") is not None:
-                        bits.append(f"GPU Power {format_metric_value('pm_gpu_power_w', p_hw['avg_gpu_power_w'])}")
-                    if bits:
-                        return ("Pooled Efficiency: " + " · ".join(bits), "text-[0.72rem] ll-text-muted ll-num")
-                    return ("No GPU power telemetry recorded for this case yet.", "text-[0.72rem] ll-text-subtle")
-                agg_in = data_in["aggregate_stats"]
-                if agg_in["count"] > 0:
-                    return (
-                        f"Combined ({agg_in['count']} valid samples): Geomean {fmt(agg_in['geomean'])} ms · "
-                        f"Median {fmt(agg_in['median'])} ms · SD ±{fmt(agg_in['stddev'])} · P95 {fmt(agg_in['p95'])} ms",
-                        "text-[0.72rem] ll-text-muted ll-num",
-                    )
-                return (
-                    "PLANNED — 0 runs captured yet. Arm this case or import a CSV.",
-                    "text-[0.72rem] ll-text-subtle",
-                )
-
-            fps_source = "present" if wb.get("case_fps_source") == "present" else "display"
-            fps_src_label = "Present" if fps_source == "present" else "Display"
             eff_focus = "power" if wb.get("case_eff_metric") == "power" else "energy"
             req_display_metric = str(wb.get("case_display_metric") or "latency")
-            data, display_metric = _fetch_l2_data(req_display_metric, fps_source, eff_focus)
+            data, display_metric = _fetch_l2_data(req_display_metric, eff_focus)
             has_fps_data = bool(data.get("has_framerate_data"))
             has_eff_data = bool(data.get("has_efficiency_data"))
             active_metric_id = str(data.get("active_metric_id") or "osltt_stock_ms")
@@ -3933,7 +3922,6 @@ def render_workbench(
                 "tc": tc,
                 "data": data,
                 "display_metric": display_metric,
-                "fps_source": fps_source,
                 "eff_focus": eff_focus,
                 "active_metric_id": active_metric_id,
                 "active_spec": active_spec,
@@ -3951,100 +3939,256 @@ def render_workbench(
                 lambda: _notify_case_mutated({cid}, structural=False),
             )
 
-            # Header (toolbar stays mounted on single-case data refreshes; only pattern badge & summary update)
-            with ui.element("div").classes("ll-detail-header"):
-                with ui.row().classes("w-full items-start justify-between gap-2 flex-wrap"):
-                    with ui.column().classes("gap-1 min-w-0 flex-1"):
-                        with ui.row().classes("items-center gap-2 flex-wrap"):
-                            ui.label(f"#{cid}").classes("ll-num text-xs ll-text-muted")
-                            ui.label(f"{tc['tested_app']} — {fg_title(tc)}").classes("text-[0.845rem] font-semibold ll-text")
-                            sc_name_l2 = str(tc.get("scene_name") or "").strip()
-                            if sc_name_l2:
-                                sc_lp_l2 = str(tc.get("scene_load_profile") or "").strip()
-                                sc_notes_l2 = str(tc.get("scene_route_notes") or "").strip()
-                                sc_badge_txt = f"{sc_name_l2} ({sc_lp_l2})" if sc_lp_l2 else sc_name_l2
-                                sc_tip_l2 = (
-                                    f"Scene: {sc_badge_txt}\nRoute / Save Notes:\n{sc_notes_l2}"
-                                    if sc_notes_l2
-                                    else f"Benchmark Scene: {sc_badge_txt}"
+            has_any_osltt = any(r.get("has_osltt") for r in data["runs"])
+            chart_mode = wb.get("case_chart_mode", "timeline")
+            if chart_mode == "waveforms" and (not has_any_osltt or display_metric != "latency"):
+                chart_mode = "timeline"
+                if not has_any_osltt:
+                    wb["case_chart_mode"] = "timeline"
+
+            def set_case_display_metric(metric_val: str) -> None:
+                if metric_val in ("framerate", "frametime") and not has_fps_data:
+                    return
+                if metric_val == "efficiency" and not has_eff_data:
+                    return
+                if wb.get("case_display_metric") != metric_val:
+                    wb["case_display_metric"] = metric_val
+                    if metric_val != "latency" and wb.get("case_chart_mode") == "waveforms":
+                        wb["case_chart_mode"] = "timeline"
+                    _refresh_detail_safe()
+
+            overlay_prefs = _ensure_overlay_prefs(ui_state)
+            l2_sync_status_ref: dict[str, Any] = {"label": None}
+            l2_y_scale_hook: dict[str, Callable[[], None] | None] = {"apply": None}
+            live_badge_row: Any = None
+            live_badge_lbl: Any = None
+            live_toggle_cb_ref: dict[str, Callable[[bool], None] | None] = {"fn": None}
+            live_init_state = capture_mgr.get_live_osltt_state(cid)
+            show_live_osltt_controls = display_metric == "latency" and (
+                chart_mode == "timeline" or bool(live_init_state.get("active"))
+            )
+            show_l2_chart_footer = (
+                display_metric in ("framerate", "frametime")
+                and chart_mode == "timeline"
+                and has_fps_data
+            )
+
+            status_sync = {"flag": False}
+
+            async def on_status_change(e: Any) -> None:
+                if status_sync["flag"] or e.value == l2_ctx["tc"]["status"]:
+                    return
+                m_key = f"status:{cid}"
+                if m_key in pending_mutations:
+                    return
+                pending_mutations.add(m_key)
+                client = current_client()
+                new_status = str(e.value or "").upper()
+                try:
+                    await run.io_bound(services.update_test_case_status, cid, e.value)
+                except Exception as exc:
+                    safe_notify(f"Failed to update status: {exc}", client=client, type="negative")
+                    return
+                finally:
+                    pending_mutations.discard(m_key)
+                l2_ctx["tc"]["status"] = e.value
+                if new_status in COMPLETED_STATUSES:
+                    wb["collapsed_cases"].add(cid)
+                elif new_status == "IN-PROGRESS":
+                    wb["collapsed_cases"].discard(cid)
+                _notify_case_mutated({cid}, structural=(wb["group_by"] == "status"))
+
+            # Band 1: Full-Width Case Identity Header (zero right-side competition)
+            with ui.element("div").classes("ll-case-identity-band"):
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
+                    with ui.row().classes("items-center gap-2 min-w-0 flex-1 flex-wrap"):
+                        ui.button(
+                            icon="arrow_back",
+                            color=None,
+                            on_click=lambda gk=back_group_key: select_level1(gk),
+                        ).props("flat dense round size=sm").classes("ll-btn-ghost shrink-0").tooltip(
+                            "Back to Group"
+                        )
+                        ui.label(f"#{cid} {tc['tested_app']} — {fg_title(tc)}").classes(
+                            "text-[0.9rem] font-semibold ll-text min-w-0"
+                        )
+                        sc_name_l2 = str(tc.get("scene_name") or "").strip()
+                        if sc_name_l2:
+                            sc_lp_l2 = str(tc.get("scene_load_profile") or "").strip()
+                            sc_notes_l2 = str(tc.get("scene_route_notes") or "").strip()
+                            sc_badge_txt = f"{sc_name_l2} ({sc_lp_l2})" if sc_lp_l2 else sc_name_l2
+                            sc_tip_l2 = (
+                                f"Scene: {sc_badge_txt}\nRoute / Save Notes:\n{sc_notes_l2}"
+                                if sc_notes_l2
+                                else f"Benchmark Scene: {sc_badge_txt}"
+                            )
+                            with ui.row().classes(
+                                "ll-badge ll-badge-info items-center gap-1 shrink-0"
+                            ).tooltip(sc_tip_l2):
+                                ui.icon("place", size="12px")
+                                ui.label(sc_badge_txt).classes("text-[0.72rem] font-medium")
+                                if sc_notes_l2:
+                                    ui.icon("info_outline", size="12px").classes("opacity-80")
+
+                        @ui.refreshable
+                        def l2_header_pattern() -> None:
+                            _render_pattern_badge(l2_ctx["data"].get("case_pattern"))
+
+                        l2_header_pattern()
+
+                    with ui.row().classes("items-center gap-1 shrink-0"):
+                        with ui.button(
+                            icon="more_horiz",
+                            color=None,
+                        ).props("flat dense round size=sm").classes("ll-btn-ghost").tooltip(
+                            "Case status & actions"
+                        ):
+                            with ui.menu().classes("p-1 min-w-[14.5rem]") as case_overflow_menu:
+                                with ui.element("div").classes("px-2.5 pt-1.5 pb-2"):
+                                    ui.label("CASE STATUS").classes(
+                                        "text-[0.625rem] font-semibold uppercase tracking-wider ll-text-subtle mb-1"
+                                    )
+                                    status_sel = ui.select(
+                                        CASE_STATUS_LABELS,
+                                        value=tc["status"],
+                                        on_change=on_status_change,
+                                    ).props("dense outlined options-dense").classes("w-full text-xs")
+                                ui.separator()
+                                with ui.menu_item(
+                                    on_click=lambda: (
+                                        case_overflow_menu.close(),
+                                        _open_import_csv_dialog(
+                                            l2_ctx["tc"],
+                                            on_imported=lambda _new_rid: (
+                                                wb["sel"].update({"level": 2, "case_id": cid, "run_id": None}),
+                                                _notify_case_mutated({cid}, structural=False),
+                                            ),
+                                        ),
+                                    )
+                                ):
+                                    with ui.row().classes("items-center gap-2 text-xs"):
+                                        ui.icon("upload_file", size="14px").classes("ll-text-muted")
+                                        ui.label("Import CSV")
+                                if on_add_to_compare is not None:
+                                    with ui.menu_item(
+                                        on_click=lambda: (
+                                            case_overflow_menu.close(),
+                                            on_add_to_compare(
+                                                kind="case",
+                                                item_id=cid,
+                                                label=_compare_case_label(l2_ctx["tc"]),
+                                                case_meta=l2_ctx["tc"],
+                                                sublabel=f"{len(l2_ctx['data']['runs'])} runs",
+                                                project_name=str(wb_data["proj"].get("name") or ""),
+                                                jump=False,
+                                            ),
+                                        )
+                                    ):
+                                        with ui.row().classes("items-center gap-2 text-xs"):
+                                            ui.icon("compare_arrows", size="14px").classes("ll-text-accent")
+                                            ui.label("Add Case to Compare")
+                                with ui.menu_item(
+                                    on_click=lambda: (
+                                        case_overflow_menu.close(),
+                                        open_case_dialog(
+                                            pid_int,
+                                            wb_data["ref_data"],
+                                            on_saved=on_case_saved,
+                                            editing_case=l2_ctx["tc"],
+                                            primary_domain=wb_data["proj"].get("primary_domain"),
+                                        ),
+                                    )
+                                ):
+                                    with ui.row().classes("items-center gap-2 text-xs"):
+                                        ui.icon("edit", size="14px").classes("ll-text-muted")
+                                        ui.label("Edit Test Case")
+
+                # Full-width Hardware | Pipeline Metadata Pill Row
+                with ui.element("div").classes("w-full mt-1.5"):
+                    render_pipeline_tech_tags(
+                        tc,
+                        dark_mode=dark_mode,
+                        show_scene_tag=False,
+                        split_groups=True,
+                    )
+
+            if is_armed:
+                tv_l2 = capture_mgr.armed_tuning_verification()
+                if isinstance(tv_l2, dict) and tv_l2.get("case_id") == cid:
+                    tv_st = str(tv_l2.get("status") or "")
+                    tv_sum = str(tv_l2.get("summary") or "")
+                    l2_chips = " · ".join(str(c) for c in (tv_l2.get("domain_chips") or []) if str(c).strip())
+                    if tv_st == "mismatch":
+                        with ui.row().classes(
+                            "w-full items-center justify-between gap-2 px-3 py-1.5 ll-callout ll-callout-warn ll-border-b shrink-0 flex-wrap"
+                        ):
+                            with ui.row().classes("items-center gap-1.5 min-w-0 flex-1 flex-wrap"):
+                                ui.icon("warning_amber", size="15px").classes("ll-text-warning shrink-0")
+                                ui.label(l2_chips or "PROFILE MISMATCH").classes(
+                                    "text-xs font-semibold ll-text-warning tracking-wide shrink-0 ll-num"
                                 )
-                                with ui.row().classes(
-                                    "ll-badge ll-badge-info items-center gap-1 shrink-0"
-                                ).tooltip(sc_tip_l2):
-                                    ui.icon("place", size="12px")
-                                    ui.label(sc_badge_txt).classes("text-[0.72rem] font-medium")
-                                    if sc_notes_l2:
-                                        ui.icon("info_outline", size="12px").classes("opacity-80")
-                            render_pipeline_tech_tags(tc, dark_mode=dark_mode, show_scene_tag=False)
+                                ui.label(f"· {tv_sum}").classes("text-xs ll-num ll-text")
+                            ui.button(
+                                "Re-check",
+                                icon="refresh",
+                                color=None,
+                                on_click=lambda: (
+                                    capture_mgr.verify_armed_tuning(cid),
+                                    _refresh_detail_safe(),
+                                ),
+                            ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2 shrink-0")
+                    elif tv_st == "match":
+                        with ui.row().classes(
+                            "w-full items-center gap-1.5 px-3 py-1 ll-border-b shrink-0 text-[0.6875rem]"
+                        ).style("background-color: var(--ll-surface);").tooltip(tv_sum):
+                            ui.icon("verified", size="13px").classes("ll-text-positive shrink-0")
+                            ui.label(l2_chips or "Profiles verified").classes("font-medium ll-text-positive ll-num")
+                            if tv_l2.get("profile_name"):
+                                ui.label(f"· {tv_l2['profile_name']}").classes("ll-num ll-text-muted truncate")
+                    elif tv_st in ("partial", "unverifiable"):
+                        lbl_p = l2_chips or ("Partial check (HWiNFO offline)" if tv_st == "partial" else "Profiles unverifiable")
+                        with ui.row().classes(
+                            "w-full items-center gap-1.5 px-3 py-1 ll-border-b shrink-0 text-[0.6875rem]"
+                        ).style("background-color: var(--ll-surface);").tooltip(tv_sum):
+                            ui.icon("info_outline", size="13px").classes("ll-text-subtle shrink-0")
+                            ui.label(lbl_p).classes("ll-text-subtle ll-num")
+                            if tv_l2.get("profile_name"):
+                                ui.label(f"· {tv_l2['profile_name']}").classes("ll-num ll-text-subtle truncate")
 
-                            @ui.refreshable
-                            def l2_header_pattern() -> None:
-                                _render_pattern_badge(l2_ctx["data"].get("case_pattern"))
+            # Band 2: Dedicated Chart Toolbar (Primary Metrics | Plot Modes | Live Plot)
+            with ui.element("div").classes("ll-case-toolbar-band"):
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.row().classes("items-center gap-2 flex-wrap"):
+                        metric_toggle_opts: list[tuple[str, str, str]] = [("latency", "Latency", "timer")]
+                        if has_fps_data:
+                            metric_toggle_opts.append(("framerate", "Framerate", "speed"))
+                            metric_toggle_opts.append(("frametime", "Frametime", "av_timer"))
+                        if has_eff_data:
+                            metric_toggle_opts.append(("efficiency", "Efficiency", "bolt"))
 
-                            l2_header_pattern()
+                        segmented_toggle(
+                            metric_toggle_opts,
+                            display_metric,
+                            set_case_display_metric,
+                        )
 
-                        sum_txt, sum_cls = _format_agg_summary(data, display_metric)
-                        l2_summary_lbl = ui.label(sum_txt).classes(sum_cls)
+                        ui.element("span").classes("ll-toolbar-sep")
 
-                    with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
-                        has_any_osltt = any(r.get("has_osltt") for r in data["runs"])
-                        chart_mode = wb.get("case_chart_mode", "timeline")
-                        if chart_mode == "waveforms" and (not has_any_osltt or display_metric != "latency"):
-                            chart_mode = "timeline"
-                            if not has_any_osltt:
-                                wb["case_chart_mode"] = "timeline"
-
-                        if has_fps_data or has_eff_data:
-                            def set_case_display_metric(metric_val: str) -> None:
-                                if wb.get("case_display_metric") != metric_val:
-                                    wb["case_display_metric"] = metric_val
-                                    if metric_val != "latency" and wb.get("case_chart_mode") == "waveforms":
-                                        wb["case_chart_mode"] = "timeline"
+                        if display_metric == "efficiency":
+                            def set_case_eff_focus(focus_val: str) -> None:
+                                if wb.get("case_eff_metric") != focus_val:
+                                    wb["case_eff_metric"] = focus_val
                                     _refresh_detail_safe()
 
-                            metric_toggle_opts: list[tuple[str, str, str]] = [("latency", "Latency", "timer")]
-                            if has_fps_data:
-                                metric_toggle_opts.append(("framerate", "Framerate", "speed"))
-                                metric_toggle_opts.append(("frametime", "Frametime", "av_timer"))
-                            if has_eff_data:
-                                metric_toggle_opts.append(("efficiency", "Efficiency", "bolt"))
-
                             segmented_toggle(
-                                metric_toggle_opts,
-                                display_metric,
-                                set_case_display_metric,
+                                [
+                                    ("energy", "Energy (mJ/f)", "bolt"),
+                                    ("power", "Power (W)", "power"),
+                                ],
+                                eff_focus,
+                                set_case_eff_focus,
                             )
-
-                            if display_metric in ("framerate", "frametime"):
-                                def set_case_fps_source(src_val: str) -> None:
-                                    if wb.get("case_fps_source") != src_val:
-                                        wb["case_fps_source"] = src_val
-                                        _refresh_detail_safe()
-
-                                segmented_toggle(
-                                    [
-                                        ("display", "Display", "monitor"),
-                                        ("present", "Present", "layers"),
-                                    ],
-                                    fps_source,
-                                    set_case_fps_source,
-                                )
-                            elif display_metric == "efficiency":
-                                def set_case_eff_focus(focus_val: str) -> None:
-                                    if wb.get("case_eff_metric") != focus_val:
-                                        wb["case_eff_metric"] = focus_val
-                                        _refresh_detail_safe()
-
-                                segmented_toggle(
-                                    [
-                                        ("energy", "Energy (mJ/f)", "bolt"),
-                                        ("power", "Power (W)", "power"),
-                                    ],
-                                    eff_focus,
-                                    set_case_eff_focus,
-                                )
-
-                        if display_metric != "efficiency":
+                        else:
                             def set_case_chart_mode(mode: str) -> None:
                                 if wb.get("case_chart_mode") != mode:
                                     wb["case_chart_mode"] = mode
@@ -4066,17 +4210,8 @@ def render_workbench(
                             )
                             segmented_toggle(l2_chart_opts, chart_mode, set_case_chart_mode)
 
-                        overlay_prefs = _ensure_overlay_prefs(ui_state)
-                        l2_sync_status_ref: dict[str, Any] = {"label": None}
-                        l2_y_scale_hook: dict[str, Callable[[], None] | None] = {"apply": None}
-                        live_badge_row: Any = None
-                        live_badge_lbl: Any = None
-                        live_toggle_cb_ref: dict[str, Callable[[bool], None] | None] = {"fn": None}
-                        live_init_state = capture_mgr.get_live_osltt_state(cid)
-                        show_live_osltt_controls = display_metric == "latency" and (
-                            chart_mode == "timeline" or bool(live_init_state.get("active"))
-                        )
-                        if show_live_osltt_controls:
+                    if show_live_osltt_controls:
+                        with ui.row().classes("items-center gap-2 shrink-0"):
                             def _on_live_plot_toggle(e: Any) -> None:
                                 enabled_now = bool(e.value)
                                 wb["live_osltt_plot"] = enabled_now
@@ -4101,109 +4236,7 @@ def render_workbench(
                                 )
                             live_badge_row.set_visibility(False)
 
-                        if display_metric in ("framerate", "frametime") and chart_mode == "timeline":
-                            l2_cap_ids = [
-                                int(c["id"])
-                                for r_item in data["runs"]
-                                for c in (r_item.get("captures") or ())
-                                if c.get("id") is not None
-                            ]
-                            l2_avail_overlays = discover_available_overlays(l2_cap_ids)
-                            _render_overlays_menu_button(
-                                overlay_prefs,
-                                l2_avail_overlays,
-                                is_fps_view=(display_metric == "framerate"),
-                                on_changed=_refresh_detail_safe,
-                                sync_status_ref=l2_sync_status_ref,
-                            )
-                            _render_y_axis_menu_button(
-                                overlay_prefs,
-                                kind=display_metric,
-                                on_changed=lambda: (
-                                    l2_y_scale_hook["apply"]()
-                                    if callable(l2_y_scale_hook.get("apply"))
-                                    else _refresh_detail_safe()
-                                ),
-                            )
-
-                        status_sync = {"flag": False}
-
-                        async def on_status_change(e: Any) -> None:
-                            if status_sync["flag"] or e.value == l2_ctx["tc"]["status"]:
-                                return
-                            m_key = f"status:{cid}"
-                            if m_key in pending_mutations:
-                                return
-                            pending_mutations.add(m_key)
-                            client = current_client()
-                            new_status = str(e.value or "").upper()
-                            try:
-                                await run.io_bound(services.update_test_case_status, cid, e.value)
-                            except Exception as exc:
-                                safe_notify(f"Failed to update status: {exc}", client=client, type="negative")
-                                return
-                            finally:
-                                pending_mutations.discard(m_key)
-                            l2_ctx["tc"]["status"] = e.value
-                            if new_status in COMPLETED_STATUSES:
-                                wb["collapsed_cases"].add(cid)
-                            elif new_status == "IN-PROGRESS":
-                                wb["collapsed_cases"].discard(cid)
-                            _notify_case_mutated({cid}, structural=(wb["group_by"] == "status"))
-
-                        status_sel = ui.select(
-                            CASE_STATUS_LABELS,
-                            value=tc["status"],
-                            on_change=on_status_change,
-                        ).props("dense outlined options-dense").classes("w-48 min-w-[11.5rem] text-xs")
-
-                        ui.button(
-                            "Armed" if is_armed else "Arm Case",
-                            icon="bolt" if is_armed else "sensors",
-                            color=None,
-                            on_click=lambda: guarded_arm_case(None if is_armed else cid),
-                        ).props("dense no-caps").classes(
-                            "ll-btn-positive text-xs px-2.5" if is_armed else "ll-btn-secondary text-xs px-2.5"
-                        )
-
-                        ui.button(
-                            "Import CSV",
-                            icon="upload_file",
-                            color=None,
-                            on_click=lambda: _open_import_csv_dialog(
-                                l2_ctx["tc"],
-                                on_imported=lambda _new_rid: (
-                                    wb["sel"].update({"level": 2, "case_id": cid, "run_id": None}),
-                                    _notify_case_mutated({cid}, structural=False),
-                                ),
-                            ),
-                        ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
-
-                        if on_add_to_compare is not None:
-                            ui.button(
-                                icon="compare_arrows",
-                                color=None,
-                                on_click=lambda: on_add_to_compare(
-                                    kind="case",
-                                    item_id=cid,
-                                    label=_compare_case_label(l2_ctx["tc"]),
-                                    case_meta=l2_ctx["tc"],
-                                    sublabel=f"{len(l2_ctx['data']['runs'])} runs",
-                                    project_name=str(wb_data["proj"].get("name") or ""),
-                                    jump=False,
-                                ),
-                            ).props("flat round dense size=sm").classes("ll-btn-ghost").tooltip(
-                                "Add this Case (aggregate) to Compare tray"
-                            )
-
-                        ui.button(
-                            "Back to Group",
-                            icon="arrow_back",
-                            color=None,
-                            on_click=lambda gk=back_group_key: select_level1(gk),
-                        ).props("flat dense no-caps").classes("ll-btn-ghost text-xs px-2")
-
-            # Upper ECharts Pane (~47%): Waveforms | Run-to-Run Boxplot | Multi-Run Shots / FPS Over Time
+            # Upper Workspace Split: Collapsible Left SUMMARY KPIs Rail + ECharts Canvas + Slim Chart Footer
             def _format_live_badge_text(shots: list[dict[str, Any]], target_shots: int | None) -> str:
                 summ = summarize_live_osltt_shots(shots, target_shots=target_shots)
                 v_cnt = int(summ["valid_count"])
@@ -4224,7 +4257,6 @@ def render_workbench(
                 "wf_handle": None,
                 "mode": chart_mode,
                 "metric": display_metric,
-                "fps_source": fps_source,
                 "eff_focus": eff_focus,
                 "renderer": None,
                 "run_ids_by_idx": [],
@@ -4233,8 +4265,167 @@ def render_workbench(
                 "live_y_bounds": None,
                 "is_live_zero_run": False,
             }
-            l2_upper_box = ui.element("div").classes("ll-upper-chart")
+
+            def _trigger_l2_chart_resize() -> None:
+                ch_el = l2_chart_state.get("chart")
+                if ch_el is not None and not getattr(ch_el, "is_deleted", False):
+                    ch_el.run_chart_method("resize")
+                ui.run_javascript(
+                    "setTimeout(() => {"
+                    "  window.dispatchEvent(new Event('resize'));"
+                    "  if (window.echarts) {"
+                    "    document.querySelectorAll('[_echarts_instance_]').forEach(el => {"
+                    "      const inst = window.echarts.getInstanceByDom(el);"
+                    "      if (inst) inst.resize();"
+                    "    });"
+                    "  }"
+                    "}, 50)"
+                )
+
+            l2_kpi_refs: dict[str, dict[str, Any]] = {}
+
+            @ui.refreshable
+            def l2_kpi_rail() -> None:
+                l2_kpi_refs.clear()
+                is_collapsed = bool(wb.get("kpi_rail_collapsed", False))
+
+                def _toggle_kpi_rail() -> None:
+                    wb["kpi_rail_collapsed"] = not bool(wb.get("kpi_rail_collapsed", False))
+                    safe_l2_kpi_rail()
+                    _trigger_l2_chart_resize()
+
+                if is_collapsed:
+                    with ui.element("div").classes("ll-kpi-rail-collapsed").on("click", _toggle_kpi_rail).tooltip(
+                        "Expand KPI summary"
+                    ):
+                        ui.icon("keyboard_double_arrow_right", size="16px").classes("ll-text-muted")
+                        ui.label("KPIs").classes("ll-kpi-rail-vert-label")
+                    return
+
+                cards = build_case_kpi_cards(l2_ctx["data"])
+                cur_metric = str(l2_ctx.get("display_metric") or "latency")
+                with ui.element("div").classes("ll-kpi-rail"):
+                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap pb-0.5"):
+                        ui.label("SUMMARY KPIs").classes(
+                            "text-[0.65rem] font-semibold uppercase tracking-wider ll-text-subtle"
+                        )
+                        ui.button(
+                            icon="keyboard_double_arrow_left",
+                            color=None,
+                            on_click=_toggle_kpi_rail,
+                        ).props("flat dense round size=xs").classes("ll-btn-ghost").tooltip("Collapse KPI summary")
+
+                    for card in cards:
+                        ckey = str(card["key"])
+                        is_active = ckey == cur_metric
+                        is_avail = bool(card.get("available"))
+                        can_switch = is_avail and (
+                            ckey == "latency"
+                            or (ckey in ("framerate", "frametime") and has_fps_data)
+                            or (ckey == "efficiency" and has_eff_data)
+                        )
+                        card_cls = "ll-kpi-card"
+                        if is_active:
+                            card_cls += " ll-kpi-card-active"
+                        if can_switch:
+                            card_cls += " ll-kpi-card-clickable"
+                        elif not is_avail:
+                            card_cls += " ll-kpi-card-empty"
+
+                        card_el = ui.element("div").classes(card_cls)
+                        if can_switch and not is_active:
+                            card_el.on("click", lambda _e=None, mk=ckey: set_case_display_metric(mk))
+                        with card_el:
+                            tip_el = ui.tooltip(str(card.get("tooltip") or "")).classes("whitespace-pre-line")
+                            title_cls = (
+                                "text-[0.6875rem] font-semibold ll-text-accent"
+                                if is_active
+                                else "text-[0.6875rem] font-medium ll-text-muted"
+                            )
+                            ui.label(str(card["title"])).classes(title_cls)
+                            val_cls = (
+                                "ll-num text-[0.95rem] font-semibold leading-tight "
+                                + ("ll-text" if is_avail else "ll-text-subtle")
+                            )
+                            val_lbl = ui.label(str(card["primary_value"])).classes(val_cls)
+                            sec_lines = list(card.get("secondary_lines") or ())
+                            src_tag_txt = str(card.get("source_tag") or "").strip()
+                            src_prefix_lbl: Any = None
+                            src_tag_lbl: Any = None
+                            sec_lbls: list[Any] = []
+                            n_sec_slots = 3 if ckey in ("latency", "framerate", "frametime") else 2
+                            for idx_s in range(n_sec_slots):
+                                if idx_s == 0 and src_tag_txt:
+                                    with ui.row().classes("items-baseline gap-1 flex-nowrap min-w-0"):
+                                        src_prefix_lbl = ui.label(str(card.get("source_prefix") or "Geomean")).classes(
+                                            "ll-num text-[0.65rem] leading-snug ll-text-subtle"
+                                        )
+                                        src_tag_lbl = ui.label(src_tag_txt).classes(
+                                            "ll-num text-[0.65rem] leading-snug font-bold ll-text"
+                                        )
+                                    sec_lbls.append(None)
+                                else:
+                                    txt_s = str(sec_lines[idx_s]) if idx_s < len(sec_lines) else ""
+                                    sl = ui.label(txt_s).classes(
+                                        "ll-num text-[0.65rem] leading-snug ll-text-subtle truncate"
+                                    )
+                                    sl.set_visibility(bool(txt_s))
+                                    sec_lbls.append(sl)
+                        l2_kpi_refs[ckey] = {
+                            "available": is_avail,
+                            "has_source_tag": bool(src_tag_txt),
+                            "src_prefix": src_prefix_lbl,
+                            "src_tag": src_tag_lbl,
+                            "val": val_lbl,
+                            "sec": sec_lbls,
+                            "tip": tip_el,
+                        }
+
+            safe_l2_kpi_rail = guard_refreshable(l2_kpi_rail)
+
+            def _sync_l2_kpi_rail_in_place(fresh_data_in: dict[str, Any]) -> None:
+                if bool(wb.get("kpi_rail_collapsed", False)):
+                    return
+                fresh_cards = build_case_kpi_cards(fresh_data_in)
+                if len(l2_kpi_refs) != len(fresh_cards):
+                    safe_l2_kpi_rail()
+                    return
+                for card in fresh_cards:
+                    ref = l2_kpi_refs.get(str(card["key"]))
+                    if (
+                        ref is None
+                        or bool(ref["available"]) != bool(card.get("available"))
+                        or bool(ref.get("has_source_tag")) != bool(str(card.get("source_tag") or "").strip())
+                        or getattr(ref["val"], "is_deleted", False)
+                    ):
+                        safe_l2_kpi_rail()
+                        return
+                for card in fresh_cards:
+                    ref = l2_kpi_refs[str(card["key"])]
+                    ref["val"].set_text(str(card["primary_value"]))
+                    sec_lines = list(card.get("secondary_lines") or ())
+                    if ref.get("src_prefix") is not None and ref.get("src_tag") is not None:
+                        ref["src_prefix"].set_text(str(card.get("source_prefix") or "Geomean"))
+                        ref["src_tag"].set_text(str(card.get("source_tag") or ""))
+                    for idx_s, sl in enumerate(ref["sec"]):
+                        if sl is None:
+                            continue
+                        txt_s = str(sec_lines[idx_s]) if idx_s < len(sec_lines) else ""
+                        sl.set_text(txt_s)
+                        sl.set_visibility(bool(txt_s))
+                    tip_el = ref.get("tip")
+                    if tip_el is not None and not getattr(tip_el, "is_deleted", False):
+                        tip_el.set_text(str(card.get("tooltip") or ""))
+
+            l2_upper_box = ui.element("div").classes("ll-upper-chart ll-case-chart-workspace")
             with l2_upper_box:
+                l2_kpi_rail()
+                with ui.element("div").classes("flex-1 min-w-0 h-full flex flex-col overflow-hidden") as l2_chart_col:
+                    l2_chart_canvas_box = ui.element("div").classes(
+                        "flex-1 min-w-0 w-full relative overflow-hidden"
+                    )
+
+            with l2_chart_canvas_box:
                 runs_with_vals = _extract_runs_with_vals(data["runs"])
                 runs_with_fps = _extract_runs_with_fps(data["runs"])
                 pooled_fences = data.get("pooled_fences")
@@ -4287,10 +4478,10 @@ def render_workbench(
                                 sync_mode=str(ov_prefs.get("sync_mode") or "auto"),
                                 manual_offset_s=float(ov_prefs.get("manual_offset_s") or 0.0),
                             )
+                            sync_txt = ov_sync_report.format_status(multi_run=(len(runs_with_fps) > 1))
+                            l2_sync_status_ref["initial_text"] = sync_txt
                             if l2_sync_status_ref.get("label") is not None:
-                                l2_sync_status_ref["label"].set_text(
-                                    ov_sync_report.format_status(multi_run=(len(runs_with_fps) > 1))
-                                )
+                                l2_sync_status_ref["label"].set_text(sync_txt)
                             if ov_chs:
                                 l2_ov_specs = build_l2_overlay_series(
                                     l2_layout,
@@ -4306,10 +4497,19 @@ def render_workbench(
                             l2_upper_box.style("flex: 0 0 56%; min-height: 310px;")
 
                         l2_y_kind = "frametime" if is_ft_mode else "framerate"
+                        l2_single_src_lbl = (
+                            "Present"
+                            if (
+                                data.get("aggregate_display_framerate_stats") is None
+                                and data.get("aggregate_present_framerate_stats") is not None
+                            )
+                            else "Display"
+                        )
                         l2_chart_state["y_scale_ctx"] = {
                             "runs_with_fps": runs_with_fps,
                             "agg_stats": data.get("aggregate_framerate_stats") or {},
-                            "source_label": fps_src_label,
+                            "present_agg_stats": data.get("aggregate_present_framerate_stats"),
+                            "source_label": l2_single_src_lbl,
                             "is_ft_mode": is_ft_mode,
                             "primary_specs": l2_primary_specs,
                             "strip_specs": l2_strip_specs,
@@ -4325,6 +4525,7 @@ def render_workbench(
                                     ctx["agg_stats"],
                                     pal,
                                     source_label=ctx["source_label"],
+                                    present_agg_fps=ctx.get("present_agg_stats"),
                                     overlay_traces=ctx["primary_specs"],
                                     strip_traces=ctx["strip_specs"],
                                     y_scale=ys,
@@ -4335,6 +4536,7 @@ def render_workbench(
                                     ctx["agg_stats"],
                                     pal,
                                     source_label=ctx["source_label"],
+                                    present_agg_fps=ctx.get("present_agg_stats"),
                                     fps_window_ms=float(cur_ov.get("fps_window_ms", 1000)),
                                     show_raw_trace=bool(cur_ov.get("show_raw_fps", False)),
                                     overlay_traces=ctx["primary_specs"],
@@ -4349,8 +4551,11 @@ def render_workbench(
                             if isinstance(e.data, dict) and e.data.get("runId"):
                                 select_level3(cid, int(e.data["runId"]))
 
-                        fps_pts = sum(len(s) for _, _, s in runs_with_fps)
-                        l2_chart_state["renderer"] = echart_renderer_for_points(fps_pts)
+                        fps_pts = sum(
+                            len(s) + (len(r["present_frametime_array"]) if r.get("present_frametime_array") is not None else 0)
+                            for _, r, s in runs_with_fps
+                        )
+                        l2_chart_state["renderer"] = "canvas" if is_ft_mode else echart_renderer_for_points(fps_pts)
                         l2_chart_state["chart"] = ui.echart(
                             tl_opt,
                             on_point_click=on_fps_timeline_click,
@@ -4370,13 +4575,21 @@ def render_workbench(
 
                         l2_y_scale_hook["apply"] = _apply_l2_y_scale_in_place
                     else:
+                        l2_box_src_lbl = (
+                            "Present"
+                            if (
+                                data.get("aggregate_display_framerate_stats") is None
+                                and data.get("aggregate_present_framerate_stats") is not None
+                            )
+                            else "Display"
+                        )
                         box_opt, run_ids_by_idx = (
                             build_case_frametime_boxplot_option(
-                                runs_with_fps, pal, source_label=fps_src_label
+                                runs_with_fps, pal, source_label=l2_box_src_lbl
                             )
                             if is_ft_mode
                             else build_case_framerate_boxplot_option(
-                                runs_with_fps, pal, source_label=fps_src_label
+                                runs_with_fps, pal, source_label=l2_box_src_lbl
                             )
                         )
                         l2_chart_state["run_ids_by_idx"] = list(run_ids_by_idx)
@@ -4480,6 +4693,36 @@ def render_workbench(
                     l2_chart_state["chart"] = ui.echart(
                         box_opt, on_point_click=on_box_click, renderer="svg"
                     ).classes("ll-echart-box")
+
+            # Slim Chart Footer Bar directly below the ECharts canvas (omitted when no viewport controls apply)
+            if show_l2_chart_footer:
+                l2_cap_ids = [
+                    int(c["id"])
+                    for r_item in data["runs"]
+                    for c in (r_item.get("captures") or ())
+                    if c.get("id") is not None
+                ]
+                l2_avail_overlays = discover_available_overlays(l2_cap_ids)
+                with l2_chart_col:
+                    with ui.element("div").classes("ll-chart-footer"):
+                        _render_overlays_menu_button(
+                            overlay_prefs,
+                            l2_avail_overlays,
+                            is_fps_view=(display_metric == "framerate"),
+                            on_changed=_refresh_detail_safe,
+                            sync_status_ref=l2_sync_status_ref,
+                        )
+                        if l2_sync_status_ref.get("initial_text") and l2_sync_status_ref.get("label") is not None:
+                            l2_sync_status_ref["label"].set_text(l2_sync_status_ref["initial_text"])
+                        _render_y_axis_menu_button(
+                            overlay_prefs,
+                            kind=display_metric,
+                            on_changed=lambda: (
+                                l2_y_scale_hook["apply"]()
+                                if callable(l2_y_scale_hook.get("apply"))
+                                else _refresh_detail_safe()
+                            ),
+                        )
 
             # Lower 2-Column Split (~53%): scoped refreshable so post-ingest updates never rebuild header or EChart
             @ui.refreshable
@@ -4591,50 +4834,184 @@ def render_workbench(
                             ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5")
                     p_dlg.open()
 
-                with ui.element("div").classes("ll-lower-split"):
-                    # Left 60%: Run-to-Run Consistency & Runs Table
-                    with ui.element("div").classes("ll-lower-col ll-lower-col-left").style("flex: 0 0 60%;"):
-                        with ui.row().classes("w-full items-center justify-between ll-col-head gap-2 flex-wrap"):
-                            with ui.row().classes("items-center gap-2 flex-wrap"):
-                                ui.label("Run-to-Run Consistency").classes("ll-section-label")
-                                src_chip_lbl = "OSLTT · HW" if cur_spec.source == "osltt" else "PresentMon · SW"
-                                src_chip_cls = "ll-badge-ok" if cur_spec.source == "osltt" else "ll-badge-info"
-                                ui.label(src_chip_lbl).classes(f"ll-badge {src_chip_cls} ll-num")
-                                if consistency["run_count"] >= 2 and consistency.get("omnibus_p") is not None:
-                                    if consistency["is_consistent"]:
-                                        with ui.row().classes("ll-badge ll-badge-ok ll-num items-center gap-1"):
-                                            ui.icon("check_circle", size="12px")
-                                            ui.label(f"Consistent · KW p = {fmt_p(consistency['omnibus_p'])}")
-                                    else:
-                                        with ui.row().classes("ll-badge ll-badge-warn ll-num items-center gap-1"):
-                                            ui.icon("warning_amber", size="12px")
-                                            ui.label(f"Variance · KW p = {fmt_p(consistency['omnibus_p'])}")
-                                elif consistency["run_count"] >= 2:
-                                    ui.label(f"{consistency['run_count']} runs · {cur_spec.short_label}").classes(
-                                        "ll-badge ll-badge-neutral ll-num"
-                                    )
-                                else:
-                                    ui.label("Need ≥ 2 runs").classes("ll-badge ll-badge-neutral")
-                                if cur_spec.is_latency:
-                                    _render_pattern_badge(cur_data.get("case_pattern"))
-                            ui.label("Click a run to inspect samples").classes("text-[0.6875rem] ll-text-subtle")
+                with ui.element("div").classes("ll-lower-split-l2"):
+                    # Left Pane: AdaptiveSplit Run-to-Run Consistency (Intrinsic-Width Flow-Out / Flow-Back)
+                    with ui.element("div").classes("ll-lower-col ll-lower-col-left min-w-0"):
+                        pw_matrix = build_pairwise_matrix(
+                            runs,
+                            consistency.get("pairwise") or (),
+                            alpha=0.05,
+                            metric_id=cur_spec.id,
+                        )
+                        meta_part = partition_run_metadata(runs)
+                        pw_available = len(runs) >= 2 and int(pw_matrix["total_pairs"]) > 0
+                        pw_sig_cnt = int(pw_matrix["significant_count"])
+                        layout_state = build_consistency_layout_state(
+                            len(runs),
+                            str(wb.get("consistency_tab") or "runs"),
+                            pw_sig_cnt,
+                            has_pairwise_results=pw_available,
+                        )
 
+                        # Collect active confound badges/details for the compact summary strip & inline drawer
+                        confound_items: list[dict[str, str]] = []
+                        sc_cf = cur_data.get("sc_confounds")
+                        if isinstance(sc_cf, dict):
+                            for w in (sc_cf.get("warnings") or ()):
+                                confound_items.append({
+                                    "badge": str(w.get("badge") or "SC Confound"),
+                                    "detail": str(w.get("detail") or ""),
+                                    "severity": str(w.get("severity") or "warn"),
+                                    "group": "Star Citizen",
+                                })
+                        env_cf = cur_data.get("env_confounds")
+                        if isinstance(env_cf, dict) and env_cf.get("has_warnings"):
+                            for w in (env_cf.get("warnings") or ()):
+                                confound_items.append({
+                                    "badge": str(w.get("badge") or "Env Confound"),
+                                    "detail": str(w.get("detail") or ""),
+                                    "severity": "warn",
+                                    "group": "Environment",
+                                })
+                        same_sess_pids = sorted({
+                            b["label"]
+                            for blist in meta_part["per_run_varying"]
+                            for b in blist
+                            if b.get("key") == "same_session"
+                        })
+                        if same_sess_pids:
+                            confound_items.append({
+                                "badge": "Same Session",
+                                "detail": "Runs share the same game launch (" + ", ".join(same_sess_pids) + ").",
+                                "severity": "warn",
+                                "group": "Session",
+                            })
+
+                        init_slot_tab = "secondary" if layout_state["active_tab"] == "pairwise" else "primary"
+                        split_el = AdaptiveSplit(
+                            split_enabled=layout_state["has_pairwise"],
+                            active_tab=init_slot_tab,
+                        )
+                        tab_btn_refs: dict[str, Any] = {"runs": None, "pairwise": None}
+
+                        def _set_active_tab(tab_key: str) -> None:
+                            if tab_key == "pairwise" and not layout_state["has_pairwise"]:
+                                return
+                            wb["consistency_tab"] = tab_key
+                            slot_tab = "secondary" if tab_key == "pairwise" else "primary"
+                            if not getattr(split_el, "is_deleted", False):
+                                split_el.set_active_tab(slot_tab)
+                            r_btn = tab_btn_refs.get("runs")
+                            p_btn = tab_btn_refs.get("pairwise")
+                            if r_btn is not None and not getattr(r_btn, "is_deleted", False):
+                                if tab_key == "runs":
+                                    r_btn.classes(add="ll-btn-primary", remove="ll-btn-secondary")
+                                else:
+                                    r_btn.classes(add="ll-btn-secondary", remove="ll-btn-primary")
+                            if p_btn is not None and not getattr(p_btn, "is_deleted", False):
+                                if tab_key == "pairwise":
+                                    p_btn.classes(add="ll-btn-primary", remove="ll-btn-secondary")
+                                else:
+                                    p_btn.classes(add="ll-btn-secondary", remove="ll-btn-primary")
+
+                        def _on_kw_badge_click() -> None:
+                            if not layout_state["has_pairwise"]:
+                                return
+                            _set_active_tab("pairwise")
+                            if not getattr(split_el, "is_deleted", False):
+                                split_el.pulse_secondary()
+
+                        # 1. Header Slots (header_left, header_tabs [auto-hidden when split], header_right)
+                        with split_el.add_slot("header_left"):
+                            ui.label("Run-to-Run Consistency").classes("ll-section-label")
+
+                        with split_el.add_slot("header_tabs"):
+                            with ui.row().classes("ll-seg-group items-center gap-0 flex-nowrap"):
+                                runs_btn = ui.button(
+                                    layout_state["runs_tab_label"],
+                                    color=None,
+                                    on_click=lambda: _set_active_tab("runs"),
+                                ).props("dense no-caps").classes(
+                                    (
+                                        "ll-btn-primary"
+                                        if layout_state["active_tab"] == "runs"
+                                        else "ll-btn-secondary"
+                                    )
+                                    + " text-[0.6875rem] px-2"
+                                )
+                                pw_btn = ui.button(
+                                    layout_state["pairwise_tab_label"],
+                                    color=None,
+                                    on_click=lambda: _set_active_tab("pairwise"),
+                                ).props("dense no-caps").classes(
+                                    (
+                                        "ll-btn-primary"
+                                        if layout_state["active_tab"] == "pairwise"
+                                        else "ll-btn-secondary"
+                                    )
+                                    + " text-[0.6875rem] px-2"
+                                )
+                                if not layout_state["has_pairwise"]:
+                                    pw_btn.disable()
+                                    pw_btn.tooltip("Requires at least 2 runs with multiple samples")
+                                tab_btn_refs["runs"] = runs_btn
+                                tab_btn_refs["pairwise"] = pw_btn
+
+                        with split_el.add_slot("header_right"):
+                            src_chip_lbl = "OSLTT · HW" if cur_spec.source == "osltt" else "PresentMon · SW"
+                            src_chip_cls = "ll-badge-ok" if cur_spec.source == "osltt" else "ll-badge-info"
+                            ui.label(src_chip_lbl).classes(f"ll-badge {src_chip_cls} ll-num")
+                            if consistency["run_count"] >= 2 and consistency.get("omnibus_p") is not None:
+                                kw_cls = "ll-badge-ok" if consistency["is_consistent"] else "ll-badge-warn"
+                                kw_icon = "check_circle" if consistency["is_consistent"] else "warning_amber"
+                                kw_lbl = (
+                                    f"Consistent · KW p = {fmt_p(consistency['omnibus_p'])}"
+                                    if consistency["is_consistent"]
+                                    else f"Variance · KW p = {fmt_p(consistency['omnibus_p'])}"
+                                )
+                                kw_row = ui.row().classes(
+                                    f"ll-badge {kw_cls} ll-num items-center gap-1"
+                                    + (" cursor-pointer" if layout_state["has_pairwise"] else "")
+                                )
+                                if layout_state["has_pairwise"]:
+                                    kw_row.on("click", _on_kw_badge_click)
+                                    kw_row.props('title="Click to inspect Pairwise Mann-Whitney U matrix"')
+                                with kw_row:
+                                    ui.icon(kw_icon, size="12px")
+                                    ui.label(kw_lbl)
+                            elif consistency["run_count"] >= 2:
+                                ui.label(f"{consistency['run_count']} runs · {cur_spec.short_label}").classes(
+                                    "ll-badge ll-badge-neutral ll-num"
+                                )
+                            else:
+                                ui.label("Need ≥ 2 runs").classes("ll-badge ll-badge-neutral")
+                            ui.label("Click a run to inspect").classes(
+                                "hidden 2xl:inline text-[0.6875rem] ll-text-subtle"
+                            )
+
+                        # 2. Full-Width Collapsible Summary Strip Slot (above both panes)
                         suff = consistency.get("sufficiency")
-                        if suff and int(suff.get("run_count") or 0) > 0:
+                        has_suff = bool(suff and int(suff.get("run_count") or 0) > 0)
+                        has_expandable = has_suff or bool(confound_items)
+                        details_open = bool(wb.get("consistency_details_open", False)) and has_expandable
+                        details_drawer_ref: dict[str, Any] = {"btn": None}
+
+                        suff_meta: dict[str, Any] = {}
+                        if has_suff and isinstance(suff, dict):
                             sev = str(suff.get("severity") or "info")
-                            callout_map = {
-                                "ok": ("ll-callout-ok", "ll-badge-ok", "verified", "ll-text-positive"),
-                                "warn": ("ll-callout-warn", "ll-badge-warn", "add_chart", "ll-text-warning"),
-                                "danger": ("ll-callout-err", "ll-badge-danger", "trending_up", "ll-text-danger"),
-                                "info": ("ll-callout-info", "ll-badge-info", "hourglass_empty", "ll-text-info"),
+                            badge_map = {
+                                "ok": ("ll-badge-ok", "verified", "ll-text-positive"),
+                                "warn": ("ll-badge-warn", "add_chart", "ll-text-warning"),
+                                "danger": ("ll-badge-danger", "trending_up", "ll-text-danger"),
+                                "info": ("ll-badge-info", "hourglass_empty", "ll-text-info"),
                             }
-                            c_cls, b_cls, icon_name, accent_cls = callout_map.get(sev, callout_map["info"])
+                            b_cls, icon_name, accent_cls = badge_map.get(sev, badge_map["info"])
                             suff_unit = str(suff.get("unit") or cur_spec.unit or "ms")
                             ci_val = suff.get("ci_half_width")
                             if ci_val is None:
                                 ci_val = suff.get("moe_95_ms")
                             tgt_val = float(suff.get("ci_target") or suff.get("target_moe_ms") or cur_spec.default_ci_target)
-                            tgt_mode = str(suff.get("ci_target_mode") or p_mode_now)
+                            tgt_mode = str(suff.get("ci_target_mode") or _project_precision_cfg()[0])
                             tgt_pct = suff.get("ci_target_pct")
                             floor_applied = bool(suff.get("ci_floor_applied"))
                             cur_res_pct = suff.get("current_resolvable_delta_pct")
@@ -4645,14 +5022,6 @@ def render_workbench(
                                 if (cur_spec.domain in ("frametime", "pacing") and tgt_val < 1.0)
                                 else (0 if (suff_unit in ("W", "mJ/frame") and tgt_val >= 10.0) else 1)
                             )
-                            icc_val = suff.get("icc")
-                            share_val = suff.get("between_error_share")
-                            n_eff_val = suff.get("n_eff")
-                            tot_n_val = int(suff.get("total_samples") or 0)
-                            gm_lo = suff.get("geomean_ci_low_ms")
-                            gm_hi = suff.get("geomean_ci_high_ms")
-                            gm_pct = suff.get("geomean_moe_pct")
-
                             if tgt_mode == "relative" and tgt_pct is not None:
                                 floor_bit = " floor" if floor_applied else ""
                                 target_pill_txt = (
@@ -4664,57 +5033,145 @@ def render_workbench(
                                 target_pill_txt += f" · Resolves ≥ {float(cur_res_pct):.1f}% deltas"
                             elif cur_res_abs is not None:
                                 target_pill_txt += f" · Resolves ≥ {float(cur_res_abs):.{ci_dec}f} {suff_unit}"
+                            suff_meta = {
+                                "b_cls": b_cls,
+                                "icon_name": icon_name,
+                                "accent_cls": accent_cls,
+                                "suff_unit": suff_unit,
+                                "ci_val": ci_val,
+                                "ci_dec": ci_dec,
+                                "target_pill_txt": target_pill_txt,
+                                "icc_val": suff.get("icc"),
+                                "share_val": suff.get("between_error_share"),
+                                "n_eff_val": suff.get("n_eff"),
+                                "tot_n_val": int(suff.get("total_samples") or 0),
+                                "gm_lo": suff.get("geomean_ci_low_ms"),
+                                "gm_hi": suff.get("geomean_ci_high_ms"),
+                                "gm_pct": suff.get("geomean_moe_pct"),
+                                "verdict_label": str(suff.get("verdict_label") or "Precision"),
+                                "guidance": str(suff.get("guidance") or ""),
+                                "run_count": int(suff.get("run_count") or 0),
+                            }
 
-                            with ui.column().classes(
-                                f"w-full ll-callout {c_cls} ll-border-b gap-1 text-xs shrink-0"
-                            ):
-                                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                                    with ui.row().classes(f"ll-badge {b_cls} items-center gap-1 shrink-0"):
-                                        ui.icon(icon_name, size="12px")
-                                        ui.label(str(suff.get("verdict_label") or "Precision"))
-
-                                    with ui.row().classes("items-center gap-2 flex-wrap ll-num text-[0.72rem]"):
-                                        if ci_val is not None:
-                                            ci_tip = (
-                                                f"Cluster-aware 95% MoE for {cur_spec.label} across {suff['run_count']} runs "
-                                                f"({target_pill_txt})"
+                        @ui.refreshable
+                        def l2_summary_drawer() -> None:
+                            if not (bool(wb.get("consistency_details_open", False)) and has_expandable):
+                                return
+                            with ui.element("div").classes("ll-summary-drawer"):
+                                with ui.column().classes("w-full gap-1.5 text-xs"):
+                                    if has_suff:
+                                        with ui.row().classes("w-full items-center gap-2 flex-wrap ll-num text-[0.72rem]"):
+                                            if suff_meta["ci_val"] is not None:
+                                                ui.label(
+                                                    f"95% CI: ±{float(suff_meta['ci_val']):.{suff_meta['ci_dec']}f} {suff_meta['suff_unit']}"
+                                                ).classes(f"font-semibold {suff_meta['accent_cls']}")
+                                            ui.label(f"({suff_meta['target_pill_txt']})").classes(
+                                                "ll-badge ll-badge-neutral ll-num px-1.5 py-0 text-[0.6875rem] cursor-pointer"
+                                            ).on("click", _open_precision_quick_switch).tooltip(
+                                                "Click to change this project's CI Precision Target tier"
                                             )
-                                            if gm_lo is not None and gm_hi is not None and gm_pct is not None:
-                                                ci_tip += f" · Geomean 95% CI: {gm_lo:.2f}–{gm_hi:.2f} {suff_unit} (±{gm_pct:.1f}%)"
-                                            ui.label(f"95% CI: ±{float(ci_val):.{ci_dec}f} {suff_unit}").classes(
-                                                f"font-semibold {accent_cls}"
-                                            ).tooltip(ci_tip)
+                                            if suff_meta["icc_val"] is not None and suff_meta["run_count"] >= 2:
+                                                ui.label(f"ICC {float(suff_meta['icc_val']):.2f}").classes("ll-text-muted").tooltip(
+                                                    "Intraclass Correlation: fraction of total variance that is between runs"
+                                                )
+                                            if suff_meta["share_val"] is not None and suff_meta["run_count"] >= 2:
+                                                ui.label(
+                                                    f"Between-Run {float(suff_meta['share_val']) * 100.0:.0f}%"
+                                                ).classes("ll-text-muted").tooltip(
+                                                    "Share of case-mean uncertainty coming from between-run variance vs. within-run samples"
+                                                )
+                                            if suff_meta["n_eff_val"] is not None:
+                                                ui.label(
+                                                    f"N_eff {float(suff_meta['n_eff_val']):.0f}/{suff_meta['tot_n_val']}"
+                                                ).classes("ll-text-muted").tooltip(
+                                                    "Effective independent sample size after adjusting for within-run clustering"
+                                                )
+                                            if (
+                                                suff_meta["gm_lo"] is not None
+                                                and suff_meta["gm_hi"] is not None
+                                                and suff_meta["gm_pct"] is not None
+                                            ):
+                                                ui.label(
+                                                    f"Geomean 95% CI: {suff_meta['gm_lo']:.2f}–{suff_meta['gm_hi']:.2f} {suff_meta['suff_unit']} (±{suff_meta['gm_pct']:.1f}%)"
+                                                ).classes("ll-text-muted")
+                                        if suff_meta["guidance"]:
+                                            ui.label(suff_meta["guidance"]).classes("text-[0.72rem] ll-text")
 
-                                        # Clickable Project Precision Target quick-switch pill (lazy modal on click)
-                                        ui.label(f"({target_pill_txt})").classes(
-                                            "ll-badge ll-badge-neutral ll-num px-1.5 py-0 text-[0.6875rem] cursor-pointer"
-                                        ).on("click", _open_precision_quick_switch).tooltip(
-                                            "Click to change this project's CI Precision Target tier"
-                                        )
-                                        if icc_val is not None and int(suff.get("run_count") or 0) >= 2:
-                                            ui.label(f"ICC {float(icc_val):.2f}").classes("ll-text-muted").tooltip(
-                                                "Intraclass Correlation: fraction of total variance that is between runs"
-                                            )
-                                        if share_val is not None and int(suff.get("run_count") or 0) >= 2:
-                                            ui.label(f"Between-Run {float(share_val) * 100.0:.0f}%").classes(
-                                                "ll-text-muted"
-                                            ).tooltip(
-                                                "Share of case-mean uncertainty coming from between-run variance vs. within-run samples"
-                                            )
-                                        if n_eff_val is not None:
-                                            ui.label(f"N_eff {float(n_eff_val):.0f}/{tot_n_val}").classes(
-                                                "ll-text-muted"
-                                            ).tooltip(
-                                                "Effective independent sample size after adjusting for within-run clustering"
-                                            )
+                                    if confound_items:
+                                        with ui.column().classes("w-full gap-0.5 pt-0.5"):
+                                            for cf in confound_items:
+                                                with ui.row().classes("items-baseline gap-1.5 text-[0.6875rem] flex-wrap"):
+                                                    ui.label(f"[{cf['group']}] {cf['badge']}:").classes(
+                                                        "font-semibold ll-text-warning shrink-0"
+                                                    )
+                                                    ui.label(cf["detail"] or cf["badge"]).classes("ll-text-muted")
 
-                                if suff.get("guidance"):
-                                    ui.label(str(suff["guidance"])).classes("text-[0.72rem] ll-text")
+                        safe_l2_summary_drawer = guard_refreshable(l2_summary_drawer)
 
-                        render_sc_case_confounds_banner(cur_data.get("sc_confounds"))
-                        _render_env_case_confounds_banner(cur_data.get("env_confounds"))
+                        def _toggle_details_drawer() -> None:
+                            new_open = not bool(wb.get("consistency_details_open", False))
+                            wb["consistency_details_open"] = new_open
+                            safe_l2_summary_drawer()
+                            chev = details_drawer_ref.get("btn")
+                            if chev is not None and not getattr(chev, "is_deleted", False):
+                                chev.props(f"icon={'expand_less' if new_open else 'expand_more'}")
 
-                        with ui.element("div").classes("ll-col-scroll"):
+                        with split_el.add_slot("summary"):
+                            if has_suff or confound_items or meta_part["shared_summary"] or runs:
+                                with ui.element("div").classes("ll-summary-strip"):
+                                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                                        with ui.row().classes("items-center gap-1.5 flex-wrap min-w-0 flex-1"):
+                                            if has_suff:
+                                                verdict_txt = suff_meta["verdict_label"]
+                                                if suff_meta["ci_val"] is not None:
+                                                    verdict_txt += (
+                                                        f" ±{float(suff_meta['ci_val']):.{suff_meta['ci_dec']}f} {suff_meta['suff_unit']}"
+                                                    )
+                                                ci_tip = (
+                                                    f"Cluster-aware 95% CI for {cur_spec.label} across {suff_meta['run_count']} runs\n"
+                                                    f"{suff_meta['target_pill_txt']}"
+                                                )
+                                                if suff_meta["guidance"]:
+                                                    ci_tip += f"\n{suff_meta['guidance']}"
+                                                with ui.row().classes(
+                                                    f"ll-badge {suff_meta['b_cls']} ll-num items-center gap-1 shrink-0"
+                                                ).props(f"title={json.dumps(ci_tip)}"):
+                                                    ui.icon(suff_meta["icon_name"], size="12px")
+                                                    ui.label(verdict_txt)
+
+                                            for cf in confound_items:
+                                                cf_cls = "ll-badge-danger" if cf["severity"] == "danger" else "ll-badge-warn"
+                                                with ui.row().classes(
+                                                    f"ll-badge {cf_cls} ll-num items-center gap-0.5 shrink-0"
+                                                ):
+                                                    if cf["detail"]:
+                                                        ui.tooltip(cf["detail"]).classes("whitespace-pre-line")
+                                                    ui.icon("warning_amber", size="11px")
+                                                    ui.label(cf["badge"])
+
+                                            shared_bits: list[str] = []
+                                            if meta_part["shared_summary"]:
+                                                shared_bits.append(meta_part["shared_summary"])
+                                            if runs:
+                                                shared_bits.append(f"{len(runs)} run{'s' if len(runs) != 1 else ''}")
+                                            if shared_bits:
+                                                ui.label(" · ".join(shared_bits)).classes(
+                                                    "ll-num text-[0.6875rem] ll-text-subtle truncate"
+                                                )
+
+                                        if has_expandable:
+                                            chev_btn = ui.button(
+                                                icon="expand_less" if details_open else "expand_more",
+                                                color=None,
+                                                on_click=_toggle_details_drawer,
+                                            ).props('flat dense round size=xs title="Show/hide statistical & confound details"').classes("ll-btn-ghost shrink-0")
+                                            details_drawer_ref["btn"] = chev_btn
+
+                            if has_expandable:
+                                l2_summary_drawer()
+
+                        # 3. Primary Slot: Runs Table (marked with data-measure-intrinsic for exact width probing)
+                        with split_el.add_slot("primary"):
                             if matching_sources:
                                 with ui.element("div").classes("p-2 ll-border-b"):
                                     render_matching_sources_banner(
@@ -4749,18 +5206,6 @@ def render_workbench(
                                         )
                                     )
                                 )
-                                with ui.row().classes("w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"):
-                                    ui.label("Run").classes("w-14 shrink-0")
-                                    ui.label("Capture").classes("flex-1 min-w-0")
-                                    ui.label("Valid").classes("w-14 text-right shrink-0")
-                                    ui.label(primary_col_lbl).classes("w-24 text-right shrink-0")
-                                    ui.label("SD" if not is_eff_view else "FPS").classes("w-14 text-right shrink-0")
-                                    ui.label(col6_lbl).classes("w-16 text-right shrink-0").tooltip(col6_tip)
-                                    ui.label("Δ Run 1").classes("w-20 text-right shrink-0")
-                                    ui.label("GPU Clock").classes("w-20 text-right shrink-0").tooltip(
-                                        "Per-run average GPU frequency (MHz); amber flags drops ≥100 MHz below peak run"
-                                    )
-                                    ui.label("Actions").classes("w-44 text-right shrink-0")
 
                                 def _run_primary_val(r_obj: dict[str, Any]) -> float | None:
                                     if is_fps_view:
@@ -4794,293 +5239,408 @@ def render_workbench(
                                     if x.get("gpu_clock_mhz") is not None and float(x["gpu_clock_mhz"]) > 0.0
                                 ]
                                 peak_gpu_clk = max(run_clocks) if run_clocks else None
-                                for idx, r in enumerate(runs):
-                                    rid = int(r["id"])
-                                    in_agg = bool(r.get("included_in_aggregate", True))
-                                    pa = r.get("pooled_anomalies") or {}
-                                    hard_cnt = int(pa.get("hard_count") or 0)
-                                    soft_cnt = int(pa.get("soft_count") or 0)
-                                    gm = r["stats"]["geomean"]
-                                    r_prim = _run_primary_val(r)
-                                    d_txt = "—"
-                                    d_cls = "ll-text-muted"
-                                    d_tip = ""
-                                    if rid != first_ref_id and r_prim is not None and first_ref_val is not None:
-                                        dv = float(r_prim) - float(first_ref_val)
-                                        pol = classify_delta(cur_spec.id, dv, tolerance=delta_tol)
-                                        d_txt = format_metric_delta(cur_spec.id, dv)
-                                        d_cls = _polarity_cls(pol, bold=(pol != "neutral"))
-                                        d_tip = format_metric_delta(
-                                            cur_spec.id, dv, baseline=first_ref_val, include_pct=True
-                                        )
 
-                                    run_pickers = (
-                                        (lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_osltt()))
-                                        if not r.get("has_osltt")
-                                        else None,
-                                        lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_pm()),
-                                        lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_cfx()),
+                                with ui.element("div").classes("w-full min-w-0 overflow-x-auto"):
+                                    with ui.element("div").classes("min-w-[660px] w-full").props('data-measure-intrinsic="1"'):
+                                        with ui.row().classes(
+                                            "w-full ll-table-head px-2 py-1.5 items-center flex-nowrap gap-1.5 sticky top-0 z-10"
+                                        ):
+                                            ui.label("Run").classes("w-11 shrink-0 whitespace-nowrap")
+                                            ui.label("Capture").classes("flex-1 min-w-[190px] max-w-[260px]")
+                                            ui.label("Valid").classes("w-11 text-right shrink-0 whitespace-nowrap")
+                                            ui.label(primary_col_lbl).classes("w-[4.5rem] text-right shrink-0 whitespace-nowrap")
+                                            ui.label("SD" if not is_eff_view else "FPS").classes("w-12 text-right shrink-0 whitespace-nowrap")
+                                            ui.label(col6_lbl).classes("w-12 text-right shrink-0 whitespace-nowrap").props(f'title="{col6_tip}"')
+                                            ui.label("Δ Run 1").classes("w-[4.5rem] text-right shrink-0 whitespace-nowrap")
+                                            ui.label("GPU MHz").classes("w-14 text-right shrink-0 whitespace-nowrap").props(
+                                                'title="Per-run average GPU frequency (MHz); amber flags drops ≥100 MHz below peak run"'
+                                            )
+                                            ui.label("Actions").classes("w-20 text-right shrink-0 whitespace-nowrap")
+
+                                        for idx, r in enumerate(runs):
+                                            rid = int(r["id"])
+                                            in_agg = bool(r.get("included_in_aggregate", True))
+                                            pa = r.get("pooled_anomalies") or {}
+                                            hard_cnt = int(pa.get("hard_count") or 0)
+                                            soft_cnt = int(pa.get("soft_count") or 0)
+                                            gm = r["stats"]["geomean"]
+                                            r_prim = _run_primary_val(r)
+                                            d_txt = "—"
+                                            d_cls = "ll-text-muted"
+                                            d_tip = ""
+                                            if rid != first_ref_id and r_prim is not None and first_ref_val is not None:
+                                                dv = float(r_prim) - float(first_ref_val)
+                                                pol = classify_delta(cur_spec.id, dv, tolerance=delta_tol)
+                                                d_txt = format_metric_delta(cur_spec.id, dv)
+                                                d_cls = _polarity_cls(pol, bold=(pol != "neutral"))
+                                                d_tip = format_metric_delta(
+                                                    cur_spec.id, dv, baseline=first_ref_val, include_pct=True
+                                                )
+
+                                            run_pickers = (
+                                                (lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_osltt()))
+                                                if not r.get("has_osltt")
+                                                else None,
+                                                lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_pm()),
+                                                lambda xrid=rid: (attach_target.__setitem__("run_id", xrid), shared_pick_cfx()),
+                                            )
+
+                                            row_opacity = "" if (in_agg or not cur_spec.is_latency) else "opacity: 0.72;"
+                                            with ui.row().classes(
+                                                "w-full ll-flat-row items-center px-2 py-1.5 flex-nowrap gap-1.5 text-xs cursor-pointer"
+                                            ).style(row_opacity).on("click", lambda _e, xrid=rid: select_level3(cid, xrid)):
+                                                ui.label(f"Run {idx + 1}").classes("w-11 shrink-0 font-semibold ll-text whitespace-nowrap")
+
+                                                # Clean 2-line clipped CAPTURE cell (Line 1: label, Line 2: per_run_varying pills only)
+                                                cap_tip = meta_part["per_run_tooltips"][idx]
+                                                r_env = r.get("run_environment")
+                                                if isinstance(r_env, dict):
+                                                    env_tip_txt = format_run_environment_tooltip(r_env)
+                                                    if env_tip_txt:
+                                                        cap_tip += "\n" + env_tip_txt
+                                                varying_badges = list(meta_part["per_run_varying"][idx])
+                                                if cur_spec.is_latency and not in_agg:
+                                                    varying_badges.append({
+                                                        "key": "sw_only",
+                                                        "label": "SW-only",
+                                                        "tone": "neutral",
+                                                        "tooltip": "Unpaired PresentMon/CapFrameX run kept separate from OSLTT HW E2E aggregate",
+                                                    })
+                                                with ui.element("div").classes(
+                                                    "flex-1 min-w-[190px] max-w-[260px] flex flex-col gap-0.5 overflow-hidden"
+                                                ):
+                                                    ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
+                                                        "truncate ll-num text-[0.6875rem] ll-text-muted w-full"
+                                                    ).props(f"title={json.dumps(cap_tip)}")
+                                                    if varying_badges:
+                                                        with ui.row().classes("w-full items-center gap-1 flex-wrap overflow-hidden"):
+                                                            for vb in varying_badges:
+                                                                tone_map = {
+                                                                    "warn": "ll-badge-warn",
+                                                                    "danger": "ll-badge-danger",
+                                                                    "info": "ll-badge-info",
+                                                                    "neutral": "ll-badge-neutral",
+                                                                }
+                                                                vb_cls = tone_map.get(str(vb.get("tone") or "neutral"), "ll-badge-neutral")
+                                                                vb_el = ui.label(str(vb["label"])).classes(
+                                                                    f"ll-badge {vb_cls} ll-num text-[0.625rem] max-w-full truncate"
+                                                                )
+                                                                if vb.get("tooltip"):
+                                                                    vb_el.tooltip(str(vb["tooltip"]))
+
+                                                if is_fps_view:
+                                                    f_st = r.get("framerate_stats") or {}
+                                                    r_avg_fps = f_st.get("avg_fps")
+                                                    ui.label(f"{int(f_st.get('count') or 0)}").classes(
+                                                        "w-11 text-right shrink-0 ll-num whitespace-nowrap"
+                                                    )
+                                                    ui.label(
+                                                        format_metric_value(cur_spec.id, r_avg_fps)
+                                                    ).classes("w-[4.5rem] text-right shrink-0 ll-num font-semibold ll-text-positive whitespace-nowrap")
+                                                    ui.label(
+                                                        f"±{fmt(f_st.get('stddev'), 1)}" if f_st.get("stddev") is not None else "—"
+                                                    ).classes("w-12 text-right shrink-0 ll-num ll-text-muted whitespace-nowrap")
+                                                    p1_v = f_st.get("p1_low_fps") if f_st.get("p1_low_fps") is not None else f_st.get("p05")
+                                                    ui.label(
+                                                        f"{fmt(p1_v, 1)}" if p1_v is not None else "—"
+                                                    ).classes("w-12 text-right shrink-0 ll-num ll-text-muted whitespace-nowrap")
+                                                    d_el = ui.label(d_txt).classes(f"w-[4.5rem] text-right shrink-0 ll-num whitespace-nowrap {d_cls}")
+                                                    if d_tip:
+                                                        d_el.props(f"title={json.dumps(d_tip)}")
+                                                elif is_ft_view:
+                                                    f_st = r.get("framerate_stats") or {}
+                                                    r_avg_ft = f_st.get("avg_ft_ms")
+                                                    ui.label(f"{int(f_st.get('count') or 0)}").classes(
+                                                        "w-11 text-right shrink-0 ll-num whitespace-nowrap"
+                                                    )
+                                                    ui.label(
+                                                        format_metric_value(cur_spec.id, r_avg_ft)
+                                                    ).classes("w-[4.5rem] text-right shrink-0 ll-num font-semibold ll-text whitespace-nowrap")
+                                                    ui.label(
+                                                        f"±{fmt(f_st.get('stddev_ft_ms'), 2)}" if f_st.get("stddev_ft_ms") is not None else "—"
+                                                    ).classes("w-12 text-right shrink-0 ll-num ll-text-muted whitespace-nowrap")
+                                                    ui.label(
+                                                        f"{fmt(f_st.get('p99_ft_ms'), 2)}" if f_st.get("p99_ft_ms") is not None else "—"
+                                                    ).classes("w-12 text-right shrink-0 ll-num ll-text-muted whitespace-nowrap")
+                                                    d_el = ui.label(d_txt).classes(f"w-[4.5rem] text-right shrink-0 ll-num whitespace-nowrap {d_cls}")
+                                                    if d_tip:
+                                                        d_el.props(f"title={json.dumps(d_tip)}")
+                                                elif is_eff_view:
+                                                    f_st = r.get("framerate_stats") or {}
+                                                    hw_r = r.get("hw_telemetry") or {}
+                                                    ui.label(f"{int(f_st.get('count') or 0)}").classes(
+                                                        "w-11 text-right shrink-0 ll-num whitespace-nowrap"
+                                                    )
+                                                    ui.label(
+                                                        format_metric_value(cur_spec.id, r_prim)
+                                                    ).classes("w-[4.5rem] text-right shrink-0 ll-num font-semibold ll-text whitespace-nowrap")
+                                                    ui.label(
+                                                        f"{fmt(f_st.get('avg_fps'), 1)}" if f_st.get("avg_fps") is not None else "—"
+                                                    ).classes("w-12 text-right shrink-0 ll-num ll-text-muted whitespace-nowrap")
+                                                    ui.label(
+                                                        format_metric_value("pm_gpu_power_w", hw_r.get("avg_gpu_power_w"))
+                                                    ).classes("w-12 text-right shrink-0 ll-num ll-text-muted whitespace-nowrap")
+                                                    d_el = ui.label(d_txt).classes(f"w-[4.5rem] text-right shrink-0 ll-num whitespace-nowrap {d_cls}")
+                                                    if d_tip:
+                                                        d_el.props(f"title={json.dumps(d_tip)}")
+                                                else:
+                                                    ui.label(f"{r['stats']['count']}/{len(r['measurements'])}").classes(
+                                                        "w-11 text-right shrink-0 ll-num whitespace-nowrap"
+                                                    )
+                                                    ui.label(f"{fmt(gm)} ms").classes("w-[4.5rem] text-right shrink-0 ll-num font-semibold ll-text whitespace-nowrap")
+                                                    ui.label(f"±{fmt(r['stats']['stddev'])}").classes("w-12 text-right shrink-0 ll-num ll-text-muted whitespace-nowrap")
+                                                    anom_tip = (
+                                                        f"Pooled case fences: {hard_cnt} hard anomal"
+                                                        f"{'y' if hard_cnt == 1 else 'ies'} (<3.0 ms or >3× IQR), "
+                                                        f"{soft_cnt} soft tail{'s' if soft_cnt != 1 else ''} (1.5×–3× IQR)"
+                                                    )
+                                                    with ui.row().classes(
+                                                        "w-12 justify-end items-center gap-0.5 shrink-0 ll-num whitespace-nowrap"
+                                                    ).props(f'title="{anom_tip}"'):
+                                                        if hard_cnt == 0 and soft_cnt == 0:
+                                                            ui.label("0").classes("ll-text-subtle")
+                                                        else:
+                                                            if hard_cnt > 0:
+                                                                ui.icon("flag", size="12px").classes("ll-text-danger")
+                                                            else:
+                                                                ui.icon("flag", size="12px").classes("ll-text-warning")
+                                                            ui.label(str(hard_cnt)).classes(
+                                                                "ll-text-danger font-semibold" if hard_cnt > 0 else "ll-text-subtle"
+                                                            )
+                                                            ui.label("/").classes("ll-text-subtle")
+                                                            ui.label(str(soft_cnt)).classes(
+                                                                "ll-text-warning font-semibold" if soft_cnt > 0 else "ll-text-subtle"
+                                                            )
+                                                    d_el = ui.label(d_txt).classes(f"w-[4.5rem] text-right shrink-0 ll-num whitespace-nowrap {d_cls}")
+                                                    if d_tip:
+                                                        d_el.props(f"title={json.dumps(d_tip)}")
+
+                                                r_clk = r.get("gpu_clock_mhz")
+                                                if r_clk is not None and float(r_clk) > 0.0:
+                                                    clk_i = round(float(r_clk))
+                                                    drop_mhz = (peak_gpu_clk - float(r_clk)) if peak_gpu_clk is not None else 0.0
+                                                    if drop_mhz >= 100.0:
+                                                        clk_lbl_cls = "ll-text-warning font-semibold"
+                                                        clk_row_tip = (
+                                                            f"{clk_i} MHz (−{round(drop_mhz)} MHz vs peak {round(peak_gpu_clk)} MHz) "
+                                                            "— possible thermal/power clock drop"
+                                                        )
+                                                    else:
+                                                        clk_lbl_cls = "ll-text-muted"
+                                                        clk_row_tip = f"Average GPU frequency: {clk_i} MHz"
+                                                    ui.label(f"{clk_i}").classes(
+                                                        f"w-14 text-right shrink-0 ll-num whitespace-nowrap {clk_lbl_cls}"
+                                                    ).props(f'title="{clk_row_tip}"')
+                                                else:
+                                                    ui.label("—").classes(
+                                                        "w-14 text-right shrink-0 ll-num ll-text-subtle whitespace-nowrap"
+                                                    )
+
+                                                with ui.row().classes("w-20 justify-end items-center gap-0.5 shrink-0 flex-nowrap").on(
+                                                    "click.stop", lambda: None
+                                                ):
+                                                    if on_add_to_compare is not None:
+                                                        ui.button(
+                                                            icon="compare_arrows",
+                                                            color=None,
+                                                            on_click=lambda _e, xrid=rid, ridx=idx + 1, rcur=r: on_add_to_compare(
+                                                                kind="run",
+                                                                item_id=xrid,
+                                                                label=_compare_run_label(cur_tc, f"R{ridx}"),
+                                                                case_meta=cur_tc,
+                                                                sublabel=f"{rcur['stats']['count']} valid" + (" · WF" if rcur.get("has_waveforms") else ""),
+                                                                project_name=str(wb_data["proj"].get("name") or ""),
+                                                                jump=False,
+                                                            ),
+                                                        ).props('flat round dense size=xs title="Add this Run to Compare tray"').classes("ll-btn-ghost")
+                                                    if r.get("has_osltt"):
+                                                        has_wf = bool(r.get("has_waveforms"))
+                                                        wf_flags_n = int(r.get("waveform_flag_count") or 0)
+                                                        wf_tip = (
+                                                            f"Inspect Photodiode Waveforms ({wf_flags_n} fault{'s' if wf_flags_n != 1 else ''})"
+                                                            if has_wf
+                                                            else "Waveform Inspector (no raw traces stored — click to view or attach RAW CSV)"
+                                                        )
+                                                        wf_cls = (
+                                                            "ll-text-warning"
+                                                            if (has_wf and wf_flags_n > 0)
+                                                            else ("ll-text-positive" if has_wf else "ll-text-subtle")
+                                                        )
+                                                        ui.button(
+                                                            icon="waves",
+                                                            color=None,
+                                                            on_click=lambda _e, xrid=rid: (
+                                                                wb.__setitem__("run_chart_mode", "waveforms"),
+                                                                select_level3(cid, xrid),
+                                                            ),
+                                                        ).props(f'flat round dense size=xs title="{wf_tip}"').classes(
+                                                            f"ll-btn-ghost {wf_cls}"
+                                                        )
+                                                    d_btn = ui.button(
+                                                        icon="replay",
+                                                        color=None,
+                                                    ).props('flat round dense size=xs title="Discard & Re-arm"').classes(
+                                                        "ll-btn-danger-soft"
+                                                    )
+                                                    d_btn.on_click(
+                                                        lambda _e, xrid=rid, b=d_btn: discard_run(cid, xrid, rearm=True, btn=b)
+                                                    )
+                                                    ui.button(
+                                                        icon="more_vert",
+                                                        color=None,
+                                                        on_click=lambda _e, rp=run_pickers, rr=r: _open_run_attach_dialog(rp, rr),
+                                                    ).props(
+                                                        'flat round dense size=xs title="Attach files"'
+                                                    ).classes("ll-btn-ghost")
+                            else:
+                                ui.label("No runs recorded for this case yet. Arm the case or import a CSV from the ⋯ menu.").classes(
+                                    "text-xs ll-text-subtle p-3"
+                                )
+
+                        if layout_state["has_pairwise"]:
+                            with split_el.add_slot("secondary"):
+                                # Compact split-only header (hidden in narrow tabbed mode, revealed when flowed out)
+                                with ui.element("div").classes("bp-split-pane-header"):
+                                    ui.html(
+                                        f'<span class="text-[0.65rem] font-semibold tracking-wider ll-text-muted ll-num">'
+                                        f'{layout_state["split_header_label"]} · Δ = ROW − COL '
+                                        f'<span class="normal-case">({pw_matrix["unit"]})</span></span>',
+                                        sanitize=False,
                                     )
 
-                                    row_opacity = "" if (in_agg or not cur_spec.is_latency) else "opacity: 0.72;"
+                                @ui.refreshable
+                                def l2_pairwise_body() -> None:
+                                    pw_view = "list" if wb.get("pairwise_view") == "list" else "matrix"
+                                    pw_mode = "full" if wb.get("pairwise_matrix_mode") == "full" else "triangle"
+                                    sig_only = bool(wb.get("pairwise_sig_only", False))
+
+                                    def _set_pw_view(v_mode: str) -> None:
+                                        if wb.get("pairwise_view") != v_mode:
+                                            wb["pairwise_view"] = v_mode
+                                            safe_l2_pairwise_body()
+                                            if not getattr(split_el, "is_deleted", False):
+                                                split_el.remeasure()
+
+                                    def _set_pw_matrix_mode(m_mode: str) -> None:
+                                        if wb.get("pairwise_matrix_mode") != m_mode:
+                                            wb["pairwise_matrix_mode"] = m_mode
+                                            safe_l2_pairwise_body()
+                                            if not getattr(split_el, "is_deleted", False):
+                                                split_el.remeasure()
+
+                                    def _on_sig_only_change(e: Any) -> None:
+                                        wb["pairwise_sig_only"] = bool(e.value)
+                                        safe_l2_pairwise_body()
+                                        if not getattr(split_el, "is_deleted", False):
+                                            split_el.remeasure()
+
                                     with ui.row().classes(
-                                        "w-full ll-flat-row items-center px-2.5 py-1.5 flex-nowrap gap-2 text-xs cursor-pointer"
-                                    ).style(row_opacity).on("click", lambda _e, xrid=rid: select_level3(cid, xrid)):
-                                        ui.label(f"Run {idx + 1}").classes("w-14 shrink-0 font-semibold ll-text")
-                                        with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-nowrap"):
-                                            cap_tip = r["file_name"] or r["title"] or f"Run {idx + 1}"
-                                            if r.get("game_pid") is not None:
-                                                cap_tip += (
-                                                    f"\nProcess: {r.get('game_exe') or 'Game'} · "
-                                                    f"PID {r['game_pid']} · started {r.get('game_start_time_str') or '?'}"
-                                                )
-                                            if r.get("scaler_pid") is not None:
-                                                cap_tip += (
-                                                    f"\nScaler: {r.get('scaler_exe') or 'Scaler'} · "
-                                                    f"PID {r['scaler_pid']} · started {r.get('scaler_start_time_str') or '?'}"
-                                                )
-                                            ui.label(r["title"] or r["file_name"] or f"Run {idx + 1}").classes(
-                                                "truncate ll-num text-[0.6875rem] ll-text-muted min-w-0"
-                                            ).tooltip(cap_tip)
-                                            r_sw = r.get("session_warning") or {}
-                                            same_dup = r_sw.get("same_case_duplicate")
-                                            cross_dup = r_sw.get("cross_case_duplicate")
-                                            if same_dup:
-                                                pid_lbl = (
-                                                    f"Same Session (PID {same_dup['game_pid']})"
-                                                    if same_dup.get("game_pid") is not None
-                                                    else "Same Session"
-                                                )
-                                                with ui.row().classes(
-                                                    "ll-badge ll-badge-warn ll-num items-center gap-0.5 shrink-0 text-[0.625rem]"
-                                                ).tooltip(str(same_dup.get("tooltip") or pid_lbl)):
-                                                    ui.icon("warning_amber", size="12px")
-                                                    ui.label(pid_lbl)
-                                            if cross_dup:
-                                                with ui.row().classes(
-                                                    "ll-badge ll-badge-warn items-center gap-0.5 shrink-0 text-[0.625rem]"
-                                                ).tooltip(str(cross_dup.get("tooltip") or "Shared game launch")):
-                                                    ui.icon("warning_amber", size="12px")
-                                                    ui.label("Shared Launch")
-                                            if r.get("game_pid") is not None and not same_dup:
-                                                ui.label(f"PID {r['game_pid']}").classes(
-                                                    "ll-num text-[0.625rem] ll-text-subtle shrink-0"
-                                                ).tooltip(cap_tip)
-                                            if cur_spec.is_latency and not in_agg:
-                                                ui.label("SW-only (excluded from HW aggregate)").classes(
-                                                    "ll-badge ll-badge-neutral shrink-0 text-[0.625rem]"
-                                                ).tooltip(
-                                                    "Unpaired PresentMon/CapFrameX run kept separate from OSLTT HW E2E aggregate"
-                                                )
-                                            if r.get("sc_telemetry"):
-                                                render_sc_run_badges(r["sc_telemetry"], compact=True)
-                                            r_env = r.get("run_environment")
-                                            if isinstance(r_env, dict):
-                                                env_tip = format_run_environment_tooltip(r_env)
-                                                env_bits: list[str] = []
-                                                if r_env.get("gpu_driver_version"):
-                                                    env_bits.append(f"Drv {r_env['gpu_driver_version']}")
-                                                if r_env.get("display_refresh_hz"):
-                                                    env_bits.append(f"{float(r_env['display_refresh_hz']):g}Hz")
-                                                if env_bits:
-                                                    ui.label(" · ".join(env_bits)).classes(
-                                                        "ll-badge ll-badge-neutral ll-num shrink-0 text-[0.625rem]"
-                                                    ).tooltip(env_tip)
-                                        if is_fps_view:
-                                            f_st = r.get("framerate_stats") or {}
-                                            r_avg_fps = f_st.get("avg_fps")
-                                            ui.label(f"{int(f_st.get('count') or 0)}").classes(
-                                                "w-14 text-right shrink-0 ll-num"
-                                            )
-                                            ui.label(
-                                                format_metric_value(cur_spec.id, r_avg_fps)
-                                            ).classes("w-24 text-right shrink-0 ll-num font-semibold ll-text-positive")
-                                            ui.label(
-                                                f"±{fmt(f_st.get('stddev'), 1)}" if f_st.get("stddev") is not None else "—"
-                                            ).classes("w-14 text-right shrink-0 ll-num ll-text-muted")
-                                            p1_v = f_st.get("p1_low_fps") if f_st.get("p1_low_fps") is not None else f_st.get("p05")
-                                            ui.label(
-                                                f"{fmt(p1_v, 1)}" if p1_v is not None else "—"
-                                            ).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
-                                            d_el = ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
-                                            if d_tip:
-                                                d_el.tooltip(d_tip)
-                                        elif is_ft_view:
-                                            f_st = r.get("framerate_stats") or {}
-                                            r_avg_ft = f_st.get("avg_ft_ms")
-                                            ui.label(f"{int(f_st.get('count') or 0)}").classes(
-                                                "w-14 text-right shrink-0 ll-num"
-                                            )
-                                            ui.label(
-                                                format_metric_value(cur_spec.id, r_avg_ft)
-                                            ).classes("w-24 text-right shrink-0 ll-num font-semibold ll-text")
-                                            ui.label(
-                                                f"±{fmt(f_st.get('stddev_ft_ms'), 2)}" if f_st.get("stddev_ft_ms") is not None else "—"
-                                            ).classes("w-14 text-right shrink-0 ll-num ll-text-muted")
-                                            ui.label(
-                                                f"{fmt(f_st.get('p99_ft_ms'), 2)}" if f_st.get("p99_ft_ms") is not None else "—"
-                                            ).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
-                                            d_el = ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
-                                            if d_tip:
-                                                d_el.tooltip(d_tip)
-                                        elif is_eff_view:
-                                            f_st = r.get("framerate_stats") or {}
-                                            hw_r = r.get("hw_telemetry") or {}
-                                            ui.label(f"{int(f_st.get('count') or 0)}").classes(
-                                                "w-14 text-right shrink-0 ll-num"
-                                            )
-                                            ui.label(
-                                                format_metric_value(cur_spec.id, r_prim)
-                                            ).classes("w-24 text-right shrink-0 ll-num font-semibold ll-text")
-                                            ui.label(
-                                                f"{fmt(f_st.get('avg_fps'), 1)}" if f_st.get("avg_fps") is not None else "—"
-                                            ).classes("w-14 text-right shrink-0 ll-num ll-text-muted")
-                                            ui.label(
-                                                format_metric_value("pm_gpu_power_w", hw_r.get("avg_gpu_power_w"))
-                                            ).classes("w-16 text-right shrink-0 ll-num ll-text-muted")
-                                            d_el = ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
-                                            if d_tip:
-                                                d_el.tooltip(d_tip)
-                                        else:
-                                            ui.label(f"{r['stats']['count']}/{len(r['measurements'])}").classes(
-                                                "w-14 text-right shrink-0 ll-num"
-                                            )
-                                            ui.label(f"{fmt(gm)} ms").classes("w-24 text-right shrink-0 ll-num font-semibold ll-text")
-                                            ui.label(f"±{fmt(r['stats']['stddev'])}").classes("w-14 text-right shrink-0 ll-num ll-text-muted")
-                                            anom_tip = (
-                                                f"Pooled case fences: {hard_cnt} hard anomal"
-                                                f"{'y' if hard_cnt == 1 else 'ies'} (<3.0 ms or >3× IQR), "
-                                                f"{soft_cnt} soft tail{'s' if soft_cnt != 1 else ''} (1.5×–3× IQR)"
-                                            )
-                                            with ui.row().classes(
-                                                "w-16 justify-end items-center gap-0.5 shrink-0 ll-num"
-                                            ).tooltip(anom_tip):
-                                                if hard_cnt == 0 and soft_cnt == 0:
-                                                    ui.label("0").classes("ll-text-subtle")
-                                                else:
-                                                    if hard_cnt > 0:
-                                                        ui.icon("flag", size="12px").classes("ll-text-danger")
-                                                    else:
-                                                        ui.icon("flag", size="12px").classes("ll-text-warning")
-                                                    ui.label(str(hard_cnt)).classes(
-                                                        "ll-text-danger font-semibold" if hard_cnt > 0 else "ll-text-subtle"
-                                                    )
-                                                    ui.label("/").classes("ll-text-subtle")
-                                                    ui.label(str(soft_cnt)).classes(
-                                                        "ll-text-warning font-semibold" if soft_cnt > 0 else "ll-text-subtle"
-                                                    )
-                                            d_el = ui.label(d_txt).classes(f"w-20 text-right shrink-0 ll-num {d_cls}")
-                                            if d_tip:
-                                                d_el.tooltip(d_tip)
-                                        r_clk = r.get("gpu_clock_mhz")
-                                        if r_clk is not None and float(r_clk) > 0.0:
-                                            clk_i = round(float(r_clk))
-                                            drop_mhz = (peak_gpu_clk - float(r_clk)) if peak_gpu_clk is not None else 0.0
-                                            if drop_mhz >= 100.0:
-                                                clk_lbl_cls = "ll-text-warning font-semibold"
-                                                clk_row_tip = (
-                                                    f"{clk_i} MHz (−{round(drop_mhz)} MHz vs peak {round(peak_gpu_clk)} MHz) "
-                                                    "— possible thermal/power clock drop"
+                                        "w-full items-center justify-between gap-2 flex-wrap px-2 py-1 ll-border-b"
+                                    ):
+                                        ui.html(
+                                            f'<span class="ll-facet-label">Pairwise Mann-Whitney U</span> '
+                                            f'<span class="text-[0.6875rem] font-medium ll-text-subtle ll-num normal-case">'
+                                            f'(Holm · α = {pw_matrix["alpha"]:g})</span>',
+                                            sanitize=False,
+                                        )
+                                        with ui.row().classes("items-center gap-1.5 shrink-0 flex-wrap"):
+                                            if pw_view == "matrix":
+                                                segmented_toggle(
+                                                    [
+                                                        ("triangle", "Triangle", None),
+                                                        ("full", "Full", None),
+                                                    ],
+                                                    pw_mode,
+                                                    _set_pw_matrix_mode,
                                                 )
                                             else:
-                                                clk_lbl_cls = "ll-text-muted"
-                                                clk_row_tip = f"Average GPU frequency: {clk_i} MHz"
-                                            ui.label(f"{clk_i} MHz").classes(
-                                                f"w-20 text-right shrink-0 ll-num {clk_lbl_cls}"
-                                            ).tooltip(clk_row_tip)
+                                                ui.checkbox(
+                                                    "Sig only",
+                                                    value=sig_only,
+                                                    on_change=_on_sig_only_change,
+                                                ).props("dense size=xs").classes("text-[0.6875rem] ll-text-muted")
+                                            segmented_toggle(
+                                                [
+                                                    ("matrix", "Matrix", None),
+                                                    ("list", "List", None),
+                                                ],
+                                                pw_view,
+                                                _set_pw_view,
+                                            )
+
+                                    if pw_view == "matrix":
+                                        active_matrix = (
+                                            pw_matrix
+                                            if pw_mode == "triangle"
+                                            else build_pairwise_matrix(
+                                                runs,
+                                                consistency.get("pairwise") or (),
+                                                alpha=0.05,
+                                                metric_id=cur_spec.id,
+                                                mode="full",
+                                            )
+                                        )
+                                        with ui.element("div").classes("w-full p-2 overflow-x-auto"):
+                                            ui.html(render_pairwise_matrix_html(active_matrix), sanitize=False)
+                                    else:
+                                        pw_cells = [
+                                            cell
+                                            for row_cells in pw_matrix["rows"]
+                                            for cell in row_cells
+                                            if cell.get("kind") == "cell" and cell.get("delta") is not None
+                                        ]
+                                        if sig_only:
+                                            pw_cells = [c for c in pw_cells if c.get("significant")]
+                                        if not pw_cells:
+                                            ui.label(
+                                                "No statistically significant pairs at α = 0.05."
+                                                if sig_only
+                                                else "No pairwise comparisons available."
+                                            ).classes("text-xs ll-text-subtle p-3").props('data-measure-intrinsic="1"')
                                         else:
-                                            ui.label("—").classes("w-20 text-right shrink-0 ll-num ll-text-subtle").tooltip(
-                                                "No GPU clock data recorded for this run"
-                                            )
-
-                                        with ui.row().classes("w-44 justify-end items-center gap-1 shrink-0 flex-nowrap").on(
-                                            "click.stop", lambda: None
-                                        ):
-                                            if on_add_to_compare is not None:
-                                                ui.button(
-                                                    icon="compare_arrows",
-                                                    color=None,
-                                                    on_click=lambda _e, xrid=rid, ridx=idx + 1, rcur=r: on_add_to_compare(
-                                                        kind="run",
-                                                        item_id=xrid,
-                                                        label=_compare_run_label(cur_tc, f"R{ridx}"),
-                                                        case_meta=cur_tc,
-                                                        sublabel=f"{rcur['stats']['count']} valid" + (" · WF" if rcur.get("has_waveforms") else ""),
-                                                        project_name=str(wb_data["proj"].get("name") or ""),
-                                                        jump=False,
-                                                    ),
-                                                ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip(
-                                                    "Add this Run to Compare tray"
-                                                )
-                                            if r.get("has_osltt"):
-                                                has_wf = bool(r.get("has_waveforms"))
-                                                wf_flags_n = int(r.get("waveform_flag_count") or 0)
-                                                wf_tip = (
-                                                    f"Inspect Photodiode Waveforms ({wf_flags_n} fault{'s' if wf_flags_n != 1 else ''})"
-                                                    if has_wf
-                                                    else "Waveform Inspector (no raw traces stored — click to view or attach RAW CSV)"
-                                                )
-                                                wf_cls = (
-                                                    "ll-text-warning"
-                                                    if (has_wf and wf_flags_n > 0)
-                                                    else ("ll-text-positive" if has_wf else "ll-text-subtle")
-                                                )
-                                                ui.button(
-                                                    icon="waves",
-                                                    color=None,
-                                                    on_click=lambda _e, xrid=rid: (
-                                                        wb.__setitem__("run_chart_mode", "waveforms"),
-                                                        select_level3(cid, xrid),
-                                                    ),
-                                                ).props("flat round dense size=xs").classes(
-                                                    f"ll-btn-ghost {wf_cls}"
-                                                ).tooltip(wf_tip)
-                                            d_btn = ui.button(
-                                                "Discard & Re-arm",
-                                                color=None,
-                                            ).props("dense no-caps").classes(
-                                                "ll-btn-danger-soft text-[0.6875rem] px-2 whitespace-nowrap"
-                                            )
-                                            d_btn.on_click(
-                                                lambda _e, xrid=rid, b=d_btn: discard_run(cid, xrid, rearm=True, btn=b)
-                                            )
-                                            with ui.button(icon="more_vert", color=None).props(
-                                                "flat round dense size=xs"
-                                            ).classes("ll-btn-ghost"):
-                                                with ui.menu():
-                                                    _render_run_attach_menu_items(run_pickers, r, short_labels=True)
-
-                            # Pairwise Mann-Whitney U (Holm-adjusted) compact grid
-                            if consistency.get("pairwise"):
-                                label_by_id = {r["id"]: short_run_label(r, i) for i, r in enumerate(runs)}
-                                with ui.column().classes("w-full p-2.5 gap-1.5 ll-divider-t"):
-                                    ui.label(
-                                        f"Pairwise Mann-Whitney U (Holm-adjusted · {cur_spec.label})"
-                                    ).classes("ll-facet-label")
-                                    with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 gap-1"):
-                                        for p in consistency["pairwise"]:
-                                            a = label_by_id.get(p["run_a_id"], p["run_a_title"])
-                                            b = label_by_id.get(p["run_b_id"], p["run_b_title"])
-                                            bg = "background-color: var(--ll-warning-bg);" if p["significant"] else ""
-                                            p_diff_txt = str(
-                                                p.get("formatted_diff")
-                                                or format_metric_delta(cur_spec.id, float(p.get("diff", p["median_diff_ms"])))
-                                            )
-                                            p_pol = str(p.get("polarity") or classify_delta(cur_spec.id, float(p.get("diff", p["median_diff_ms"]))))
-                                            p_diff_cls = _polarity_cls(p_pol, bold=bool(p["significant"]))
-                                            with ui.row().classes(
-                                                "items-center justify-between gap-2 px-2 py-1 ll-border text-[0.6875rem]"
-                                            ).style(f"border-radius: 2px; {bg}").tooltip(
-                                                f"Raw p = {fmt_p(p['p_raw'])} | Holm p = {fmt_p(p['p_adj'])} | {cur_spec.direction_hint}"
-                                            ):
-                                                ui.label(f"{a} vs {b}").classes("truncate ll-text")
-                                                with ui.row().classes("gap-2 shrink-0 ll-num"):
-                                                    ui.label(f"Δ {p_diff_txt}").classes(p_diff_cls)
-                                                    ui.label(f"p={fmt_p(p['p_adj'])}").classes(
-                                                        "ll-text-warning font-semibold" if p["significant"] else "ll-text-positive"
+                                            with ui.element("div").classes(
+                                                "w-full p-2 grid grid-cols-1 xl:grid-cols-2 gap-1"
+                                            ).props('data-measure-intrinsic="1"'):
+                                                for cell in pw_cells:
+                                                    is_sig_c = bool(cell["significant"])
+                                                    dir_c = str(cell.get("direction") or "zero")
+                                                    bg = "background-color: var(--ll-warning-bg);" if (is_sig_c and dir_c == "pos") else (
+                                                        "background-color: var(--ll-accent-bg);" if (is_sig_c and dir_c == "neg") else ""
                                                     )
+                                                    p_diff_txt = format_metric_delta(cur_spec.id, float(cell["delta"]))
+                                                    p_diff_cls = (
+                                                        "ll-pw-delta-pos font-semibold"
+                                                        if (is_sig_c and dir_c == "pos")
+                                                        else (
+                                                            "ll-pw-delta-neg font-semibold"
+                                                            if (is_sig_c and dir_c == "neg")
+                                                            else "ll-text-muted"
+                                                        )
+                                                    )
+                                                    row_box = ui.row().classes(
+                                                        "items-center justify-between gap-2 px-2 py-1 ll-border text-[0.6875rem]"
+                                                    ).style(f"border-radius: 2px; {bg}")
+                                                    with row_box:
+                                                        ui.tooltip(str(cell["tooltip"])).classes("whitespace-pre-line")
+                                                        ui.label(
+                                                            f"R{cell['row_run']} vs R{cell['col_run']}"
+                                                        ).classes("truncate ll-text ll-num font-medium")
+                                                        with ui.row().classes("gap-2 shrink-0 ll-num"):
+                                                            ui.label(f"Δ {p_diff_txt}").classes(p_diff_cls)
+                                                            ui.label(f"p={fmt_p(cell['p_adj'])}").classes(
+                                                                (
+                                                                    "ll-pw-delta-pos font-semibold"
+                                                                    if dir_c == "pos"
+                                                                    else "ll-pw-delta-neg font-semibold"
+                                                                )
+                                                                if is_sig_c
+                                                                else "ll-text-subtle"
+                                                            )
 
-                    # Right 40%: Unified Pooled Pipeline & Telemetry (Zero-Scroll Card)
+                                safe_l2_pairwise_body = guard_refreshable(l2_pairwise_body)
+                                l2_pairwise_body()
+
+                    # Right Pane: Unified Pooled Pipeline & Telemetry (Zero-Scroll Card)
                     l2_case_cap_ids = [
                         int(cp["id"])
                         for rr in runs
@@ -5088,24 +5648,37 @@ def render_workbench(
                         if cp.get("id") is not None
                     ]
                     l2_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l2_case_cap_ids)
+                    l2_hw_snaps_map: OrderedDict[str, dict[str, Any]] = OrderedDict()
+                    for rr in runs:
+                        hws = rr.get("hardware_snapshot")
+                        if isinstance(hws, dict) and hws.get("snapshot_hash"):
+                            l2_hw_snaps_map.setdefault(str(hws["snapshot_hash"]), hws)
+                    l2_hw_snaps = list(l2_hw_snaps_map.values())
                     pooled_hw = cur_data.get("pooled_hw_telemetry")
                     pooled_ft = cur_data.get("pooled_frame_time")
                     pooled_wm = cur_data.get("pooled_gpu_work")
                     _set_sys_drawer_context(
-                        ("L2", cid, len(runs), tuple(sorted(set(l2_case_cap_ids)))),
+                        (
+                            "L2",
+                            cid,
+                            len(runs),
+                            tuple(sorted(set(l2_case_cap_ids))),
+                            tuple(l2_hw_snaps_map.keys()),
+                        ),
                         {
                             "level": 2,
                             "title": f"Case #{cid} · {fg_title(cur_tc)}",
                             "subtitle": f"{len(runs)} run{'s' if len(runs) != 1 else ''}",
                             "env_confounds": cur_data.get("env_confounds"),
                             "run_environment": None,
+                            "hardware_snapshots": l2_hw_snaps,
                             "frame_time": pooled_ft,
                             "hw_telemetry": pooled_hw,
                             "hwinfo_summary": l2_hwinfo_summary,
                             "run_timestamp": None,
                         },
                     )
-                    with ui.element("div").classes("ll-lower-col").style("flex: 1;"):
+                    with ui.element("div").classes("ll-lower-col min-w-0"):
                         with ui.row().classes("w-full items-center justify-between ll-col-head"):
                             ui.label("Pooled Pipeline & Telemetry").classes("ll-section-label")
                             ui.label(
@@ -5169,7 +5742,8 @@ def render_workbench(
 
                             env_cf_l2 = cur_data.get("env_confounds")
                             has_l2_sys = bool(
-                                isinstance(env_cf_l2, dict) and int(env_cf_l2.get("observed_run_count") or 0) > 0
+                                (isinstance(env_cf_l2, dict) and int(env_cf_l2.get("observed_run_count") or 0) > 0)
+                                or bool(l2_hw_snaps)
                             )
                             _render_telemetry_lower_5050_row(
                                 hwinfo_summary=l2_hwinfo_summary,
@@ -5187,7 +5761,7 @@ def render_workbench(
             safe_l2_lower = guard_refreshable(l2_lower_split)
 
             def _update_l2_in_place() -> bool:
-                if getattr(l2_summary_lbl, "is_deleted", False) or getattr(status_sel, "is_deleted", False):
+                if getattr(l2_upper_box, "is_deleted", False):
                     return False
                 if l2_chart_state["chart"] is not None and getattr(l2_chart_state["chart"], "is_deleted", False):
                     return False
@@ -5198,13 +5772,10 @@ def render_workbench(
                     return False
                 if l2_chart_state["metric"] != str(wb.get("case_display_metric") or "latency"):
                     return False
-                cur_fps_src = "present" if wb.get("case_fps_source") == "present" else "display"
-                if l2_chart_state["fps_source"] != cur_fps_src:
-                    return False
                 cur_eff_focus = "power" if wb.get("case_eff_metric") == "power" else "energy"
                 if l2_chart_state["eff_focus"] != cur_eff_focus:
                     return False
-                fresh_data, resolved_mode = _fetch_l2_data(l2_chart_state["metric"], cur_fps_src, cur_eff_focus)
+                fresh_data, resolved_mode = _fetch_l2_data(l2_chart_state["metric"], cur_eff_focus)
                 if resolved_mode != l2_chart_state["metric"]:
                     return False
                 if bool(fresh_data.get("has_framerate_data")) != has_fps_data:
@@ -5233,11 +5804,22 @@ def render_workbench(
                         return False
                     if chart_el is not None and fresh_rwf:
                         fps_has_tl = any(bool(s) for _, _, s in fresh_rwf)
-                        src_lbl_now = "Present" if cur_fps_src == "present" else "Display"
+                        src_lbl_now = (
+                            "Present"
+                            if (
+                                fresh_data.get("aggregate_display_framerate_stats") is None
+                                and fresh_data.get("aggregate_present_framerate_stats") is not None
+                            )
+                            else "Display"
+                        )
                         is_ft_now = l2_chart_state["metric"] == "frametime"
                         if l2_chart_state["mode"] == "timeline" and fps_has_tl:
-                            fps_pts = sum(len(s) for _, _, s in fresh_rwf)
-                            if echart_renderer_for_points(fps_pts) != l2_chart_state["renderer"]:
+                            fps_pts = sum(
+                                len(s) + (len(r["present_frametime_array"]) if r.get("present_frametime_array") is not None else 0)
+                                for _, r, s in fresh_rwf
+                            )
+                            want_renderer = "canvas" if is_ft_now else echart_renderer_for_points(fps_pts)
+                            if want_renderer != l2_chart_state["renderer"]:
                                 return False
                             ov_prefs = _ensure_overlay_prefs(ui_state)
                             fresh_sel_ids = list(ov_prefs.get("selected_ids") or ())
@@ -5275,6 +5857,7 @@ def render_workbench(
                             l2_chart_state["y_scale_ctx"] = {
                                 "runs_with_fps": fresh_rwf,
                                 "agg_stats": fresh_data.get("aggregate_framerate_stats") or {},
+                                "present_agg_stats": fresh_data.get("aggregate_present_framerate_stats"),
                                 "source_label": src_lbl_now,
                                 "is_ft_mode": is_ft_now,
                                 "primary_specs": fresh_primary_specs,
@@ -5286,6 +5869,7 @@ def render_workbench(
                                     fresh_data.get("aggregate_framerate_stats") or {},
                                     pal,
                                     source_label=src_lbl_now,
+                                    present_agg_fps=fresh_data.get("aggregate_present_framerate_stats"),
                                     overlay_traces=fresh_primary_specs,
                                     strip_traces=fresh_strip_specs,
                                     y_scale=fresh_y_scale,
@@ -5296,6 +5880,7 @@ def render_workbench(
                                     fresh_data.get("aggregate_framerate_stats") or {},
                                     pal,
                                     source_label=src_lbl_now,
+                                    present_agg_fps=fresh_data.get("aggregate_present_framerate_stats"),
                                     fps_window_ms=float(ov_prefs.get("fps_window_ms", 1000)),
                                     show_raw_trace=bool(ov_prefs.get("show_raw_fps", False)),
                                     overlay_traces=fresh_primary_specs,
@@ -5364,15 +5949,13 @@ def render_workbench(
                 l2_ctx["active_metric_id"] = fresh_mid
                 l2_ctx["active_spec"] = get_metric_spec(fresh_mid)
 
-                new_txt, new_cls = _format_agg_summary(fresh_data, l2_chart_state["metric"])
-                l2_summary_lbl.set_text(new_txt)
-                l2_summary_lbl.classes(replace=new_cls)
-                if status_sel.value != fresh_tc["status"]:
+                if not getattr(status_sel, "is_deleted", False) and status_sel.value != fresh_tc["status"]:
                     status_sync["flag"] = True
                     try:
                         status_sel.set_value(fresh_tc["status"])
                     finally:
                         status_sync["flag"] = False
+                _sync_l2_kpi_rail_in_place(fresh_data)
                 safe_l2_pattern()
                 safe_l2_lower()
                 return True
@@ -5441,9 +6024,7 @@ def render_workbench(
         # =====================================================================
         def _render_level3_run(tc: dict[str, Any], run_id: int) -> None:
             cid = int(tc["id"])
-            l3_fps_source = "present" if wb.get("case_fps_source") == "present" else "display"
-            l3_fps_src_label = "Present" if l3_fps_source == "present" else "Display"
-            data = services.list_test_runs(cid, framerate_source=l3_fps_source)
+            data = services.list_test_runs(cid, framerate_source="display")
             r = next((x for x in data["runs"] if int(x["id"]) == run_id), None)
             if not r:
                 _render_level2_case(tc)
@@ -5621,19 +6202,6 @@ def render_workbench(
                             )
 
                             if run_display_metric in ("framerate", "frametime"):
-                                def set_run_fps_source(src_val: str) -> None:
-                                    if wb.get("case_fps_source") != src_val:
-                                        wb["case_fps_source"] = src_val
-                                        _refresh_detail_safe()
-
-                                segmented_toggle(
-                                    [
-                                        ("display", "Display", "monitor"),
-                                        ("present", "Present", "layers"),
-                                    ],
-                                    l3_fps_source,
-                                    set_run_fps_source,
-                                )
                                 l3_avail_overlays = discover_available_overlays(l3_cap_ids)
                                 l3_y_scale_hook: dict[str, Callable[[], None] | None] = {"apply": None}
                                 _render_overlays_menu_button(
@@ -5762,14 +6330,32 @@ def render_workbench(
                     def _build_l3_tl_opt() -> dict[str, Any]:
                         cur_l3_ov = _ensure_overlay_prefs(ui_state)
                         ys_l3 = _get_y_scale_pref(cur_l3_ov, kind=run_display_metric)
+                        has_both_l3 = (
+                            r.get("display_frametime_array") is not None
+                            and r.get("present_frametime_array") is not None
+                        )
+                        l3_src_lbl = (
+                            "Present"
+                            if (
+                                r.get("display_frametime_array") is None
+                                and r.get("present_frametime_array") is not None
+                            )
+                            else "Display"
+                        )
+                        pres_ft_l3 = r.get("present_frametime_array") if has_both_l3 else None
+                        pres_el_l3 = r.get("present_frametime_elapsed_s") if has_both_l3 else None
+                        pres_st_l3 = r.get("present_framerate_stats") if has_both_l3 else None
                         if run_display_metric == "frametime":
                             return build_run_frametime_option(
                                 r_fps_samples,
                                 r_fps_stats,
                                 pal,
-                                source_label=l3_fps_src_label,
+                                source_label=l3_src_lbl,
                                 frametime_array=r.get("frametime_array"),
                                 frametime_elapsed_s=r.get("frametime_elapsed_s"),
+                                present_frametime_array=pres_ft_l3,
+                                present_frametime_elapsed_s=pres_el_l3,
+                                present_fps_stats=pres_st_l3,
                                 overlay_traces=l3_primary_specs,
                                 strip_traces=l3_strip_specs,
                                 y_scale=ys_l3,
@@ -5778,9 +6364,12 @@ def render_workbench(
                             r_fps_samples,
                             r_fps_stats,
                             pal,
-                            source_label=l3_fps_src_label,
+                            source_label=l3_src_lbl,
                             frametime_array=r.get("frametime_array"),
                             frametime_elapsed_s=r.get("frametime_elapsed_s"),
+                            present_frametime_array=pres_ft_l3,
+                            present_frametime_elapsed_s=pres_el_l3,
+                            present_fps_stats=pres_st_l3,
                             fps_window_ms=float(cur_l3_ov.get("fps_window_ms", 1000)),
                             show_raw_trace=bool(cur_l3_ov.get("show_raw_fps", False)),
                             overlay_traces=l3_primary_specs,
@@ -5789,9 +6378,13 @@ def render_workbench(
                         )
 
                     l3_chart_opt = _build_l3_tl_opt()
+                    l3_pts = len(r_fps_samples) + (
+                        len(r["present_frametime_array"]) if r.get("present_frametime_array") is not None else 0
+                    )
+                    l3_renderer = "canvas" if run_display_metric == "frametime" else echart_renderer_for_points(l3_pts)
                     l3_chart_el = ui.echart(
                         l3_chart_opt,
-                        renderer=echart_renderer_for_points(len(r_fps_samples)),
+                        renderer=l3_renderer,
                     ).classes("ll-echart-box")
 
                     def _apply_l3_y_scale_in_place() -> None:
@@ -5864,14 +6457,16 @@ def render_workbench(
                                 ui.label(f"Derived Peripheral + Display Overhead: {fmt(oh)} ms").classes("ll-text-warning font-semibold")
 
                     l3_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l3_cap_ids)
+                    l3_hw_snap = r.get("hardware_snapshot") if isinstance(r.get("hardware_snapshot"), dict) else None
                     _set_sys_drawer_context(
-                        ("L3", run_id, tuple(sorted(set(l3_cap_ids)))),
+                        ("L3", run_id, tuple(sorted(set(l3_cap_ids))), r.get("hw_snapshot_hash") or ""),
                         {
                             "level": 3,
                             "title": str(r.get("title") or f"Run #{run_id}"),
                             "subtitle": f"Case #{cid} · {fg_title(tc)}",
                             "env_confounds": None,
                             "run_environment": r.get("run_environment"),
+                            "hardware_snapshots": [l3_hw_snap] if l3_hw_snap else [],
                             "frame_time": r.get("frame_time") or r.get("pm_frametime"),
                             "hw_telemetry": r.get("hw_telemetry"),
                             "hwinfo_summary": l3_hwinfo_summary,
@@ -5898,7 +6493,7 @@ def render_workbench(
                             hw_telemetry=r.get("hw_telemetry"),
                             sc_run_meta=r.get("sc_telemetry") if isinstance(r.get("sc_telemetry"), dict) else None,
                             sc_run_id=run_id,
-                            has_sys_info=bool(r.get("run_environment")),
+                            has_sys_info=bool(r.get("run_environment") or l3_hw_snap),
                             on_open_sys_drawer=_open_sys_drawer,
                             dark_mode=dark_mode,
                             ui_density=str(pal.get("density") or "comfortable"),
@@ -6087,6 +6682,18 @@ def render_workbench(
                     hw_devs = extract_hwinfo_device_names(hw_sum)
                     env_cf = ctx.get("env_confounds") if isinstance(ctx.get("env_confounds"), dict) else None
                     run_env = ctx.get("run_environment") if isinstance(ctx.get("run_environment"), dict) else None
+                    hw_snaps = [
+                        s
+                        for s in (ctx.get("hardware_snapshots") or ())
+                        if isinstance(s, dict) and s.get("snapshot_hash")
+                    ]
+                    first_sm = (
+                        (hw_snaps[0].get("config") or {}).get("smbios")
+                        if hw_snaps and isinstance(hw_snaps[0].get("config"), dict)
+                        else {}
+                    )
+                    if not isinstance(first_sm, dict):
+                        first_sm = {}
                     ft_d = ctx.get("frame_time") if isinstance(ctx.get("frame_time"), dict) else {}
 
                     obs_gpu = (
@@ -6100,9 +6707,20 @@ def render_workbench(
                     )
                     obs_cpu = (
                         (run_env.get("cpu_name") if run_env else None)
+                        or first_sm.get("cpu_version")
                         or hw_devs.get("cpu")
                     )
-                    obs_mobo = hw_devs.get("motherboard")
+                    obs_mobo = (
+                        hw_devs.get("motherboard")
+                        or (
+                            " ".join(
+                                str(x)
+                                for x in (first_sm.get("board_manufacturer"), first_sm.get("board_product"))
+                                if x
+                            ).strip()
+                            or None
+                        )
+                    )
                     obs_os = (
                         (env_cf.get("dominant_os_version") if env_cf else None)
                         or (run_env.get("os_version") if run_env else None)
@@ -6152,10 +6770,228 @@ def render_workbench(
                                 ):
                                     ui.label(sk).classes("ll-text-muted shrink-0")
                                     ui.label(sv).classes("ll-num ll-text truncate text-right").tooltip(sv)
-                        else:
+                        elif not hw_snaps:
                             ui.label("No observed host environment recorded for this selection.").classes(
                                 "text-[0.6875rem] ll-text-subtle"
                             )
+
+                    # --- Section 1B: IMMUTABLE HARDWARE SNAPSHOT (SMBIOS + HWiNFO TUNING) ---
+                    if hw_snaps:
+                        with ui.column().classes("w-full px-3 py-2.5 ll-border-b gap-1.5 shrink-0"):
+                            with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
+                                ui.label("Hardware Snapshot").classes("ll-section-label")
+                                if len(hw_snaps) > 1:
+                                    ui.label(f"{len(hw_snaps)} configs").classes(
+                                        "ll-tag ll-tag-mono text-[0.625rem] ll-text-warning"
+                                    ).tooltip("Multiple distinct hardware/BIOS/RAM snapshots detected across runs")
+                            for hws in hw_snaps:
+                                snap_hash = str(hws.get("snapshot_hash") or "")
+                                short_hash = snap_hash[:8]
+                                summary_lbl = str(hws.get("summary_label") or "").strip()
+                                cfg_d = hws.get("config") if isinstance(hws.get("config"), dict) else {}
+                                raw_d = hws.get("raw_sources") if isinstance(hws.get("raw_sources"), dict) else {}
+                                sm_d = raw_d.get("smbios") if isinstance(raw_d.get("smbios"), dict) else (cfg_d.get("smbios") or {})
+                                tn_raw = raw_d.get("hwinfo_tuning") if isinstance(raw_d.get("hwinfo_tuning"), dict) else {}
+                                tn_cfg = cfg_d.get("tuning_config") if isinstance(cfg_d.get("tuning_config"), dict) else {}
+
+                                with ui.column().classes("w-full gap-1 p-2 ll-border rounded").style(
+                                    "background-color: var(--ll-surface);"
+                                ):
+                                    with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap"):
+                                        ui.label(f"HW #{short_hash}").classes(
+                                            "ll-tag ll-tag-mono text-[0.625rem] shrink-0"
+                                        ).tooltip(f"SHA-256: {snap_hash}")
+                                        if hws.get("created_at"):
+                                            ui.label(str(hws["created_at"])[:19].replace("T", " ")).classes(
+                                                "text-[0.6rem] ll-num ll-text-subtle truncate"
+                                            )
+                                    if summary_lbl:
+                                        ui.label(summary_lbl).classes(
+                                            "text-[0.6875rem] ll-num ll-text break-words leading-snug"
+                                        )
+                                    with ui.row().classes("w-full items-center justify-end"):
+                                        def _capture_from_snap(snap_obj: dict[str, Any] = hws) -> None:
+                                            try:
+                                                res_map = services.capture_rig_profiles_from_snapshot(snap_obj)
+                                                if not res_map:
+                                                    ui.notify("No Motherboard or RAM fields found in this snapshot.", type="warning")
+                                                    return
+                                                wb_data["ref_data"] = services.get_reference_data()
+                                                bits = [
+                                                    f"{COMPONENT_DOMAIN_LABELS[d]}: {info['name']} ({'new' if info['created'] else 'matched'})"
+                                                    for d, info in res_map.items()
+                                                ]
+                                                ui.notify("Captured rig profiles — " + " · ".join(bits), type="positive")
+                                                _refresh_detail_safe()
+                                            except Exception as exc:
+                                                ui.notify(f"Failed capturing profiles: {exc}", type="negative")
+
+                                        ui.button(
+                                            "Capture Current Rig Profiles",
+                                            icon="bookmark_add",
+                                            color=None,
+                                            on_click=_capture_from_snap,
+                                        ).props("flat dense no-caps").classes(
+                                            "ll-btn-secondary text-[0.625rem] px-2 py-0.5"
+                                        ).tooltip(
+                                            "Extract and deduplicate Motherboard + RAM Component Profiles from this captured snapshot"
+                                        )
+
+                                    with ui.expansion(
+                                        "Details & JSON",
+                                        icon="memory",
+                                    ).props("dense header-class='text-[0.6875rem] px-1 py-0.5 ll-text-muted'").classes(
+                                        "w-full"
+                                    ):
+                                        with ui.column().classes("w-full gap-1.5 pt-1 text-[0.65rem]"):
+                                            # SMBIOS structured rows
+                                            sm_rows: list[tuple[str, str]] = []
+                                            bios_bits = [
+                                                str(x)
+                                                for x in (
+                                                    sm_d.get("bios_version"),
+                                                    sm_d.get("bios_release_date"),
+                                                )
+                                                if x
+                                            ]
+                                            if bios_bits:
+                                                sm_rows.append(("BIOS", " · ".join(bios_bits)))
+                                            if sm_d.get("bios_vendor"):
+                                                sm_rows.append(("BIOS Vendor", str(sm_d["bios_vendor"])))
+                                            board_bits = [
+                                                str(x)
+                                                for x in (
+                                                    sm_d.get("board_manufacturer"),
+                                                    sm_d.get("board_product"),
+                                                    sm_d.get("board_version"),
+                                                )
+                                                if x
+                                            ]
+                                            if board_bits:
+                                                sm_rows.append(("Baseboard", " ".join(board_bits)))
+                                            if sm_d.get("cpu_version"):
+                                                cpu_extra = ""
+                                                if sm_d.get("cpu_core_count") and sm_d.get("cpu_thread_count"):
+                                                    cpu_extra = f" ({sm_d['cpu_core_count']}C/{sm_d['cpu_thread_count']}T)"
+                                                sm_rows.append(("CPU (SMBIOS)", f"{sm_d['cpu_version']}{cpu_extra}"))
+                                            if sm_rows:
+                                                ui.label("SMBIOS").classes("ll-section-label text-[0.6rem]")
+                                                for dk, dv in sm_rows:
+                                                    with ui.row().classes(
+                                                        "w-full items-center justify-between gap-2 flex-nowrap"
+                                                    ):
+                                                        ui.label(dk).classes("ll-text-muted shrink-0")
+                                                        ui.label(dv).classes("ll-num ll-text truncate text-right").tooltip(dv)
+
+                                            dimm_list = sm_d.get("dimms") if isinstance(sm_d.get("dimms"), list) else []
+                                            if dimm_list:
+                                                ui.label(f"DIMMs ({len(dimm_list)})").classes(
+                                                    "ll-section-label text-[0.6rem] pt-1"
+                                                )
+                                                for dm in dimm_list:
+                                                    if not isinstance(dm, dict):
+                                                        continue
+                                                    loc_parts = [
+                                                        str(x)
+                                                        for x in (dm.get("bank_locator"), dm.get("device_locator"))
+                                                        if x
+                                                    ]
+                                                    loc = " · ".join(loc_parts) if loc_parts else "DIMM"
+                                                    d_bits: list[str] = []
+                                                    if dm.get("capacity_gb") is not None:
+                                                        d_bits.append(f"{dm['capacity_gb']}GB")
+                                                    if dm.get("memory_type"):
+                                                        d_bits.append(str(dm["memory_type"]))
+                                                    if dm.get("configured_mts") is not None:
+                                                        spd_s = f"{dm['configured_mts']} MT/s"
+                                                        if dm.get("rated_mts") and dm["rated_mts"] != dm["configured_mts"]:
+                                                            spd_s += f" (JEDEC {dm['rated_mts']})"
+                                                        d_bits.append(spd_s)
+                                                    elif dm.get("rated_mts") is not None:
+                                                        d_bits.append(f"{dm['rated_mts']} MT/s")
+                                                    if dm.get("part_number"):
+                                                        d_bits.append(str(dm["part_number"]))
+                                                    d_txt = " · ".join(d_bits) or "Populated"
+                                                    with ui.row().classes(
+                                                        "w-full items-center justify-between gap-2 flex-nowrap"
+                                                    ):
+                                                        ui.label(loc).classes("ll-text-muted shrink-0")
+                                                        ui.label(d_txt).classes("ll-num ll-text truncate text-right").tooltip(d_txt)
+
+                                            # HWiNFO64 unrounded tuning rows
+                                            tn_rows: list[tuple[str, str]] = []
+                                            for tk, t_lbl, t_unit in (
+                                                ("mclk_mhz", "MCLK", "MHz"),
+                                                ("uclk_mhz", "UCLK", "MHz"),
+                                                ("fclk_mhz", "FCLK", "MHz"),
+                                                ("bclk_mhz", "BCLK", "MHz"),
+                                            ):
+                                                tv = tn_raw.get(tk) if tn_raw.get(tk) is not None else tn_cfg.get(tk)
+                                                if tv is not None:
+                                                    tn_rows.append((t_lbl, f"{float(tv):.2f} {t_unit}" if isinstance(tv, float) else f"{tv} {t_unit}"))
+                                            ratio_v = tn_raw.get("uclk_mclk_ratio") or tn_cfg.get("uclk_mclk_ratio")
+                                            if ratio_v:
+                                                tn_rows.append(("UCLK:MCLK", str(ratio_v)))
+                                            t_parts = [
+                                                tn_raw.get(k) if tn_raw.get(k) is not None else tn_cfg.get(k)
+                                                for k in ("tcl", "trcd", "trp", "tras")
+                                            ]
+                                            if any(v is not None for v in t_parts):
+                                                tn_rows.append(
+                                                    (
+                                                        "Primary Timings",
+                                                        "-".join(str(v) if v is not None else "?" for v in t_parts),
+                                                    )
+                                                )
+                                            for tk, t_lbl in (("trc", "tRC"), ("trfc", "tRFC"), ("command_rate", "CR")):
+                                                tv = tn_raw.get(tk) if tn_raw.get(tk) is not None else tn_cfg.get(tk)
+                                                if tv is not None:
+                                                    tn_rows.append((t_lbl, f"{tv}T" if tk == "command_rate" else str(tv)))
+                                            for rk, r_lbl, r_unit in (
+                                                ("vsoc_v", "VSOC", "V"),
+                                                ("dram_vdd_v", "DRAM VDD", "V"),
+                                                ("dram_vddq_v", "DRAM VDDQ", "V"),
+                                                ("cpu_ppt_limit_w", "PPT Limit", "W"),
+                                                ("cpu_tdc_limit_a", "TDC Limit", "A"),
+                                                ("cpu_edc_limit_a", "EDC Limit", "A"),
+                                                ("cpu_boost_override_mhz", "Boost Override", "MHz"),
+                                            ):
+                                                rv = tn_raw.get(rk)
+                                                if rv is not None:
+                                                    fmt_v = f"{float(rv):.3f}" if r_unit == "V" else f"{float(rv):g}"
+                                                    tn_rows.append((r_lbl, f"{fmt_v} {r_unit}"))
+                                            if tn_rows:
+                                                ui.label("HWiNFO Tuning (Audit)").classes(
+                                                    "ll-section-label text-[0.6rem] pt-1"
+                                                )
+                                                for tk, tv in tn_rows:
+                                                    with ui.row().classes(
+                                                        "w-full items-center justify-between gap-2 flex-nowrap"
+                                                    ):
+                                                        ui.label(tk).classes("ll-text-muted shrink-0")
+                                                        ui.label(tv).classes("ll-num ll-text truncate text-right").tooltip(tv)
+
+                                            # Expandable full JSON audit payload
+                                            with ui.expansion(
+                                                "Raw Snapshot JSON",
+                                                icon="code",
+                                            ).props("dense header-class='text-[0.625rem] px-1 py-0.5 ll-text-subtle'").classes(
+                                                "w-full"
+                                            ):
+                                                pretty_json = json.dumps(
+                                                    {
+                                                        "snapshot_hash": snap_hash,
+                                                        "schema_version": hws.get("schema_version", 1),
+                                                        "summary_label": summary_lbl or None,
+                                                        "config": cfg_d,
+                                                        "raw_sources": raw_d,
+                                                    },
+                                                    indent=2,
+                                                    sort_keys=True,
+                                                )
+                                                ui.label(pretty_json).classes(
+                                                    "w-full font-mono text-[0.6rem] ll-text-muted p-1.5 rounded ll-border overflow-x-auto max-h-56 whitespace-pre"
+                                                ).style("background-color: var(--ll-bg);")
 
                     # --- Section 2: HWINFO SENSORS (MIN | AVG | MAX) ---
                     # Omit redundant 6-pin current rows when the tall 12V-2x6 Pin Balance widget already renders them

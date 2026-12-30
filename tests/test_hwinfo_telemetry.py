@@ -760,7 +760,8 @@ class TestHWiNFOStoragePollerAndWorkbench(unittest.TestCase):
                 self.assertFalse(opt_1u["xAxis"][0]["axisLabel"]["show"])
                 self.assertEqual(len(opt_1u["yAxis"]), 2)
                 self.assertEqual(opt_1u["yAxis"][1]["name"], "°C")
-                self.assertEqual(opt_1u["axisPointer"], {"link": [{"xAxisIndex": "all"}]})
+                self.assertEqual(opt_1u["axisPointer"]["link"], [{"xAxisIndex": "all"}])
+                self.assertIs(opt_1u["axisPointer"].get("animation"), False)
                 self.assertTrue(all(dz["xAxisIndex"] == [0, 1] for dz in opt_1u["dataZoom"]))
 
                 # 2-unit strip on L2 Framerate & L3 Frametime/Framerate -> yAxis length 3 (left + right)
@@ -774,7 +775,8 @@ class TestHWiNFOStoragePollerAndWorkbench(unittest.TestCase):
                     self.assertEqual(len(dual_opt["yAxis"]), 3)
                     self.assertEqual(dual_opt["yAxis"][1]["position"], "left")
                     self.assertEqual(dual_opt["yAxis"][2]["position"], "right")
-                    self.assertEqual(dual_opt["axisPointer"], {"link": [{"xAxisIndex": "all"}]})
+                    self.assertEqual(dual_opt["axisPointer"]["link"], [{"xAxisIndex": "all"}])
+                    self.assertIs(dual_opt["axisPointer"].get("animation"), False)
                     self.assertTrue(all(dz["xAxisIndex"] == [0, 1] for dz in dual_opt["dataZoom"]))
 
                 # Flag channel renders stepped with areaStyle

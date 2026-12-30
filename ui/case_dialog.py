@@ -22,9 +22,16 @@ from analysis.settings import (
     parse_allowed_values,
     parse_json_dict,
 )
+from capture.hw_snapshot import (
+    COMPONENT_DOMAIN_LABELS,
+    COMPONENT_DOMAIN_ORDER,
+    format_component_profile_badge,
+    resolve_effective_profiles,
+)
 import services
 from ui.case_matrix_dialogs import open_inline_new_scene_dialog
 from ui.helpers import app_option, build_hardware_option_maps, layer_rank, tech_config_option
+from ui.refs_dialog import open_component_profile_dialog
 
 
 _VSYNC_CONDITIONS = list(VSYNC_CONDITIONS)
@@ -139,6 +146,23 @@ def open_case_dialog(
     sys_opts: dict[Any, str] = {None: "None", **dict(hw_maps["systems"])}
     os_opts: dict[Any, str] = {None: "None", **dict(hw_maps["os"])}
     periph_opts: dict[Any, str] = {None: "None", **dict(hw_maps["peripherals"])}
+
+    def _domain_profile_opts(dom: str) -> dict[Any, str]:
+        opts: dict[Any, str] = {None: "Untracked (None)"}
+        for prof in ref_data.get("component_profiles") or []:
+            if str(prof.get("domain") or "").lower() == dom:
+                opts[int(prof["id"])] = format_component_profile_badge(prof, domain=dom) or f"Profile #{prof['id']}"
+        return opts
+
+    def _selected_domain_prof(dom: str, fkey: str, opts: dict[Any, str]) -> Any:
+        val = src.get(fkey)
+        if val is None:
+            cp_ids = src.get("component_profile_ids")
+            if isinstance(cp_ids, dict):
+                val = cp_ids.get(dom)
+            elif isinstance(src.get("component_profiles"), dict) and isinstance(src["component_profiles"].get(dom), dict):
+                val = src["component_profiles"][dom].get("id")
+        return int(val) if (val is not None and int(val) in opts) else None
 
     tech_cfgs = ref_data["pipeline_tech_configs"]
     tech_by_id = {c["id"]: c for c in tech_cfgs}
@@ -470,7 +494,71 @@ def open_case_dialog(
                     value=init_gpu_driver,
                     placeholder="Auto (Observed) — pin only for Driver A/B",
                 ).props("dense outlined").classes("ll-num")
-                os_sel = ui.select(os_opts, value=_selected("operating_system_id", os_opts), label="Operating System").props("dense outlined").classes("col-span-2")
+                os_sel = ui.select(os_opts, value=_selected("operating_system_id", os_opts), label="Operating System").props("dense outlined")
+
+            # 4-Domain Component Profiles (Motherboard, RAM, CPU, GPU) + live interaction preview
+            with ui.column().classes("w-full ll-surface-inset ll-border p-2.5 gap-2").style("border-radius: 2px;"):
+                ui.label("Component Profiles (Optional · Untracked vs. Explicit Baseline/OC)").classes("ll-facet-label")
+                cp_sels: dict[str, Any] = {}
+                cp_dom_keys = (
+                    ("motherboard", "mb_profile_id"),
+                    ("ram", "ram_profile_id"),
+                    ("cpu", "cpu_profile_id"),
+                    ("gpu", "gpu_profile_id"),
+                )
+                interaction_lbl = ui.label("").classes("text-[0.6875rem] ll-num ll-text-info")
+                interaction_lbl.set_visibility(False)
+
+                def _refresh_interaction_preview() -> None:
+                    profs_by_id = {int(p["id"]): p for p in (ref_data.get("component_profiles") or [])}
+                    linked: dict[str, dict[str, Any]] = {}
+                    for dom_i, _fk in cp_dom_keys:
+                        sel_el = cp_sels.get(dom_i)
+                        if sel_el is not None and sel_el.value is not None:
+                            p_obj = profs_by_id.get(int(sel_el.value))
+                            if p_obj is not None:
+                                linked[dom_i] = p_obj
+                    res = resolve_effective_profiles(linked)
+                    inters = res.get("interactions") or []
+                    if inters:
+                        interaction_lbl.set_text(" · ".join(inters))
+                        interaction_lbl.set_visibility(True)
+                    else:
+                        interaction_lbl.set_text("")
+                        interaction_lbl.set_visibility(False)
+
+                with ui.grid(columns=2).classes("w-full gap-2"):
+                    for dom_i, fk_i in cp_dom_keys:
+                        d_opts = _domain_profile_opts(dom_i)
+                        with ui.row().classes("w-full items-center gap-1 flex-nowrap"):
+                            sel_i = ui.select(
+                                d_opts,
+                                value=_selected_domain_prof(dom_i, fk_i, d_opts),
+                                label=COMPONENT_DOMAIN_LABELS[dom_i],
+                                on_change=lambda _e: _refresh_interaction_preview(),
+                            ).props("dense outlined").classes("flex-1 min-w-0")
+                            cp_sels[dom_i] = sel_i
+
+                            def _make_new_cb(d_name: str = dom_i, s_el: Any = sel_i) -> Callable[[int], None]:
+                                def _cb(new_pid: int) -> None:
+                                    fresh_rd = services.get_reference_data()
+                                    ref_data["component_profiles"] = fresh_rd.get("component_profiles") or []
+                                    s_el.options = _domain_profile_opts(d_name)
+                                    s_el.value = int(new_pid)
+                                    s_el.update()
+                                    _refresh_interaction_preview()
+                                return _cb
+
+                            ui.button(
+                                "+",
+                                color=None,
+                                on_click=lambda d_name=dom_i, cb=_make_new_cb(): open_component_profile_dialog(
+                                    ref_data, domain=d_name, on_saved=cb
+                                ),
+                            ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2 shrink-0").tooltip(
+                                f"Create new {COMPONENT_DOMAIN_LABELS[dom_i]} Profile"
+                            )
+                _refresh_interaction_preview()
 
             if not is_latency_domain:
                 with ui.row().classes("w-full items-center justify-between pt-1"):
@@ -656,6 +744,10 @@ def open_case_dialog(
                 "display_id": int(disp_sel.value),
                 "operating_system_id": os_sel.value,
                 "system_profile_id": sys_sel.value,
+                "mb_profile_id": int(cp_sels["motherboard"].value) if cp_sels["motherboard"].value is not None else None,
+                "ram_profile_id": int(cp_sels["ram"].value) if cp_sels["ram"].value is not None else None,
+                "cpu_profile_id": int(cp_sels["cpu"].value) if cp_sels["cpu"].value is not None else None,
+                "gpu_profile_id": int(cp_sels["gpu"].value) if cp_sels["gpu"].value is not None else None,
                 "gpu_driver_version": (drv_in.value or "").strip() or None,
                 "peripheral_id": periph_sel.value if show_lat_state["open"] else None,
                 "tested_resolution_w": int(w_val) if w_val is not None else None,

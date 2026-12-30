@@ -667,12 +667,12 @@ class TestStandaloneBridgeHotkeyStateMachine(unittest.TestCase):
         fps_tl = build_case_framerate_timeline_option(
             [(0, run0, run0["framerate_samples"])], data["aggregate_framerate_stats"], pal, source_label="Display"
         )
-        self.assertEqual(fps_tl["yAxis"]["name"], "Display Framerate (FPS)")
+        self.assertEqual(fps_tl["yAxis"]["name"], "Framerate (FPS)")
         fps_box, fps_rids = build_case_framerate_boxplot_option(
             [(0, run0, run0["framerate_samples"])], pal, source_label="Present"
         )
         self.assertEqual(fps_rids, [int(run0["id"])])
-        self.assertEqual(fps_box["yAxis"]["name"], "Present Framerate (FPS)")
+        self.assertEqual(fps_box["yAxis"]["name"], "Framerate (FPS)")
         fps_l3 = build_run_framerate_scatter_option(
             run0["framerate_samples"], run0["framerate_stats"], pal, source_label="Present"
         )

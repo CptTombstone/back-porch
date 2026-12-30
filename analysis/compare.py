@@ -22,9 +22,12 @@ from analysis.metrics import (
     get_metric_spec,
 )
 from analysis.waveform import decode_waveform, downsample_trace_minmax, normalize_waveform, parse_waveform_flags
+from capture.hw_snapshot import resolve_effective_profiles
 from db import (
     get_connection,
     get_db_cache_token,
+    get_profiles_for_cases,
+    get_test_case_profiles,
     read_cfx_frame_series_bulk,
     read_pm_frame_series_bulk,
     schema_has_author_provenance,
@@ -315,6 +318,7 @@ def list_compare_candidates(
                 base_list = []
             else:
                 stacks_by_case = services._load_tech_stacks_for_cases(conn, case_ids)
+                profiles_by_case = get_profiles_for_cases(conn, case_ids)
                 runs_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
                 all_run_ids: list[int] = []
                 run_author_sel = (
@@ -442,6 +446,7 @@ def list_compare_candidates(
                     app_t = str(tc.get("app_title") or "Unknown")
                     preset_t = str(tc.get("app_preset_name") or "").strip()
                     tc["tested_app"] = f"{app_t} ({preset_t})" if preset_t else app_t
+                    services._attach_component_profiles_summary(tc, profiles_by_case.get(cid, {}))
                     services._attach_stack_summary(tc, stacks_by_case.get(cid, []))
 
                     runs_out: list[dict[str, Any]] = []
@@ -500,6 +505,12 @@ def list_compare_candidates(
                             "project_name": str(tc.get("project_name") or f"Project #{tc['project_id']}"),
                             "tested_app": tc["tested_app"],
                             "scene_name": tc.get("scene_name"),
+                            "component_profiles": tc.get("component_profiles") or {},
+                            "component_profile_ids": tc.get("component_profile_ids") or {},
+                            "component_profile_badges": tc.get("component_profile_badges") or {},
+                            "component_profiles_summary": tc.get("component_profiles_summary") or "",
+                            "resolved_profiles": tc.get("resolved_profiles") or {},
+                            "profile_interactions": tc.get("profile_interactions") or [],
                             "display_model": tc.get("display_model"),
                             "fg_technology": tc.get("fg_technology"),
                             "fg_mode": tc.get("fg_mode"),
@@ -555,6 +566,8 @@ def list_compare_candidates(
                 " ".join(tech_names),
                 str(tc.get("tested_latency_reduction_tech") or ""),
                 str(tc.get("scene_name") or ""),
+                str(tc.get("component_profiles_summary") or ""),
+                " ".join(str(v) for v in (tc.get("component_profile_badges") or {}).values()),
                 str(tc.get("display_model") or ""),
                 str(tc.get("author_name") or ""),
                 " ".join(r["title"] for r in (tc.get("runs") or [])),
@@ -597,13 +610,23 @@ def _resolve_item_runs(conn: sqlite3.Connection, item: CompareItem) -> tuple[dic
         app_lbl = f"{tc['app_title']} ({tc['app_preset_name']})" if tc["app_preset_name"] else str(tc["app_title"])
         sc_name = str(tc["scene_name"] or "").strip()
         sc_bit = f" · {sc_name}" if sc_name else ""
+        linked_profs = get_test_case_profiles(conn, int(tc["id"]))
+        resolved = resolve_effective_profiles(linked_profs)
+        prof_summary = str(resolved.get("summary_badge") or "").strip()
+        eff_ram = (resolved.get("effective") or {}).get("ram_mts")
+        nom_ram = (resolved.get("nominal") or {}).get("ram_mts")
+        if eff_ram and nom_ram and eff_ram != nom_ram:
+            prof_summary = f"{prof_summary} (Eff {eff_ram} MT/s)" if prof_summary else f"Eff {eff_ram} MT/s"
+        prof_bit = f" · {prof_summary}" if prof_summary else ""
         return (
             {
                 "exists": True,
                 "case_id": int(tc["id"]),
                 "project_id": int(tc["project_id"]),
                 "project_name": str(tc["project_name"]),
-                "default_label": item.label or f"Case #{tc['id']} · {app_lbl}{sc_bit}",
+                "default_label": item.label or f"Case #{tc['id']} · {app_lbl}{sc_bit}{prof_bit}",
+                "component_profiles": linked_profs,
+                "resolved_profiles": resolved,
             },
             runs,
         )

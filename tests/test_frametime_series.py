@@ -217,6 +217,174 @@ class TestFrametimeSeriesSatellite(unittest.TestCase):
         self.assertNotIn("{", lbl)
         self.assertIn("DLSS-FG X2", lbl)
 
+    def test_unified_present_and_display_charts_and_spike_preservation(self) -> None:
+        """CapFrameX-style unified charts plot Present (blue, underneath) + Display (green, on top)
+        for both Frametime and Framerate across L2/L3 timelines and L2 boxplots, with spike-preserving
+        envelope sampling for Frame Gen oscillating Present times."""
+        from ui.echart_helpers import (
+            build_case_framerate_boxplot_option,
+            build_case_framerate_timeline_option,
+            build_case_frametime_boxplot_option,
+            build_case_frametime_timeline_option,
+            build_run_framerate_scatter_option,
+            build_run_frametime_option,
+            echart_palette,
+        )
+
+        # Build a realistic 4x Frame Generation PresentMon CSV (2800 frames -> triggers downsampling > 2000)
+        # Display stays smooth ~3.3 ms (~300 FPS); Present oscillates ~13.0 ms + three ~0.1 ms burst presents.
+        header = (
+            "Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,AllowsTearing,"
+            "PresentMode,TimeInSeconds,MsBetweenPresents,MsBetweenDisplayChange,MsUntilDisplayed,MsPCLatency"
+        )
+        lines = [header]
+        t = 0.0
+        for i in range(2800):
+            disp_ms = 3.33 + (0.2 if (i % 17 == 0) else 0.0)
+            pres_ms = 13.0 if (i % 4 == 0) else 0.15
+            t += disp_ms / 1000.0
+            pcl = "24.0" if (i % 100 == 0) else ""
+            lines.append(
+                f"Cyberpunk2077.exe,4400,0x100,DXGI,0,0,1,Hardware Composed: Independent Flip,"
+                f"{t:.6f},{pres_ms:.4f},{disp_ms:.4f},18.0,{pcl}"
+            )
+        csv_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+        services.import_presentmon_bytes(self.tc_id, csv_bytes, filename="cp2077_fg4x.csv")
+
+        data = services.list_test_runs(self.tc_id)
+        r0 = data["runs"][0]
+        self.assertIsNotNone(r0["display_frametime_array"])
+        self.assertIsNotNone(r0["present_frametime_array"])
+        self.assertIsNotNone(data["aggregate_display_framerate_stats"])
+        self.assertIsNotNone(data["aggregate_present_framerate_stats"])
+        self.assertEqual(r0["display_frametime_array"].size, 2800)
+        self.assertEqual(r0["present_frametime_array"].size, 2800)
+
+        pal = echart_palette(dark=True)
+        rwf = [(0, r0, r0["framerate_samples"])]
+
+        # 1. L2 Frametime Timeline: Present (blue, z<Display) + Display (white on dark, on top) + readable metric pills
+        opt_l2_ft = build_case_frametime_timeline_option(
+            rwf,
+            data["aggregate_framerate_stats"],
+            pal,
+            present_agg_fps=data["aggregate_present_framerate_stats"],
+        )
+        s_map_l2_ft = {s["name"]: s for s in opt_l2_ft["series"]}
+        self.assertIn("Present Frametime", s_map_l2_ft)
+        self.assertIn("Display Frametime", s_map_l2_ft)
+        self.assertEqual(s_map_l2_ft["Present Frametime"]["itemStyle"]["color"], pal["accent"])
+        self.assertEqual(s_map_l2_ft["Display Frametime"]["itemStyle"]["color"], pal["display_trace"])
+        self.assertEqual(pal["display_trace"], "#FFFFFF")
+        self.assertLess(s_map_l2_ft["Present Frametime"]["z"], s_map_l2_ft["Display Frametime"]["z"])
+        # Verify reference metric markLine renders above traces with high-contrast pill labels
+        ml_l2_ft = s_map_l2_ft["Display Frametime"]["markLine"]
+        self.assertGreaterEqual(int(ml_l2_ft.get("z", 0)), 20)
+        for item in ml_l2_ft["data"]:
+            if "yAxis" in item:
+                lbl = item["label"]
+                self.assertTrue(lbl.get("backgroundColor"))
+                self.assertEqual(lbl.get("borderWidth"), 1)
+                self.assertGreaterEqual(int(lbl.get("fontWeight", 0)), 600)
+        # Verify snappy hover performance settings for CPU software-rendered native mode:
+        # zero CSS lag/shadow, isolated axisPointer on zlevel 2, triggerEmphasis disabled, no shadowBlur
+        self.assertEqual(opt_l2_ft["tooltip"].get("transitionDuration"), 0)
+        self.assertIs(opt_l2_ft["tooltip"].get("displayTransition"), False)
+        self.assertIn("box-shadow: none", str(opt_l2_ft["tooltip"].get("extraCssText") or ""))
+        self.assertIs(opt_l2_ft["tooltip"]["axisPointer"].get("animation"), False)
+        self.assertEqual(opt_l2_ft["xAxis"]["axisPointer"].get("zlevel"), 2)
+        self.assertIs(opt_l2_ft["xAxis"]["axisPointer"].get("triggerEmphasis"), False)
+        self.assertTrue(s_map_l2_ft["Present Frametime"].get("emphasis", {}).get("disabled"))
+        self.assertTrue(s_map_l2_ft["Present Frametime"].get("silent"))
+        self.assertEqual(s_map_l2_ft["Present Frametime"].get("symbol"), "none")
+        self.assertTrue(s_map_l2_ft["Display Frametime"].get("emphasis", {}).get("disabled"))
+        for item in ml_l2_ft["data"]:
+            if "yAxis" in item:
+                self.assertNotIn("shadowBlur", item.get("lineStyle") or {})
+        self.assertEqual(opt_l2_ft["yAxis"]["name"], "Frametime (ms)")
+        # Verify Present envelope preserves both ~13 ms highs and ~0.15 ms lows despite 2800 -> <=2000 sampling
+        pres_ys = [
+            pt["value"][1] if isinstance(pt, dict) else pt[1]
+            for pt in s_map_l2_ft["Present Frametime"]["data"]
+            if pt is not None
+        ]
+        self.assertGreaterEqual(max(pres_ys), 12.5)
+        self.assertLessEqual(min(pres_ys), 0.25)
+
+        # 2. L2 Framerate Timeline: Present FPS + Display FPS on single chart
+        opt_l2_fps = build_case_framerate_timeline_option(
+            rwf,
+            data["aggregate_framerate_stats"],
+            pal,
+            present_agg_fps=data["aggregate_present_framerate_stats"],
+            fps_window_ms=1000.0,
+            show_raw_trace=False,
+        )
+        s_map_l2_fps = {s["name"]: s for s in opt_l2_fps["series"]}
+        self.assertIn("Present FPS (1000 ms)", s_map_l2_fps)
+        self.assertIn("Display FPS (1000 ms)", s_map_l2_fps)
+        self.assertEqual(s_map_l2_fps["Present FPS (1000 ms)"]["itemStyle"]["color"], pal["accent"])
+        self.assertEqual(s_map_l2_fps["Display FPS (1000 ms)"]["itemStyle"]["color"], pal["display_trace"])
+        self.assertEqual(opt_l2_fps["yAxis"]["name"], "Framerate (FPS)")
+
+        # 3. L2 Boxplots (Frametime & Framerate): grouped Present + Display boxplots
+        opt_ft_box, _ = build_case_frametime_boxplot_option(rwf, pal)
+        self.assertEqual([s["name"] for s in opt_ft_box["series"]], ["Present Frametime", "Display Frametime"])
+        opt_fps_box, _ = build_case_framerate_boxplot_option(rwf, pal)
+        self.assertEqual([s["name"] for s in opt_fps_box["series"]], ["Present FPS", "Display FPS"])
+
+        # 4. L3 Run Frametime & Framerate: both Present and Display on shared elapsed-time axis
+        opt_l3_ft = build_run_frametime_option(
+            r0["framerate_samples"],
+            r0["framerate_stats"],
+            pal,
+            frametime_array=r0["frametime_array"],
+            frametime_elapsed_s=r0["frametime_elapsed_s"],
+            present_frametime_array=r0["present_frametime_array"],
+            present_frametime_elapsed_s=r0["present_frametime_elapsed_s"],
+            present_fps_stats=r0["present_framerate_stats"],
+        )
+        s_map_l3_ft = {s["name"]: s for s in opt_l3_ft["series"]}
+        self.assertIn("Present Frametime", s_map_l3_ft)
+        self.assertIn("Display Frametime", s_map_l3_ft)
+        l3_pres_ys = [pt[1] for pt in s_map_l3_ft["Present Frametime"]["data"] if pt is not None]
+        self.assertGreaterEqual(max(l3_pres_ys), 12.5)
+        self.assertLessEqual(min(l3_pres_ys), 0.25)
+
+        opt_l3_fps = build_run_framerate_scatter_option(
+            r0["framerate_samples"],
+            r0["framerate_stats"],
+            pal,
+            frametime_array=r0["frametime_array"],
+            frametime_elapsed_s=r0["frametime_elapsed_s"],
+            present_frametime_array=r0["present_frametime_array"],
+            present_frametime_elapsed_s=r0["present_frametime_elapsed_s"],
+            present_fps_stats=r0["present_framerate_stats"],
+            fps_window_ms=1000.0,
+            show_raw_trace=False,
+        )
+        s_map_l3_fps = {s["name"]: s for s in opt_l3_fps["series"]}
+        self.assertIn("Present FPS (1000 ms)", s_map_l3_fps)
+        self.assertIn("Display FPS (1000 ms)", s_map_l3_fps)
+
+        # 5. Single-source fallback (no Present array): renders cleanly without duplicate series
+        r_single = dict(r0)
+        r_single["present_frametime_array"] = None
+        r_single["present_frametime_elapsed_s"] = None
+        opt_single_ft = build_case_frametime_timeline_option([(0, r_single, r0["framerate_samples"])], data["aggregate_framerate_stats"], pal)
+        self.assertEqual([s["name"] for s in opt_single_ft["series"]], ["Frametime"])
+        opt_single_box, _ = build_case_frametime_boxplot_option([(0, r_single, r0["framerate_samples"])], pal)
+        self.assertEqual([s["name"] for s in opt_single_box["series"]], ["Run Frametime Distribution", "Frames"])
+
+        # 6. Workbench no longer renders Display/Present segmented toggles for Framerate/Frametime
+        wb_src = Path("ui/workbench.py").read_text(encoding="utf-8")
+        self.assertNotIn("set_case_fps_source", wb_src)
+        self.assertNotIn("set_run_fps_source", wb_src)
+        # 7. Tooltip JS helper reads zero-copy chart.getModel().option and caches segment indices
+        from ui.theme import _NEAREST_TOOLTIP_JS
+        self.assertIn("chart.getModel()", _NEAREST_TOOLTIP_JS)
+        self.assertIn("_segCache", _NEAREST_TOOLTIP_JS)
+
 
 if __name__ == "__main__":
     unittest.main()

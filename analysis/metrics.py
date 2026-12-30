@@ -469,6 +469,19 @@ METRIC_REGISTRY: dict[str, MetricSpec] = {
         default_ci_target=DEFAULT_CI_TARGET_EFFICIENCY_MJ,
         min_practical_ci_floor=FLOOR_CI_EFFICIENCY_MJ,
     ),
+    "pm_fps_per_watt": MetricSpec(
+        id="pm_fps_per_watt",
+        domain="efficiency",
+        source="presentmon",
+        label="FPS per Watt",
+        short_label="FPS/W",
+        unit="FPS/W",
+        higher_is_better=True,
+        estimator="mean",
+        decimals=2,
+        default_ci_target=0.05,
+        min_practical_ci_floor=0.01,
+    ),
 }
 
 

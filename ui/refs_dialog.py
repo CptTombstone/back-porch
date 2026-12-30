@@ -26,6 +26,13 @@ from analysis.settings import (
     parse_json_dict,
     suggest_model_variant_for_preset,
 )
+from capture.hw_snapshot import (
+    COMPONENT_DOMAIN_LABELS,
+    COMPONENT_DOMAIN_ORDER,
+    build_component_profiles_from_snapshot,
+    collect_hardware_snapshot,
+    format_component_profile_badge,
+)
 from capture.watcher import get_capture_manager
 import services
 from ui.app_compat_picker import render_app_tech_compat_picker
@@ -51,6 +58,7 @@ _TABS_CONFIG = [
     ("identity", "Identity & Merge"),
     ("display", "Displays"),
     ("system", "System Profiles"),
+    ("component_profiles", "Component Profiles"),
     ("os", "Operating Systems"),
     ("peripheral", "Peripherals"),
 ]
@@ -241,7 +249,10 @@ def render_refs_workspace(
 
         def handle_delete(table: str, item_id: int) -> None:
             try:
-                services.delete_reference_item(table, item_id)
+                if table == "component_profiles":
+                    services.delete_component_profile(item_id)
+                else:
+                    services.delete_reference_item(table, item_id)
                 if table == "application_presets" and state["editing_preset_id"] == item_id:
                     state["editing_preset_id"] = None
                 elif table != "application_presets" and state["editing_id"] == item_id:
@@ -296,6 +307,8 @@ def render_refs_workspace(
                     refresh_modal=_safe_modal_refresh,
                     state=state,
                 )
+            elif state["tab"] == "component_profiles":
+                _render_component_profiles_tab(ref_data, get_source, state, handle_delete, _safe_modal_refresh, on_changed)
             else:
                 _render_generic_ref_tab(
                     _GENERIC_TAB_SPECS[state["tab"]],
@@ -2633,3 +2646,600 @@ def _render_technologies_tab(
                                     del_btn.disable()
 
         tech_table()
+
+
+def _format_hw_rig_short(sp: dict[str, Any]) -> str:
+    return f"{sp.get('cpu') or '?'} · {sp.get('gpu') or '?'}"
+
+
+def _format_extra_json_pretty(raw: Any) -> str:
+    if raw in (None, ""):
+        return ""
+    if isinstance(raw, dict):
+        return json.dumps(raw, indent=2, sort_keys=True) if raw else ""
+    try:
+        parsed = json.loads(str(raw))
+        return json.dumps(parsed, indent=2, sort_keys=True) if isinstance(parsed, dict) and parsed else ""
+    except Exception:
+        return str(raw)
+
+
+def _tristate_flag_val(raw: Any) -> Any:
+    if raw is None or raw == "":
+        return None
+    try:
+        return 1 if int(raw) else 0
+    except (TypeError, ValueError):
+        return None
+
+
+def open_component_profile_dialog(
+    ref_data: dict[str, Any],
+    *,
+    domain: str = "ram",
+    editing_profile: dict[str, Any] | None = None,
+    initial_values: dict[str, Any] | None = None,
+    on_saved: Callable[[int], None] | None = None,
+) -> None:
+    """Modal editor/creator for a single-domain ``component_profiles`` Hub + Satellite record."""
+    src = dict(editing_profile or initial_values or {})
+    dom = str(src.get("domain") or domain or "ram").strip().lower()
+    if dom not in COMPONENT_DOMAIN_LABELS:
+        dom = "ram"
+    dom_label = COMPONENT_DOMAIN_LABELS[dom]
+    sat = dict(src.get("satellite")) if isinstance(src.get("satellite"), dict) else dict(src)
+    is_edit = editing_profile is not None and editing_profile.get("id") is not None
+
+    hw_opts: dict[Any, str] = {None: "None (Reusable across rigs)"}
+    for sp in ref_data.get("system_profiles") or []:
+        hw_opts[int(sp["id"])] = _format_hw_rig_short(sp)
+
+    raw_hw_id = src.get("hardware_id")
+    try:
+        parsed_hw_id = int(raw_hw_id) if raw_hw_id is not None else None
+    except (TypeError, ValueError):
+        parsed_hw_id = None
+    init_hw_id = parsed_hw_id if parsed_hw_id in hw_opts else None
+
+    tristate_opts: dict[Any, str] = {None: "Unspecified", 1: "Enabled", 0: "Disabled"}
+    bclk_mode_opts: dict[Any, str] = {
+        None: "Unspecified",
+        "sync": "Sync BCLK (scales CPU + RAM/IMC)",
+        "async_eclk": "Async eCLK (scales CPU only)",
+    }
+    ratio_opts: dict[Any, str] = {None: "Unspecified", "1:1": "1:1", "1:2": "1:2"}
+    init_ratio = sat.get("uclk_mclk_ratio")
+    if init_ratio not in ratio_opts and init_ratio not in (None, ""):
+        ratio_opts[str(init_ratio)] = str(init_ratio)
+    pbo_opts: dict[Any, str] = {
+        None: "Unspecified",
+        "Stock": "Stock",
+        "Auto": "Auto",
+        "Enabled": "Enabled",
+        "Manual": "Manual",
+    }
+    init_pbo = sat.get("pbo_mode")
+    if init_pbo not in pbo_opts and init_pbo not in (None, ""):
+        pbo_opts[str(init_pbo)] = str(init_pbo)
+
+    placeholders = {
+        "motherboard": "e.g. BIOS 3205 · eCLK 104",
+        "ram": "e.g. DDR5-6200 1:1 CL28 · FCLK 2200",
+        "cpu": "e.g. PBO +200 · All-Core -25",
+        "gpu": "e.g. +180 Core / +1500 Mem",
+    }
+    extra_placeholders = {
+        "motherboard": '{"LLC": "Level 4", "Spread Spectrum": "Off"}',
+        "ram": '{"VSOC": "1.25V", "VDD": "1.42V", "GDM": "Off"}',
+        "cpu": '{"Curve Shaper": "High -15", "Scalar": "1x"}',
+        "gpu": '{"Fan Curve": "65% Fixed", "Temp Limit": "84C"}',
+    }
+
+    with ui.dialog() as dlg, ui.card().classes("ll-dialog p-5 gap-3").style("width: 44rem; max-width: 94vw;"):
+        with ui.row().classes("w-full items-center justify-between pb-2 ll-divider-b"):
+            ui.label(
+                f"Edit {dom_label} Profile #{editing_profile['id']}" if is_edit else f"New {dom_label} Profile"
+            ).classes("text-base font-semibold ll-text")
+            with ui.row().classes("items-center gap-1.5"):
+                pop_btn: Any = None
+                if dom in ("motherboard", "ram"):
+                    pop_btn = ui.button(
+                        "Populate from Live Hardware",
+                        icon="memory",
+                        color=None,
+                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5").tooltip(
+                        f"Read live SMBIOS + HWiNFO64 sensors to pre-fill {dom_label} fields"
+                    )
+                ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm").classes("ll-btn-ghost")
+
+        sat_inputs: dict[str, Any] = {}
+        with ui.column().classes("w-full overflow-y-auto max-h-[70vh] pr-1 gap-2.5"):
+            with ui.grid(columns=3).classes("w-full gap-2.5"):
+                name_in = ui.input(
+                    "Profile Name *",
+                    value=str(src.get("name") or ""),
+                    placeholder=placeholders.get(dom, ""),
+                ).props("dense outlined").classes("col-span-2")
+                hw_sel = ui.select(
+                    hw_opts,
+                    value=init_hw_id,
+                    label="System Profile (optional)",
+                ).props("dense outlined")
+
+                if dom == "motherboard":
+                    sat_inputs["bios_version"] = ui.input(
+                        "BIOS Version",
+                        value=str(sat.get("bios_version") or ""),
+                        placeholder="e.g. 3205",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["agesa_version"] = ui.input(
+                        "AGESA / Firmware",
+                        value=str(sat.get("agesa_version") or ""),
+                        placeholder="e.g. 1.2.0.3a",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["bclk_mhz"] = ui.number(
+                        "BCLK / eCLK (MHz)",
+                        value=sat.get("bclk_mhz"),
+                        min=1,
+                        step=0.5,
+                        placeholder="e.g. 100.0 or 104.0",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["bclk_mode"] = ui.select(
+                        bclk_mode_opts,
+                        value=sat.get("bclk_mode") if sat.get("bclk_mode") in bclk_mode_opts else None,
+                        label="BCLK Mode",
+                    ).props("dense outlined").classes("col-span-2")
+                    sat_inputs["rebar_enabled"] = ui.select(
+                        tristate_opts,
+                        value=_tristate_flag_val(sat.get("rebar_enabled")),
+                        label="Resizable BAR",
+                    ).props("dense outlined")
+                    sat_inputs["spread_spectrum"] = ui.select(
+                        tristate_opts,
+                        value=_tristate_flag_val(sat.get("spread_spectrum")),
+                        label="Spread Spectrum",
+                    ).props("dense outlined")
+                elif dom == "ram":
+                    sat_inputs["ram_mts"] = ui.number(
+                        "RAM Speed Strap (MT/s)",
+                        value=sat.get("ram_mts"),
+                        min=1,
+                        step=100,
+                        placeholder="e.g. 4800, 6000, 6200",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["mclk_mhz"] = ui.number(
+                        "Nominal MCLK (MHz)",
+                        value=sat.get("mclk_mhz"),
+                        min=1,
+                        step=5,
+                        placeholder="e.g. 3100",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["uclk_mclk_ratio"] = ui.select(
+                        ratio_opts,
+                        value=init_ratio if init_ratio in ratio_opts else None,
+                        label="UCLK:MCLK Ratio",
+                    ).props("dense outlined")
+                    sat_inputs["fclk_mhz"] = ui.number(
+                        "Nominal FCLK (MHz)",
+                        value=sat.get("fclk_mhz"),
+                        min=1,
+                        step=33.3,
+                        placeholder="e.g. 2000 or 2200",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["primary_timings"] = ui.input(
+                        "Primary Timings",
+                        value=str(sat.get("primary_timings") or ""),
+                        placeholder="e.g. 28-36-30-48",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["secondary_timings"] = ui.input(
+                        "Secondary Timings",
+                        value=str(sat.get("secondary_timings") or ""),
+                        placeholder="e.g. tRC 78 · tRFC 372 · 1T",
+                    ).props("dense outlined").classes("ll-num")
+                elif dom == "cpu":
+                    sat_inputs["pbo_mode"] = ui.select(
+                        pbo_opts,
+                        value=init_pbo if init_pbo in pbo_opts else None,
+                        label="PBO / Mode",
+                    ).props("dense outlined")
+                    sat_inputs["boost_override_mhz"] = ui.number(
+                        "Boost Override (MHz)",
+                        value=sat.get("boost_override_mhz"),
+                        step=25,
+                        placeholder="e.g. 200",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["co_summary"] = ui.input(
+                        "Curve Optimizer / CO",
+                        value=str(sat.get("co_summary") or ""),
+                        placeholder="e.g. All-Core -25 / Per-Core",
+                    ).props("dense outlined")
+                    sat_inputs["ppt_w"] = ui.number(
+                        "PPT Limit (W)",
+                        value=sat.get("ppt_w"),
+                        min=1,
+                        step=5,
+                        placeholder="e.g. 162",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["tdc_a"] = ui.number(
+                        "TDC Limit (A)",
+                        value=sat.get("tdc_a"),
+                        min=1,
+                        step=5,
+                        placeholder="e.g. 120",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["edc_a"] = ui.number(
+                        "EDC Limit (A)",
+                        value=sat.get("edc_a"),
+                        min=1,
+                        step=5,
+                        placeholder="e.g. 180",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["smt_enabled"] = ui.select(
+                        tristate_opts,
+                        value=_tristate_flag_val(sat.get("smt_enabled")),
+                        label="SMT / Hyper-Threading",
+                    ).props("dense outlined")
+                else:  # gpu
+                    sat_inputs["core_offset_mhz"] = ui.number(
+                        "Core Offset (MHz)",
+                        value=sat.get("core_offset_mhz"),
+                        step=15,
+                        placeholder="e.g. +180 or -50",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["core_vf_cap_mhz"] = ui.number(
+                        "Core V/F Cap (MHz)",
+                        value=sat.get("core_vf_cap_mhz"),
+                        min=1,
+                        step=15,
+                        placeholder="e.g. 2850",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["mem_offset_mhz"] = ui.number(
+                        "Memory Offset (MHz)",
+                        value=sat.get("mem_offset_mhz"),
+                        step=100,
+                        placeholder="e.g. +1500",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["power_limit_pct"] = ui.number(
+                        "Power Limit (%)",
+                        value=sat.get("power_limit_pct"),
+                        min=1,
+                        step=5,
+                        placeholder="e.g. 100 or 115",
+                    ).props("dense outlined").classes("ll-num")
+                    sat_inputs["voltage_mv"] = ui.number(
+                        "Voltage / Cap (mV)",
+                        value=sat.get("voltage_mv"),
+                        min=1,
+                        step=10,
+                        placeholder="e.g. 975",
+                    ).props("dense outlined").classes("ll-num")
+
+                notes_in = ui.input(
+                    "Notes (optional)",
+                    value=str(src.get("notes") or ""),
+                    placeholder="Optional profile notes",
+                ).props("dense outlined").classes("col-span-3")
+
+            extra_in = ui.textarea(
+                "Extra Settings (JSON object, optional)",
+                value=_format_extra_json_pretty(src.get("extra_json")),
+                placeholder=extra_placeholders.get(dom, "{}"),
+            ).props("dense outlined rows=3").classes("w-full font-mono text-xs")
+
+        if pop_btn is not None:
+            async def _populate_live() -> None:
+                client = current_client()
+                pop_btn.props("loading")
+                try:
+                    def _read_live() -> dict[str, Any] | None:
+                        try:
+                            mgr = get_capture_manager()
+                            snap = mgr._collect_hardware_snapshot_safe()
+                            if snap is not None:
+                                return snap
+                        except Exception:
+                            pass
+                        return collect_hardware_snapshot()
+
+                    snap = await run.io_bound(_read_live)
+                    if not snap:
+                        safe_notify("No live SMBIOS or HWiNFO64 readings available.", client=client, type="warning")
+                        return
+                    extracted = build_component_profiles_from_snapshot(snap)
+                    dom_spec = extracted.get(dom)
+                    if not dom_spec:
+                        safe_notify(f"No live {dom_label} fields detected in current snapshot.", client=client, type="warning")
+                        return
+                    if not (name_in.value or "").strip() and dom_spec.get("name"):
+                        name_in.value = dom_spec["name"]
+                    s_vals = dom_spec.get("satellite") or {}
+                    for fk, inp in sat_inputs.items():
+                        v = s_vals.get(fk)
+                        if v is not None:
+                            if fk == "uclk_mclk_ratio" and str(v) not in inp.options:
+                                inp.options = {**inp.options, str(v): str(v)}
+                            inp.value = v
+                    safe_notify(
+                        f"Populated {dom_label} fields from live hardware ({snap.get('summary_label') or 'SMBIOS'})",
+                        client=client,
+                        type="positive",
+                    )
+                except Exception as exc:
+                    safe_notify(f"Live hardware read failed: {exc}", client=client, type="negative")
+                finally:
+                    if not pop_btn.is_deleted:
+                        pop_btn.props(remove="loading")
+
+            pop_btn.on_click(_populate_live)
+
+        def _save_profile() -> None:
+            ok_ex, parsed_ex = parse_json_object_input(extra_in.value or "", "Extra Settings JSON")
+            if not ok_ex:
+                return
+            sat_payload: dict[str, Any] = {}
+            for fk, inp in sat_inputs.items():
+                val = inp.value
+                if isinstance(val, str):
+                    val = val.strip() or None
+                sat_payload[fk] = val
+            payload = {
+                "domain": dom,
+                "name": (name_in.value or "").strip(),
+                "hardware_id": hw_sel.value,
+                "satellite": sat_payload,
+                "extra_json": parsed_ex,
+                "notes": (notes_in.value or "").strip() or None,
+            }
+            if not payload["name"]:
+                ui.notify("Profile Name is required.", type="warning")
+                return
+            try:
+                saved_id = services.save_component_profile(
+                    payload,
+                    item_id=int(editing_profile["id"]) if is_edit else None,
+                )
+                ui.notify(f"{dom_label} Profile saved", type="positive")
+                dlg.close()
+                if on_saved is not None:
+                    on_saved(saved_id)
+            except Exception as exc:
+                ui.notify(f"Failed saving {dom_label} profile: {exc}", type="negative")
+
+        with ui.row().classes("w-full justify-end gap-2 pt-2 ll-divider-t"):
+            ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps").classes("ll-btn-ghost px-3")
+            ui.button("Save Changes" if is_edit else f"Create {dom_label} Profile", on_click=_save_profile).props(
+                "dense no-caps"
+            ).classes("ll-btn-primary px-3.5")
+
+    dlg.open()
+
+
+def _format_profile_specs_summary(prof: dict[str, Any]) -> str:
+    dom = str(prof.get("domain") or "").lower()
+    sat = prof.get("satellite") if isinstance(prof.get("satellite"), dict) else {}
+    bits: list[str] = []
+    if dom == "motherboard":
+        if sat.get("bios_version"):
+            bits.append(f"BIOS {sat['bios_version']}")
+        if sat.get("agesa_version"):
+            bits.append(f"AGESA {sat['agesa_version']}")
+        if sat.get("bclk_mhz") is not None:
+            m = sat.get("bclk_mode")
+            m_lbl = "Async eCLK" if m == "async_eclk" else ("Sync BCLK" if m == "sync" else "BCLK")
+            bits.append(f"{m_lbl} {float(sat['bclk_mhz']):g} MHz")
+        if sat.get("rebar_enabled") is not None:
+            bits.append("ReBAR On" if int(sat["rebar_enabled"]) else "ReBAR Off")
+        if sat.get("spread_spectrum") is not None:
+            bits.append("SS On" if int(sat["spread_spectrum"]) else "SS Off")
+    elif dom == "ram":
+        if sat.get("ram_mts"):
+            bits.append(f"{int(sat['ram_mts'])} MT/s")
+        if sat.get("mclk_mhz") is not None:
+            bits.append(f"MCLK {float(sat['mclk_mhz']):g}")
+        if sat.get("uclk_mclk_ratio"):
+            bits.append(str(sat["uclk_mclk_ratio"]))
+        if sat.get("fclk_mhz") is not None:
+            bits.append(f"FCLK {float(sat['fclk_mhz']):g}")
+        if sat.get("primary_timings"):
+            bits.append(str(sat["primary_timings"]))
+        if sat.get("secondary_timings"):
+            bits.append(str(sat["secondary_timings"]))
+    elif dom == "cpu":
+        if sat.get("pbo_mode"):
+            bits.append(f"PBO {sat['pbo_mode']}")
+        if sat.get("boost_override_mhz") is not None:
+            bits.append(f"Boost {int(sat['boost_override_mhz']):+d} MHz")
+        if sat.get("co_summary"):
+            bits.append(str(sat["co_summary"]))
+        lims = [
+            f"{lbl} {float(sat[k]):g}{u}"
+            for k, lbl, u in (("ppt_w", "PPT", "W"), ("tdc_a", "TDC", "A"), ("edc_a", "EDC", "A"))
+            if sat.get(k) is not None
+        ]
+        if lims:
+            bits.append(" / ".join(lims))
+        if sat.get("smt_enabled") is not None:
+            bits.append("SMT On" if int(sat["smt_enabled"]) else "SMT Off")
+    elif dom == "gpu":
+        if sat.get("core_offset_mhz") is not None:
+            bits.append(f"Core {int(sat['core_offset_mhz']):+d} MHz")
+        if sat.get("core_vf_cap_mhz") is not None:
+            bits.append(f"Cap {int(sat['core_vf_cap_mhz'])} MHz")
+        if sat.get("mem_offset_mhz") is not None:
+            bits.append(f"Mem {int(sat['mem_offset_mhz']):+d} MHz")
+        if sat.get("power_limit_pct") is not None:
+            bits.append(f"PL {float(sat['power_limit_pct']):g}%")
+        if sat.get("voltage_mv") is not None:
+            bits.append(f"{float(sat['voltage_mv']):g} mV")
+    return " · ".join(bits) or "Explicit Baseline / Notes Only"
+
+
+def _render_component_profiles_tab(
+    ref_data: dict[str, Any],
+    get_source: Callable[[str], dict[str, Any] | None],
+    state: dict[str, Any],
+    on_delete: Callable[[str, int], None],
+    refresh_modal: Callable[[], None],
+    on_changed: Callable[[], None],
+) -> None:
+    """Render the 4-domain Component Profiles tab (Motherboard, RAM, CPU, GPU) inside Reference Library."""
+    all_profiles: list[dict[str, Any]] = list(ref_data.get("component_profiles") or [])
+    by_dom: dict[str, list[dict[str, Any]]] = {
+        d: [p for p in all_profiles if p.get("domain") == d] for d in COMPONENT_DOMAIN_ORDER
+    }
+    active_dom = str(state.get("cp_domain") or "ram").strip().lower()
+    if active_dom not in COMPONENT_DOMAIN_ORDER:
+        active_dom = "ram"
+        state["cp_domain"] = active_dom
+
+    def _after_save(_saved_id: int) -> None:
+        state["editing_id"] = None
+        state["cloning_item"] = None
+        refresh_modal()
+        on_changed()
+
+    def _set_dom(new_dom: str) -> None:
+        if state.get("cp_domain") != new_dom:
+            state["cp_domain"] = new_dom
+            refresh_modal()
+
+    with ui.column().classes("w-full flex-1 min-h-0 flex-nowrap gap-3"):
+        with ui.row().classes("w-full items-center justify-between gap-2 shrink-0 flex-wrap"):
+            with ui.column().classes("gap-0.5"):
+                ui.label(f"Component Profiles ({len(all_profiles)})").classes("ll-section-label")
+                ui.label(
+                    "Compose Motherboard, RAM, CPU, and GPU profiles independently from static System Profiles."
+                ).classes("text-xs ll-text-muted")
+            with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                cap_btn = ui.button(
+                    "Capture Current Rig Profiles",
+                    icon="memory",
+                    color=None,
+                ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5").tooltip(
+                    "Read live SMBIOS + HWiNFO64 sensors and match or create deduplicated Motherboard + RAM profiles"
+                )
+                ui.button(
+                    f"+ New {COMPONENT_DOMAIN_LABELS[active_dom]} Profile",
+                    icon="add",
+                    color=None,
+                    on_click=lambda d=active_dom: open_component_profile_dialog(ref_data, domain=d, on_saved=_after_save),
+                ).props("dense no-caps").classes("ll-btn-primary text-xs px-3")
+
+        async def _capture_rig_now() -> None:
+            client = current_client()
+            cap_btn.props("loading")
+            try:
+                def _run_cap() -> dict[str, dict[str, Any]]:
+                    snap = None
+                    try:
+                        mgr = get_capture_manager()
+                        snap = mgr._collect_hardware_snapshot_safe()
+                    except Exception:
+                        snap = None
+                    if snap is None:
+                        snap = collect_hardware_snapshot()
+                    if not snap:
+                        return {}
+                    return services.capture_rig_profiles_from_snapshot(snap)
+
+                res = await run.io_bound(_run_cap)
+                if not res:
+                    safe_notify("No live SMBIOS or HWiNFO64 sensors available.", client=client, type="warning")
+                    return
+                bits = [
+                    f"{COMPONENT_DOMAIN_LABELS[d]}: {info['name']} ({'new' if info['created'] else 'matched'})"
+                    for d, info in res.items()
+                ]
+                safe_notify("Captured rig profiles — " + " · ".join(bits), client=client, type="positive")
+                refresh_modal()
+                on_changed()
+            except Exception as exc:
+                safe_notify(f"Capture rig profiles failed: {exc}", client=client, type="negative")
+            finally:
+                if not cap_btn.is_deleted:
+                    cap_btn.props(remove="loading")
+
+        cap_btn.on_click(_capture_rig_now)
+
+        # 4-domain sub-tab strip
+        with ui.row().classes("w-full items-center gap-1.5 shrink-0 flex-wrap"):
+            for d in COMPONENT_DOMAIN_ORDER:
+                cnt = len(by_dom[d])
+                is_on = d == active_dom
+                ui.button(
+                    f"{COMPONENT_DOMAIN_LABELS[d]} ({cnt})",
+                    color=None,
+                    on_click=lambda xd=d: _set_dom(xd),
+                ).props("flat dense no-caps").classes("ll-chip-on" if is_on else "ll-chip-off")
+
+        dom_profiles = by_dom[active_dom]
+        with ui.element("div").classes("w-full flex-1 min-h-0 ll-panel overflow-y-auto"):
+            with ui.row().classes("w-full ll-table-head px-3 py-1.5 sticky top-0 z-10 flex-nowrap gap-2"):
+                ui.label("Profile Name").classes("w-56 shrink-0")
+                ui.label(f"{COMPONENT_DOMAIN_LABELS[active_dom]} Parameters").classes("flex-1 min-w-[14rem]")
+                ui.label("Hash").classes("w-20 shrink-0")
+                ui.label("Cases").classes("w-14 text-right shrink-0")
+                ui.label("Actions").classes("w-24 text-right shrink-0")
+
+            if not dom_profiles:
+                ui.label(
+                    f"No {COMPONENT_DOMAIN_LABELS[active_dom]} profiles yet. Click '+ New {COMPONENT_DOMAIN_LABELS[active_dom]} Profile' to create an explicit Stock baseline or OC profile."
+                ).classes("text-xs ll-text-subtle p-4")
+                return
+
+            for prof in dom_profiles:
+                pid_t = int(prof["id"])
+                case_cnt = int(prof.get("case_count") or 0)
+                specs_txt = _format_profile_specs_summary(prof)
+                short_hash = str(prof.get("config_hash") or "")[:8]
+
+                def _dup_prof(p_obj: dict[str, Any] = prof) -> None:
+                    cloned = {
+                        "domain": p_obj["domain"],
+                        "name": f"{p_obj['name']} (Copy)",
+                        "hardware_id": p_obj.get("hardware_id"),
+                        "satellite": dict(p_obj.get("satellite") or {}),
+                        "extra_json": p_obj.get("extra_json"),
+                        "notes": p_obj.get("notes"),
+                    }
+                    open_component_profile_dialog(ref_data, domain=str(p_obj["domain"]), initial_values=cloned, on_saved=_after_save)
+
+                def _confirm_del(xid: int = pid_t, pname: str = str(prof["name"]), cnt: int = case_cnt, d_lbl: str = COMPONENT_DOMAIN_LABELS[active_dom]) -> None:
+                    msg = (
+                        f"Delete {d_lbl} profile '{pname}'? {cnt} linked test case(s) will become Untracked for {d_lbl}."
+                        if cnt > 0
+                        else f"Delete {d_lbl} profile '{pname}'?"
+                    )
+                    confirm_dialog(
+                        f"Delete {d_lbl} Profile",
+                        msg,
+                        confirm_label="Delete",
+                        on_confirm=lambda: on_delete("component_profiles", xid),
+                    )
+
+                with ui.row().classes(
+                    "w-full items-center text-xs px-3 py-1.5 ll-divider-t ll-row-hover flex-nowrap gap-2"
+                ):
+                    with ui.column().classes("w-56 shrink-0 gap-0 min-w-0"):
+                        ui.label(str(prof["name"])).classes("font-medium ll-text truncate").tooltip(str(prof["name"]))
+                        if prof.get("hardware_cpu") or prof.get("hardware_gpu"):
+                            rig_s = f"{prof.get('hardware_cpu') or ''} · {prof.get('hardware_gpu') or ''}".strip(" ·")
+                            ui.label(rig_s).classes("text-[0.65rem] ll-text-subtle truncate")
+                    ui.label(specs_txt).classes("flex-1 min-w-[14rem] ll-num ll-text-muted truncate").tooltip(specs_txt)
+                    ui.label(f"#{short_hash}" if short_hash else "—").classes("w-20 shrink-0 ll-num text-[0.6875rem] ll-text-subtle")
+                    ui.label(str(case_cnt)).classes("w-14 text-right shrink-0 ll-num ll-text-muted")
+                    with ui.row().classes("w-24 justify-end gap-0.5 shrink-0"):
+                        ui.button(
+                            icon="edit",
+                            on_click=lambda p_obj=prof: open_component_profile_dialog(
+                                ref_data, domain=str(p_obj["domain"]), editing_profile=p_obj, on_saved=_after_save
+                            ),
+                        ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip("Edit")
+                        ui.button(
+                            icon="content_copy",
+                            on_click=_dup_prof,
+                        ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip("Duplicate")
+                        ui.button(
+                            icon="delete_outline",
+                            on_click=_confirm_del,
+                        ).props("flat round dense size=xs").classes("ll-btn-danger-ghost").tooltip("Delete")

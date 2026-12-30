@@ -421,6 +421,23 @@ def build_setup_change_warning_banner(transition_label: str | None) -> dict[str,
     }
 
 
+def build_hw_tuning_mismatch_banner(verification: dict[str, Any] | None) -> dict[str, str] | None:
+    """Return a styled amber warning banner dict when live hardware diverges from the armed case's tuning profile."""
+    if not isinstance(verification, dict) or verification.get("status") != "mismatch":
+        return None
+    summary = str(verification.get("summary") or "").strip()
+    if not summary:
+        return None
+    if len(summary) > 110:
+        summary = summary[:107].rstrip() + "..."
+    return {
+        "text": f"HW TUNING MISMATCH \u00b7 {summary}",
+        "bg": OVERLAY_WARNING_BANNER_STYLE["bg"],
+        "border": OVERLAY_WARNING_BANNER_STYLE["border"],
+        "fg": OVERLAY_WARNING_BANNER_STYLE["fg"],
+    }
+
+
 def build_mpo_warning_banner(
     dominant_mode: str | None,
     present_mode_counts: dict[str, int] | None = None,

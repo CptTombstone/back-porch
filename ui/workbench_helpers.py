@@ -1,0 +1,1024 @@
+"""Pure, framework-agnostic view-model helpers for the Back Porch Workbench.
+
+Strict separation from NiceGUI: contains zero UI widget imports so all KPI card
+aggregation, formatting, and edge-case degradation logic is unit-testable in
+isolation and reuses ``analysis/metrics.py`` as the single source of truth for
+units, precision, and estimators.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+import html as _html
+import math
+from typing import Any
+
+from analysis.metrics import (
+    METRIC_REGISTRY,
+    classify_delta,
+    format_metric_delta,
+    format_metric_value,
+    get_metric_spec,
+)
+from analysis.sc_telemetry import (
+    SC_MENU_OPEN_WARN_PCT,
+    SC_SFPS_LOW_WARN_THRESHOLD,
+    leaf_location,
+    short_shard_id,
+)
+
+
+KPI_CARD_ORDER: tuple[str, ...] = ("latency", "framerate", "frametime", "efficiency")
+
+
+def _finite(val: Any, *, positive: bool = False, nonneg: bool = False) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    if positive and fv <= 0.0:
+        return None
+    if nonneg and fv < 0.0:
+        return None
+    return fv
+
+
+def _resolve_latency_metric_id(data: dict[str, Any], runs: list[dict[str, Any]]) -> str:
+    """Resolve the active latency MetricSpec ID without ever mixing HW and SW sources."""
+    raw_primary = str(data.get("case_primary_metric") or "").strip()
+    if raw_primary in METRIC_REGISTRY and get_metric_spec(raw_primary).is_latency:
+        return raw_primary
+    if any(bool(r.get("has_osltt")) for r in runs if isinstance(r, dict)):
+        return "osltt_stock_ms"
+    return "pm_pc_latency_ms"
+
+
+def _build_latency_card(data: dict[str, Any], runs: list[dict[str, Any]], has_any_runs: bool) -> dict[str, Any]:
+    lat_id = _resolve_latency_metric_id(data, runs)
+    lat_spec = get_metric_spec(lat_id)
+    is_hw = lat_spec.source == "osltt"
+    src_short = "HW E2E" if is_hw else "SW PC"
+    src_full = "Hardware E2E (OSLTT)" if is_hw else "Software PC Latency (PresentMon)"
+
+    agg = data.get("aggregate_stats") if isinstance(data.get("aggregate_stats"), dict) else {}
+    cnt = int(agg.get("count") or 0)
+    geomean = _finite(agg.get("geomean"), positive=True)
+    median = _finite(agg.get("median"), positive=True)
+    stddev = _finite(agg.get("stddev"), nonneg=True)
+    p95 = _finite(agg.get("p95"), positive=True)
+    p99 = _finite(agg.get("p99"), positive=True)
+
+    if cnt > 0 and (geomean is not None or median is not None):
+        headline_val = geomean if geomean is not None else median
+        primary_value = format_metric_value(lat_id, headline_val)
+        src_prefix = "Geomean" if geomean is not None else "Median"
+        sec_lines: list[str] = [f"{src_prefix} {src_short}"]
+
+        if stddev is not None:
+            sec_lines.append(f"StdDev: ±{format_metric_value(lat_id, stddev)}")
+        if p95 is not None:
+            sec_lines.append(f"P95: {format_metric_value(lat_id, p95)}")
+        if stddev is None and p95 is None:
+            sec_lines.append(f"{cnt:,} valid samples")
+
+        tip_lines = [
+            f"Source: {src_full}",
+            f"Valid samples: {cnt:,}",
+        ]
+        if geomean is not None:
+            tip_lines.append(f"Geomean: {format_metric_value(lat_id, geomean)}")
+        if median is not None:
+            tip_lines.append(f"Median: {format_metric_value(lat_id, median)}")
+        if stddev is not None:
+            tip_lines.append(f"Std Dev: ±{format_metric_value(lat_id, stddev)}")
+        if p95 is not None:
+            tip_lines.append(f"P95: {format_metric_value(lat_id, p95)}")
+        if p99 is not None:
+            tip_lines.append(f"P99: {format_metric_value(lat_id, p99)}")
+
+        return {
+            "key": "latency",
+            "title": "Latency",
+            "available": True,
+            "primary_value": primary_value,
+            "secondary_lines": sec_lines,
+            "source_prefix": src_prefix,
+            "source_tag": src_short,
+            "tooltip": "\n".join(tip_lines),
+        }
+
+    empty_msg = "No runs yet" if not has_any_runs else "No latency samples"
+    return {
+        "key": "latency",
+        "title": "Latency",
+        "available": False,
+        "primary_value": "—",
+        "secondary_lines": [empty_msg],
+        "tooltip": "No valid latency samples recorded for this case yet.",
+    }
+
+
+def _select_primary_fps_dicts(
+    data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, bool]:
+    """Return ``(primary_dict, display_dict, present_dict, is_display_primary)`` for FPS/FT cards."""
+    d_raw = data.get("aggregate_display_framerate_stats")
+    p_raw = data.get("aggregate_present_framerate_stats")
+    f_raw = data.get("aggregate_framerate_stats")
+
+    d_agg = d_raw if isinstance(d_raw, dict) else None
+    p_agg = p_raw if isinstance(p_raw, dict) else None
+    f_agg = f_raw if isinstance(f_raw, dict) else None
+
+    has_d = d_agg is not None and (
+        _finite(d_agg.get("avg_fps"), positive=True) is not None
+        or _finite(d_agg.get("avg_ft_ms"), positive=True) is not None
+    )
+    has_p = p_agg is not None and (
+        _finite(p_agg.get("avg_fps"), positive=True) is not None
+        or _finite(p_agg.get("avg_ft_ms"), positive=True) is not None
+    )
+    has_f = f_agg is not None and (
+        _finite(f_agg.get("avg_fps"), positive=True) is not None
+        or _finite(f_agg.get("avg_ft_ms"), positive=True) is not None
+    )
+
+    if has_d:
+        return d_agg, d_agg, (p_agg if has_p else None), True
+    if has_f:
+        is_disp = str(f_agg.get("source") or "display").lower() != "present"
+        return f_agg, (d_agg if has_d else None), (p_agg if has_p else None), is_disp
+    if has_p:
+        return p_agg, None, p_agg, False
+    return None, None, None, True
+
+
+def _build_framerate_card(data: dict[str, Any], has_any_runs: bool) -> dict[str, Any]:
+    primary_d, d_agg, p_agg, is_disp = _select_primary_fps_dicts(data)
+    avg_fps = _finite(primary_d.get("avg_fps"), positive=True) if primary_d else None
+
+    if primary_d is not None and avg_fps is not None:
+        fps_id = "pm_fps_display" if is_disp else "pm_fps_present"
+        p1_id = "pm_fps_1pct_low_display" if is_disp else "pm_fps_1pct_low_present"
+        p01_id = "pm_fps_01pct_low_display" if is_disp else "pm_fps_01pct_low_present"
+
+        primary_value = format_metric_value(fps_id, avg_fps)
+        p1_low = _finite(primary_d.get("p1_low_fps"), positive=True)
+        p01_low = _finite(primary_d.get("p01_low_fps"), positive=True)
+        med_fps = _finite(primary_d.get("median"), positive=True)
+        sd_fps = _finite(primary_d.get("stddev"), nonneg=True)
+        cnt = int(primary_d.get("count") or 0)
+        unit_lbl = "frames" if primary_d.get("is_full_frame", True) else "windows"
+
+        pres_avg = _finite(p_agg.get("avg_fps"), positive=True) if (is_disp and p_agg is not None) else None
+        pres_p1 = _finite(p_agg.get("p1_low_fps"), positive=True) if (is_disp and p_agg is not None) else None
+
+        src_lbl = "Display" if is_disp else "Present"
+        sec_lines: list[str] = [f"Average {src_lbl}"]
+        if med_fps is not None:
+            sec_lines.append(f"Median: {format_metric_value(fps_id, med_fps)}")
+        if p1_low is not None:
+            sec_lines.append(f"1% Low: {format_metric_value(p1_id, p1_low)}")
+
+        tip_lines = [f"{src_lbl} Avg: {primary_value}"]
+        if p1_low is not None:
+            tip_lines.append(f"{src_lbl} 1% Low: {format_metric_value(p1_id, p1_low)}")
+        if p01_low is not None:
+            tip_lines.append(f"{src_lbl} 0.1% Low: {format_metric_value(p01_id, p01_low)}")
+        if med_fps is not None:
+            tip_lines.append(f"{src_lbl} Median: {format_metric_value(fps_id, med_fps)}")
+        if sd_fps is not None:
+            tip_lines.append(f"{src_lbl} SD: ±{format_metric_value(fps_id, sd_fps)}")
+        if pres_avg is not None:
+            tip_lines.append(f"Present Avg: {format_metric_value('pm_fps_present', pres_avg)}")
+            if pres_p1 is not None:
+                tip_lines.append(f"Present 1% Low: {format_metric_value('pm_fps_1pct_low_present', pres_p1)}")
+        if cnt > 0:
+            tip_lines.append(f"Pooled count: {cnt:,} {unit_lbl}")
+
+        return {
+            "key": "framerate",
+            "title": "Framerate",
+            "available": True,
+            "primary_value": primary_value,
+            "secondary_lines": sec_lines,
+            "source_prefix": "Average",
+            "source_tag": src_lbl,
+            "tooltip": "\n".join(tip_lines),
+        }
+
+    empty_msg = "No runs yet" if not has_any_runs else "No framerate telemetry"
+    return {
+        "key": "framerate",
+        "title": "Framerate",
+        "available": False,
+        "primary_value": "—",
+        "secondary_lines": [empty_msg],
+        "tooltip": "No framerate telemetry recorded for this case yet.",
+    }
+
+
+def _build_frametime_card(data: dict[str, Any], has_any_runs: bool) -> dict[str, Any]:
+    primary_d, d_agg, p_agg, is_disp = _select_primary_fps_dicts(data)
+    avg_ft = _finite(primary_d.get("avg_ft_ms"), positive=True) if primary_d else None
+
+    if primary_d is not None and avg_ft is not None:
+        ft_id = "pm_frametime_display_ms" if is_disp else "pm_frametime_present_ms"
+        primary_value = format_metric_value(ft_id, avg_ft)
+
+        p99_ft = _finite(primary_d.get("p99_ft_ms"), positive=True)
+        med_ft = _finite(primary_d.get("median_ft_ms"), positive=True)
+        sd_ft = _finite(primary_d.get("stddev_ft_ms"), nonneg=True)
+        cnt = int(primary_d.get("count") or 0)
+
+        pres_avg_ft = _finite(p_agg.get("avg_ft_ms"), positive=True) if (is_disp and p_agg is not None) else None
+        pres_p99_ft = _finite(p_agg.get("p99_ft_ms"), positive=True) if (is_disp and p_agg is not None) else None
+
+        src_lbl = "Display" if is_disp else "Present"
+        sec_lines: list[str] = [f"Average {src_lbl}"]
+        if med_ft is not None:
+            sec_lines.append(f"Median: {format_metric_value(ft_id, med_ft)}")
+        if p99_ft is not None:
+            sec_lines.append(f"P99: {format_metric_value(ft_id, p99_ft)}")
+
+        tip_lines = [f"{src_lbl} Avg Frametime: {primary_value}"]
+        if med_ft is not None:
+            tip_lines.append(f"{src_lbl} Median: {format_metric_value(ft_id, med_ft)}")
+        if sd_ft is not None:
+            tip_lines.append(f"{src_lbl} SD: ±{format_metric_value(ft_id, sd_ft)}")
+        if p99_ft is not None:
+            tip_lines.append(f"{src_lbl} P99: {format_metric_value(ft_id, p99_ft)}")
+        if pres_avg_ft is not None:
+            tip_lines.append(f"Present Avg Frametime: {format_metric_value('pm_frametime_present_ms', pres_avg_ft)}")
+            if pres_p99_ft is not None:
+                tip_lines.append(f"Present P99: {format_metric_value('pm_frametime_present_ms', pres_p99_ft)}")
+        if cnt > 0:
+            tip_lines.append(f"Pooled frames: {cnt:,}")
+
+        return {
+            "key": "frametime",
+            "title": "Frametime",
+            "available": True,
+            "primary_value": primary_value,
+            "secondary_lines": sec_lines,
+            "source_prefix": "Average",
+            "source_tag": src_lbl,
+            "tooltip": "\n".join(tip_lines),
+        }
+
+    empty_msg = "No runs yet" if not has_any_runs else "No frametime telemetry"
+    return {
+        "key": "frametime",
+        "title": "Frametime",
+        "available": False,
+        "primary_value": "—",
+        "secondary_lines": [empty_msg],
+        "tooltip": "No frametime telemetry recorded for this case yet.",
+    }
+
+
+def _build_efficiency_card(data: dict[str, Any], has_any_runs: bool) -> dict[str, Any]:
+    p_hw = data.get("pooled_hw_telemetry") if isinstance(data.get("pooled_hw_telemetry"), dict) else {}
+    p_gw = data.get("pooled_gpu_work") if isinstance(data.get("pooled_gpu_work"), dict) else {}
+
+    avg_pwr = _finite(p_hw.get("avg_gpu_power_w"), positive=True)
+    mj_per_frame = _finite(p_gw.get("mj_per_frame"), positive=True)
+
+    primary_fps_d, _d_agg, _p_agg, is_disp = _select_primary_fps_dicts(data)
+    eff_fps = _finite(primary_fps_d.get("avg_fps"), positive=True) if primary_fps_d else None
+    if eff_fps is None and avg_pwr is not None and mj_per_frame is not None and mj_per_frame > 0.0:
+        eff_fps = (1000.0 * avg_pwr) / mj_per_frame
+
+    fps_per_watt: float | None = None
+    if eff_fps is not None and avg_pwr is not None and avg_pwr > 0.0:
+        fps_per_watt = eff_fps / avg_pwr
+    elif mj_per_frame is not None and mj_per_frame > 0.0:
+        fps_per_watt = 1000.0 / mj_per_frame
+
+    if fps_per_watt is not None or mj_per_frame is not None or avg_pwr is not None:
+        fps_id = "pm_fps_display" if is_disp else "pm_fps_present"
+        if fps_per_watt is not None:
+            primary_value = format_metric_value("pm_fps_per_watt", fps_per_watt)
+        elif mj_per_frame is not None:
+            primary_value = format_metric_value("pm_energy_per_frame_mj", mj_per_frame)
+        else:
+            primary_value = format_metric_value("pm_gpu_power_w", avg_pwr)
+
+        line1_bits: list[str] = []
+        if avg_pwr is not None:
+            pwr_num = format_metric_value("pm_gpu_power_w", avg_pwr, include_unit=False)
+            pwr_unit = get_metric_spec("pm_gpu_power_w").unit
+            line1_bits.append(f"{pwr_num}{pwr_unit} Avg")
+        if eff_fps is not None:
+            line1_bits.append(format_metric_value(fps_id, eff_fps))
+        elif mj_per_frame is not None and fps_per_watt is not None:
+            line1_bits.append(format_metric_value("pm_energy_per_frame_mj", mj_per_frame))
+
+        sec_lines = [" · ".join(line1_bits)] if line1_bits else ["Power telemetry active"]
+
+        tip_lines: list[str] = []
+        if fps_per_watt is not None:
+            tip_lines.append(f"Efficiency: {format_metric_value('pm_fps_per_watt', fps_per_watt)}")
+        if mj_per_frame is not None:
+            tip_lines.append(f"Energy per Frame: {format_metric_value('pm_energy_per_frame_mj', mj_per_frame)}")
+        if avg_pwr is not None:
+            tip_lines.append(f"Avg GPU Power: {format_metric_value('pm_gpu_power_w', avg_pwr)}")
+        if eff_fps is not None:
+            tip_lines.append(f"Effective FPS: {format_metric_value(fps_id, eff_fps)}")
+        avg_clk = _finite(p_hw.get("avg_gpu_clock_mhz"), positive=True)
+        if avg_clk is not None:
+            tip_lines.append(f"Avg GPU Clock: {avg_clk:.0f} MHz")
+        avg_temp = _finite(p_hw.get("avg_gpu_temp_c"), nonneg=True)
+        if avg_temp is not None:
+            tip_lines.append(f"Avg GPU Temp: {avg_temp:.1f} °C")
+        work_idx = _finite(p_gw.get("gpu_work_index_pct"), nonneg=True)
+        if work_idx is not None:
+            tip_lines.append(f"GPU Work Index: {work_idx:.1f}%")
+
+        return {
+            "key": "efficiency",
+            "title": "Efficiency",
+            "available": True,
+            "primary_value": primary_value,
+            "secondary_lines": sec_lines,
+            "tooltip": "\n".join(tip_lines),
+        }
+
+    empty_msg = "No runs yet" if not has_any_runs else "No power telemetry"
+    return {
+        "key": "efficiency",
+        "title": "Efficiency",
+        "available": False,
+        "primary_value": "—",
+        "secondary_lines": [empty_msg],
+        "tooltip": "No GPU power telemetry recorded for this case yet.",
+    }
+
+
+def build_case_kpi_cards(data: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Build the 4 ordered KPI rail card payloads for Workbench Case View (L2).
+
+    Consumes the already-fetched ``services.list_test_runs(...)`` payload with
+    zero additional DB queries. Missing domains degrade cleanly to ``"—"`` with
+    ``available=False`` and never fabricate zeros.
+    """
+    safe_data = data if isinstance(data, dict) else {}
+    runs = list(safe_data.get("runs") or ())
+    has_any_runs = len(runs) > 0
+    return [
+        _build_latency_card(safe_data, runs, has_any_runs),
+        _build_framerate_card(safe_data, has_any_runs),
+        _build_frametime_card(safe_data, has_any_runs),
+        _build_efficiency_card(safe_data, has_any_runs),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Bottom Consistency Panel Helpers: Shared Metadata Hoisting & Pairwise Matrix
+# ---------------------------------------------------------------------------
+
+_HOISTABLE_RUN_FIELDS: tuple[str, ...] = ("driver", "refresh", "shard", "location", "ship")
+
+
+def _extract_run_context_fields(run: dict[str, Any]) -> dict[str, str]:
+    """Extract normalized hoistable context attributes for a single run dict."""
+    out: dict[str, str] = {}
+    r_env = run.get("run_environment") if isinstance(run.get("run_environment"), dict) else {}
+    drv = str(r_env.get("gpu_driver_version") or run.get("driver_version") or "").strip()
+    if drv:
+        out["driver"] = drv if drv.lower().startswith("drv ") else f"Drv {drv}"
+
+    hz_raw = r_env.get("display_refresh_hz")
+    if hz_raw is None:
+        hz_raw = run.get("refresh_hz")
+    hz_val = _finite(hz_raw, positive=True)
+    if hz_val is not None:
+        out["refresh"] = f"{hz_val:g}Hz"
+
+    sc = run.get("sc_telemetry") if isinstance(run.get("sc_telemetry"), dict) else {}
+    if sc.get("shard_id") or sc.get("shard_name"):
+        s_short = short_shard_id(sc.get("shard_id"), sc.get("shard_name"), max_len=14)
+        if s_short:
+            out["shard"] = f"Shard {s_short}"
+    elif run.get("shard"):
+        s_raw = str(run["shard"]).strip()
+        if s_raw:
+            out["shard"] = s_raw if s_raw.lower().startswith("shard ") else f"Shard {s_raw}"
+
+    loc = leaf_location(sc.get("location_hierarchy")) if sc else None
+    if not loc and run.get("location"):
+        loc = str(run["location"]).strip()
+    if loc:
+        out["location"] = loc
+
+    ship = str(sc.get("vehicle_name") or sc.get("vehicle_class") or run.get("ship") or "").strip()
+    if ship:
+        out["ship"] = ship
+
+    return out
+
+
+def _format_p_compact(p_val: float | None) -> str:
+    if p_val is None or not math.isfinite(p_val):
+        return "—"
+    if p_val < 0.0001:
+        return "< 0.0001"
+    return f"{p_val:.4f}"
+
+
+def partition_run_metadata(runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Partition per-run environment & context metadata into hoisted ``shared`` constants
+    versus compact ``per_run_varying`` badges (varying fields + active diagnostic/confound flags).
+
+    - When ``len(runs) >= 1`` and all runs share the exact same non-empty value for a
+      hoistable field (``driver``, ``refresh``, ``shard``, ``location``, ``ship``), it is
+      hoisted into ``shared`` so individual table rows stay clean.
+    - Active confounds (e.g., ``Same Session · PID <pid>`` when > 1 run shares a PID,
+      ``Shared Launch``, Star Citizen low sFPS / menu open / high packet loss) are never
+      hoisted and always appear in ``per_run_varying`` for the affected run(s).
+    - Full metadata for every run is preserved in ``per_run_tooltips`` for hover inspection.
+    """
+    run_list = [r if isinstance(r, dict) else {} for r in (runs or ())]
+    n_runs = len(run_list)
+    if n_runs == 0:
+        return {
+            "shared": {},
+            "shared_summary": "",
+            "per_run_varying": [],
+            "per_run_tooltips": [],
+        }
+
+    ctx_by_run = [_extract_run_context_fields(r) for r in run_list]
+
+    # Identify fields that are non-empty and identical across EVERY run
+    shared: dict[str, str] = {}
+    for fkey in _HOISTABLE_RUN_FIELDS:
+        vals = [c.get(fkey) for c in ctx_by_run]
+        if all(vals) and len(set(vals)) == 1:
+            shared[fkey] = str(vals[0])
+
+    shared_summary = " · ".join(shared[k] for k in _HOISTABLE_RUN_FIELDS if k in shared)
+
+    # Count PIDs across runs to detect shared-session confounds even without precomputed session_warning
+    pid_counts: dict[Any, int] = {}
+    for r in run_list:
+        pid_v = r.get("game_pid") if r.get("game_pid") is not None else r.get("pid")
+        if pid_v is not None:
+            pid_counts[pid_v] = pid_counts.get(pid_v, 0) + 1
+
+    per_run_varying: list[list[dict[str, Any]]] = []
+    per_run_tooltips: list[str] = []
+
+    for idx, (r, ctx) in enumerate(zip(run_list, ctx_by_run)):
+        badges: list[dict[str, Any]] = []
+        tip_lines: list[str] = [str(r.get("file_name") or r.get("title") or f"Run {idx + 1}")]
+
+        pid_v = r.get("game_pid") if r.get("game_pid") is not None else r.get("pid")
+        if pid_v is not None:
+            exe_txt = str(r.get("game_exe") or "Game")
+            start_txt = str(r.get("game_start_time_str") or "").strip()
+            proc_line = f"Process: {exe_txt} · PID {pid_v}" + (f" · started {start_txt}" if start_txt else "")
+            tip_lines.append(proc_line)
+        if r.get("scaler_pid") is not None:
+            tip_lines.append(
+                f"Scaler: {r.get('scaler_exe') or 'Scaler'} · PID {r['scaler_pid']}"
+                + (f" · started {r['scaler_start_time_str']}" if r.get("scaler_start_time_str") else "")
+            )
+
+        # 1. Active session / launch confound flags
+        r_sw = r.get("session_warning") if isinstance(r.get("session_warning"), dict) else {}
+        same_dup = r_sw.get("same_case_duplicate")
+        cross_dup = r_sw.get("cross_case_duplicate")
+        is_same_pid_dup = bool(same_dup) or (n_runs > 1 and pid_v is not None and pid_counts.get(pid_v, 0) > 1)
+        if is_same_pid_dup:
+            dup_pid = (same_dup.get("game_pid") if isinstance(same_dup, dict) else None)
+            if dup_pid is None:
+                dup_pid = pid_v
+            lbl = f"Same Session · PID {dup_pid}" if dup_pid is not None else "Same Session"
+            tip = (
+                str(same_dup.get("tooltip") or "")
+                if isinstance(same_dup, dict)
+                else f"Multiple runs in this case share PID {dup_pid} (same game launch)"
+            )
+            badges.append({"key": "same_session", "label": lbl, "tone": "warn", "tooltip": tip or lbl})
+        if cross_dup:
+            tip = (
+                str(cross_dup.get("tooltip") or "Shared game launch across test cases")
+                if isinstance(cross_dup, dict)
+                else "Shared game launch across test cases"
+            )
+            badges.append({"key": "shared_launch", "label": "Shared Launch", "tone": "warn", "tooltip": tip})
+
+        # 2. Varying hoistable context attributes (driver, refresh, shard, location, ship)
+        for fkey in _HOISTABLE_RUN_FIELDS:
+            val = ctx.get(fkey)
+            if not val:
+                continue
+            tip_lines.append(f"{fkey.title()}: {val}")
+            if fkey not in shared:
+                disp = val if (fkey != "ship" or len(val) <= 20) else (val[:19] + "…")
+                tone = "info" if fkey == "shard" else ("warn" if fkey == "driver" else "neutral")
+                badges.append({"key": fkey, "label": disp, "tone": tone, "tooltip": f"{fkey.title()}: {val}"})
+
+        # 3. Star Citizen dynamic run-level telemetry flags (sFPS, packet loss, menu open, debug OFF)
+        sc = r.get("sc_telemetry") if isinstance(r.get("sc_telemetry"), dict) else None
+        if sc:
+            sfps_avg = _finite(sc.get("server_fps_avg"), nonneg=True)
+            if sfps_avg is not None:
+                tip_lines.append(f"Server FPS: {sfps_avg:.1f} sFPS")
+                if sfps_avg < 10.0:
+                    badges.append({
+                        "key": "sc_sfps",
+                        "label": f"{sfps_avg:.1f} sFPS",
+                        "tone": "danger",
+                        "tooltip": f"Severely degraded Star Citizen server tick rate ({sfps_avg:.1f} sFPS)",
+                    })
+                elif sfps_avg < SC_SFPS_LOW_WARN_THRESHOLD:
+                    badges.append({
+                        "key": "sc_sfps",
+                        "label": f"{sfps_avg:.1f} sFPS",
+                        "tone": "warn",
+                        "tooltip": f"Low Star Citizen server tick rate ({sfps_avg:.1f} sFPS)",
+                    })
+            elif not int(sc.get("debug_info_enabled") or 0):
+                badges.append({
+                    "key": "sc_debug_off",
+                    "label": "SC Debug OFF",
+                    "tone": "neutral",
+                    "tooltip": "Star Citizen r_DisplayInfo was OFF during this run",
+                })
+
+            ping_avg = _finite(sc.get("ping_ms_avg"), nonneg=True)
+            loss_avg = _finite(sc.get("packet_loss_pct_avg"), nonneg=True)
+            if ping_avg is not None:
+                loss_f = loss_avg if loss_avg is not None else 0.0
+                tip_lines.append(f"Network: {ping_avg:.0f} ms ping" + (f" / {loss_f:.1f}% loss" if loss_f > 0.05 else ""))
+                if loss_f >= 1.0:
+                    badges.append({
+                        "key": "sc_loss",
+                        "label": f"Loss {loss_f:.1f}%",
+                        "tone": "warn",
+                        "tooltip": f"Elevated packet loss ({loss_f:.1f}%) · Ping {ping_avg:.0f} ms",
+                    })
+
+            menu_pct = _finite(sc.get("menu_open_pct"), nonneg=True)
+            if menu_pct is not None and menu_pct > SC_MENU_OPEN_WARN_PCT:
+                badges.append({
+                    "key": "sc_menu",
+                    "label": f"Menu {menu_pct:.0f}%",
+                    "tone": "warn",
+                    "tooltip": f"In-game menu was open for {menu_pct:.1f}% of telemetry ticks",
+                })
+
+        per_run_varying.append(badges)
+        per_run_tooltips.append("\n".join(tip_lines))
+
+    return {
+        "shared": shared,
+        "shared_summary": shared_summary,
+        "per_run_varying": per_run_varying,
+        "per_run_tooltips": per_run_tooltips,
+    }
+
+
+def build_pairwise_matrix(
+    runs: Sequence[dict[str, Any]],
+    pairwise_results: Sequence[dict[str, Any]],
+    *,
+    alpha: float = 0.05,
+    metric_id: str | None = None,
+    mode: str = "triangle",
+) -> dict[str, Any]:
+    """Build a deterministic 2D Mann-Whitney U matrix for ``R1..RN``.
+
+    Modes:
+      - ``"triangle"`` (default): trimmed ``(N-1) × (N-1)`` lower triangle
+        (rows ``R2..RN``, columns ``R1..R(N-1)``) with diagonal ``col_header``
+        cells positioned immediately above each column's first data cell.
+      - ``"full"``: symmetric ``N × N`` grid (rows & columns ``R1..RN``) with
+        ``diag`` self-cells and antisymmetric mirrored upper triangle.
+
+    Sign convention:
+      Every comparison cell ``(row_run, col_run)`` enforces
+      ``delta = value(Row) - value(Col)`` so Column 1 (``R2 vs R1``, ``R3 vs R1``, …)
+      matches the exact sign of ``Δ Run 1`` in the Runs table.
+      ``total_pairs`` and ``significant_count`` always count unique unordered pairs
+      (never double-counted in ``"full"`` mode).
+    """
+    norm_mode = str(mode or "triangle").strip().lower()
+    if norm_mode not in ("triangle", "full"):
+        raise ValueError(f"Unsupported pairwise matrix mode: {mode!r} (expected 'triangle' or 'full')")
+
+    run_list = [r if isinstance(r, dict) else {} for r in (runs or ())]
+    n = len(run_list)
+
+    resolved_mid = str(metric_id or "").strip()
+    if not resolved_mid:
+        for p in (pairwise_results or ()):
+            if isinstance(p, dict) and p.get("metric_id"):
+                resolved_mid = str(p["metric_id"]).strip()
+                break
+
+    spec = METRIC_REGISTRY.get(resolved_mid) if resolved_mid else None
+    unit = spec.unit if spec is not None else ""
+    if not unit:
+        for p in (pairwise_results or ()):
+            if isinstance(p, dict) and p.get("unit"):
+                unit = str(p["unit"]).strip()
+                break
+    if not unit:
+        unit = "ms"
+
+    if spec is not None:
+        decimals = int(spec.decimals)
+    elif unit.upper() == "FPS":
+        decimals = 1
+    elif unit in ("W", "mJ/frame"):
+        decimals = 0
+    else:
+        decimals = 2
+
+    if n < 2:
+        return {
+            "mode": norm_mode,
+            "labels": [],
+            "label_tooltips": [],
+            "row_runs": [],
+            "row_labels": [],
+            "row_tooltips": [],
+            "col_runs": [],
+            "col_labels": [],
+            "col_tooltips": [],
+            "rows": [],
+            "total_pairs": 0,
+            "significant_count": 0,
+            "unit": unit,
+            "alpha": float(alpha),
+            "metric_id": resolved_mid or None,
+        }
+
+    labels = [f"R{i + 1}" for i in range(n)]
+    label_tooltips: list[str] = []
+    run_idx_by_id: dict[Any, int] = {}
+    for i, r in enumerate(run_list):
+        if r.get("id") is not None:
+            run_idx_by_id[r["id"]] = i
+            try:
+                run_idx_by_id[int(r["id"])] = i
+            except (TypeError, ValueError):
+                pass
+        r_title = str(r.get("title") or r.get("file_name") or f"Run {i + 1}")
+        val_txt = ""
+        if spec is not None:
+            if spec.is_fps:
+                v = (r.get("framerate_stats") or {}).get("avg_fps")
+                if v is not None:
+                    val_txt = format_metric_value(spec.id, v)
+            elif spec.domain == "frametime":
+                v = (r.get("framerate_stats") or {}).get("avg_ft_ms")
+                if v is not None:
+                    val_txt = format_metric_value(spec.id, v)
+            elif spec.id == "pm_energy_per_frame_mj":
+                v = (r.get("gpu_work_metrics") or {}).get("mj_per_frame")
+                if v is not None:
+                    val_txt = format_metric_value(spec.id, v)
+            elif spec.id == "pm_gpu_power_w":
+                v = (r.get("hw_telemetry") or {}).get("avg_gpu_power_w")
+                if v is not None:
+                    val_txt = format_metric_value(spec.id, v)
+            elif spec.is_latency:
+                v = (r.get("stats") or {}).get("geomean")
+                if v is not None:
+                    val_txt = format_metric_value(spec.id, v)
+        tip = f"R{i + 1} · {r_title}" + (f" ({val_txt})" if val_txt else "")
+        label_tooltips.append(tip)
+
+    pair_by_coord: dict[tuple[int, int], dict[str, Any]] = {}
+    for p in (pairwise_results or ()):
+        if not isinstance(p, dict):
+            continue
+        id_a = p.get("run_a_id")
+        id_b = p.get("run_b_id")
+        idx_a = run_idx_by_id.get(id_a)
+        idx_b = run_idx_by_id.get(id_b)
+        if idx_a is None or idx_b is None or idx_a == idx_b:
+            continue
+
+        raw_d = _finite(p.get("diff") if p.get("diff") is not None else p.get("median_diff_ms"))
+        if raw_d is None:
+            raw_d = 0.0
+
+        # Normalize to lower triangle (row > col) with delta = value(Row) - value(Col).
+        # stats.py computes diff = value(run_b) - value(run_a).
+        if idx_b > idx_a:
+            row_i, col_j = idx_b, idx_a
+            delta = float(raw_d)
+        else:
+            row_i, col_j = idx_a, idx_b
+            delta = float(-raw_d)
+
+        p_raw = _finite(p.get("p_raw"), nonneg=True)
+        p_adj = _finite(p.get("p_adj"), nonneg=True)
+        if p_adj is None:
+            p_adj = p_raw if p_raw is not None else 1.0
+
+        pair_by_coord[(row_i, col_j)] = {
+            "delta": delta,
+            "p_raw": p_raw,
+            "p_adj": p_adj,
+        }
+
+    # Count unique unordered pairs once (identical across "triangle" and "full" modes)
+    total_pairs = len(pair_by_coord)
+    significant_count = sum(1 for e in pair_by_coord.values() if float(e["p_adj"]) < float(alpha))
+    zero_eps = 0.5 * (10.0 ** (-decimals))
+
+    def _build_cell(row_run_1b: int, col_run_1b: int) -> dict[str, Any]:
+        r_idx = row_run_1b - 1
+        c_idx = col_run_1b - 1
+        if r_idx > c_idx:
+            entry = pair_by_coord.get((r_idx, c_idx))
+            sign = 1.0
+        else:
+            entry = pair_by_coord.get((c_idx, r_idx))
+            sign = -1.0
+
+        if entry is None:
+            return {
+                "kind": "cell",
+                "row_run": row_run_1b,
+                "col_run": col_run_1b,
+                "delta": None,
+                "p_adj": None,
+                "p_raw": None,
+                "significant": False,
+                "direction": "zero",
+                "polarity": "neutral",
+                "formatted_delta": "—",
+                "tooltip": f"R{row_run_1b} vs R{col_run_1b}: No pairwise comparison available",
+            }
+
+        delta = float(entry["delta"]) * sign
+        if abs(delta) == 0.0:
+            delta = 0.0
+        p_adj = float(entry["p_adj"])
+        p_raw = entry["p_raw"]
+        is_sig = p_adj < float(alpha)
+
+        if abs(delta) < zero_eps:
+            direction = "zero"
+            fmt_delta = f"0.{''.join('0' for _ in range(decimals))}" if decimals > 0 else "0"
+        elif delta > 0.0:
+            direction = "pos"
+            fmt_delta = f"+{delta:.{decimals}f}"
+        else:
+            direction = "neg"
+            fmt_delta = f"{delta:.{decimals}f}"
+
+        if spec is not None:
+            polarity = classify_delta(spec.id, delta)
+            full_delta = format_metric_delta(spec.id, delta)
+        else:
+            polarity = "neutral"
+            full_delta = f"{fmt_delta} {unit}".strip()
+
+        sig_txt = f"significant, α = {alpha:g}" if is_sig else f"not significant, α = {alpha:g}"
+        tip_lines = [
+            f"R{row_run_1b} vs R{col_run_1b} (Row − Col)",
+            f"Δ = {full_delta}",
+            f"Holm p_adj = {_format_p_compact(p_adj)} ({sig_txt})",
+        ]
+        if p_raw is not None:
+            tip_lines.append(f"Raw p = {_format_p_compact(p_raw)}")
+
+        return {
+            "kind": "cell",
+            "row_run": row_run_1b,
+            "col_run": col_run_1b,
+            "delta": delta,
+            "p_adj": p_adj,
+            "p_raw": p_raw,
+            "significant": is_sig,
+            "direction": direction,
+            "polarity": polarity,
+            "formatted_delta": fmt_delta,
+            "tooltip": "\n".join(tip_lines),
+        }
+
+    rows: list[list[dict[str, Any]]] = []
+    if norm_mode == "triangle":
+        row_runs = list(range(2, n + 1))
+        col_runs = list(range(1, n))
+        for rr in row_runs:
+            row_cells: list[dict[str, Any]] = []
+            for cc in col_runs:
+                if cc < rr:
+                    row_cells.append(_build_cell(rr, cc))
+                elif cc == rr:
+                    row_cells.append({
+                        "kind": "col_header",
+                        "run": cc,
+                        "row_run": rr,
+                        "col_run": cc,
+                        "label": f"R{cc}",
+                        "tooltip": label_tooltips[cc - 1],
+                    })
+                else:
+                    row_cells.append({"kind": "empty", "row_run": rr, "col_run": cc})
+            rows.append(row_cells)
+    else:
+        row_runs = list(range(1, n + 1))
+        col_runs = list(range(1, n + 1))
+        for rr in row_runs:
+            row_cells = []
+            for cc in col_runs:
+                if rr == cc:
+                    row_cells.append({"kind": "diag", "run": rr, "row_run": rr, "col_run": cc})
+                else:
+                    row_cells.append(_build_cell(rr, cc))
+            rows.append(row_cells)
+
+    row_labels = [f"R{r}" for r in row_runs]
+    row_tooltips = [label_tooltips[r - 1] for r in row_runs]
+    col_labels = [f"R{c}" for c in col_runs]
+    col_tooltips = [label_tooltips[c - 1] for c in col_runs]
+
+    return {
+        "mode": norm_mode,
+        "labels": labels,
+        "label_tooltips": label_tooltips,
+        "row_runs": row_runs,
+        "row_labels": row_labels,
+        "row_tooltips": row_tooltips,
+        "col_runs": col_runs,
+        "col_labels": col_labels,
+        "col_tooltips": col_tooltips,
+        "rows": rows,
+        "total_pairs": total_pairs,
+        "significant_count": significant_count,
+        "unit": unit,
+        "alpha": float(alpha),
+        "metric_id": resolved_mid or None,
+    }
+
+
+def build_consistency_layout_state(
+    run_count: int,
+    active_tab: str,
+    significant_pairs: int,
+    *,
+    has_pairwise_results: bool | None = None,
+) -> dict[str, Any]:
+    """Compute deterministic layout & badge state for the container-query Consistency panel.
+
+    - ``has_pairwise`` is True only when ``run_count >= 2`` (and ``has_pairwise_results`` is
+      not explicitly False), ensuring 0-run and 1-run cases never trigger a split column.
+    - ``active_tab`` is normalized to ``"runs"`` or ``"pairwise"`` and forced to ``"runs"``
+      whenever ``has_pairwise`` is False.
+    - ``inner_classes`` includes ``"bp-has-pairwise"`` strictly when ``has_pairwise`` is True.
+    """
+    n_runs = max(0, int(run_count or 0))
+    n_sig = max(0, int(significant_pairs or 0))
+    has_pw = n_runs >= 2 and (True if has_pairwise_results is None else bool(has_pairwise_results))
+
+    raw_tab = str(active_tab or "runs").strip().lower()
+    norm_tab = "pairwise" if (has_pw and raw_tab == "pairwise") else "runs"
+
+    if has_pw:
+        pw_badge_text = f"{n_sig} sig" if n_sig > 0 else "All NS"
+        pw_tab_label = f"Pairwise ({pw_badge_text})"
+        split_header_label = f"PAIRWISE · {pw_badge_text.upper()}"
+    else:
+        pw_badge_text = ""
+        pw_tab_label = "Pairwise"
+        split_header_label = "PAIRWISE"
+
+    inner_classes = "bp-consistency-inner bp-has-pairwise" if has_pw else "bp-consistency-inner"
+
+    return {
+        "has_pairwise": has_pw,
+        "active_tab": norm_tab,
+        "runs_tab_label": f"Runs ({n_runs})",
+        "pairwise_badge_text": pw_badge_text,
+        "pairwise_tab_label": pw_tab_label,
+        "split_header_label": split_header_label,
+        "inner_classes": inner_classes,
+    }
+
+
+def render_pairwise_matrix_html(matrix: dict[str, Any]) -> str:
+    """Render a compact, XSS-safe HTML Mann-Whitney U matrix as a single DOM node.
+
+    Supports both trimmed ``"triangle"`` mode (diagonal column headers sitting right
+    above each column's first cell) and symmetric ``"full"`` mode, embedding
+    ``data-row-run``, ``data-col-run``, and ``data-run-label`` attributes for
+    zero-lag client-side L-shaped hover crosshairs.
+    """
+    rows = list(matrix.get("rows") or ())
+    row_runs = list(matrix.get("row_runs") or ())
+    row_labels = list(matrix.get("row_labels") or ())
+    row_tips = list(matrix.get("row_tooltips") or ())
+    col_runs = list(matrix.get("col_runs") or ())
+    col_labels = list(matrix.get("col_labels") or ())
+    col_tips = list(matrix.get("col_tooltips") or ())
+    mode = str(matrix.get("mode") or "triangle")
+    sig_cnt = int(matrix.get("significant_count") or 0)
+    alpha_v = float(matrix.get("alpha") or 0.05)
+
+    if not rows or not row_runs or not col_runs:
+        return ""
+
+    esc = lambda s: _html.escape(str(s or ""), quote=True)
+
+    parts: list[str] = [
+        f'<table class="ll-pw-table bp-pairwise-matrix" data-measure-intrinsic="1" data-matrix-mode="{esc(mode)}">'
+        '<thead><tr><th class="ll-pw-row-hdr"></th>'
+    ]
+    if mode == "triangle":
+        # Top header places R1 immediately above (R2, R1); R2..R(N-1) sit diagonally in tbody
+        for j_idx, col_run in enumerate(col_runs):
+            if j_idx == 0:
+                tip = esc(col_tips[0] if col_tips else col_labels[0])
+                parts.append(
+                    f'<th class="ll-pw-hdr ll-pw-col-hdr ll-num" data-run-label="{int(col_run)}" title="{tip}">'
+                    f'{esc(col_labels[0])}</th>'
+                )
+            else:
+                parts.append('<th class="ll-pw-hdr-empty"></th>')
+    else:
+        for j_idx, col_run in enumerate(col_runs):
+            lbl = col_labels[j_idx] if j_idx < len(col_labels) else f"R{col_run}"
+            tip = esc(col_tips[j_idx] if j_idx < len(col_tips) else lbl)
+            parts.append(
+                f'<th class="ll-pw-hdr ll-pw-col-hdr ll-num" data-run-label="{int(col_run)}" title="{tip}">'
+                f'{esc(lbl)}</th>'
+            )
+    parts.append("</tr></thead><tbody>")
+
+    for i_idx, row_cells in enumerate(rows):
+        row_run = int(row_runs[i_idx])
+        row_lbl = row_labels[i_idx] if i_idx < len(row_labels) else f"R{row_run}"
+        rtip = esc(row_tips[i_idx] if i_idx < len(row_tips) else row_lbl)
+        parts.append(
+            f'<tr><th class="ll-pw-row-hdr ll-num" data-run-label="{row_run}" title="{rtip}">{esc(row_lbl)}</th>'
+        )
+        for cell in row_cells:
+            ckind = cell.get("kind")
+            if ckind == "empty":
+                parts.append('<td class="ll-pw-cell-empty"></td>')
+            elif ckind == "col_header":
+                c_run = int(cell["run"])
+                c_lbl = esc(cell.get("label") or f"R{c_run}")
+                c_tip = esc(cell.get("tooltip") or c_lbl)
+                parts.append(
+                    f'<th class="ll-pw-hdr ll-pw-diag-hdr ll-num" data-run-label="{c_run}" title="{c_tip}">'
+                    f'{c_lbl}</th>'
+                )
+            elif ckind == "diag":
+                r_r = int(cell.get("row_run") or row_run)
+                c_r = int(cell.get("col_run") or row_run)
+                parts.append(
+                    f'<td class="ll-pw-cell-diag ll-num" data-row-run="{r_r}" data-col-run="{c_r}">·</td>'
+                )
+            else:
+                r_r = int(cell.get("row_run") or row_run)
+                c_r = int(cell.get("col_run") or 1)
+                if cell.get("significant"):
+                    dir_k = cell.get("direction")
+                    c_cls = (
+                        "ll-pw-cell ll-pw-cell-sig-pos ll-num"
+                        if dir_k == "pos"
+                        else (
+                            "ll-pw-cell ll-pw-cell-sig-neg ll-num"
+                            if dir_k == "neg"
+                            else "ll-pw-cell ll-pw-cell-sig-zero ll-num"
+                        )
+                    )
+                    c_txt = esc(cell.get("formatted_delta") or "—")
+                else:
+                    c_cls = "ll-pw-cell ll-pw-cell-ns ll-num"
+                    c_txt = "—"
+                ctip = esc(cell.get("tooltip") or "")
+                parts.append(
+                    f'<td class="{c_cls}" data-row-run="{r_r}" data-col-run="{c_r}" title="{ctip}">{c_txt}</td>'
+                )
+        parts.append("</tr>")
+
+    mirror_cue = (
+        f'<span class="ll-pw-mirror-note">· Mirrored · {sig_cnt} unique sig pair{"s" if sig_cnt != 1 else ""}</span>'
+        if mode == "full"
+        else ""
+    )
+    parts.append(
+        '</tbody></table>'
+        '<div class="ll-pw-legend">'
+        f'<span class="ll-pw-legend-item"><span class="ll-pw-swatch ll-pw-cell-sig-pos"></span>+Δ (p &lt; {alpha_v:g})</span>'
+        f'<span class="ll-pw-legend-item"><span class="ll-pw-swatch ll-pw-cell-sig-neg"></span>−Δ (p &lt; {alpha_v:g})</span>'
+        '<span>— Not significant · Hover cell or run label for crosshairs</span>'
+        f'{mirror_cue}'
+        '</div>'
+    )
+    return "".join(parts)

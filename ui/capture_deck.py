@@ -1658,8 +1658,47 @@ def create_capture_drawer(
                                 "flat dense no-caps"
                             ).classes("ll-btn-ghost text-[0.6875rem] px-1.5")
                     ui.label(f"{armed_tc['tested_app']} · {fg_title(armed_tc)}").classes("text-xs font-medium ll-text")
+                    if armed_tc.get("component_profiles_summary"):
+                        ui.label(f"Profiles: {armed_tc['component_profiles_summary']}").classes("text-[0.6875rem] ll-num ll-text-muted")
                     if stim_txt:
                         ui.label(f"Stimulus: {stim_txt}").classes("text-[0.6875rem] ll-text-muted")
+
+                    tv = manager.armed_tuning_verification()
+                    if isinstance(tv, dict) and tv.get("case_id") == armed_tc["id"]:
+                        tv_status = str(tv.get("status") or "")
+                        tv_sum = str(tv.get("summary") or "")
+                        chips = [str(c) for c in (tv.get("domain_chips") or []) if str(c).strip()]
+                        chips_txt = " · ".join(chips)
+                        if tv_status == "mismatch":
+                            with ui.row().classes(
+                                "w-full items-start justify-between gap-1.5 ll-callout ll-callout-warn py-1.5 px-2 mt-1 flex-nowrap"
+                            ):
+                                with ui.column().classes("gap-0.5 min-w-0 flex-1"):
+                                    with ui.row().classes("items-center gap-1 flex-wrap"):
+                                        ui.icon("warning_amber", size="14px").classes("ll-text-warning shrink-0")
+                                        ui.label(chips_txt or "PROFILE MISMATCH").classes(
+                                            "text-[0.6875rem] font-semibold ll-text-warning tracking-wide"
+                                        )
+                                    ui.label(tv_sum).classes("text-[0.6875rem] ll-num ll-text break-words")
+                                ui.button(
+                                    icon="refresh",
+                                    color=None,
+                                    on_click=lambda cid=armed_tc["id"]: (
+                                        manager.verify_armed_tuning(cid),
+                                        _refresh_all_capture(force_body=True),
+                                    ),
+                                ).props("flat round dense size=xs").classes("ll-btn-ghost shrink-0").tooltip(
+                                    "Re-check live SMBIOS + HWiNFO64 against linked component profiles"
+                                )
+                        elif tv_status == "match":
+                            with ui.row().classes("items-center gap-1 pt-0.5 flex-wrap").tooltip(tv_sum):
+                                ui.icon("verified", size="13px").classes("ll-text-positive shrink-0")
+                                ui.label(chips_txt or "Profiles verified").classes("text-[0.6875rem] font-medium ll-text-positive ll-num")
+                        elif tv_status in ("partial", "unverifiable"):
+                            lbl_t = chips_txt or ("Partial check (HWiNFO offline)" if tv_status == "partial" else "Profiles unverifiable")
+                            with ui.row().classes("items-center gap-1 pt-0.5 flex-wrap").tooltip(tv_sum):
+                                ui.icon("info_outline", size="13px").classes("ll-text-subtle shrink-0")
+                                ui.label(lbl_t).classes("text-[0.6875rem] ll-text-subtle ll-num")
             else:
                 with ui.column().classes("w-full ll-callout gap-0.5"):
                     ui.label("No Test Case Armed").classes("text-xs font-medium ll-text-muted")

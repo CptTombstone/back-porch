@@ -89,6 +89,10 @@ def echart_tooltip(
     fs = _fonts(pal)
     tip: dict[str, Any] = {
         "trigger": trigger,
+        "transitionDuration": 0,
+        "displayTransition": False,
+        "confine": True,
+        "extraCssText": "box-shadow: none; pointer-events: none;",
         "backgroundColor": pal["bg"],
         "borderColor": pal["grid"],
         "borderWidth": 1,
@@ -108,6 +112,7 @@ def _crosshair_axis_pointer(pal: dict[str, Any]) -> dict[str, Any]:
     fs = _fonts(pal)
     return {
         "type": "cross",
+        "animation": False,
         "lineStyle": {"color": pal["text_subtle"], "width": 1, "type": "dashed"},
         "crossStyle": {"color": pal["text_subtle"], "width": 1, "type": "dashed"},
         "label": {
@@ -119,6 +124,12 @@ def _crosshair_axis_pointer(pal: dict[str, Any]) -> dict[str, Any]:
             "fontSize": max(9, fs["mark_label"] - 1),
         },
     }
+
+
+def _fast_hover_axis_pointer() -> dict[str, Any]:
+    """Place the hover crosshair on its own dedicated Canvas layer (``zlevel: 2``) and suppress
+    ``triggerEmphasis`` so mouse movement never repaints the dense ``zlevel: 0`` chart bitmap on CPU."""
+    return {"zlevel": 2, "triggerEmphasis": False, "animation": False}
 
 
 def _nearest_point_tooltip(pal: dict[str, Any], render_one_js: str) -> dict[str, Any]:
@@ -2292,7 +2303,7 @@ def _apply_telemetry_strip_dual_grid(
     opt["legend"] = _overlay_legend(pal, legend_names)
 
     # 6. Shared vertical crosshair across both grids + lockstep zoom/pan
-    opt["axisPointer"] = {"link": [{"xAxisIndex": "all"}]}
+    opt["axisPointer"] = {"link": [{"xAxisIndex": "all"}], "animation": False}
     opt["dataZoom"] = [
         {
             "type": "inside",
@@ -2313,9 +2324,116 @@ def _apply_telemetry_strip_dual_grid(
             x_kind=x_kind,
             series_meta=series_meta,
         ),
-        axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+        axis_pointer={"type": "line", "animation": False, "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
     )
     return opt
+
+
+def _minmax_sample_indices(arr: np.ndarray, max_points: int = 2200) -> np.ndarray:
+    """Return spike-preserving chronological min/max envelope indices (prevents aliasing on 2x/4x FG)."""
+    n = int(arr.size)
+    if n <= 0:
+        return np.empty(0, dtype=np.int64)
+    if n <= max_points:
+        return np.arange(n, dtype=np.int64)
+    n_buckets = max(1, int(max_points) // 2)
+    edges = np.linspace(0, n, n_buckets + 1, dtype=np.int64)
+    out: list[int] = []
+    for b in range(n_buckets):
+        a = int(edges[b])
+        c = int(edges[b + 1])
+        if c <= a:
+            continue
+        chunk = arr[a:c]
+        i_min = a + int(np.argmin(chunk))
+        i_max = a + int(np.argmax(chunk))
+        if i_min == i_max:
+            out.append(i_min)
+        elif i_min < i_max:
+            out.append(i_min)
+            out.append(i_max)
+        else:
+            out.append(i_max)
+            out.append(i_min)
+    return np.asarray(out, dtype=np.int64)
+
+
+def _extract_present_arrays(
+    r: dict[str, Any] | None,
+    present_ft: np.ndarray | None = None,
+    present_ts: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return valid ``(elapsed_s, frametime_ms)`` for the companion Present series if present."""
+    raw_ft = present_ft if present_ft is not None else (r.get("present_frametime_array") if isinstance(r, dict) else None)
+    raw_ts = present_ts if present_ts is not None else (r.get("present_frametime_elapsed_s") if isinstance(r, dict) else None)
+    if not isinstance(raw_ft, np.ndarray) or raw_ft.size == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    ft = np.asarray(raw_ft, dtype=np.float64)
+    if isinstance(raw_ts, np.ndarray) and raw_ts.shape == ft.shape:
+        ts = np.asarray(raw_ts, dtype=np.float64)
+    else:
+        ts = np.cumsum(np.where(np.isfinite(ft) & (ft > 0.0), ft, 0.0), dtype=np.float64) / 1000.0
+    keep = np.isfinite(ft) & (ft > 0.0) & np.isfinite(ts)
+    if not np.any(keep):
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    return ts[keep], ft[keep]
+
+
+def _metric_mark_label(
+    pal: dict[str, Any],
+    text: str,
+    color: str,
+    *,
+    position: str = "insideEndTop",
+) -> dict[str, Any]:
+    """High-contrast bordered pill label for reference markLines so metrics remain
+    distinct and readable over dense frametime/framerate traces."""
+    fs = _fonts(pal)
+    return {
+        "formatter": text,
+        "position": position,
+        "color": color,
+        "fontFamily": MONO_FONT,
+        "fontSize": fs["mark_label"],
+        "fontWeight": 600,
+        "backgroundColor": pal.get("mark_label_bg", "rgba(18, 18, 22, 0.92)"),
+        "borderColor": color,
+        "borderWidth": 1,
+        "borderRadius": 4,
+        "padding": [2, 6],
+        "distance": 6,
+    }
+
+
+def _metric_mark_line_style(
+    pal: dict[str, Any],
+    color: str,
+    *,
+    line_type: str = "dashed",
+    width: float = 1.8,
+) -> dict[str, Any]:
+    """Crisp reference markLine stroke (no Canvas shadowBlur so CPU software rendering stays fast)."""
+    _ = pal
+    return {
+        "type": line_type,
+        "color": color,
+        "width": width,
+    }
+
+
+def _has_distinct_present_for_run(
+    r: dict[str, Any] | None,
+    disp_ft: np.ndarray,
+    pres_ft: np.ndarray,
+) -> bool:
+    """Return True when both Display and Present arrays exist on a run (avoiding duplicate fallback traces)."""
+    if pres_ft.size == 0 or disp_ft.size == 0:
+        return False
+    if isinstance(r, dict):
+        # If the run explicitly came from a present-only capture, display_frametime_array is None
+        if r.get("display_frametime_array") is None and r.get("present_frametime_array") is not None:
+            return False
+    return True
 
 
 def build_case_framerate_timeline_option(
@@ -2324,6 +2442,7 @@ def build_case_framerate_timeline_option(
     pal: dict[str, Any],
     *,
     source_label: str = "Display",
+    present_agg_fps: dict[str, Any] | None = None,
     fps_window_ms: float = 1000.0,
     show_raw_trace: bool = False,
     overlay_traces: list[dict[str, Any]] | None = None,
@@ -2332,19 +2451,28 @@ def build_case_framerate_timeline_option(
 ) -> dict[str, Any]:
     """Build an ECharts multi-run Framerate Over Time option for Workbench Level 2.
 
-    Defaults to CapFrameX-style centered harmonic time-window smoothing (`1000 ms`) with the
-    noisy raw trace hidden unless `show_raw_trace=True`. Supports clamped stage ceiling overlays.
+    Integrates both Present (blue) and Display (green) smoothed FPS traces on a single chart
+    whenever both series are recorded, defaulting to centered harmonic smoothing (1000 ms).
     """
     layout, cursor = compute_l2_runs_layout(runs_with_fps, max_total_points=1800)
     win_ms = float(fps_window_ms or 0.0)
     use_smooth = win_ms > 0.0
 
+    has_dual = any(
+        _has_distinct_present_for_run(seg["run"], seg["full_ft_ms"], _extract_present_arrays(seg["run"])[1])
+        for seg in layout
+    )
+
     smooth_pts: list[dict[str, Any] | None] = []
     raw_pts: list[list[float] | None] = []
+    pres_smooth_pts: list[dict[str, Any] | None] = []
+    pres_raw_pts: list[list[float] | None] = []
     boundary_marks: list[dict[str, Any]] = []
     primary_y_vals: list[float] = []
     raw_fps_segments: list[np.ndarray] = []
-    base_clr = pal["positive"]
+    disp_clr = pal.get("display_trace", "#FFFFFF") if has_dual else pal["positive"]
+    pres_clr = pal["accent"]
+    pres_lbl_clr = pal.get("info_text", pres_clr)
     fs = _fonts(pal)
 
     for run_pos, seg in enumerate(layout):
@@ -2352,12 +2480,16 @@ def build_case_framerate_timeline_option(
         run_lbl = str(seg["run_label"])
         offset = int(seg["offset"])
         idxs = seg["indices"]
+        seg_len = int(idxs.size)
         ts_s = seg["full_elapsed_s"]
         ft_ms = seg["full_ft_ms"]
 
         if run_pos > 0:
             smooth_pts.append(None)
             raw_pts.append(None)
+            if has_dual:
+                pres_smooth_pts.append(None)
+                pres_raw_pts.append(None)
             boundary_marks.append(
                 {
                     "xAxis": offset - 0.5,
@@ -2388,10 +2520,7 @@ def build_case_framerate_timeline_option(
 
         raw_fps_full = np.clip(1000.0 / np.maximum(ft_ms, 0.05), 0.1, 2000.0)
         raw_fps_segments.append(raw_fps_full)
-        if use_smooth:
-            sm_fps_full = compute_smoothed_fps(ts_s * 1000.0, ft_ms, window_ms=win_ms)
-        else:
-            sm_fps_full = raw_fps_full
+        sm_fps_full = compute_smoothed_fps(ts_s * 1000.0, ft_ms, window_ms=win_ms) if use_smooth else raw_fps_full
 
         for local_pos, raw_i in enumerate(idxs.tolist()):
             gx = offset + local_pos
@@ -2412,6 +2541,38 @@ def build_case_framerate_timeline_option(
             if show_raw_trace and use_smooth:
                 raw_pts.append([gx, round(y_raw, 2)])
 
+        if has_dual:
+            p_ts, p_ft = _extract_present_arrays(seg["run"])
+            if _has_distinct_present_for_run(seg["run"], ft_ms, p_ft):
+                p_raw_fps = np.clip(1000.0 / np.maximum(p_ft, 0.05), 0.1, 2000.0)
+                raw_fps_segments.append(p_raw_fps)
+                p_sm_fps = compute_smoothed_fps(p_ts * 1000.0, p_ft, window_ms=win_ms) if use_smooth else p_raw_fps
+                p_dur = float(p_ts[-1]) if p_ts.size > 0 else 0.0
+                p_n = int(p_ft.size)
+                p_step = max(1, p_n // max(20, seg_len))
+                p_idxs = np.arange(0, p_n, p_step, dtype=np.int64)
+                if p_n > 1 and p_idxs[-1] != p_n - 1:
+                    p_idxs = np.append(p_idxs, p_n - 1)
+                span_x = float(max(0, seg_len - 1))
+                for pi in p_idxs.tolist():
+                    frac = (float(p_ts[pi]) / p_dur) if p_dur > 1e-6 else (float(pi) / float(max(1, p_n - 1)))
+                    gx_p = round(offset + frac * span_x, 3)
+                    yp = float(p_sm_fps[pi]) if math.isfinite(float(p_sm_fps[pi])) else float(p_raw_fps[pi])
+                    yp_r = round(yp, 2)
+                    primary_y_vals.append(yp_r)
+                    pres_smooth_pts.append(
+                        {
+                            "value": [gx_p, yp_r],
+                            "runId": rid,
+                            "runLabel": run_lbl,
+                            "sampleIndex": int(pi + 1),
+                            "timestampS": round(float(p_ts[pi]), 2),
+                            "ftMs": round(float(p_ft[pi]), 2),
+                        }
+                    )
+                    if show_raw_trace and use_smooth:
+                        pres_raw_pts.append([gx_p, round(float(p_raw_fps[pi]), 2)])
+
     horiz_marks: list[dict[str, Any]] = []
     mark_areas: list[list[dict[str, Any]]] = []
     ref_y_vals: list[float] = []
@@ -2420,20 +2581,28 @@ def build_case_framerate_timeline_option(
     sd = agg_fps.get("stddev")
     if avg_fps_ref is not None:
         ref_y_vals.append(float(avg_fps_ref))
+        avg_lbl = f"Display Avg {float(avg_fps_ref):.1f} FPS" if has_dual else f"Avg {float(avg_fps_ref):.1f} FPS"
         horiz_marks.append(
             {
                 "yAxis": round(float(avg_fps_ref), 2),
-                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.3},
-                "label": {
-                    "formatter": f"Avg {float(avg_fps_ref):.1f} FPS",
-                    "position": "insideEndTop",
-                    "color": base_clr,
-                    "fontFamily": MONO_FONT,
-                    "fontSize": fs["mark_label"],
-                },
+                "lineStyle": _metric_mark_line_style(pal, disp_clr, line_type="dashed", width=1.8),
+                "label": _metric_mark_label(pal, avg_lbl, disp_clr, position="insideEndTop"),
             }
         )
-    if mean is not None and sd is not None and float(sd) > 0.0 and not use_smooth:
+    if has_dual and isinstance(present_agg_fps, dict):
+        p_avg_ref = present_agg_fps.get("avg_fps") or present_agg_fps.get("median")
+        if p_avg_ref is not None and (avg_fps_ref is None or abs(float(p_avg_ref) - float(avg_fps_ref)) >= 1.5):
+            ref_y_vals.append(float(p_avg_ref))
+            horiz_marks.append(
+                {
+                    "yAxis": round(float(p_avg_ref), 2),
+                    "lineStyle": _metric_mark_line_style(pal, pres_lbl_clr, line_type="dashed", width=1.6),
+                    "label": _metric_mark_label(
+                        pal, f"Present Avg {float(p_avg_ref):.1f} FPS", pres_lbl_clr, position="insideStartTop"
+                    ),
+                }
+            )
+    if mean is not None and sd is not None and float(sd) > 0.0 and not use_smooth and not has_dual:
         lo_sd = max(0.0, float(mean) - float(sd))
         hi_sd = float(mean) + float(sd)
         ref_y_vals.extend([lo_sd, hi_sd])
@@ -2457,7 +2626,17 @@ def build_case_framerate_timeline_option(
     visible_horiz_marks = _filter_y_marklines(horiz_marks, y_min, y_max)
     visible_mark_areas = _clamp_y_markareas(mark_areas, y_min, y_max)
 
-    primary_name = f"Smoothed FPS ({int(win_ms)} ms)" if use_smooth else "Raw FPS"
+    if has_dual:
+        primary_name = f"Display FPS ({int(win_ms)} ms)" if use_smooth else "Display FPS"
+        present_name = f"Present FPS ({int(win_ms)} ms)" if use_smooth else "Present FPS"
+        raw_disp_name = "Raw Display FPS"
+        raw_pres_name = "Raw Present FPS"
+    else:
+        primary_name = f"Smoothed FPS ({int(win_ms)} ms)" if use_smooth else "Raw FPS"
+        present_name = ""
+        raw_disp_name = "Raw FPS"
+        raw_pres_name = ""
+
     primary_series: dict[str, Any] = {
         "name": primary_name,
         "type": "line",
@@ -2466,64 +2645,110 @@ def build_case_framerate_timeline_option(
         "showSymbol": False,
         "clip": True,
         "symbolSize": 5,
-        "lineStyle": {"color": base_clr, "width": 2.0 if use_smooth else 1.4, "opacity": 0.96 if use_smooth else 0.78},
-        "itemStyle": {"color": base_clr},
-        "markLine": {"silent": True, "symbol": "none", "data": [*visible_horiz_marks, *boundary_marks]},
+        "emphasis": {"disabled": True},
+        "lineStyle": {"color": disp_clr, "width": 2.0 if use_smooth else 1.4, "opacity": 0.96 if use_smooth else 0.78},
+        "itemStyle": {"color": disp_clr},
+        "markLine": {"silent": True, "symbol": "none", "z": 20, "data": [*visible_horiz_marks, *boundary_marks]},
         "z": 6,
     }
     if visible_mark_areas:
         primary_series["markArea"] = {"silent": True, "data": visible_mark_areas}
 
     series_list: list[dict[str, Any]] = []
-    legend_names: list[str] = [primary_name]
+    legend_names: list[str] = []
+    if has_dual and pres_smooth_pts:
+        if show_raw_trace and use_smooth and pres_raw_pts:
+            series_list.append(
+                {
+                    "name": raw_pres_name,
+                    "type": "line",
+                    "data": pres_raw_pts,
+                    "connectNulls": False,
+                    "showSymbol": False,
+                    "symbol": "none",
+                    "clip": True,
+                    "silent": True,
+                    "emphasis": {"disabled": True},
+                    "lineStyle": {"color": pres_clr, "width": 1.0, "opacity": 0.20},
+                    "itemStyle": {"color": pres_clr},
+                    "z": 2,
+                }
+            )
+        series_list.append(
+            {
+                "name": present_name,
+                "type": "line",
+                "data": pres_smooth_pts,
+                "connectNulls": False,
+                "showSymbol": False,
+                "symbol": "none",
+                "clip": True,
+                "silent": True,
+                "emphasis": {"disabled": True},
+                "lineStyle": {"color": pres_clr, "width": 1.7 if use_smooth else 1.25, "opacity": 0.86 if use_smooth else 0.72},
+                "itemStyle": {"color": pres_clr},
+                "z": 5,
+            }
+        )
+        legend_names.append(present_name)
     if show_raw_trace and use_smooth and raw_pts:
         series_list.append(
             {
-                "name": "Raw FPS",
+                "name": raw_disp_name,
                 "type": "line",
                 "data": raw_pts,
                 "connectNulls": False,
                 "showSymbol": False,
+                "symbol": "none",
                 "clip": True,
                 "silent": True,
-                "lineStyle": {"color": base_clr, "width": 1.0, "opacity": 0.22},
-                "itemStyle": {"color": base_clr},
+                "emphasis": {"disabled": True},
+                "lineStyle": {"color": disp_clr, "width": 1.0, "opacity": 0.22},
+                "itemStyle": {"color": disp_clr},
                 "z": 2,
             }
         )
-        legend_names.append("Raw FPS")
+        legend_names.append(raw_disp_name)
+    if has_dual and show_raw_trace and use_smooth and pres_raw_pts:
+        legend_names.append(raw_pres_name)
 
     series_list.append(primary_series)
+    legend_names.insert(0, primary_name)
     for ov_s in ov_series:
         series_list.append(ov_s)
         legend_names.append(str(ov_s["name"]))
 
     has_legend = len(legend_names) > 1
+    y_title = "Framerate (FPS)" if has_dual else f"{source_label} Framerate (FPS)"
     opt: dict[str, Any] = {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 160,
+        "animationDurationUpdate": 0,
         "grid": {"left": 58, "right": 24, "top": 56 if has_legend else 32, "bottom": 30},
         "tooltip": echart_tooltip(
             pal,
             trigger="axis",
             formatter_js=_axis_tooltip_js(fs, pal, primary_unit="FPS", x_kind="frame"),
-            axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+            axis_pointer={"type": "line", "animation": False, "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
         ),
-        "xAxis": echart_value_axis(
-            pal,
-            name="Sequential Frame # (all runs)",
-            min_val=-0.5,
-            max_val=max(1.0, cursor - 0.5),
-            show_grid=False,
-            show_axis_line=True,
-            name_location="middle",
-            name_gap=20,
-            name_font_size=fs["axis_name"],
-        ),
+        "xAxis": {
+            **echart_value_axis(
+                pal,
+                name="Sequential Frame # (all runs)",
+                min_val=-0.5,
+                max_val=max(1.0, cursor - 0.5),
+                show_grid=False,
+                show_axis_line=True,
+                name_location="middle",
+                name_gap=20,
+                name_font_size=fs["axis_name"],
+            ),
+            "axisPointer": _fast_hover_axis_pointer(),
+        },
         "yAxis": echart_value_axis(
             pal,
-            name=f"{source_label} Framerate (FPS)",
+            name=y_title,
             min_val=y_min,
             max_val=y_max,
             show_grid=True,
@@ -2551,12 +2776,24 @@ def build_case_framerate_boxplot_option(
     *,
     source_label: str = "Display",
 ) -> tuple[dict[str, Any], list[int]]:
-    """Build an ECharts run-to-run Framerate Boxplot + jittered scatter option for Workbench Level 2."""
+    """Build an ECharts run-to-run Framerate Boxplot option for Workbench Level 2 (grouped Present + Display when both exist)."""
     categories: list[str] = []
-    box_data: list[list[float]] = []
+    disp_box_data: list[list[float]] = []
+    pres_box_data: list[list[float]] = []
     scatter_data: list[dict[str, Any]] = []
     run_ids_by_idx: list[int] = []
-    base_color = pal["positive"]
+    disp_color = pal.get("display_trace", "#FFFFFF")
+    pres_color = pal["accent"]
+
+    has_dual = any(
+        isinstance(r.get("display_frametime_array"), np.ndarray)
+        and r["display_frametime_array"].size > 0
+        and isinstance(r.get("present_frametime_array"), np.ndarray)
+        and r["present_frametime_array"].size > 0
+        for _, r, _ in runs_with_fps
+    )
+    if not has_dual:
+        disp_color = pal["positive"]
 
     for pos, (orig_idx, r, samples) in enumerate(runs_with_fps):
         vals = [float(p["fps"]) for p in samples if p.get("fps") is not None]
@@ -2572,22 +2809,69 @@ def build_case_framerate_boxplot_option(
         arr = np.asarray(vals, dtype=float)
         arr = arr[np.isfinite(arr)]
         q_vals = np.percentile(arr, [0, 25, 50, 75, 100])
-        box_data.append([round(float(v), 2) for v in q_vals])
+        disp_box_data.append([round(float(v), 2) for v in q_vals])
 
-        step = max(1, len(vals) // 160)
-        for s_i, v in enumerate(vals):
-            if step > 1 and (s_i % step != 0):
-                continue
-            jitter = (((pos + 1) * 37 + (s_i + 1) * 53) % 100) / 100.0 - 0.5
-            scatter_data.append(
-                {
-                    "value": [round(pos + jitter * 0.22 - 0.25, 3), round(float(v), 2)],
-                    "runId": rid,
-                    "itemStyle": {"color": base_color},
-                }
-            )
+        if has_dual:
+            p_arr = r.get("present_frametime_array")
+            if isinstance(p_arr, np.ndarray) and p_arr.size > 0:
+                p_fps = np.clip(1000.0 / np.maximum(p_arr, 0.05), 0.1, 2000.0)
+                pq = np.percentile(p_fps, [0, 25, 50, 75, 100])
+                pres_box_data.append([round(float(v), 2) for v in pq])
+            else:
+                pres_box_data.append([round(float(v), 2) for v in q_vals])
+        else:
+            step = max(1, len(vals) // 160)
+            for s_i, v in enumerate(vals):
+                if step > 1 and (s_i % step != 0):
+                    continue
+                jitter = (((pos + 1) * 37 + (s_i + 1) * 53) % 100) / 100.0 - 0.5
+                scatter_data.append(
+                    {
+                        "value": [round(pos + jitter * 0.22 - 0.25, 3), round(float(v), 2)],
+                        "runId": rid,
+                        "itemStyle": {"color": disp_color},
+                    }
+                )
 
-    option: dict[str, Any] = {
+    if has_dual:
+        series_list: list[dict[str, Any]] = [
+            {
+                "name": "Present FPS",
+                "type": "boxplot",
+                "boxWidth": [14, 30],
+                "data": pres_box_data,
+                "itemStyle": {
+                    "color": pal.get("box_sw_bg", "rgba(33, 150, 243, 0.22)"),
+                    "borderColor": pres_color,
+                    "borderWidth": 1.5,
+                },
+            },
+            {
+                "name": "Display FPS",
+                "type": "boxplot",
+                "boxWidth": [14, 30],
+                "data": disp_box_data,
+                "itemStyle": {
+                    "color": pal.get("display_box_bg", "rgba(255, 255, 255, 0.20)"),
+                    "borderColor": disp_color,
+                    "borderWidth": 1.5,
+                },
+            },
+        ]
+        option: dict[str, Any] = {
+            "backgroundColor": pal["surface"],
+            "textStyle": {"fontFamily": SANS_FONT},
+            "animationDuration": 180,
+            "grid": {"left": 56, "right": 20, "top": 42, "bottom": 28},
+            "legend": _overlay_legend(pal, ["Present FPS", "Display FPS"]),
+            "tooltip": echart_tooltip(pal),
+            "xAxis": echart_category_axis(pal, categories),
+            "yAxis": echart_value_axis(pal, name="Framerate (FPS)", scale=True, show_grid=True),
+            "series": series_list,
+        }
+        return option, run_ids_by_idx
+
+    option = {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
@@ -2608,10 +2892,10 @@ def build_case_framerate_boxplot_option(
                 "name": "Run Framerate Distribution",
                 "type": "boxplot",
                 "boxWidth": [20, 44],
-                "data": box_data,
+                "data": disp_box_data,
                 "itemStyle": {
                     "color": pal.get("box_hw_bg", "rgba(32, 201, 151, 0.22)"),
-                    "borderColor": base_color,
+                    "borderColor": disp_color,
                     "borderWidth": 1.5,
                 },
             },
@@ -2633,31 +2917,48 @@ def build_case_frametime_timeline_option(
     pal: dict[str, Any],
     *,
     source_label: str = "Display",
+    present_agg_fps: dict[str, Any] | None = None,
     overlay_traces: list[dict[str, Any]] | None = None,
     strip_traces: list[dict[str, Any]] | None = None,
     y_scale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build an ECharts multi-run raw Frametime (ms) Over Time option for Workbench Level 2."""
-    layout, cursor = compute_l2_runs_layout(runs_with_fps, max_total_points=1800)
+    """Build an ECharts multi-run raw Frametime (ms) Over Time option for Workbench Level 2.
 
-    line_pts: list[dict[str, Any] | None] = []
+    Integrates Present Frametime (blue, spike-preserving envelope) and Display Frametime (green, on top)
+    in a single CapFrameX-style chart whenever both series are present.
+    """
+    layout, cursor = compute_l2_runs_layout(runs_with_fps, max_total_points=1800)
+    has_dual = any(
+        _has_distinct_present_for_run(seg["run"], seg["full_ft_ms"], _extract_present_arrays(seg["run"])[1])
+        for seg in layout
+    )
+
+    disp_pts: list[dict[str, Any] | None] = []
+    pres_pts: list[dict[str, Any] | None] = []
     boundary_marks: list[dict[str, Any]] = []
     all_y_vals: list[float] = []
     raw_ft_segments: list[np.ndarray] = []
-    base_clr = pal["accent"]
+    pres_clr = pal["accent"]
+    pres_lbl_clr = pal.get("info_text", pres_clr)
+    disp_clr = pal.get("display_trace", "#FFFFFF") if has_dual else pal["accent"]
     fs = _fonts(pal)
+    n_runs = max(1, len(layout))
+    pres_budget_per_run = max(120, 2400 // n_runs)
 
     for run_pos, seg in enumerate(layout):
         rid = int(seg["run_id"])
         run_lbl = str(seg["run_label"])
         offset = int(seg["offset"])
         idxs = seg["indices"]
+        seg_len = int(idxs.size)
         ts_s = seg["full_elapsed_s"]
         ft_ms = seg["full_ft_ms"]
         raw_ft_segments.append(ft_ms)
 
         if run_pos > 0:
-            line_pts.append(None)
+            disp_pts.append(None)
+            if has_dual:
+                pres_pts.append(None)
             boundary_marks.append(
                 {
                     "xAxis": offset - 0.5,
@@ -2690,7 +2991,7 @@ def build_case_frametime_timeline_option(
             gx = offset + local_pos
             ft_v = round(float(ft_ms[raw_i]), 3)
             all_y_vals.append(ft_v)
-            line_pts.append(
+            disp_pts.append(
                 {
                     "value": [gx, ft_v],
                     "runId": rid,
@@ -2700,38 +3001,63 @@ def build_case_frametime_timeline_option(
                 }
             )
 
+        if has_dual:
+            p_ts, p_ft = _extract_present_arrays(seg["run"])
+            if _has_distinct_present_for_run(seg["run"], ft_ms, p_ft):
+                raw_ft_segments.append(p_ft)
+                p_idxs = _minmax_sample_indices(p_ft, max_points=pres_budget_per_run)
+                p_dur = float(p_ts[-1]) if p_ts.size > 0 else 0.0
+                p_n = int(p_ft.size)
+                span_x = float(max(0, seg_len - 1))
+                for pi in p_idxs.tolist():
+                    frac = (float(p_ts[pi]) / p_dur) if p_dur > 1e-6 else (float(pi) / float(max(1, p_n - 1)))
+                    gx_p = round(offset + frac * span_x, 3)
+                    pft_v = round(float(p_ft[pi]), 3)
+                    all_y_vals.append(pft_v)
+                    pres_pts.append(
+                        {
+                            "value": [gx_p, pft_v],
+                            "runId": rid,
+                            "runLabel": run_lbl,
+                            "sampleIndex": int(pi + 1),
+                            "timestampS": round(float(p_ts[pi]), 2),
+                        }
+                    )
+
     horiz_marks: list[dict[str, Any]] = []
     ref_y_vals: list[float] = []
     avg_ft = agg_fps.get("avg_ft_ms")
     p99_ft = agg_fps.get("p99_ft_ms")
     if avg_ft is not None:
         ref_y_vals.append(float(avg_ft))
+        mean_lbl = f"Display Mean {float(avg_ft):.2f} ms" if has_dual else f"Mean {float(avg_ft):.2f} ms"
         horiz_marks.append(
             {
                 "yAxis": round(float(avg_ft), 3),
-                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.4},
-                "label": {
-                    "formatter": f"Mean {float(avg_ft):.2f} ms",
-                    "position": "insideEndTop",
-                    "color": base_clr,
-                    "fontFamily": MONO_FONT,
-                    "fontSize": fs["mark_label"],
-                },
+                "lineStyle": _metric_mark_line_style(pal, disp_clr, line_type="dashed", width=1.8),
+                "label": _metric_mark_label(pal, mean_lbl, disp_clr, position="insideEndBottom"),
             }
         )
+    if has_dual and isinstance(present_agg_fps, dict):
+        p_avg_ft = present_agg_fps.get("avg_ft_ms")
+        if p_avg_ft is not None and (avg_ft is None or abs(float(p_avg_ft) - float(avg_ft)) >= 0.15):
+            ref_y_vals.append(float(p_avg_ft))
+            horiz_marks.append(
+                {
+                    "yAxis": round(float(p_avg_ft), 3),
+                    "lineStyle": _metric_mark_line_style(pal, pres_lbl_clr, line_type="dashed", width=1.6),
+                    "label": _metric_mark_label(
+                        pal, f"Present Mean {float(p_avg_ft):.2f} ms", pres_lbl_clr, position="insideStartTop"
+                    ),
+                }
+            )
     if p99_ft is not None:
         ref_y_vals.append(float(p99_ft))
         horiz_marks.append(
             {
                 "yAxis": round(float(p99_ft), 3),
-                "lineStyle": {"type": "dotted", "color": pal["warning"], "width": 1.2},
-                "label": {
-                    "formatter": f"P99 {float(p99_ft):.2f} ms",
-                    "position": "insideEndTop",
-                    "color": pal["warning"],
-                    "fontFamily": MONO_FONT,
-                    "fontSize": fs["mark_label"],
-                },
+                "lineStyle": _metric_mark_line_style(pal, pal["warning"], line_type="dotted", width=1.8),
+                "label": _metric_mark_label(pal, f"P99 {float(p99_ft):.2f} ms", pal["warning"], position="insideEndTop"),
             }
         )
 
@@ -2747,52 +3073,80 @@ def build_case_frametime_timeline_option(
     )
     visible_horiz_marks = _filter_y_marklines(horiz_marks, y_min, y_max)
 
-    series_list: list[dict[str, Any]] = [
+    series_list: list[dict[str, Any]] = []
+    legend_names: list[str] = []
+    if has_dual and pres_pts:
+        series_list.append(
+            {
+                "name": "Present Frametime",
+                "type": "line",
+                "data": pres_pts,
+                "connectNulls": False,
+                "showSymbol": False,
+                "symbol": "none",
+                "clip": True,
+                "silent": True,
+                "emphasis": {"disabled": True},
+                "lineStyle": {"color": pres_clr, "width": 1.1, "opacity": 0.68},
+                "itemStyle": {"color": pres_clr},
+                "z": 4,
+            }
+        )
+        legend_names.append("Present Frametime")
+
+    disp_name = "Display Frametime" if has_dual else "Frametime"
+    series_list.append(
         {
-            "name": "Frametime",
+            "name": disp_name,
             "type": "line",
-            "data": line_pts,
+            "data": disp_pts,
             "connectNulls": False,
             "showSymbol": False,
             "clip": True,
             "symbolSize": 5,
-            "lineStyle": {"color": base_clr, "width": 1.35, "opacity": 0.78 if ov_series else 0.85},
-            "itemStyle": {"color": base_clr},
-            "markLine": {"silent": True, "symbol": "none", "data": [*visible_horiz_marks, *boundary_marks]},
-            "z": 5,
+            "emphasis": {"disabled": True},
+            "lineStyle": {"color": disp_clr, "width": 1.75 if has_dual else 1.35, "opacity": 0.98 if has_dual else (0.78 if ov_series else 0.85)},
+            "itemStyle": {"color": disp_clr},
+            "markLine": {"silent": True, "symbol": "none", "z": 20, "data": [*visible_horiz_marks, *boundary_marks]},
+            "z": 6,
         }
-    ]
-    legend_names = ["Frametime"]
+    )
+    legend_names.append(disp_name)
     for ov_s in ov_series:
         series_list.append(ov_s)
         legend_names.append(str(ov_s["name"]))
 
     has_legend = len(legend_names) > 1
+    y_title = "Frametime (ms)" if has_dual else f"{source_label} Frametime (ms)"
     opt: dict[str, Any] = {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 160,
+        "animationDurationUpdate": 0,
         "grid": {"left": 58, "right": 24, "top": 56 if has_legend else 32, "bottom": 30},
         "tooltip": echart_tooltip(
             pal,
             trigger="axis",
             formatter_js=_axis_tooltip_js(fs, pal, primary_unit="ms", x_kind="frame"),
-            axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+            axis_pointer={"type": "line", "animation": False, "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
         ),
-        "xAxis": echart_value_axis(
-            pal,
-            name="Sequential Frame # (all runs)",
-            min_val=-0.5,
-            max_val=max(1.0, cursor - 0.5),
-            show_grid=False,
-            show_axis_line=True,
-            name_location="middle",
-            name_gap=20,
-            name_font_size=fs["axis_name"],
-        ),
+        "xAxis": {
+            **echart_value_axis(
+                pal,
+                name="Sequential Frame # (all runs)",
+                min_val=-0.5,
+                max_val=max(1.0, cursor - 0.5),
+                show_grid=False,
+                show_axis_line=True,
+                name_location="middle",
+                name_gap=20,
+                name_font_size=fs["axis_name"],
+            ),
+            "axisPointer": _fast_hover_axis_pointer(),
+        },
         "yAxis": echart_value_axis(
             pal,
-            name=f"{source_label} Frametime (ms)",
+            name=y_title,
             min_val=y_min,
             max_val=y_max,
             show_grid=True,
@@ -2820,12 +3174,22 @@ def build_case_frametime_boxplot_option(
     *,
     source_label: str = "Display",
 ) -> tuple[dict[str, Any], list[int]]:
-    """Build an ECharts run-to-run Frametime (ms) Boxplot + jittered scatter option for Workbench Level 2."""
+    """Build an ECharts run-to-run Frametime (ms) Boxplot option for Workbench Level 2 (grouped Present + Display when both exist)."""
     categories: list[str] = []
-    box_data: list[list[float]] = []
+    disp_box_data: list[list[float]] = []
+    pres_box_data: list[list[float]] = []
     scatter_data: list[dict[str, Any]] = []
     run_ids_by_idx: list[int] = []
-    base_color = pal["accent"]
+    pres_color = pal["accent"]
+    disp_color = pal.get("display_trace", "#FFFFFF")
+
+    has_dual = any(
+        isinstance(r.get("display_frametime_array"), np.ndarray)
+        and r["display_frametime_array"].size > 0
+        and isinstance(r.get("present_frametime_array"), np.ndarray)
+        and r["present_frametime_array"].size > 0
+        for _, r, _ in runs_with_fps
+    )
 
     for pos, (orig_idx, r, samples) in enumerate(runs_with_fps):
         vals = [
@@ -2845,22 +3209,67 @@ def build_case_frametime_boxplot_option(
         arr = np.asarray(vals, dtype=float)
         arr = arr[np.isfinite(arr) & (arr > 0.0)]
         q_vals = np.percentile(arr, [0, 25, 50, 75, 100])
-        box_data.append([round(float(v), 3) for v in q_vals])
+        disp_box_data.append([round(float(v), 3) for v in q_vals])
 
-        step = max(1, len(vals) // 160)
-        for s_i, v in enumerate(vals):
-            if step > 1 and (s_i % step != 0):
-                continue
-            jitter = (((pos + 1) * 37 + (s_i + 1) * 53) % 100) / 100.0 - 0.5
-            scatter_data.append(
+        if has_dual:
+            p_arr = r.get("present_frametime_array")
+            if isinstance(p_arr, np.ndarray) and p_arr.size > 0:
+                pq = np.percentile(p_arr, [0, 25, 50, 75, 100])
+                pres_box_data.append([round(float(v), 3) for v in pq])
+            else:
+                pres_box_data.append([round(float(v), 3) for v in q_vals])
+        else:
+            step = max(1, len(vals) // 160)
+            for s_i, v in enumerate(vals):
+                if step > 1 and (s_i % step != 0):
+                    continue
+                jitter = (((pos + 1) * 37 + (s_i + 1) * 53) % 100) / 100.0 - 0.5
+                scatter_data.append(
+                    {
+                        "value": [round(pos + jitter * 0.22 - 0.25, 3), round(float(v), 3)],
+                        "runId": rid,
+                        "itemStyle": {"color": pres_color},
+                    }
+                )
+
+    if has_dual:
+        option: dict[str, Any] = {
+            "backgroundColor": pal["surface"],
+            "textStyle": {"fontFamily": SANS_FONT},
+            "animationDuration": 180,
+            "grid": {"left": 56, "right": 20, "top": 42, "bottom": 28},
+            "legend": _overlay_legend(pal, ["Present Frametime", "Display Frametime"]),
+            "tooltip": echart_tooltip(pal),
+            "xAxis": echart_category_axis(pal, categories),
+            "yAxis": echart_value_axis(pal, name="Frametime (ms)", scale=True, show_grid=True),
+            "series": [
                 {
-                    "value": [round(pos + jitter * 0.22 - 0.25, 3), round(float(v), 3)],
-                    "runId": rid,
-                    "itemStyle": {"color": base_color},
-                }
-            )
+                    "name": "Present Frametime",
+                    "type": "boxplot",
+                    "boxWidth": [14, 30],
+                    "data": pres_box_data,
+                    "itemStyle": {
+                        "color": pal.get("box_sw_bg", "rgba(33, 150, 243, 0.22)"),
+                        "borderColor": pres_color,
+                        "borderWidth": 1.5,
+                    },
+                },
+                {
+                    "name": "Display Frametime",
+                    "type": "boxplot",
+                    "boxWidth": [14, 30],
+                    "data": disp_box_data,
+                    "itemStyle": {
+                        "color": pal.get("display_box_bg", "rgba(255, 255, 255, 0.20)"),
+                        "borderColor": disp_color,
+                        "borderWidth": 1.5,
+                    },
+                },
+            ],
+        }
+        return option, run_ids_by_idx
 
-    option: dict[str, Any] = {
+    option = {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
@@ -2881,10 +3290,10 @@ def build_case_frametime_boxplot_option(
                 "name": "Run Frametime Distribution",
                 "type": "boxplot",
                 "boxWidth": [20, 44],
-                "data": box_data,
+                "data": disp_box_data,
                 "itemStyle": {
                     "color": pal.get("box_sw_bg", "rgba(33, 150, 243, 0.22)"),
-                    "borderColor": base_color,
+                    "borderColor": pres_color,
                     "borderWidth": 1.5,
                 },
             },
@@ -3263,6 +3672,9 @@ def build_run_framerate_scatter_option(
     source_label: str = "Display",
     frametime_array: np.ndarray | None = None,
     frametime_elapsed_s: np.ndarray | None = None,
+    present_frametime_array: np.ndarray | None = None,
+    present_frametime_elapsed_s: np.ndarray | None = None,
+    present_fps_stats: dict[str, Any] | None = None,
     fps_window_ms: float = 1000.0,
     show_raw_trace: bool = False,
     overlay_traces: list[dict[str, Any]] | None = None,
@@ -3271,10 +3683,11 @@ def build_run_framerate_scatter_option(
 ) -> dict[str, Any]:
     """Build an ECharts single-run Framerate Over Time chart for Workbench Level 3.
 
-    Uses a numeric elapsed-seconds X-axis so multi-rate pipeline overlays align directly
-    with the capture timeline, and defaults to 1000 ms centered harmonic FPS smoothing.
+    Integrates both Present (blue) and Display (green) centered harmonic smoothed FPS traces
+    on a single elapsed-seconds chart whenever both series are present.
     """
-    base_clr = pal["positive"]
+    pres_clr = pal["accent"]
+    pres_lbl_clr = pal.get("info_text", pres_clr)
     fs = _fonts(pal)
     win_ms = float(fps_window_ms or 0.0)
     use_smooth = win_ms > 0.0
@@ -3283,13 +3696,17 @@ def build_run_framerate_scatter_option(
         {"frametime_array": frametime_array, "frametime_elapsed_s": frametime_elapsed_s},
         fps_samples,
     )
+    p_ts_s, p_ft_ms = _extract_present_arrays(None, present_frametime_array, present_frametime_elapsed_s)
+    has_dual = ft_ms.size > 0 and p_ft_ms.size > 0
+    disp_clr = pal.get("display_trace", "#FFFFFF") if has_dual else pal["positive"]
+
     n = int(ft_ms.size)
     if n == 0:
         return {
             "backgroundColor": pal["surface"],
             "textStyle": {"fontFamily": SANS_FONT},
             "xAxis": echart_value_axis(pal, name="Elapsed Time (s)", min_val=0.0, max_val=1.0),
-            "yAxis": echart_value_axis(pal, name=f"{source_label} Framerate (FPS)", min_val=0.0, max_val=100.0),
+            "yAxis": echart_value_axis(pal, name="Framerate (FPS)", min_val=0.0, max_val=100.0),
             "series": [],
         }
 
@@ -3307,6 +3724,7 @@ def build_run_framerate_scatter_option(
     smooth_pts: list[list[float]] = []
     raw_pts: list[list[float]] = []
     primary_y_vals: list[float] = []
+    raw_fps_chunks: list[np.ndarray] = [raw_fps_full]
     for raw_i in idxs.tolist():
         tx = round(float(ts_s[raw_i]), 3)
         y_sm = float(sm_fps_full[raw_i]) if math.isfinite(float(sm_fps_full[raw_i])) else float(raw_fps_full[raw_i])
@@ -3316,56 +3734,138 @@ def build_run_framerate_scatter_option(
         if show_raw_trace and use_smooth:
             raw_pts.append([tx, round(float(raw_fps_full[raw_i]), 2)])
 
+    pres_smooth_pts: list[list[float]] = []
+    pres_raw_pts: list[list[float]] = []
+    if has_dual:
+        p_raw_fps = np.clip(1000.0 / np.maximum(p_ft_ms, 0.05), 0.1, 2000.0)
+        raw_fps_chunks.append(p_raw_fps)
+        p_sm_fps = compute_smoothed_fps(p_ts_s * 1000.0, p_ft_ms, window_ms=win_ms) if use_smooth else p_raw_fps
+        p_n = int(p_ft_ms.size)
+        p_step = max(1, p_n // 1500)
+        if p_step > 1 and p_n > 2:
+            p_idxs = np.arange(0, p_n, p_step, dtype=np.int64)
+            if p_idxs[-1] != p_n - 1:
+                p_idxs = np.append(p_idxs, p_n - 1)
+        else:
+            p_idxs = np.arange(p_n, dtype=np.int64)
+        for pi in p_idxs.tolist():
+            ptx = round(float(p_ts_s[pi]), 3)
+            yp = float(p_sm_fps[pi]) if math.isfinite(float(p_sm_fps[pi])) else float(p_raw_fps[pi])
+            yp_r = round(yp, 2)
+            pres_smooth_pts.append([ptx, yp_r])
+            primary_y_vals.append(yp_r)
+            if show_raw_trace and use_smooth:
+                pres_raw_pts.append([ptx, round(float(p_raw_fps[pi]), 2)])
+
     horiz_marks: list[dict[str, Any]] = []
     ref_y: list[float] = []
     avg_ref = fps_stats.get("avg_fps") or fps_stats.get("median")
     if avg_ref is not None:
         ref_y.append(float(avg_ref))
+        avg_lbl = f"Display Avg {float(avg_ref):.1f} FPS" if has_dual else f"Avg {float(avg_ref):.1f} FPS"
         horiz_marks.append(
             {
                 "yAxis": round(float(avg_ref), 2),
-                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.3},
-                "label": {
-                    "formatter": f"Avg {float(avg_ref):.1f} FPS",
-                    "position": "insideEndTop",
-                    "color": base_clr,
-                    "fontFamily": MONO_FONT,
-                    "fontSize": fs["mark_label"],
-                },
+                "lineStyle": _metric_mark_line_style(pal, disp_clr, line_type="dashed", width=1.8),
+                "label": _metric_mark_label(pal, avg_lbl, disp_clr, position="insideEndTop"),
             }
         )
+    if has_dual and isinstance(present_fps_stats, dict):
+        p_avg_ref = present_fps_stats.get("avg_fps") or present_fps_stats.get("median")
+        if p_avg_ref is not None and (avg_ref is None or abs(float(p_avg_ref) - float(avg_ref)) >= 1.5):
+            ref_y.append(float(p_avg_ref))
+            horiz_marks.append(
+                {
+                    "yAxis": round(float(p_avg_ref), 2),
+                    "lineStyle": _metric_mark_line_style(pal, pres_lbl_clr, line_type="dashed", width=1.6),
+                    "label": _metric_mark_label(
+                        pal, f"Present Avg {float(p_avg_ref):.1f} FPS", pres_lbl_clr, position="insideStartTop"
+                    ),
+                }
+            )
 
     ov_series = _build_overlay_echart_series(overlay_traces)
+    raw_fps_all = np.concatenate(raw_fps_chunks) if raw_fps_chunks else raw_fps_full
     y_min, y_max = resolve_primary_y_axis_bounds(
         primary_y_vals,
         kind="framerate",
         y_scale=y_scale,
-        raw_primary_vals=raw_fps_full,
+        raw_primary_vals=raw_fps_all,
         overlay_traces=overlay_traces,
         ref_vals=ref_y,
     )
     visible_horiz_marks = _filter_y_marklines(horiz_marks, y_min, y_max)
 
-    max_x = max(0.5, float(ts_s[-1])) if ts_s.size > 0 else 1.0
-    primary_name = f"Smoothed FPS ({int(win_ms)} ms)" if use_smooth else "Raw FPS"
+    max_x_vals = [float(ts_s[-1])] if ts_s.size > 0 else [1.0]
+    if has_dual and p_ts_s.size > 0:
+        max_x_vals.append(float(p_ts_s[-1]))
+    max_x = max(0.5, max(max_x_vals))
+
+    if has_dual:
+        primary_name = f"Display FPS ({int(win_ms)} ms)" if use_smooth else "Display FPS"
+        present_name = f"Present FPS ({int(win_ms)} ms)" if use_smooth else "Present FPS"
+        raw_disp_name = "Raw Display FPS"
+        raw_pres_name = "Raw Present FPS"
+    else:
+        primary_name = f"Smoothed FPS ({int(win_ms)} ms)" if use_smooth else "Raw FPS"
+        present_name = ""
+        raw_disp_name = "Raw FPS"
+        raw_pres_name = ""
 
     series_list: list[dict[str, Any]] = []
     legend_names: list[str] = [primary_name]
+    if has_dual and pres_smooth_pts:
+        if show_raw_trace and use_smooth and pres_raw_pts:
+            series_list.append(
+                {
+                    "name": raw_pres_name,
+                    "type": "line",
+                    "data": pres_raw_pts,
+                    "showSymbol": False,
+                    "symbol": "none",
+                    "clip": True,
+                    "silent": True,
+                    "emphasis": {"disabled": True},
+                    "lineStyle": {"color": pres_clr, "width": 1.0, "opacity": 0.20},
+                    "itemStyle": {"color": pres_clr},
+                    "z": 2,
+                }
+            )
+        series_list.append(
+            {
+                "name": present_name,
+                "type": "line",
+                "data": pres_smooth_pts,
+                "showSymbol": False,
+                "symbol": "none",
+                "clip": True,
+                "silent": True,
+                "emphasis": {"disabled": True},
+                "lineStyle": {"color": pres_clr, "width": 1.7 if use_smooth else 1.25, "opacity": 0.86 if use_smooth else 0.72},
+                "itemStyle": {"color": pres_clr},
+                "z": 5,
+            }
+        )
+        legend_names.append(present_name)
     if show_raw_trace and use_smooth and raw_pts:
         series_list.append(
             {
-                "name": "Raw FPS",
+                "name": raw_disp_name,
                 "type": "line",
                 "data": raw_pts,
                 "showSymbol": False,
+                "symbol": "none",
                 "clip": True,
                 "silent": True,
-                "lineStyle": {"color": base_clr, "width": 1.0, "opacity": 0.22},
-                "itemStyle": {"color": base_clr},
+                "emphasis": {"disabled": True},
+                "lineStyle": {"color": disp_clr, "width": 1.0, "opacity": 0.22},
+                "itemStyle": {"color": disp_clr},
                 "z": 2,
             }
         )
-        legend_names.append("Raw FPS")
+        legend_names.append(raw_disp_name)
+    if has_dual and show_raw_trace and use_smooth and pres_raw_pts:
+        legend_names.append(raw_pres_name)
 
     series_list.append(
         {
@@ -3373,10 +3873,13 @@ def build_run_framerate_scatter_option(
             "type": "line",
             "data": smooth_pts,
             "showSymbol": False,
+            "symbol": "none",
             "clip": True,
-            "lineStyle": {"color": base_clr, "width": 2.0 if use_smooth else 1.4, "opacity": 0.96 if use_smooth else 0.78},
-            "itemStyle": {"color": base_clr},
-            "markLine": {"silent": True, "symbol": "none", "data": visible_horiz_marks},
+            "silent": True,
+            "emphasis": {"disabled": True},
+            "lineStyle": {"color": disp_clr, "width": 2.0 if use_smooth else 1.4, "opacity": 0.96 if use_smooth else 0.78},
+            "itemStyle": {"color": disp_clr},
+            "markLine": {"silent": True, "symbol": "none", "z": 20, "data": visible_horiz_marks},
             "z": 6,
         }
     )
@@ -3385,16 +3888,18 @@ def build_run_framerate_scatter_option(
         legend_names.append(str(ov_s["name"]))
 
     has_legend = len(legend_names) > 1
+    y_title = "Framerate (FPS)" if has_dual else f"{source_label} Framerate (FPS)"
     opt: dict[str, Any] = {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 160,
+        "animationDurationUpdate": 0,
         "grid": {"left": 56, "right": 22, "top": 56 if has_legend else 32, "bottom": 30},
         "tooltip": echart_tooltip(
             pal,
             trigger="axis",
             formatter_js=_axis_tooltip_js(fs, pal, primary_unit="FPS", x_kind="seconds"),
-            axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+            axis_pointer={"type": "line", "animation": False, "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
         ),
         "xAxis": {
             **echart_value_axis(
@@ -3408,6 +3913,7 @@ def build_run_framerate_scatter_option(
                 name_gap=20,
                 name_font_size=fs["axis_name"],
             ),
+            "axisPointer": _fast_hover_axis_pointer(),
             "axisLabel": {
                 "color": pal["text_muted"],
                 "fontFamily": MONO_FONT,
@@ -3417,7 +3923,7 @@ def build_run_framerate_scatter_option(
         },
         "yAxis": echart_value_axis(
             pal,
-            name=f"{source_label} Framerate (FPS)",
+            name=y_title,
             min_val=y_min,
             max_val=y_max,
             show_grid=True,
@@ -3445,37 +3951,50 @@ def build_run_frametime_option(
     source_label: str = "Display",
     frametime_array: np.ndarray | None = None,
     frametime_elapsed_s: np.ndarray | None = None,
+    present_frametime_array: np.ndarray | None = None,
+    present_frametime_elapsed_s: np.ndarray | None = None,
+    present_fps_stats: dict[str, Any] | None = None,
     overlay_traces: list[dict[str, Any]] | None = None,
     strip_traces: list[dict[str, Any]] | None = None,
     y_scale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build an ECharts single-run unfiltered Frametime (ms) chart for Workbench Level 3."""
-    base_clr = pal["accent"]
+    """Build an ECharts single-run unfiltered Frametime (ms) chart for Workbench Level 3.
+
+    Integrates Present Frametime (blue, spike-preserving envelope) and Display Frametime (green, on top)
+    in a single CapFrameX-style chart whenever both series are present.
+    """
     fs = _fonts(pal)
     ts_s, ft_ms = _run_full_frametime_arrays(
         {"frametime_array": frametime_array, "frametime_elapsed_s": frametime_elapsed_s},
         fps_samples,
     )
+    p_ts_s, p_ft_ms = _extract_present_arrays(None, present_frametime_array, present_frametime_elapsed_s)
+    has_dual = ft_ms.size > 0 and p_ft_ms.size > 0
+    pres_clr = pal["accent"]
+    pres_lbl_clr = pal.get("info_text", pres_clr)
+    disp_clr = pal.get("display_trace", "#FFFFFF") if has_dual else pal["accent"]
+
     n = int(ft_ms.size)
     if n == 0:
         return {
             "backgroundColor": pal["surface"],
             "textStyle": {"fontFamily": SANS_FONT},
             "xAxis": echart_value_axis(pal, name="Elapsed Time (s)", min_val=0.0, max_val=1.0),
-            "yAxis": echart_value_axis(pal, name=f"{source_label} Frametime (ms)", min_val=0.0, max_val=33.3),
+            "yAxis": echart_value_axis(pal, name="Frametime (ms)", min_val=0.0, max_val=33.3),
             "series": [],
         }
 
-    step = max(1, n // 1600)
-    if step > 1 and n > 2:
-        idxs = np.arange(0, n, step, dtype=np.int64)
-        if idxs[-1] != n - 1:
-            idxs = np.append(idxs, n - 1)
-    else:
-        idxs = np.arange(n, dtype=np.int64)
+    idxs = _minmax_sample_indices(ft_ms, max_points=2000)
+    disp_pts = [[round(float(ts_s[i]), 3), round(float(ft_ms[i]), 3)] for i in idxs.tolist()]
+    y_vals = [pt[1] for pt in disp_pts]
+    raw_ft_chunks: list[np.ndarray] = [ft_ms]
 
-    line_pts = [[round(float(ts_s[i]), 3), round(float(ft_ms[i]), 3)] for i in idxs.tolist()]
-    y_vals = [pt[1] for pt in line_pts]
+    pres_pts: list[list[float]] = []
+    if has_dual:
+        raw_ft_chunks.append(p_ft_ms)
+        p_idxs = _minmax_sample_indices(p_ft_ms, max_points=2400)
+        pres_pts = [[round(float(p_ts_s[i]), 3), round(float(p_ft_ms[i]), 3)] for i in p_idxs.tolist()]
+        y_vals.extend(pt[1] for pt in pres_pts)
 
     horiz_marks: list[dict[str, Any]] = []
     ref_y: list[float] = []
@@ -3483,76 +4002,108 @@ def build_run_frametime_option(
     p99_ft = fps_stats.get("p99_ft_ms")
     if avg_ft is not None:
         ref_y.append(float(avg_ft))
+        mean_lbl = f"Display Mean {float(avg_ft):.2f} ms" if has_dual else f"Mean {float(avg_ft):.2f} ms"
         horiz_marks.append(
             {
                 "yAxis": round(float(avg_ft), 3),
-                "lineStyle": {"type": "dashed", "color": base_clr, "width": 1.3},
-                "label": {
-                    "formatter": f"Mean {float(avg_ft):.2f} ms",
-                    "position": "insideEndTop",
-                    "color": base_clr,
-                    "fontFamily": MONO_FONT,
-                    "fontSize": fs["mark_label"],
-                },
+                "lineStyle": _metric_mark_line_style(pal, disp_clr, line_type="dashed", width=1.8),
+                "label": _metric_mark_label(pal, mean_lbl, disp_clr, position="insideEndBottom"),
             }
         )
+    if has_dual and isinstance(present_fps_stats, dict):
+        p_avg_ft = present_fps_stats.get("avg_ft_ms")
+        if p_avg_ft is not None and (avg_ft is None or abs(float(p_avg_ft) - float(avg_ft)) >= 0.15):
+            ref_y.append(float(p_avg_ft))
+            horiz_marks.append(
+                {
+                    "yAxis": round(float(p_avg_ft), 3),
+                    "lineStyle": _metric_mark_line_style(pal, pres_lbl_clr, line_type="dashed", width=1.6),
+                    "label": _metric_mark_label(
+                        pal, f"Present Mean {float(p_avg_ft):.2f} ms", pres_lbl_clr, position="insideStartTop"
+                    ),
+                }
+            )
     if p99_ft is not None:
         ref_y.append(float(p99_ft))
         horiz_marks.append(
             {
                 "yAxis": round(float(p99_ft), 3),
-                "lineStyle": {"type": "dotted", "color": pal["warning"], "width": 1.2},
-                "label": {
-                    "formatter": f"P99 {float(p99_ft):.2f} ms",
-                    "position": "insideEndTop",
-                    "color": pal["warning"],
-                    "fontFamily": MONO_FONT,
-                    "fontSize": fs["mark_label"],
-                },
+                "lineStyle": _metric_mark_line_style(pal, pal["warning"], line_type="dotted", width=1.8),
+                "label": _metric_mark_label(pal, f"P99 {float(p99_ft):.2f} ms", pal["warning"], position="insideEndTop"),
             }
         )
 
     ov_series = _build_overlay_echart_series(overlay_traces)
+    raw_ft_all = np.concatenate(raw_ft_chunks) if raw_ft_chunks else ft_ms
     y_min, y_max = resolve_primary_y_axis_bounds(
         y_vals,
         kind="frametime",
         y_scale=y_scale,
-        raw_primary_vals=ft_ms,
+        raw_primary_vals=raw_ft_all,
         overlay_traces=overlay_traces,
         ref_vals=ref_y,
     )
     visible_horiz_marks = _filter_y_marklines(horiz_marks, y_min, y_max)
-    max_x = max(0.5, float(ts_s[-1])) if ts_s.size > 0 else 1.0
+    max_x_vals = [float(ts_s[-1])] if ts_s.size > 0 else [1.0]
+    if has_dual and p_ts_s.size > 0:
+        max_x_vals.append(float(p_ts_s[-1]))
+    max_x = max(0.5, max(max_x_vals))
 
-    series_list: list[dict[str, Any]] = [
+    series_list: list[dict[str, Any]] = []
+    legend_names: list[str] = []
+    if has_dual and pres_pts:
+        series_list.append(
+            {
+                "name": "Present Frametime",
+                "type": "line",
+                "data": pres_pts,
+                "showSymbol": False,
+                "symbol": "none",
+                "clip": True,
+                "silent": True,
+                "emphasis": {"disabled": True},
+                "lineStyle": {"color": pres_clr, "width": 1.1, "opacity": 0.68},
+                "itemStyle": {"color": pres_clr},
+                "z": 4,
+            }
+        )
+        legend_names.append("Present Frametime")
+
+    disp_name = "Display Frametime" if has_dual else "Frametime"
+    series_list.append(
         {
-            "name": "Frametime",
+            "name": disp_name,
             "type": "line",
-            "data": line_pts,
+            "data": disp_pts,
             "showSymbol": False,
+            "symbol": "none",
             "clip": True,
-            "lineStyle": {"color": base_clr, "width": 1.35, "opacity": 0.78 if ov_series else 0.85},
-            "itemStyle": {"color": base_clr},
-            "markLine": {"silent": True, "symbol": "none", "data": visible_horiz_marks},
-            "z": 5,
+            "silent": True,
+            "emphasis": {"disabled": True},
+            "lineStyle": {"color": disp_clr, "width": 1.75 if has_dual else 1.35, "opacity": 0.98 if has_dual else (0.78 if ov_series else 0.85)},
+            "itemStyle": {"color": disp_clr},
+            "markLine": {"silent": True, "symbol": "none", "z": 20, "data": visible_horiz_marks},
+            "z": 6,
         }
-    ]
-    legend_names = ["Frametime"]
+    )
+    legend_names.append(disp_name)
     for ov_s in ov_series:
         series_list.append(ov_s)
         legend_names.append(str(ov_s["name"]))
 
     has_legend = len(legend_names) > 1
+    y_title = "Frametime (ms)" if has_dual else f"{source_label} Frametime (ms)"
     opt: dict[str, Any] = {
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 160,
+        "animationDurationUpdate": 0,
         "grid": {"left": 56, "right": 22, "top": 56 if has_legend else 32, "bottom": 30},
         "tooltip": echart_tooltip(
             pal,
             trigger="axis",
             formatter_js=_axis_tooltip_js(fs, pal, primary_unit="ms", x_kind="seconds"),
-            axis_pointer={"type": "line", "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
+            axis_pointer={"type": "line", "animation": False, "lineStyle": {"color": pal["spine"], "type": "dashed", "width": 1}},
         ),
         "xAxis": {
             **echart_value_axis(
@@ -3566,6 +4117,7 @@ def build_run_frametime_option(
                 name_gap=20,
                 name_font_size=fs["axis_name"],
             ),
+            "axisPointer": _fast_hover_axis_pointer(),
             "axisLabel": {
                 "color": pal["text_muted"],
                 "fontFamily": MONO_FONT,
@@ -3575,7 +4127,7 @@ def build_run_frametime_option(
         },
         "yAxis": echart_value_axis(
             pal,
-            name=f"{source_label} Frametime (ms)",
+            name=y_title,
             min_val=y_min,
             max_val=y_max,
             show_grid=True,
@@ -4481,24 +5033,30 @@ def build_compare_lines_option(
             y_decimals=2,
         ),
         "dataZoom": data_zoom,
-        "xAxis": echart_value_axis(
-            pal,
-            name=str(line_data.get("x_label") or "Time (s)"),
-            min_val=0,
-            max_val=round(max_x, 2),
-            show_grid=True,
-            show_axis_line=True,
-            name_location="middle",
-            name_gap=20,
-        ),
-        "yAxis": echart_value_axis(
-            pal,
-            name=str(line_data.get("y_label") or "ms"),
-            min_val=y_lo,
-            max_val=y_hi,
-            show_grid=True,
-            show_axis_line=True,
-        ),
+        "xAxis": {
+            **echart_value_axis(
+                pal,
+                name=str(line_data.get("x_label") or "Time (s)"),
+                min_val=0,
+                max_val=round(max_x, 2),
+                show_grid=True,
+                show_axis_line=True,
+                name_location="middle",
+                name_gap=20,
+            ),
+            "axisPointer": _fast_hover_axis_pointer(),
+        },
+        "yAxis": {
+            **echart_value_axis(
+                pal,
+                name=str(line_data.get("y_label") or "ms"),
+                min_val=y_lo,
+                max_val=y_hi,
+                show_grid=True,
+                show_axis_line=True,
+            ),
+            "axisPointer": _fast_hover_axis_pointer(),
+        },
         "series": series,
     }
 

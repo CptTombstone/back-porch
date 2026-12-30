@@ -25,6 +25,13 @@ from analysis.settings import (
     normalize_legacy_model_variant,
     resolve_effective_settings,
 )
+from capture.hw_snapshot import (
+    COMPONENT_DOMAIN_ORDER,
+    COMPONENT_DOMAIN_SHORT,
+    format_component_profile_badge,
+    resolve_effective_profiles,
+)
+from db import get_profiles_for_cases
 from capture.process_identity import (
     CaptureProcessSnapshot,
     ProcessIdentity,
@@ -50,6 +57,18 @@ CANONICAL_QUEUE_FACTORS: tuple[tuple[str, str, str], ...] = (
     ("frame_cap", "Frame Cap", "environment"),
     ("driver_version", "GPU Driver", "environment"),
     ("input_method", "Input Method", "environment"),
+    # Component Profiles & Resolved Clocks
+    ("mb_profile", "Motherboard Profile", "hardware"),
+    ("ram_profile", "RAM Profile", "hardware"),
+    ("cpu_profile", "CPU Profile", "hardware"),
+    ("gpu_profile", "GPU Profile", "hardware"),
+    ("ram_mts", "RAM Speed", "hardware"),
+    ("effective_ram_mts", "Effective RAM Speed", "hardware"),
+    ("uclk_mode", "UCLK:MCLK", "hardware"),
+    ("fclk_mhz", "FCLK", "hardware"),
+    ("bclk_mhz", "BCLK", "hardware"),
+    ("bclk_mode", "BCLK Mode", "hardware"),
+    ("bios_version", "BIOS Version", "hardware"),
     # Pipeline / Tech Stack
     ("fg_preset", "FG Preset", "pipeline"),
     ("fg_model", "FG Model", "pipeline"),
@@ -64,6 +83,17 @@ _CANONICAL_FACTOR_META: dict[str, tuple[str, str]] = {
 }
 
 _DISAMBIGUATION_PRIORITY: tuple[str, ...] = (
+    "ram_profile",
+    "cpu_profile",
+    "gpu_profile",
+    "mb_profile",
+    "effective_ram_mts",
+    "ram_mts",
+    "uclk_mode",
+    "fclk_mhz",
+    "bclk_mhz",
+    "bclk_mode",
+    "bios_version",
     "fg_preset",
     "fg_model",
     "recon_preset",
@@ -206,7 +236,11 @@ def normalize_group_by_factors(raw: Any) -> list[str]:
         key = str(entry or "").strip()
         if not key or key in seen:
             continue
-        if key in _CANONICAL_FACTOR_META or (key.startswith("setting:") and len(key) > len("setting:")):
+        if (
+            key in _CANONICAL_FACTOR_META
+            or (key.startswith("setting:") and len(key) > len("setting:"))
+            or (key.startswith("profile:") and key.count(":") >= 2)
+        ):
             seen.add(key)
             out.append(key)
     return out
@@ -225,12 +259,65 @@ def factor_display_label(
         if setting_labels and skey in setting_labels and setting_labels[skey].strip():
             return setting_labels[skey].strip()
         return format_setting_label(skey)
+    if key.startswith("profile:"):
+        parts = key.split(":", 2)
+        if len(parts) == 3 and parts[1] and parts[2]:
+            d_short = COMPONENT_DOMAIN_SHORT.get(parts[1].lower(), parts[1].upper())
+            return f"{d_short} {format_setting_label(parts[2])}"
     return key
 
 
 # ---------------------------------------------------------------------------
 # Factor Auto-Discovery & Extraction (Pure Logic)
 # ---------------------------------------------------------------------------
+
+
+def _case_component_profiles(case: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    cp = case.get("component_profiles")
+    return cp if isinstance(cp, dict) else {}
+
+
+def _case_resolved_profiles(case: dict[str, Any]) -> dict[str, Any]:
+    pre = case.get("resolved_profiles")
+    if isinstance(pre, dict) and "nominal" in pre and "effective" in pre:
+        return pre
+    return resolve_effective_profiles(_case_component_profiles(case))
+
+
+def _case_profile_extras(case: dict[str, Any]) -> dict[tuple[str, str], Any]:
+    out: dict[tuple[str, str], Any] = {}
+    for dom in COMPONENT_DOMAIN_ORDER:
+        prof = _case_component_profiles(case).get(dom)
+        if not isinstance(prof, dict):
+            continue
+        raw = prof.get("extra_json")
+        parsed: dict[str, Any] = {}
+        if isinstance(raw, dict):
+            parsed = raw
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except Exception:
+                parsed = {}
+        for k, v in parsed.items():
+            if str(k).strip() and v not in (None, ""):
+                out[(dom, str(k).strip())] = v
+    return out
+
+
+def _fmt_mhz_val(raw: Any) -> str:
+    if raw in (None, "") or isinstance(raw, bool):
+        return "None"
+    try:
+        fv = float(raw)
+    except (TypeError, ValueError):
+        return "None"
+    if fv <= 0:
+        return "None"
+    num = str(int(round(fv))) if abs(fv - round(fv)) < 1e-6 else f"{fv:g}"
+    return f"{num} MHz"
 
 
 def _case_effective_settings(case: dict[str, Any]) -> dict[str, Any]:
@@ -340,6 +427,73 @@ def extract_case_factor_value(case: dict[str, Any], factor_key: str) -> str:
     if key == "input_method":
         val = stimulus_label(case.get("input_stimulus"), case.get("input_action")).strip()
         return val or "None"
+
+    _dom_key_map = {
+        "mb_profile": "motherboard",
+        "ram_profile": "ram",
+        "cpu_profile": "cpu",
+        "gpu_profile": "gpu",
+    }
+    if key in _dom_key_map:
+        dom = _dom_key_map[key]
+        prof = _case_component_profiles(case).get(dom)
+        if not isinstance(prof, dict):
+            return "None"
+        badge = format_component_profile_badge(prof, domain=dom).strip()
+        return badge or "None"
+
+    if key == "ram_mts":
+        rm = (_case_resolved_profiles(case).get("nominal") or {}).get("ram_mts")
+        if rm in (None, "") or isinstance(rm, bool):
+            return "None"
+        try:
+            ri = int(round(float(rm)))
+            return f"{ri} MT/s" if ri > 0 else "None"
+        except (TypeError, ValueError):
+            return "None"
+
+    if key == "effective_ram_mts":
+        rm = (_case_resolved_profiles(case).get("effective") or {}).get("ram_mts")
+        if rm in (None, "") or isinstance(rm, bool):
+            return "None"
+        try:
+            ri = int(round(float(rm)))
+            return f"{ri} MT/s" if ri > 0 else "None"
+        except (TypeError, ValueError):
+            return "None"
+
+    if key == "uclk_mode":
+        val = str((_case_resolved_profiles(case).get("nominal") or {}).get("uclk_mclk_ratio") or "").strip()
+        return val or "None"
+
+    if key == "fclk_mhz":
+        return _fmt_mhz_val((_case_resolved_profiles(case).get("effective") or {}).get("fclk_mhz"))
+
+    if key == "bclk_mhz":
+        return _fmt_mhz_val((_case_resolved_profiles(case).get("nominal") or {}).get("bclk_mhz"))
+
+    if key == "bclk_mode":
+        bm = str((_case_resolved_profiles(case).get("nominal") or {}).get("bclk_mode") or "").strip().lower()
+        if bm == "async_eclk":
+            return "Async eCLK"
+        if bm == "sync":
+            return "Sync BCLK"
+        return "None"
+
+    if key == "bios_version":
+        val = str((_case_resolved_profiles(case).get("nominal") or {}).get("bios_version") or "").strip()
+        return val or "None"
+
+    if key.startswith("profile:"):
+        parts = key.split(":", 2)
+        if len(parts) != 3:
+            return "None"
+        dom, pkey = parts[1].strip().lower(), parts[2].strip()
+        ex = _case_profile_extras(case)
+        if (dom, pkey) not in ex:
+            return "None"
+        val_txt = format_setting_value(ex[(dom, pkey)]).strip()
+        return val_txt or "None"
 
     if key == "fg_preset":
         vals: list[str] = []
@@ -469,6 +623,22 @@ def discover_varying_queue_factors(
                     distinct_values=_sort_distinct_factor_values(vals),
                 )
             )
+
+    all_prof_extras: set[tuple[str, str]] = set()
+    for c in cases:
+        all_prof_extras.update(_case_profile_extras(c).keys())
+    for dom, pkey in sorted(all_prof_extras, key=lambda pair: (COMPONENT_DOMAIN_ORDER.index(pair[0]) if pair[0] in COMPONENT_DOMAIN_ORDER else 9, pair[1].lower())):
+        fkey = f"profile:{dom}:{pkey}"
+        vals = {extract_case_factor_value(c, fkey) for c in cases}
+        if len(vals) > 1:
+            found.append(
+                QueueFactorOption(
+                    key=fkey,
+                    label=factor_display_label(fkey),
+                    category="hardware",
+                    distinct_values=_sort_distinct_factor_values(vals),
+                )
+            )
     return found
 
 
@@ -528,8 +698,32 @@ def _format_disambiguation_token(
     lbl = factor_display_label(factor_key, setting_labels=setting_labels)
     if value == "None":
         return f"No {lbl}"
-    if factor_key in ("fg_preset", "recon_preset", "scene", "fg_model", "recon_mode", "fg_mode", "sync_mode", "frame_cap"):
+    if factor_key in (
+        "fg_preset",
+        "recon_preset",
+        "scene",
+        "fg_model",
+        "recon_mode",
+        "fg_mode",
+        "sync_mode",
+        "frame_cap",
+        "mb_profile",
+        "ram_profile",
+        "cpu_profile",
+        "gpu_profile",
+        "ram_mts",
+        "effective_ram_mts",
+        "bclk_mode",
+    ):
         return value
+    if factor_key == "uclk_mode":
+        return f"UCLK {value}"
+    if factor_key == "fclk_mhz":
+        return f"FCLK {value}"
+    if factor_key == "bclk_mhz":
+        return f"BCLK {value}"
+    if factor_key == "bios_version":
+        return f"BIOS {value}"
     if factor_key == "driver_version":
         return f"Driver {value}"
     if factor_key == "app_version":
@@ -592,10 +786,16 @@ def format_queue_step_label(
             if fk not in cand_keys:
                 cand_keys.append(fk)
         peer_skeys: set[str] = set()
+        peer_pkeys: set[tuple[str, str]] = set()
         for p in unique_peers:
             peer_skeys.update(_case_effective_settings(p).keys())
+            peer_pkeys.update(_case_profile_extras(p).keys())
         for sk in sorted(peer_skeys):
             fkey = f"setting:{sk}"
+            if fkey not in cand_keys:
+                cand_keys.append(fkey)
+        for dom, pk in sorted(peer_pkeys):
+            fkey = f"profile:{dom}:{pk}"
             if fkey not in cand_keys:
                 cand_keys.append(fkey)
 
@@ -944,6 +1144,7 @@ def _load_project_case_meta_conn(
 
     case_ids = [int(r["id"]) for r in tc_rows]
     app_ids = sorted({int(r["application_id"]) for r in tc_rows})
+    profiles_by_case = get_profiles_for_cases(conn, case_ids)
 
     stacks: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for i in range(0, len(case_ids), 500):
@@ -1033,6 +1234,8 @@ def _load_project_case_meta_conn(
             "input_stimulus": r["input_stimulus"],
             "input_action": r["input_action"],
             "effective_settings": eff_settings,
+            "component_profiles": profiles_by_case.get(cid, {}),
+            "resolved_profiles": resolve_effective_profiles(profiles_by_case.get(cid, {})),
             "tech_stack": st,
             "run_count": int(r["run_count"] or 0),
         }

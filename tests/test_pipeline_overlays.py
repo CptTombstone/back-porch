@@ -352,8 +352,10 @@ class TestOverlayDiscoveryAndChartBuilders(unittest.TestCase):
                     overlay_traces=l2_ov_fps,
                 )
                 series_names = [s["name"] for s in opt_default["series"]]
-                self.assertIn("Smoothed FPS (1000 ms)", series_names)
-                self.assertNotIn("Raw FPS", series_names)
+                self.assertIn("Display FPS (1000 ms)", series_names)
+                self.assertIn("Present FPS (1000 ms)", series_names)
+                self.assertNotIn("Raw Display FPS", series_names)
+                self.assertNotIn("Raw Present FPS", series_names)
                 self.assertIn("SC Render Thread Ceiling", series_names)
                 # Game is ~100 FPS; 2.8 ms Render Thread ceiling (~357 FPS) MUST NOT crush Y-axis max!
                 self.assertLessEqual(float(opt_default["yAxis"]["max"]), 140.0)
@@ -361,7 +363,7 @@ class TestOverlayDiscoveryAndChartBuilders(unittest.TestCase):
                 ov_s = next(s for s in opt_default["series"] if s["name"] == "SC Render Thread Ceiling")
                 self.assertTrue(ov_s["clip"])
 
-                # With show_raw_trace=True, Raw FPS appears underneath with low opacity
+                # With show_raw_trace=True, Raw Display & Raw Present FPS appear underneath with low opacity
                 opt_raw = build_case_framerate_timeline_option(
                     rwf,
                     data["aggregate_framerate_stats"],
@@ -369,8 +371,9 @@ class TestOverlayDiscoveryAndChartBuilders(unittest.TestCase):
                     fps_window_ms=1000.0,
                     show_raw_trace=True,
                 )
-                raw_s = next(s for s in opt_raw["series"] if s["name"] == "Raw FPS")
+                raw_s = next(s for s in opt_raw["series"] if s["name"] == "Raw Display FPS")
                 self.assertLessEqual(float(raw_s["lineStyle"]["opacity"]), 0.25)
+                self.assertIn("Raw Present FPS", [s["name"] for s in opt_raw["series"]])
 
                 # L2 Frametime & L3 Framerate/Frametime builders succeed cleanly with overlays
                 l2_ov_ft = build_l2_overlay_series(layout, chs_loaded, traces, mode="frametime")

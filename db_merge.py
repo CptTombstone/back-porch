@@ -30,17 +30,21 @@ from typing import Any
 from analysis.settings import canonical_json_str
 from catalog_sync import _cfg_identity_tuple
 from db import (
+    COMPONENT_SATELLITE_FIELDS,
+    COMPONENT_SATELLITE_TABLES,
     EXPECTED_SCHEMA_VERSION,
     PROVENANCE_TABLES,
     SCHEMA_PATH,
     backup_sqlite_db,
     build_pipeline_config_slug,
     bump_db_mutation_version,
+    compute_component_profile_hash,
     deduplicate_catalog_slug,
     get_db_instance_id,
     get_db_local_author_id,
     init_db,
     iter_id_chunks,
+    normalize_component_satellite,
     resolve_db_path,
     set_db_meta,
     slugify_catalog_key,
@@ -126,6 +130,8 @@ class MergeReport:
     captures_added: int = 0
     captures_skipped: int = 0
     satellites_copied: int = 0
+    hw_snapshots_added: int = 0
+    component_profiles_added: int = 0
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -145,6 +151,8 @@ class ExportReport:
     runs_exported: int = 0
     captures_exported: int = 0
     satellites_exported: int = 0
+    hw_snapshots_exported: int = 0
+    component_profiles_exported: int = 0
     output_bytes: int = 0
     warnings: list[str] = field(default_factory=list)
 
@@ -186,6 +194,9 @@ def _schema_needs_migration(conn: sqlite3.Connection) -> tuple[bool, str]:
 
     if "sat_pm_latency" in tables or "sat_cfx_latency" in tables:
         return True, "legacy uncompressed frame latency tables present"
+
+    if "hardware_tuning_profiles" in tables:
+        return True, "legacy hardware_tuning_profiles table present"
 
     for tbl in _CATALOG_SLUG_TABLES:
         if tbl in tables:
@@ -276,7 +287,21 @@ def _target_needs_init(target_path: Path) -> bool:
         with closing(sqlite3.connect(_sqlite_ro_uri(target_path), uri=True, timeout=30.0)) as conn:
             conn.row_factory = sqlite3.Row
             needs, _ = _schema_needs_migration(conn)
-            return needs
+            if needs:
+                return True
+            tables = _table_names(conn, "main")
+            if (
+                "hardware_snapshots" not in tables
+                or "component_profiles" not in tables
+                or "lnk_test_case_profile" not in tables
+                or "hardware_tuning_profiles" in tables
+            ):
+                return True
+            if "hw_snapshot_hash" not in set(_table_columns(conn, "test_run", "main")):
+                return True
+            if "hw_tuning_id" in set(_table_columns(conn, "test_case", "main")):
+                return True
+            return False
     except Exception:
         return True
 
@@ -327,6 +352,8 @@ def _compute_selected_scope(
             "tech_cfg_ids": set(),
             "tech_ids": set(),
             "author_ids": set(),
+            "hw_snapshot_hashes": set(),
+            "component_profile_ids": set(),
         }
 
     proj_rows = _fetch_chunked_rows(
@@ -360,6 +387,8 @@ def _compute_selected_scope(
             "tech_cfg_ids": set(),
             "tech_ids": set(),
             "author_ids": author_ids,
+            "hw_snapshot_hashes": set(),
+            "component_profile_ids": set(),
         }
 
     tc_rows = _fetch_chunked_rows(
@@ -382,6 +411,7 @@ def _compute_selected_scope(
     sys_ids: set[int] = set()
     disp_ids: set[int] = set()
     periph_ids: set[int] = set()
+    component_profile_ids: set[int] = set()
 
     for r in tc_rows:
         if r["author_id"]:
@@ -407,7 +437,9 @@ def _compute_selected_scope(
     tech_ids: set[int] = set()
     run_ids: set[int] = set()
     capture_ids: set[int] = set()
+    hw_snapshot_hashes: set[str] = set()
 
+    src_tables = _table_names(conn, "src")
     if case_ids:
         sorted_case_ids = sorted(case_ids)
         for r in _fetch_chunked_rows(
@@ -417,14 +449,27 @@ def _compute_selected_scope(
         ):
             tech_cfg_ids.add(int(r["tech_config_id"]))
 
-        for r in _fetch_chunked_rows(
-            conn,
-            "SELECT id, author_id FROM src.test_run WHERE test_case_id IN ({ph});",
-            sorted_case_ids,
-        ):
+        if "lnk_test_case_profile" in src_tables:
+            for r in _fetch_chunked_rows(
+                conn,
+                "SELECT component_profile_id FROM src.lnk_test_case_profile WHERE test_case_id IN ({ph});",
+                sorted_case_ids,
+            ):
+                component_profile_ids.add(int(r["component_profile_id"]))
+
+        src_run_cols = set(_table_columns(conn, "test_run", "src"))
+        has_hw_snap_col = "hw_snapshot_hash" in src_run_cols
+        run_select = (
+            "SELECT id, author_id, hw_snapshot_hash FROM src.test_run WHERE test_case_id IN ({ph});"
+            if has_hw_snap_col
+            else "SELECT id, author_id FROM src.test_run WHERE test_case_id IN ({ph});"
+        )
+        for r in _fetch_chunked_rows(conn, run_select, sorted_case_ids):
             run_ids.add(int(r["id"]))
             if r["author_id"]:
                 author_ids.add(str(r["author_id"]))
+            if has_hw_snap_col and r["hw_snapshot_hash"]:
+                hw_snapshot_hashes.add(str(r["hw_snapshot_hash"]).strip())
 
     if run_ids:
         for r in _fetch_chunked_rows(
@@ -459,6 +504,18 @@ def _compute_selected_scope(
         ):
             tech_ids.add(int(r["technology_id"]))
 
+    # Collect system_profiles and authors referenced by selected component_profiles
+    if component_profile_ids and "component_profiles" in src_tables:
+        for r in _fetch_chunked_rows(
+            conn,
+            "SELECT hardware_id, author_id FROM src.component_profiles WHERE id IN ({ph});",
+            sorted(component_profile_ids),
+        ):
+            if r["hardware_id"] is not None:
+                sys_ids.add(int(r["hardware_id"]))
+            if r["author_id"]:
+                author_ids.add(str(r["author_id"]))
+
     # Collect authors referenced by selected Tier 2 hardware rows
     for tbl, id_set in (
         ("operating_system", os_ids),
@@ -492,6 +549,8 @@ def _compute_selected_scope(
         "tech_cfg_ids": tech_cfg_ids,
         "tech_ids": tech_ids,
         "author_ids": author_ids,
+        "hw_snapshot_hashes": hw_snapshot_hashes,
+        "component_profile_ids": component_profile_ids,
     }
 
 
@@ -1118,11 +1177,144 @@ def _copy_capture_satellites(
     return copied
 
 
+def _merge_component_profiles(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    hw_maps: dict[str, dict[int, int]],
+    known_authors: set[str],
+    report: MergeReport,
+) -> dict[int, int]:
+    """Conform 4-domain ``component_profiles`` + ``sat_*_profile`` satellites by ``(domain, config_hash)``,
+    disambiguating colliding names cleanly."""
+    main_tables = _table_names(conn, "main")
+    src_tables = _table_names(conn, "src")
+    if "component_profiles" not in main_tables or "component_profiles" not in src_tables:
+        return {}
+
+    is_filtered = scope.get("filtered") is not None
+    src_rows = _select_src_rows(
+        conn,
+        "component_profiles",
+        scope.get("component_profile_ids") if is_filtered else None,
+    )
+    if not src_rows:
+        return {}
+
+    # Batch-load all incoming domain satellites
+    src_sat_by_id: dict[int, dict[str, Any]] = {}
+    src_ids_by_domain: dict[str, list[int]] = {}
+    for r in src_rows:
+        src_ids_by_domain.setdefault(str(r["domain"]), []).append(int(r["id"]))
+    for dom, pids in src_ids_by_domain.items():
+        sat_tbl = COMPONENT_SATELLITE_TABLES.get(dom)
+        if not sat_tbl or sat_tbl not in src_tables:
+            continue
+        fields = COMPONENT_SATELLITE_FIELDS[dom]
+        for srow in _fetch_chunked_rows(
+            conn,
+            f"SELECT * FROM src.{sat_tbl} WHERE component_profile_id IN ({{ph}});",
+            pids,
+        ):
+            sd = dict(srow)
+            pid = int(sd["component_profile_id"])
+            src_sat_by_id[pid] = {f: sd.get(f) for f in fields}
+
+    main_cols = [c for c in _table_columns(conn, "component_profiles", "main") if c != "id"]
+    src_cols = set(_table_columns(conn, "component_profiles", "src"))
+    copy_cols = [c for c in main_cols if c in src_cols]
+
+    ex_rows = [dict(r) for r in conn.execute("SELECT * FROM main.component_profiles;").fetchall()]
+    by_domain_hash: dict[tuple[str, str], int] = {
+        (str(r["domain"]), str(r["config_hash"])): int(r["id"]) for r in ex_rows
+    }
+    used_names_by_domain: dict[str, set[str]] = {}
+    used_uids: set[str] = set()
+    for r in ex_rows:
+        dom = str(r["domain"])
+        used_names_by_domain.setdefault(dom, set()).add(str(r.get("name") or "").strip().lower())
+        if str(r.get("uid") or "").strip():
+            used_uids.add(str(r["uid"]).strip())
+
+    profile_map: dict[int, int] = {}
+    for row in src_rows:
+        src_id = int(row["id"])
+        dom = str(row["domain"]).strip().lower()
+        if dom not in COMPONENT_SATELLITE_TABLES:
+            continue
+        sat_dict = normalize_component_satellite(dom, src_sat_by_id.get(src_id, {}))
+        cfg_hash = compute_component_profile_hash(dom, sat_dict, row.get("extra_json"))
+
+        # 1. Exact (domain, config_hash) deduplication -> idempotent match
+        local_id = by_domain_hash.get((dom, cfg_hash))
+        if local_id is not None:
+            profile_map[src_id] = local_id
+            continue
+
+        # 2. Disambiguate colliding names within the same domain when config differs
+        dom_names = used_names_by_domain.setdefault(dom, set())
+        ins_name = str(row.get("name") or "").strip() or f"{dom.upper()} #{src_id}"
+        if ins_name.lower() in dom_names:
+            cand_name = f"{ins_name} (imported)"
+            n_idx = 2
+            while cand_name.lower() in dom_names:
+                cand_name = f"{ins_name} (imported {n_idx})"
+                n_idx += 1
+            report.warnings.append(
+                f"{dom.capitalize()} profile '{ins_name}' had different parameters than the local profile; "
+                f"saved as '{cand_name}' to avoid conflating profile specs."
+            )
+            ins_name = cand_name
+
+        remapped_hw_id = (
+            hw_maps["system_profile"].get(int(row["hardware_id"]))
+            if row.get("hardware_id") is not None
+            else None
+        )
+        src_uid = str(row.get("uid") or "").strip()
+        payload = {c: row.get(c) for c in copy_cols}
+        payload["domain"] = dom
+        payload["name"] = ins_name
+        payload["config_hash"] = cfg_hash
+        if "hardware_id" in payload:
+            payload["hardware_id"] = remapped_hw_id
+        if "uid" in payload:
+            if not src_uid or src_uid in used_uids:
+                payload["uid"] = generate_uuid4()
+            used_uids.add(str(payload["uid"]))
+        if "author_id" in payload:
+            payload["author_id"] = _ensure_author_present(
+                conn, payload.get("author_id"), known_authors, report
+            )
+        if "created_at" in payload and not payload.get("created_at"):
+            payload["created_at"] = utc_now_iso()
+        if "updated_at" in payload and not payload.get("updated_at"):
+            payload["updated_at"] = payload.get("created_at") or utc_now_iso()
+
+        new_id = _insert_row_returning_id(conn, "component_profiles", payload)
+
+        sat_tbl = COMPONENT_SATELLITE_TABLES[dom]
+        sat_fields = COMPONENT_SATELLITE_FIELDS[dom]
+        all_sat_cols = ("component_profile_id",) + sat_fields
+        ph = ", ".join("?" for _ in all_sat_cols)
+        conn.execute(
+            f"INSERT INTO main.{sat_tbl} ({', '.join(all_sat_cols)}) VALUES ({ph});",
+            [new_id] + [sat_dict[f] for f in sat_fields],
+        )
+
+        by_domain_hash[(dom, cfg_hash)] = new_id
+        dom_names.add(ins_name.lower())
+        profile_map[src_id] = new_id
+        report.component_profiles_added += 1
+
+    return profile_map
+
+
 def _merge_tier3_observational(
     conn: sqlite3.Connection,
     scope: dict[str, Any],
     cat_maps: dict[str, dict[int, int]],
     hw_maps: dict[str, dict[int, int]],
+    profile_map: dict[int, int],
     known_authors: set[str],
     report: MergeReport,
 ) -> None:
@@ -1214,6 +1406,34 @@ def _merge_tier3_observational(
         for links in src_case_links.values():
             links.sort(key=lambda pair: pair[0])
 
+    # Pre-fetch src.lnk_test_case_profile grouped by src test_case_id
+    src_tables_chk = _table_names(conn, "src")
+    main_tables_chk = _table_names(conn, "main")
+    src_case_profile_links: dict[int, list[tuple[str, int]]] = {}
+    if src_cases and "lnk_test_case_profile" in src_tables_chk and "lnk_test_case_profile" in main_tables_chk:
+        if is_filtered:
+            p_link_rows = _fetch_chunked_rows(
+                conn,
+                """
+                SELECT test_case_id, domain, component_profile_id
+                FROM src.lnk_test_case_profile
+                WHERE test_case_id IN ({ph});
+                """,
+                [int(r["id"]) for r in src_cases],
+            )
+        else:
+            p_link_rows = conn.execute(
+                """
+                SELECT test_case_id, domain, component_profile_id
+                FROM src.lnk_test_case_profile
+                ORDER BY test_case_id ASC, domain ASC;
+                """
+            ).fetchall()
+        for plr in p_link_rows:
+            src_case_profile_links.setdefault(int(plr["test_case_id"]), []).append(
+                (str(plr["domain"]), int(plr["component_profile_id"]))
+            )
+
     def _remap_opt(mapping: dict[int, int], raw_val: Any) -> int | None:
         if raw_val is None:
             return None
@@ -1273,6 +1493,19 @@ def _merge_tier3_observational(
                 VALUES (?, ?, ?);
                 """,
                 [(new_case_id, cfg_id, order_idx) for order_idx, cfg_id in remapped_links],
+            )
+        remapped_prof_links = [
+            (new_case_id, dom, profile_map[src_pid])
+            for dom, src_pid in src_case_profile_links.get(src_id, ())
+            if src_pid in profile_map
+        ]
+        if remapped_prof_links:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO main.lnk_test_case_profile (test_case_id, domain, component_profile_id)
+                VALUES (?, ?, ?);
+                """,
+                remapped_prof_links,
             )
         existing_tc_by_uid[uid] = new_case_id
         case_map[src_id] = new_case_id
@@ -1345,10 +1578,59 @@ def _merge_tier3_observational(
         cap_map[src_id] = new_cap_id
         report.captures_added += 1
 
+    # --- 3B. Hardware Snapshots (content-addressed by snapshot_hash; must precede test_run FK) ---
+    if "hardware_snapshots" in main_tables and "hardware_snapshots" in src_tables:
+        if not is_filtered:
+            src_snaps = conn.execute(
+                """
+                SELECT snapshot_hash, schema_version, created_at, summary_label, config_json, raw_sources_json
+                FROM src.hardware_snapshots
+                ORDER BY snapshot_hash ASC;
+                """
+            ).fetchall()
+        else:
+            wanted_hashes = sorted(
+                h for h in (scope.get("hw_snapshot_hashes") or set()) if str(h).strip()
+            )
+            src_snaps = (
+                _fetch_chunked_rows(
+                    conn,
+                    """
+                    SELECT snapshot_hash, schema_version, created_at, summary_label, config_json, raw_sources_json
+                    FROM src.hardware_snapshots
+                    WHERE snapshot_hash IN ({ph});
+                    """,
+                    wanted_hashes,
+                )
+                if wanted_hashes
+                else []
+            )
+        for s_row in src_snaps:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO main.hardware_snapshots (
+                    snapshot_hash, schema_version, created_at, summary_label, config_json, raw_sources_json
+                ) VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    s_row["snapshot_hash"],
+                    int(s_row["schema_version"] or 1),
+                    s_row["created_at"],
+                    s_row["summary_label"],
+                    s_row["config_json"],
+                    s_row["raw_sources_json"],
+                ),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                report.hw_snapshots_added += 1
+
     # --- 4. Test Runs (match by uid) + lnk_run_capture ---
     run_main_cols = [c for c in _table_columns(conn, "test_run", "main") if c != "id"]
     run_src_cols = set(_table_columns(conn, "test_run", "src"))
     run_copy_cols = [c for c in run_main_cols if c in run_src_cols]
+    # Guard against older target DBs (e.g. dry-run) lacking hardware_snapshots table
+    if "hw_snapshot_hash" in run_copy_cols and "hardware_snapshots" not in main_tables:
+        run_copy_cols = [c for c in run_copy_cols if c != "hw_snapshot_hash"]
 
     existing_run_by_uid = {
         str(r["uid"]): int(r["id"])
@@ -1514,7 +1796,8 @@ def _merge_prepared_source(
         known_authors = _merge_authors(conn, scope, report)
         cat_maps = _merge_tier1_catalog(conn, scope, report)
         hw_maps = _merge_tier2_hardware(conn, scope, known_authors, report)
-        _merge_tier3_observational(conn, scope, cat_maps, hw_maps, known_authors, report)
+        profile_map = _merge_component_profiles(conn, scope, hw_maps, known_authors, report)
+        _merge_tier3_observational(conn, scope, cat_maps, hw_maps, profile_map, known_authors, report)
 
         fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
         if fk_issues:
@@ -1697,6 +1980,8 @@ def export_project_bundle(
             runs_exported=merge_res.runs_added,
             captures_exported=merge_res.captures_added,
             satellites_exported=merge_res.satellites_copied,
+            hw_snapshots_exported=merge_res.hw_snapshots_added,
+            component_profiles_exported=merge_res.component_profiles_added,
             output_bytes=out_bytes,
             warnings=warnings,
         )

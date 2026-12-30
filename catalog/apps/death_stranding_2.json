@@ -1,0 +1,405 @@
+{
+  "schema_version": 1,
+  "slug": "death_stranding_2",
+  "title": "Death Stranding 2",
+  "executable": "DS2.exe",
+  "tech_compat_configured": true,
+  "supported_technologies": [
+    "amd_fsr",
+    "dlss_fg",
+    "dlss_rr",
+    "dlss_sr",
+    "fsr_fg",
+    "intel_xess",
+    "pico",
+    "reflex",
+    "xefg",
+    "xell"
+  ],
+  "versions": [
+    {
+      "version_string": "1.0",
+      "release_notes": "Released March 17th, 2026"
+    },
+    {
+      "version_string": "1.0 Hotfix 1",
+      "release_notes": "Released March 21st, 2026"
+    },
+    {
+      "version_string": "1.1",
+      "release_notes": "Released March 26th, 2026"
+    },
+    {
+      "version_string": "1.10",
+      "release_notes": "Released July 2nd, 2026"
+    },
+    {
+      "version_string": "1.2",
+      "release_notes": "Released April 2nd, 2026"
+    },
+    {
+      "version_string": "1.3",
+      "release_notes": "Released April 9th, 2026 - Steam Deck Certification"
+    },
+    {
+      "version_string": "1.4",
+      "release_notes": "Released April 17th, 2026"
+    },
+    {
+      "version_string": "1.5",
+      "release_notes": "Released April 23rd, 2026"
+    },
+    {
+      "version_string": "1.6",
+      "release_notes": "Released April 29th, 2026"
+    },
+    {
+      "version_string": "1.7",
+      "release_notes": "Released May 7th, 2026"
+    },
+    {
+      "version_string": "1.8",
+      "release_notes": "Released May 28th, 2026"
+    },
+    {
+      "version_string": "1.9",
+      "release_notes": "Released June 11th, 2026"
+    }
+  ],
+  "scenes": [
+    {
+      "slug": "conflagration",
+      "name": "Conflagration",
+      "load_profile": "GPU-Heavy",
+      "route_notes": "\"Trapped in a Strange Realm\""
+    },
+    {
+      "slug": "order_no_1",
+      "name": "Order No.1",
+      "load_profile": "Mixed",
+      "route_notes": "The beginning of the game."
+    },
+    {
+      "slug": "west_fort_knot_western_environmental_observatory",
+      "name": "West Fort Knot - Western Environmental Observatory",
+      "load_profile": "Traversal"
+    }
+  ],
+  "settings": [
+    {
+      "key": "texture_quality",
+      "label": "Texture Quality",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "texture_filtering",
+      "label": "Texture Filtering",
+      "type": "choice",
+      "allowed_values": [
+        "Trilinear",
+        "2X Anisotropic",
+        "4X Anisotropic",
+        "8X Anisotropic",
+        "16X Anisotropic"
+      ]
+    },
+    {
+      "key": "shadow_quality",
+      "label": "Shadow Quality",
+      "type": "choice",
+      "allowed_values": [
+        "Portable",
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "shadow_resolution",
+      "label": "Shadow Resolution",
+      "type": "choice",
+      "allowed_values": [
+        "Portable",
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "screen_space_shadows",
+      "label": "Screen Space Shadows",
+      "type": "boolean"
+    },
+    {
+      "key": "ambient_occlusion",
+      "label": "Ambient Occlusion",
+      "type": "choice",
+      "allowed_values": [
+        "Off",
+        "High",
+        "Very High",
+        "Ray Tracing"
+      ]
+    },
+    {
+      "key": "reflections",
+      "label": "Reflections",
+      "type": "choice",
+      "allowed_values": [
+        "Off",
+        "Low",
+        "High",
+        "Very High",
+        "Ray Tracing (High)",
+        "Ray Tracing (Very High)"
+      ]
+    },
+    {
+      "key": "level_of_detail",
+      "label": "Level of Detail",
+      "type": "choice",
+      "allowed_values": [
+        "Portable",
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "terrain_quality",
+      "label": "Terrain Quality",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "cloud_quality",
+      "label": "Cloud Quality",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High",
+        "Very High"
+      ]
+    },
+    {
+      "key": "volumetric_lighting_quality",
+      "label": "Volumetric Lighting Quality",
+      "type": "choice",
+      "allowed_values": [
+        "Low",
+        "Medium",
+        "High"
+      ]
+    },
+    {
+      "key": "translucency_quality",
+      "label": "Translucency Quality",
+      "type": "choice",
+      "allowed_values": [
+        "Default",
+        "High Res"
+      ]
+    },
+    {
+      "key": "motion_blur_strength",
+      "label": "Motion Blur Strength (0-10)",
+      "type": "number"
+    },
+    {
+      "key": "depth_of_field",
+      "label": "Depth of Field",
+      "type": "choice",
+      "allowed_values": [
+        "Medium",
+        "High"
+      ]
+    }
+  ],
+  "presets": [
+    {
+      "slug": "digital_foundry_optimized_high_end",
+      "name": "Digital Foundry Optimized - High-End",
+      "settings": {
+        "texture_quality": "Very High",
+        "texture_filtering": "16X Anisotropic",
+        "shadow_quality": "Very High",
+        "shadow_resolution": "High",
+        "screen_space_shadows": true,
+        "ambient_occlusion": "Ray Tracing",
+        "reflections": "Ray Tracing (High)",
+        "level_of_detail": "High",
+        "terrain_quality": "High",
+        "cloud_quality": "High",
+        "volumetric_lighting_quality": "High",
+        "translucency_quality": "Default",
+        "depth_of_field": "High"
+      }
+    },
+    {
+      "slug": "digital_foundry_optimized_low_end_8gb_vram",
+      "name": "Digital Foundry Optimized - Low-End (8GB VRAM)",
+      "settings": {
+        "texture_quality": "Medium",
+        "texture_filtering": "16X Anisotropic",
+        "shadow_quality": "High",
+        "shadow_resolution": "High",
+        "screen_space_shadows": true,
+        "ambient_occlusion": "High",
+        "reflections": "High",
+        "level_of_detail": "High",
+        "terrain_quality": "High",
+        "cloud_quality": "High",
+        "volumetric_lighting_quality": "High",
+        "translucency_quality": "Default",
+        "depth_of_field": "High"
+      }
+    },
+    {
+      "slug": "high",
+      "name": "High",
+      "settings": {
+        "texture_quality": "High",
+        "texture_filtering": "8X Anisotropic",
+        "shadow_quality": "High",
+        "shadow_resolution": "High",
+        "screen_space_shadows": true,
+        "ambient_occlusion": "High",
+        "reflections": "High",
+        "level_of_detail": "High",
+        "terrain_quality": "High",
+        "cloud_quality": "High",
+        "volumetric_lighting_quality": "High",
+        "translucency_quality": "Default",
+        "depth_of_field": "High"
+      }
+    },
+    {
+      "slug": "low",
+      "name": "Low",
+      "settings": {
+        "texture_quality": "Low",
+        "texture_filtering": "2X Anisotropic",
+        "shadow_quality": "Low",
+        "shadow_resolution": "Low",
+        "screen_space_shadows": true,
+        "ambient_occlusion": "High",
+        "reflections": "Low",
+        "level_of_detail": "Low",
+        "terrain_quality": "Low",
+        "cloud_quality": "Low",
+        "volumetric_lighting_quality": "Low",
+        "translucency_quality": "Default",
+        "depth_of_field": "Medium"
+      }
+    },
+    {
+      "slug": "medium",
+      "name": "Medium",
+      "settings": {
+        "texture_quality": "Medium",
+        "texture_filtering": "4X Anisotropic",
+        "shadow_quality": "Medium",
+        "shadow_resolution": "Medium",
+        "screen_space_shadows": true,
+        "ambient_occlusion": "High",
+        "reflections": "Low",
+        "level_of_detail": "Medium",
+        "terrain_quality": "Medium",
+        "cloud_quality": "Medium",
+        "volumetric_lighting_quality": "Medium",
+        "translucency_quality": "Default",
+        "depth_of_field": "High"
+      }
+    },
+    {
+      "slug": "playstation_5_performance_mode",
+      "name": "PlayStation 5 (Performance Mode)",
+      "settings": {
+        "texture_quality": "Very High",
+        "texture_filtering": "2X Anisotropic",
+        "shadow_quality": "High",
+        "shadow_resolution": "High",
+        "screen_space_shadows": true,
+        "ambient_occlusion": "High",
+        "reflections": "High",
+        "level_of_detail": "High",
+        "terrain_quality": "High",
+        "cloud_quality": "High",
+        "volumetric_lighting_quality": "High",
+        "translucency_quality": "Default",
+        "depth_of_field": "High"
+      }
+    },
+    {
+      "slug": "playstation_5_quality_mode",
+      "name": "PlayStation 5 (Quality Mode)",
+      "settings": {
+        "texture_quality": "Very High",
+        "texture_filtering": "2X Anisotropic",
+        "shadow_quality": "Very High",
+        "shadow_resolution": "Very High",
+        "screen_space_shadows": true,
+        "ambient_occlusion": "High",
+        "reflections": "High",
+        "level_of_detail": "High",
+        "terrain_quality": "High",
+        "cloud_quality": "High",
+        "volumetric_lighting_quality": "High",
+        "translucency_quality": "Default",
+        "depth_of_field": "High"
+      }
+    },
+    {
+      "slug": "portable",
+      "name": "Portable",
+      "settings": {
+        "texture_quality": "Low",
+        "texture_filtering": "Trilinear",
+        "shadow_quality": "Portable",
+        "shadow_resolution": "Portable",
+        "ambient_occlusion": "Off",
+        "reflections": "Off",
+        "level_of_detail": "Portable",
+        "terrain_quality": "Low",
+        "cloud_quality": "Low",
+        "volumetric_lighting_quality": "Low",
+        "translucency_quality": "Default",
+        "depth_of_field": "Medium"
+      }
+    },
+    {
+      "slug": "very_high",
+      "name": "Very High",
+      "settings": {
+        "texture_quality": "Very High",
+        "texture_filtering": "16X Anisotropic",
+        "shadow_quality": "Very High",
+        "shadow_resolution": "Very High",
+        "screen_space_shadows": true,
+        "ambient_occlusion": "Very High",
+        "reflections": "High",
+        "level_of_detail": "Very High",
+        "terrain_quality": "Very High",
+        "cloud_quality": "Very High",
+        "volumetric_lighting_quality": "High",
+        "translucency_quality": "High Res",
+        "depth_of_field": "High"
+      }
+    }
+  ]
+}

@@ -162,11 +162,28 @@ def _build_snapshot_db(src_db: Path, snap_db: Path, project_ids: list[int] | Non
         c.execute(
             "DELETE FROM hub_capture WHERE id NOT IN (SELECT DISTINCT capture_id FROM lnk_run_capture);"
         )
-        # Prune unreferenced Tier 2 hardware & hub_author rows belonging to unpublished projects
+        # Prune unreferenced Tier 2 hardware, component profiles, snapshots & hub_author rows
         snap_tables = table_names(c)
+        if "component_profiles" in snap_tables and "lnk_test_case_profile" in snap_tables:
+            c.execute(
+                "DELETE FROM component_profiles WHERE id NOT IN (SELECT DISTINCT component_profile_id FROM lnk_test_case_profile);"
+            )
+        if "hardware_snapshots" in snap_tables:
+            c.execute(
+                "DELETE FROM hardware_snapshots WHERE snapshot_hash NOT IN (SELECT DISTINCT hw_snapshot_hash FROM test_run WHERE hw_snapshot_hash IS NOT NULL);"
+            )
         if "system_profile" in snap_tables:
             c.execute(
-                "DELETE FROM system_profile WHERE id NOT IN (SELECT DISTINCT system_profile_id FROM test_case WHERE system_profile_id IS NOT NULL);"
+                """
+                DELETE FROM system_profile
+                WHERE id NOT IN (
+                    SELECT DISTINCT system_profile_id FROM test_case WHERE system_profile_id IS NOT NULL
+                    UNION
+                    SELECT DISTINCT hardware_id FROM component_profiles WHERE hardware_id IS NOT NULL
+                );
+                """
+                if "component_profiles" in snap_tables
+                else "DELETE FROM system_profile WHERE id NOT IN (SELECT DISTINCT system_profile_id FROM test_case WHERE system_profile_id IS NOT NULL);"
             )
         if "operating_system" in snap_tables:
             c.execute(
@@ -181,8 +198,13 @@ def _build_snapshot_db(src_db: Path, snap_db: Path, project_ids: list[int] | Non
                 "DELETE FROM peripheral WHERE id NOT IN (SELECT DISTINCT peripheral_id FROM test_case WHERE peripheral_id IS NOT NULL);"
             )
         if "hub_author" in snap_tables:
+            cp_auth_union = (
+                "UNION SELECT author_id FROM component_profiles WHERE author_id IS NOT NULL"
+                if "component_profiles" in snap_tables
+                else ""
+            )
             c.execute(
-                """
+                f"""
                 DELETE FROM hub_author
                 WHERE author_id NOT IN (
                     SELECT author_id FROM project WHERE author_id IS NOT NULL
@@ -193,6 +215,7 @@ def _build_snapshot_db(src_db: Path, snap_db: Path, project_ids: list[int] | Non
                     UNION SELECT author_id FROM system_profile WHERE author_id IS NOT NULL
                     UNION SELECT author_id FROM display WHERE author_id IS NOT NULL
                     UNION SELECT author_id FROM peripheral WHERE author_id IS NOT NULL
+                    {cp_auth_union}
                 );
                 """
             )
