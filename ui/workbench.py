@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import html as _html
 import json
@@ -185,6 +186,54 @@ class WorkbenchHandles:
 
 
 _MAX_INLINE_SAMPLES = 250
+
+
+def _render_kpi_tooltip_body(
+    container: Any,
+    rows: Sequence[Mapping[str, Any]],
+    footer: str | None = None,
+) -> None:
+    container.clear()
+    with container:
+        row_list = [r for r in (rows or ()) if isinstance(r, Mapping)]
+        if row_list:
+            with ui.element("div").classes("ll-kpi-tip-grid"):
+                for row in row_list:
+                    ui.label(str(row.get("label") or "")).classes("ll-kpi-tip-label")
+                    with ui.element("div").classes("ll-kpi-tip-val-col"):
+                        ui.label(str(row.get("value") or "")).classes("ll-kpi-tip-val")
+                        det_txt = str(row.get("detail") or "").strip()
+                        if det_txt:
+                            ui.label(det_txt).classes("ll-kpi-tip-detail")
+        foot_txt = str(footer or "").strip()
+        if foot_txt:
+            foot_cls = "ll-kpi-tip-footer" if row_list else "ll-kpi-tip-footer-only"
+            ui.label(foot_txt).classes(foot_cls)
+
+
+def _attach_kpi_tooltip(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    footer: str | None = None,
+) -> tuple[Any, Callable[[Sequence[Mapping[str, Any]], str | None], None]]:
+    """Attach a unified, right-anchored, theme-aware 2-column tooltip to a KPI card."""
+    tip_el = (
+        ui.tooltip("")
+        .props(
+            'anchor="center right" self="center left" :offset="[10, 0]" '
+            'transition-show="fade" transition-hide="fade"'
+        )
+        .classes("ll-kpi-tooltip")
+    )
+    with tip_el:
+        body_box = ui.element("div").classes("w-full")
+    _render_kpi_tooltip_body(body_box, rows, footer)
+
+    def _update(new_rows: Sequence[Mapping[str, Any]], new_footer: str | None = None) -> None:
+        if not getattr(body_box, "is_deleted", False):
+            _render_kpi_tooltip_body(body_box, new_rows, new_footer)
+
+    return tip_el, _update
 
 
 def ensure_wb_state(
@@ -6084,7 +6133,14 @@ def render_workbench(
                         if can_switch and not is_active:
                             card_el.on("click", lambda _e=None, mk=ckey: set_case_display_metric(mk))
                         with card_el:
-                            tip_el = ui.tooltip(str(card.get("tooltip") or "")).classes("whitespace-pre-line")
+                            tip_model = card.get("tooltip_model") or {
+                                "rows": [],
+                                "footer": str(card.get("tooltip") or ""),
+                            }
+                            tip_el, tip_update = _attach_kpi_tooltip(
+                                tip_model.get("rows") or (),
+                                footer=tip_model.get("footer"),
+                            )
                             title_cls = (
                                 "text-[0.6875rem] font-semibold ll-text-accent"
                                 if is_active
@@ -6103,20 +6159,43 @@ def render_workbench(
                                         ).props("flat dense no-caps").classes("ll-laft-preset-btn shrink-0").on(
                                             "click.stop", lambda: None
                                         ):
-                                            with ui.menu():
+                                            with ui.menu().classes("p-1 min-w-[16rem]") as preset_menu:
+                                                preset_menu.on(
+                                                    "before-show",
+                                                    lambda _e=None, t=tip_el: (
+                                                        t.run_method("hide"),
+                                                        t.props("disable"),
+                                                    ),
+                                                )
+                                                preset_menu.on(
+                                                    "hide",
+                                                    lambda _e=None, t=tip_el: t.props(remove="disable"),
+                                                )
                                                 for pk in LAFT_PRESET_ORDER:
                                                     pm = LAFT_PRESETS[pk]
                                                     is_cur_p = pk == cur_laft_preset_l2
+                                                    p_short = str(pm["short"])
+                                                    p_name = str(pm["label"]).removeprefix(p_short).strip()
+                                                    p_title = f"{p_short} · {p_name}" if p_name else p_short
+                                                    p_caption = f"{pm['desc']} (w = {float(pm['w']):.2f})"
                                                     with ui.menu_item(
                                                         on_click=lambda xp=pk: (
                                                             _set_laft_preset(xp),
                                                             safe_l2_kpi_rail(),
                                                         )
                                                     ):
-                                                        ui.label(pm["label"]).classes(
-                                                            "text-xs "
-                                                            + ("font-semibold ll-text-accent" if is_cur_p else "ll-text")
-                                                        )
+                                                        with ui.column().classes("gap-0 py-0.5"):
+                                                            ui.label(p_title).classes(
+                                                                "text-xs leading-tight "
+                                                                + (
+                                                                    "font-semibold ll-text-accent"
+                                                                    if is_cur_p
+                                                                    else "font-medium ll-text"
+                                                                )
+                                                            )
+                                                            ui.label(p_caption).classes(
+                                                                "text-[0.6875rem] leading-tight ll-text-subtle"
+                                                            )
                                     if is_avail and src_tag_txt:
                                         src_cls = (
                                             "ll-badge ll-badge-warn text-[0.58rem] px-1 py-0 shrink-0"
@@ -6162,6 +6241,7 @@ def render_workbench(
                             "val": val_lbl,
                             "sec": sec_lbls,
                             "tip": tip_el,
+                            "tip_update": tip_update,
                         }
 
             safe_l2_kpi_rail = guard_refreshable(l2_kpi_rail)
@@ -6198,9 +6278,13 @@ def render_workbench(
                         txt_s = str(sec_lines[idx_s]) if idx_s < len(sec_lines) else ""
                         sl.set_text(txt_s)
                         sl.set_visibility(bool(txt_s))
-                    tip_el = ref.get("tip")
-                    if tip_el is not None and not getattr(tip_el, "is_deleted", False):
-                        tip_el.set_text(str(card.get("tooltip") or ""))
+                    tip_update = ref.get("tip_update")
+                    if callable(tip_update):
+                        tm = card.get("tooltip_model") or {
+                            "rows": [],
+                            "footer": str(card.get("tooltip") or ""),
+                        }
+                        tip_update(tm.get("rows") or (), tm.get("footer"))
 
             l2_upper_box = ui.element("div").classes("ll-upper-chart ll-case-chart-workspace")
             with l2_upper_box:

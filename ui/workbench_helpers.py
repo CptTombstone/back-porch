@@ -99,16 +99,34 @@ def _build_latency_card(data: dict[str, Any], runs: list[dict[str, Any]], has_an
             f"Source: {src_full}",
             f"Valid samples: {cnt:,}",
         ]
+        tip_rows: list[dict[str, str | None]] = [
+            {
+                "label": "Source",
+                "value": "Hardware E2E (OSLTT)" if is_hw else "Software PC (PresentMon)",
+                "detail": None,
+            },
+            {"label": "Valid samples", "value": f"{cnt:,}", "detail": None},
+        ]
         if geomean is not None:
-            tip_lines.append(f"Geomean: {format_metric_value(lat_id, geomean)}")
+            gm_txt = format_metric_value(lat_id, geomean)
+            tip_lines.append(f"Geomean: {gm_txt}")
+            tip_rows.append({"label": "Geomean", "value": gm_txt, "detail": None})
         if median is not None:
-            tip_lines.append(f"Median: {format_metric_value(lat_id, median)}")
+            med_txt = format_metric_value(lat_id, median)
+            tip_lines.append(f"Median: {med_txt}")
+            tip_rows.append({"label": "Median", "value": med_txt, "detail": None})
         if stddev is not None:
-            tip_lines.append(f"Std Dev: ±{format_metric_value(lat_id, stddev)}")
+            sd_txt = f"±{format_metric_value(lat_id, stddev)}"
+            tip_lines.append(f"Std Dev: {sd_txt}")
+            tip_rows.append({"label": "Std Dev", "value": sd_txt, "detail": None})
         if p95 is not None:
-            tip_lines.append(f"P95: {format_metric_value(lat_id, p95)}")
+            p95_txt = format_metric_value(lat_id, p95)
+            tip_lines.append(f"P95: {p95_txt}")
+            tip_rows.append({"label": "P95", "value": p95_txt, "detail": None})
         if p99 is not None:
-            tip_lines.append(f"P99: {format_metric_value(lat_id, p99)}")
+            p99_txt = format_metric_value(lat_id, p99)
+            tip_lines.append(f"P99: {p99_txt}")
+            tip_rows.append({"label": "P99", "value": p99_txt, "detail": None})
 
         return {
             "key": "latency",
@@ -119,16 +137,19 @@ def _build_latency_card(data: dict[str, Any], runs: list[dict[str, Any]], has_an
             "source_prefix": src_prefix,
             "source_tag": src_short,
             "tooltip": "\n".join(tip_lines),
+            "tooltip_model": {"rows": tip_rows, "footer": "Lower is better"},
         }
 
     empty_msg = "No runs yet" if not has_any_runs else "No latency samples"
+    empty_tip = "No valid latency samples recorded for this case yet."
     return {
         "key": "latency",
         "title": "Latency",
         "available": False,
         "primary_value": "—",
         "secondary_lines": [empty_msg],
-        "tooltip": "No valid latency samples recorded for this case yet.",
+        "tooltip": empty_tip,
+        "tooltip_model": {"rows": [], "footer": empty_tip},
     }
 
 
@@ -210,6 +231,40 @@ def _build_framerate_card(data: dict[str, Any], has_any_runs: bool) -> dict[str,
         if cnt > 0:
             tip_lines.append(f"Pooled count: {cnt:,} {unit_lbl}")
 
+        avg_detail_parts: list[str] = []
+        if med_fps is not None:
+            avg_detail_parts.append(f"Med {format_metric_value(fps_id, med_fps)}")
+        if sd_fps is not None:
+            avg_detail_parts.append(f"SD ±{format_metric_value(fps_id, sd_fps)}")
+        tip_rows: list[dict[str, str | None]] = [
+            {
+                "label": f"{src_lbl} Avg",
+                "value": primary_value,
+                "detail": " · ".join(avg_detail_parts) if avg_detail_parts else None,
+            }
+        ]
+        if p1_low is not None:
+            tip_rows.append(
+                {
+                    "label": "1% Low",
+                    "value": format_metric_value(p1_id, p1_low),
+                    "detail": f"0.1% Low {format_metric_value(p01_id, p01_low)}" if p01_low is not None else None,
+                }
+            )
+        if pres_avg is not None:
+            tip_rows.append(
+                {
+                    "label": "Present Avg",
+                    "value": format_metric_value("pm_fps_present", pres_avg),
+                    "detail": (
+                        f"1% Low {format_metric_value('pm_fps_1pct_low_present', pres_p1)}"
+                        if pres_p1 is not None
+                        else None
+                    ),
+                }
+            )
+        fps_footer = f"Higher is better · {cnt:,} {unit_lbl}" if cnt > 0 else "Higher is better"
+
         return {
             "key": "framerate",
             "title": "Framerate",
@@ -219,16 +274,19 @@ def _build_framerate_card(data: dict[str, Any], has_any_runs: bool) -> dict[str,
             "source_prefix": "Average",
             "source_tag": src_lbl,
             "tooltip": "\n".join(tip_lines),
+            "tooltip_model": {"rows": tip_rows, "footer": fps_footer},
         }
 
     empty_msg = "No runs yet" if not has_any_runs else "No framerate telemetry"
+    empty_tip = "No framerate telemetry recorded for this case yet."
     return {
         "key": "framerate",
         "title": "Framerate",
         "available": False,
         "primary_value": "—",
         "secondary_lines": [empty_msg],
-        "tooltip": "No framerate telemetry recorded for this case yet.",
+        "tooltip": empty_tip,
+        "tooltip_model": {"rows": [], "footer": empty_tip},
     }
 
 
@@ -269,6 +327,40 @@ def _build_frametime_card(data: dict[str, Any], has_any_runs: bool) -> dict[str,
         if cnt > 0:
             tip_lines.append(f"Pooled frames: {cnt:,}")
 
+        ft_detail_parts: list[str] = []
+        if med_ft is not None:
+            ft_detail_parts.append(f"Med {format_metric_value(ft_id, med_ft)}")
+        if sd_ft is not None:
+            ft_detail_parts.append(f"SD ±{format_metric_value(ft_id, sd_ft)}")
+        tip_rows: list[dict[str, str | None]] = [
+            {
+                "label": f"{src_lbl} Avg",
+                "value": primary_value,
+                "detail": " · ".join(ft_detail_parts) if ft_detail_parts else None,
+            }
+        ]
+        if p99_ft is not None:
+            tip_rows.append(
+                {
+                    "label": "P99",
+                    "value": format_metric_value(ft_id, p99_ft),
+                    "detail": None,
+                }
+            )
+        if pres_avg_ft is not None:
+            tip_rows.append(
+                {
+                    "label": "Present Avg",
+                    "value": format_metric_value("pm_frametime_present_ms", pres_avg_ft),
+                    "detail": (
+                        f"P99 {format_metric_value('pm_frametime_present_ms', pres_p99_ft)}"
+                        if pres_p99_ft is not None
+                        else None
+                    ),
+                }
+            )
+        ft_footer = f"Lower is better · {cnt:,} frames" if cnt > 0 else "Lower is better"
+
         return {
             "key": "frametime",
             "title": "Frametime",
@@ -278,16 +370,19 @@ def _build_frametime_card(data: dict[str, Any], has_any_runs: bool) -> dict[str,
             "source_prefix": "Average",
             "source_tag": src_lbl,
             "tooltip": "\n".join(tip_lines),
+            "tooltip_model": {"rows": tip_rows, "footer": ft_footer},
         }
 
     empty_msg = "No runs yet" if not has_any_runs else "No frametime telemetry"
+    empty_tip = "No frametime telemetry recorded for this case yet."
     return {
         "key": "frametime",
         "title": "Frametime",
         "available": False,
         "primary_value": "—",
         "secondary_lines": [empty_msg],
-        "tooltip": "No frametime telemetry recorded for this case yet.",
+        "tooltip": empty_tip,
+        "tooltip_model": {"rows": [], "footer": empty_tip},
     }
 
 
@@ -331,23 +426,38 @@ def _build_efficiency_card(data: dict[str, Any], has_any_runs: bool) -> dict[str
         sec_lines = [" · ".join(line1_bits)] if line1_bits else ["Power telemetry active"]
 
         tip_lines: list[str] = []
+        tip_rows: list[dict[str, str | None]] = []
         if fps_per_watt is not None:
-            tip_lines.append(f"Efficiency: {format_metric_value('pm_fps_per_watt', fps_per_watt)}")
+            eff_txt = format_metric_value("pm_fps_per_watt", fps_per_watt)
+            tip_lines.append(f"Efficiency: {eff_txt}")
+            tip_rows.append({"label": "Efficiency", "value": eff_txt, "detail": None})
         if mj_per_frame is not None:
-            tip_lines.append(f"Energy per Frame: {format_metric_value('pm_energy_per_frame_mj', mj_per_frame)}")
+            mj_txt = format_metric_value("pm_energy_per_frame_mj", mj_per_frame)
+            tip_lines.append(f"Energy per Frame: {mj_txt}")
+            tip_rows.append({"label": "Energy / Frame", "value": mj_txt, "detail": None})
         if avg_pwr is not None:
-            tip_lines.append(f"Avg GPU Power: {format_metric_value('pm_gpu_power_w', avg_pwr)}")
+            pwr_txt = format_metric_value("pm_gpu_power_w", avg_pwr)
+            tip_lines.append(f"Avg GPU Power: {pwr_txt}")
+            tip_rows.append({"label": "Avg GPU Power", "value": pwr_txt, "detail": None})
         if eff_fps is not None:
-            tip_lines.append(f"Effective FPS: {format_metric_value(fps_id, eff_fps)}")
+            fps_txt = format_metric_value(fps_id, eff_fps)
+            tip_lines.append(f"Effective FPS: {fps_txt}")
+            tip_rows.append({"label": "Effective FPS", "value": fps_txt, "detail": None})
         avg_clk = _finite(p_hw.get("avg_gpu_clock_mhz"), positive=True)
         if avg_clk is not None:
-            tip_lines.append(f"Avg GPU Clock: {avg_clk:.0f} MHz")
+            clk_txt = f"{avg_clk:.0f} MHz"
+            tip_lines.append(f"Avg GPU Clock: {clk_txt}")
+            tip_rows.append({"label": "Avg GPU Clock", "value": clk_txt, "detail": None})
         avg_temp = _finite(p_hw.get("avg_gpu_temp_c"), nonneg=True)
         if avg_temp is not None:
-            tip_lines.append(f"Avg GPU Temp: {avg_temp:.1f} °C")
+            temp_txt = f"{avg_temp:.1f} °C"
+            tip_lines.append(f"Avg GPU Temp: {temp_txt}")
+            tip_rows.append({"label": "Avg GPU Temp", "value": temp_txt, "detail": None})
         work_idx = _finite(p_gw.get("gpu_work_index_pct"), nonneg=True)
         if work_idx is not None:
-            tip_lines.append(f"GPU Work Index: {work_idx:.1f}%")
+            wk_txt = f"{work_idx:.1f}%"
+            tip_lines.append(f"GPU Work Index: {wk_txt}")
+            tip_rows.append({"label": "GPU Work Index", "value": wk_txt, "detail": None})
 
         return {
             "key": "efficiency",
@@ -356,17 +466,107 @@ def _build_efficiency_card(data: dict[str, Any], has_any_runs: bool) -> dict[str
             "primary_value": primary_value,
             "secondary_lines": sec_lines,
             "tooltip": "\n".join(tip_lines),
+            "tooltip_model": {"rows": tip_rows, "footer": "Higher FPS/W · Lower mJ/frame"},
         }
 
     empty_msg = "No runs yet" if not has_any_runs else "No power telemetry"
+    empty_tip = "No GPU power telemetry recorded for this case yet."
     return {
         "key": "efficiency",
         "title": "Efficiency",
         "available": False,
         "primary_value": "—",
         "secondary_lines": [empty_msg],
-        "tooltip": "No GPU power telemetry recorded for this case yet.",
+        "tooltip": empty_tip,
+        "tooltip_model": {"rows": [], "footer": empty_tip},
     }
+
+
+def build_laft_tooltip_model(laft: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a structured 2-column tooltip view-model for a computed LAFT result.
+
+    Returns ``{"rows": [{"label", "value", "detail"}, ...], "footer": str}`` with
+    explicit fallback provenance when legacy captures lack per-frame P99 frametime
+    or P95 latency tail samples.
+    """
+    norm_preset = normalize_laft_preset(laft.get("preset"))
+    p_meta = LAFT_PRESETS[norm_preset]
+    preset_label = str(p_meta["label"])
+
+    ft_eff = float(laft["ft_eff_ms"])
+    l_eff = float(laft["l_eff_ms"])
+    l_comp = float(laft["latency_component_ms"])
+    w_val = float(laft["w"])
+
+    ft_med = _finite(laft.get("ft_median_ms"), positive=True)
+    ft_p99 = _finite(laft.get("ft_p99_ms"), positive=True)
+    ft_is_fb = bool(laft.get("ft_is_avg_fallback")) or ft_med is None or ft_p99 is None
+    refresh_clamped = bool(laft.get("refresh_clamped"))
+
+    if ft_is_fb:
+        ft_detail = "(avg fallback)"
+    else:
+        ft_detail = f"Med {ft_med:.2f} · P99 {ft_p99:.2f}"
+    if refresh_clamped:
+        ft_detail += " · Hz-clamped"
+
+    l_med = _finite(laft.get("l_median_ms"), positive=True)
+    l_p95 = _finite(laft.get("l_p95_ms"), positive=True)
+    lat_is_fb = bool(laft.get("latency_is_avg_fallback")) or l_med is None or l_p95 is None
+
+    if lat_is_fb:
+        lat_detail = "(avg fallback)"
+    else:
+        lat_detail = f"Med {l_med:.2f} · P95 {l_p95:.2f}"
+
+    src_val = (
+        "Hardware E2E (OSLTT)"
+        if str(laft.get("latency_source") or "").strip().lower() == "hw_e2e"
+        else "Software PC (PresentMon)"
+    )
+
+    rows: list[dict[str, str | None]] = [
+        {
+            "label": "Eff. Frametime",
+            "value": f"{ft_eff:.2f} ms",
+            "detail": ft_detail,
+        },
+        {
+            "label": "Eff. Latency",
+            "value": f"{l_eff:.2f} ms",
+            "detail": lat_detail,
+        },
+        {
+            "label": "Weighted Latency",
+            "value": f"+{l_comp:.2f} ms",
+            "detail": f"× {w_val:.2f} · {preset_label}",
+        },
+        {
+            "label": "Source",
+            "value": src_val,
+            "detail": None,
+        },
+    ]
+
+    footer = (
+        "Lower is better · Legacy avg fallback (no tail samples)"
+        if (ft_is_fb or lat_is_fb)
+        else "Lower is better · 70/30 Med/Tail blend"
+    )
+    return {"rows": rows, "footer": footer}
+
+
+def _tooltip_model_to_plain_text(model: Mapping[str, Any]) -> str:
+    lines: list[str] = []
+    for row in model.get("rows") or ():
+        lbl = str(row.get("label") or "")
+        val = str(row.get("value") or "")
+        det = str(row.get("detail") or "").strip()
+        lines.append(f"{lbl}: {val}" + (f" ({det})" if det else ""))
+    footer = str(model.get("footer") or "").strip()
+    if footer:
+        lines.append(footer)
+    return "\n".join(lines)
 
 
 def _build_laft_card(
@@ -388,13 +588,15 @@ def _build_laft_card(
             if isinstance(f_raw, dict) and str(f_raw.get("source") or "").lower() == "display":
                 d_raw = f_raw
         if isinstance(d_raw, dict):
-            ft_med = _finite(d_raw.get("median_ft_ms"), positive=True) or _finite(d_raw.get("avg_ft_ms"), positive=True)
-            ft_p99 = _finite(d_raw.get("p99_ft_ms"), positive=True) or ft_med
+            ft_med = _finite(d_raw.get("median_ft_ms"), positive=True)
+            ft_p99 = _finite(d_raw.get("p99_ft_ms"), positive=True)
+            ft_avg = _finite(d_raw.get("avg_ft_ms"), positive=True)
             hz = _finite(data.get("effective_refresh_hz"), positive=True)
             ft_stats = compute_effective_display_frametime(
                 None,
                 ft_median_ms=ft_med,
                 ft_p99_ms=ft_p99,
+                ft_avg_fallback_ms=ft_avg,
                 refresh_hz=hz,
                 clamp_to_refresh=True,
             )
@@ -405,18 +607,19 @@ def _build_laft_card(
     is_hw = lat_spec.source == "osltt"
     lat_src_key = "hw_e2e" if is_hw else "sw_pc"
     src_short = "HW E2E" if is_hw else "SW PC"
-    src_full = "Hardware E2E (OSLTT)" if is_hw else "Software PC Latency (PresentMon)"
 
     agg = data.get("aggregate_stats") if isinstance(data.get("aggregate_stats"), dict) else {}
     cnt = int(agg.get("count") or 0)
     lat_stats: dict[str, Any] | None = None
     if cnt > 0:
-        l_med = _finite(agg.get("median"), positive=True) or _finite(agg.get("geomean"), positive=True)
-        l_p95 = _finite(agg.get("p95"), positive=True) or l_med
+        l_med = _finite(agg.get("median"), positive=True)
+        l_p95 = _finite(agg.get("p95"), positive=True)
+        l_avg_fb = l_med or _finite(agg.get("geomean"), positive=True)
         lat_stats = compute_effective_latency(
             None,
             l_median_ms=l_med,
             l_p95_ms=l_p95,
+            l_avg_fallback_ms=l_avg_fb,
             latency_source=lat_src_key,
         )
 
@@ -426,23 +629,12 @@ def _build_laft_card(
         ft_ms = laft["ft_eff_ms"]
         ft_fps = laft["ft_eff_fps"]
         l_comp = laft["latency_component_ms"]
-        w_val = laft["w"]
 
         sec_lines = [
             f"FT {ft_ms:.2f} ms ({round(ft_fps)} FPS)",
             f"+ {l_comp:.2f} ms ({laft['preset_short']} · L)",
         ]
-        tip_lines = [
-            "LAFT = FT_eff + w · L_eff (lower is better)",
-            f"Preset: {p_meta['label']} (w = {w_val:.2f} · {p_meta['desc']})",
-            f"FT_eff: {ft_ms:.2f} ms ({ft_fps:.1f} FPS) [70% Med {laft['ft_median_ms']:.2f} + 30% P99 {laft['ft_p99_ms']:.2f}]",
-            f"L_eff: {laft['l_eff_ms']:.2f} ms [70% Med {laft['l_median_ms']:.2f} + 30% P95 {laft['l_p95_ms']:.2f}]",
-            f"Weighted latency (w · L_eff): +{l_comp:.2f} ms",
-            f"Source: {src_full}",
-        ]
-        if laft.get("refresh_clamped") and laft.get("refresh_floor_ms"):
-            fl = float(laft["refresh_floor_ms"])
-            tip_lines.append(f"Refresh clamp active: sub-refresh frames floored at {fl:.2f} ms ({1000.0 / fl:.0f} Hz)")
+        tip_model = build_laft_tooltip_model(laft)
 
         return {
             "key": "laft",
@@ -455,10 +647,21 @@ def _build_laft_card(
             "preset": norm_preset,
             "preset_short": p_meta["short"],
             "laft": laft,
-            "tooltip": "\n".join(tip_lines),
+            "tooltip": _tooltip_model_to_plain_text(tip_model),
+            "tooltip_model": tip_model,
         }
 
     empty_msg = "No runs yet" if not has_any_runs else "Needs Display FT + Latency"
+    empty_model: dict[str, Any] = {
+        "rows": [
+            {
+                "label": "Preset",
+                "value": str(p_meta["label"]),
+                "detail": f"{p_meta['desc']} (w = {float(p_meta['w']):.2f})",
+            }
+        ],
+        "footer": "Requires Display Frametime and Latency samples",
+    }
     return {
         "key": "laft",
         "title": "LAFT",
@@ -470,11 +673,8 @@ def _build_laft_card(
         "preset": norm_preset,
         "preset_short": p_meta["short"],
         "laft": None,
-        "tooltip": (
-            "LAFT = FT_eff + w · L_eff (lower is better)\n"
-            f"Preset: {p_meta['label']} ({p_meta['desc']})\n"
-            "Requires both Display Frametime (MsBetweenDisplayChange) and Latency samples."
-        ),
+        "tooltip": _tooltip_model_to_plain_text(empty_model),
+        "tooltip_model": empty_model,
     }
 
 

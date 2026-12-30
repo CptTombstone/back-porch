@@ -111,11 +111,20 @@ def compute_effective_display_frametime(
     *,
     ft_median_ms: float | None = None,
     ft_p99_ms: float | None = None,
+    ft_avg_fallback_ms: float | None = None,
+    is_avg_fallback: bool = False,
     refresh_hz: float | None = None,
     clamp_to_refresh: bool = True,
     tail_weight: float = DEFAULT_FT_TAIL_WEIGHT,
 ) -> dict[str, Any] | None:
     """Compute effective display frametime ``FT_eff = (1 - tw) * FT_med + tw * FT_p99``.
+
+    Precedence:
+      1. Raw ``display_ft_ms`` samples -> ``is_avg_fallback = False``.
+      2. Pre-aggregated ``ft_median_ms`` AND ``ft_p99_ms`` -> ``is_avg_fallback = bool(is_avg_fallback)``.
+      3. Legacy ``ft_avg_fallback_ms`` (when raw samples and tail P99 are unavailable) ->
+         ``ft_eff_ms`` computed from the (optionally refresh-clamped) average with
+         ``is_avg_fallback = True``, ``ft_median_ms = None``, and ``ft_p99_ms = None``.
 
     When ``clamp_to_refresh=True`` and ``refresh_hz > 0``, sub-refresh display intervals
     are floored at ``1000.0 / refresh_hz`` so uncapped tearing runs cannot double-count
@@ -134,11 +143,15 @@ def compute_effective_display_frametime(
                 arr = valid
             else:
                 return None
-        elif ft_median_ms is None and ft_p99_ms is None:
+        elif ft_median_ms is None and ft_p99_ms is None and ft_avg_fallback_ms is None:
             return None
 
     clamped_count = 0
     refresh_clamped = False
+    used_avg_fallback = False
+    med_out: float | None
+    p99_out: float | None
+    avg_out: float | None
 
     if arr is not None:
         if floor_ms is not None:
@@ -149,31 +162,55 @@ def compute_effective_display_frametime(
                 refresh_clamped = True
         med_v = float(np.percentile(arr, 50.0))
         p99_v = float(np.percentile(arr, 99.0))
+        avg_out = float(np.mean(arr))
+        med_out = med_v
+        p99_out = p99_v
+        ft_eff_ms = (1.0 - tw) * med_v + tw * p99_v
+        used_avg_fallback = False
     else:
         med_f = _pos_finite(ft_median_ms)
         p99_f = _pos_finite(ft_p99_ms)
-        if med_f is None or p99_f is None:
-            return None
-        med_v, p99_v = med_f, p99_f
-        if floor_ms is not None:
-            if med_v < floor_ms:
-                med_v = floor_ms
+        if med_f is not None and p99_f is not None:
+            med_v, p99_v = med_f, p99_f
+            if floor_ms is not None:
+                if med_v < floor_ms:
+                    med_v = floor_ms
+                    refresh_clamped = True
+                    clamped_count += 1
+                if p99_v < floor_ms:
+                    p99_v = floor_ms
+                    refresh_clamped = True
+                    clamped_count += 1
+            med_out = med_v
+            p99_out = p99_v
+            avg_out = _pos_finite(ft_avg_fallback_ms)
+            ft_eff_ms = (1.0 - tw) * med_v + tw * p99_v
+            used_avg_fallback = bool(is_avg_fallback)
+        else:
+            avg_f = _pos_finite(ft_avg_fallback_ms)
+            if avg_f is None:
+                return None
+            avg_v = avg_f
+            if floor_ms is not None and avg_v < floor_ms:
+                avg_v = floor_ms
                 refresh_clamped = True
-                clamped_count += 1
-            if p99_v < floor_ms:
-                p99_v = floor_ms
-                refresh_clamped = True
-                clamped_count += 1
+                clamped_count = 1
+            med_out = None
+            p99_out = None
+            avg_out = avg_v
+            ft_eff_ms = avg_v
+            used_avg_fallback = True
 
-    ft_eff_ms = (1.0 - tw) * med_v + tw * p99_v
     if not math.isfinite(ft_eff_ms) or ft_eff_ms <= 0.0:
         return None
 
     return {
         "ft_eff_ms": ft_eff_ms,
         "ft_eff_fps": 1000.0 / ft_eff_ms,
-        "ft_median_ms": med_v,
-        "ft_p99_ms": p99_v,
+        "ft_median_ms": med_out,
+        "ft_p99_ms": p99_out,
+        "ft_avg_ms": avg_out,
+        "is_avg_fallback": used_avg_fallback,
         "tail_weight": tw,
         "refresh_floor_ms": floor_ms,
         "refresh_clamped": refresh_clamped,
@@ -186,10 +223,20 @@ def compute_effective_latency(
     *,
     l_median_ms: float | None = None,
     l_p95_ms: float | None = None,
+    l_avg_fallback_ms: float | None = None,
+    is_avg_fallback: bool = False,
     latency_source: str = "hw_e2e",
     tail_weight: float = DEFAULT_LATENCY_TAIL_WEIGHT,
 ) -> dict[str, Any] | None:
-    """Compute effective latency ``L_eff = (1 - tw) * L_med + tw * L_p95`` with explicit source tag."""
+    """Compute effective latency ``L_eff = (1 - tw) * L_med + tw * L_p95`` with explicit source tag.
+
+    Precedence:
+      1. Raw ``latency_ms`` samples -> ``is_avg_fallback = False``.
+      2. Pre-aggregated ``l_median_ms`` AND ``l_p95_ms`` -> ``is_avg_fallback = bool(is_avg_fallback)``.
+      3. Legacy ``l_avg_fallback_ms`` (when raw samples and P95 are unavailable) ->
+         ``l_eff_ms = l_avg_fallback_ms`` with ``is_avg_fallback = True``,
+         ``l_median_ms = None``, and ``l_p95_ms = None``.
+    """
     tw = max(0.0, min(1.0, float(tail_weight)))
     norm_src = _normalize_latency_source(latency_source)
 
@@ -202,27 +249,50 @@ def compute_effective_latency(
                 arr = valid
             else:
                 return None
-        elif l_median_ms is None and l_p95_ms is None:
+        elif l_median_ms is None and l_p95_ms is None and l_avg_fallback_ms is None:
             return None
+
+    used_avg_fallback = False
+    med_out: float | None
+    p95_out: float | None
+    avg_out: float | None
 
     if arr is not None:
         med_v = float(np.percentile(arr, 50.0))
         p95_v = float(np.percentile(arr, 95.0))
+        avg_out = float(np.mean(arr))
+        med_out = med_v
+        p95_out = p95_v
+        l_eff_ms = (1.0 - tw) * med_v + tw * p95_v
+        used_avg_fallback = False
     else:
         med_f = _pos_finite(l_median_ms)
         p95_f = _pos_finite(l_p95_ms)
-        if med_f is None or p95_f is None:
-            return None
-        med_v, p95_v = med_f, p95_f
+        if med_f is not None and p95_f is not None:
+            med_out = med_f
+            p95_out = p95_f
+            avg_out = _pos_finite(l_avg_fallback_ms)
+            l_eff_ms = (1.0 - tw) * med_f + tw * p95_f
+            used_avg_fallback = bool(is_avg_fallback)
+        else:
+            avg_f = _pos_finite(l_avg_fallback_ms)
+            if avg_f is None:
+                return None
+            med_out = None
+            p95_out = None
+            avg_out = avg_f
+            l_eff_ms = avg_f
+            used_avg_fallback = True
 
-    l_eff_ms = (1.0 - tw) * med_v + tw * p95_v
     if not math.isfinite(l_eff_ms) or l_eff_ms <= 0.0:
         return None
 
     return {
         "l_eff_ms": l_eff_ms,
-        "l_median_ms": med_v,
-        "l_p95_ms": p95_v,
+        "l_median_ms": med_out,
+        "l_p95_ms": p95_out,
+        "l_avg_ms": avg_out,
+        "is_avg_fallback": used_avg_fallback,
         "latency_source": norm_src,
         "tail_weight": tw,
     }
@@ -264,6 +334,13 @@ def compute_laft(
     latency_component_ms = weight * l_eff
     laft_ms = ft_component_ms + latency_component_ms
 
+    ft_is_fb = bool(ft_stats.get("is_avg_fallback", False))
+    lat_is_fb = bool(latency_stats.get("is_avg_fallback", False))
+    ft_med_val = _pos_finite(ft_stats.get("ft_median_ms"))
+    ft_p99_val = _pos_finite(ft_stats.get("ft_p99_ms"))
+    l_med_val = _pos_finite(latency_stats.get("l_median_ms"))
+    l_p95_val = _pos_finite(latency_stats.get("l_p95_ms"))
+
     return {
         "laft_ms": laft_ms,
         "preset": norm_preset,
@@ -271,11 +348,15 @@ def compute_laft(
         "w": weight,
         "ft_eff_ms": ft_eff,
         "ft_eff_fps": _pos_finite(ft_stats.get("ft_eff_fps")) or (1000.0 / ft_eff),
-        "ft_median_ms": _pos_finite(ft_stats.get("ft_median_ms")) or ft_eff,
-        "ft_p99_ms": _pos_finite(ft_stats.get("ft_p99_ms")) or ft_eff,
+        "ft_median_ms": ft_med_val if ft_is_fb else (ft_med_val or ft_eff),
+        "ft_p99_ms": ft_p99_val if ft_is_fb else (ft_p99_val or ft_eff),
+        "ft_avg_ms": _pos_finite(ft_stats.get("ft_avg_ms")) or (ft_eff if ft_is_fb else None),
+        "ft_is_avg_fallback": ft_is_fb,
         "l_eff_ms": l_eff,
-        "l_median_ms": _pos_finite(latency_stats.get("l_median_ms")) or l_eff,
-        "l_p95_ms": _pos_finite(latency_stats.get("l_p95_ms")) or l_eff,
+        "l_median_ms": l_med_val if lat_is_fb else (l_med_val or l_eff),
+        "l_p95_ms": l_p95_val if lat_is_fb else (l_p95_val or l_eff),
+        "l_avg_ms": _pos_finite(latency_stats.get("l_avg_ms")) or (l_eff if lat_is_fb else None),
+        "latency_is_avg_fallback": lat_is_fb,
         "ft_component_ms": ft_component_ms,
         "latency_component_ms": latency_component_ms,
         "latency_source": _normalize_latency_source(latency_stats.get("latency_source")),
@@ -353,13 +434,17 @@ def extract_case_ft_stats(
         or _pos_finite(tc.get("p99_ft_ms"))
         or _pos_finite(tc.get("p99_present_ms"))
     )
-    if ft_med is not None and ft_p99 is None:
-        # Fallback if P99 was not recorded on a legacy summary capture
-        ft_p99 = ft_med
+    if ft_med is not None and ft_p99 is not None:
+        return compute_effective_display_frametime(
+            None,
+            ft_median_ms=ft_med,
+            ft_p99_ms=ft_p99,
+            refresh_hz=hz,
+            clamp_to_refresh=clamp_to_refresh,
+        )
     return compute_effective_display_frametime(
         None,
-        ft_median_ms=ft_med,
-        ft_p99_ms=ft_p99,
+        ft_avg_fallback_ms=ft_med,
         refresh_hz=hz,
         clamp_to_refresh=clamp_to_refresh,
     )
@@ -389,11 +474,17 @@ def extract_case_latency_stats(
         return None
 
     l_med = _pos_finite(st.get("median")) or _pos_finite(st.get("geomean"))
-    l_p95 = _pos_finite(st.get("p95")) or l_med
+    l_p95 = _pos_finite(st.get("p95"))
+    if l_med is not None and l_p95 is not None:
+        return compute_effective_latency(
+            None,
+            l_median_ms=l_med,
+            l_p95_ms=l_p95,
+            latency_source=lat_src,
+        )
     return compute_effective_latency(
         None,
-        l_median_ms=l_med,
-        l_p95_ms=l_p95,
+        l_avg_fallback_ms=l_med,
         latency_source=lat_src,
     )
 

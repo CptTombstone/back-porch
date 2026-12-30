@@ -30,6 +30,7 @@ from ui.chart_renderers import ChartConfig, build_grouped_subtitle_pills, draw_c
 from ui.workbench_helpers import (
     KPI_CARD_ORDER,
     build_case_kpi_cards,
+    build_laft_tooltip_model,
     extract_case_group_metric,
     resolve_group_view_metric_spec,
 )
@@ -240,7 +241,12 @@ class TestLaftWorkbenchAndParetoIntegration(unittest.TestCase):
         self.assertEqual(laft_c["primary_value"], "24.35 ms")
         self.assertIn("FT 8.60 ms", laft_c["secondary_lines"][0])
         self.assertIn("+ 15.75 ms", laft_c["secondary_lines"][1])
-        self.assertIn("LAFT = FT_eff + w · L_eff", laft_c["tooltip"])
+        self.assertNotIn("LAFT =", laft_c["tooltip"])
+        self.assertNotIn("[", laft_c["tooltip"])
+        self.assertEqual(laft_c["tooltip_model"]["footer"], "Lower is better · 70/30 Med/Tail blend")
+        for key in KPI_CARD_ORDER:
+            self.assertIn("tooltip_model", cards_21[key])
+            self.assertIn("rows", cards_21[key]["tooltip_model"])
 
         # Missing Display FT -> clean degradation to "Needs Display FT + Latency"
         osltt_only = {
@@ -447,6 +453,165 @@ class TestLaftWorkbenchAndParetoIntegration(unittest.TestCase):
             svg_txt = buf.getvalue().decode("utf-8")
             self.assertIn("<svg", svg_txt)
             self.assertIn("LAFT", svg_txt)
+
+
+class TestLaftFallbackProvenanceAndTooltipModel(unittest.TestCase):
+    def test_display_frametime_fallback_provenance_and_refresh_clamping(self) -> None:
+        # 1. Raw samples -> is_avg_fallback == False
+        raw_ft = compute_effective_display_frametime([8.0, 8.2, 8.5, 11.0], clamp_to_refresh=False)
+        assert raw_ft is not None
+        self.assertFalse(raw_ft["is_avg_fallback"])
+        self.assertIsNotNone(raw_ft["ft_median_ms"])
+        self.assertIsNotNone(raw_ft["ft_p99_ms"])
+
+        # 2. Real pre-aggregated (median, p99) -> is_avg_fallback == False
+        agg_ft = compute_effective_display_frametime(
+            None, ft_median_ms=8.0, ft_p99_ms=10.5, clamp_to_refresh=False
+        )
+        assert agg_ft is not None
+        self.assertFalse(agg_ft["is_avg_fallback"])
+        self.assertAlmostEqual(agg_ft["ft_median_ms"], 8.0)
+        self.assertAlmostEqual(agg_ft["ft_p99_ms"], 10.5)
+
+        # 3. Legacy avg fallback without per-frame/P99 data -> is_avg_fallback == True
+        fb_ft = compute_effective_display_frametime(
+            None, ft_avg_fallback_ms=9.25, clamp_to_refresh=False
+        )
+        assert fb_ft is not None
+        self.assertTrue(fb_ft["is_avg_fallback"])
+        self.assertAlmostEqual(fb_ft["ft_eff_ms"], 9.25, places=6)
+        self.assertAlmostEqual(fb_ft["ft_avg_ms"], 9.25, places=6)
+        self.assertIsNone(fb_ft["ft_median_ms"])
+        self.assertIsNone(fb_ft["ft_p99_ms"])
+        self.assertFalse(fb_ft["refresh_clamped"])
+
+        # 4. Legacy avg fallback still honors refresh-rate floor clamping
+        hz = 120.0
+        floor_ms = 1000.0 / hz
+        fb_clamped = compute_effective_display_frametime(
+            None, ft_avg_fallback_ms=4.0, refresh_hz=hz, clamp_to_refresh=True
+        )
+        assert fb_clamped is not None
+        self.assertTrue(fb_clamped["is_avg_fallback"])
+        self.assertTrue(fb_clamped["refresh_clamped"])
+        self.assertEqual(fb_clamped["clamped_count"], 1)
+        self.assertAlmostEqual(fb_clamped["ft_eff_ms"], floor_ms, places=5)
+        self.assertAlmostEqual(fb_clamped["ft_avg_ms"], floor_ms, places=5)
+        self.assertIsNone(fb_clamped["ft_median_ms"])
+        self.assertIsNone(fb_clamped["ft_p99_ms"])
+
+    def test_latency_fallback_provenance_and_compute_laft_propagation(self) -> None:
+        raw_lat = compute_effective_latency([20.0, 21.0, 22.0, 25.0], latency_source="hw_e2e")
+        assert raw_lat is not None
+        self.assertFalse(raw_lat["is_avg_fallback"])
+
+        agg_lat = compute_effective_latency(
+            None, l_median_ms=25.0, l_p95_ms=30.0, latency_source="hw_e2e"
+        )
+        assert agg_lat is not None
+        self.assertFalse(agg_lat["is_avg_fallback"])
+
+        fb_lat = compute_effective_latency(
+            None, l_avg_fallback_ms=27.5, latency_source="sw_pc"
+        )
+        assert fb_lat is not None
+        self.assertTrue(fb_lat["is_avg_fallback"])
+        self.assertAlmostEqual(fb_lat["l_eff_ms"], 27.5, places=6)
+        self.assertAlmostEqual(fb_lat["l_avg_ms"], 27.5, places=6)
+        self.assertIsNone(fb_lat["l_median_ms"])
+        self.assertIsNone(fb_lat["l_p95_ms"])
+
+        fb_ft = compute_effective_display_frametime(None, ft_avg_fallback_ms=8.5, clamp_to_refresh=False)
+        real_ft = compute_effective_display_frametime(
+            None, ft_median_ms=8.0, ft_p99_ms=10.0, clamp_to_refresh=False
+        )
+
+        laft_full = compute_laft(real_ft, agg_lat, preset="balanced")
+        assert laft_full is not None
+        self.assertFalse(laft_full["ft_is_avg_fallback"])
+        self.assertFalse(laft_full["latency_is_avg_fallback"])
+
+        laft_ft_fb = compute_laft(fb_ft, agg_lat, preset="balanced")
+        assert laft_ft_fb is not None
+        self.assertTrue(laft_ft_fb["ft_is_avg_fallback"])
+        self.assertFalse(laft_ft_fb["latency_is_avg_fallback"])
+
+        laft_both_fb = compute_laft(fb_ft, fb_lat, preset="balanced")
+        assert laft_both_fb is not None
+        self.assertTrue(laft_both_fb["ft_is_avg_fallback"])
+        self.assertTrue(laft_both_fb["latency_is_avg_fallback"])
+
+    def test_build_laft_tooltip_model_modern_and_legacy_fallback(self) -> None:
+        # Modern capture with real tail percentiles
+        ft_modern = compute_effective_display_frametime(
+            None, ft_median_ms=8.0, ft_p99_ms=10.0, clamp_to_refresh=False
+        )
+        lat_modern = compute_effective_latency(
+            None, l_median_ms=30.0, l_p95_ms=35.0, latency_source="hw_e2e"
+        )
+        laft_modern = compute_laft(ft_modern, lat_modern, preset="balanced")
+        assert laft_modern is not None
+
+        model = build_laft_tooltip_model(laft_modern)
+        rows = model["rows"]
+        self.assertEqual([r["label"] for r in rows], ["Eff. Frametime", "Eff. Latency", "Weighted Latency", "Source"])
+        self.assertEqual(rows[0]["value"], "8.60 ms")
+        self.assertEqual(rows[0]["detail"], "Med 8.00 · P99 10.00")
+        self.assertEqual(rows[1]["value"], "31.50 ms")
+        self.assertEqual(rows[1]["detail"], "Med 30.00 · P95 35.00")
+        self.assertEqual(rows[2]["value"], "+15.75 ms")
+        self.assertEqual(rows[2]["detail"], "× 0.50 · 2:1 Balanced")
+        self.assertEqual(rows[3]["value"], "Hardware E2E (OSLTT)")
+        self.assertIsNone(rows[3]["detail"])
+        self.assertEqual(model["footer"], "Lower is better · 70/30 Med/Tail blend")
+
+        # Confirm zero raw algebra or square brackets anywhere in the model
+        all_text = " ".join(
+            f"{r['label']} {r['value']} {r['detail'] or ''}" for r in rows
+        ) + " " + model["footer"]
+        self.assertNotIn("LAFT =", all_text)
+        self.assertNotIn("[", all_text)
+        self.assertNotIn("]", all_text)
+
+        # Legacy capture missing P99 display frametime (and refresh-clamped)
+        ft_legacy = compute_effective_display_frametime(
+            None, ft_avg_fallback_ms=4.0, refresh_hz=120.0, clamp_to_refresh=True
+        )
+        laft_legacy = compute_laft(ft_legacy, lat_modern, preset="smoothness_first")
+        assert laft_legacy is not None
+
+        legacy_model = build_laft_tooltip_model(laft_legacy)
+        l_rows = legacy_model["rows"]
+        self.assertEqual(l_rows[0]["value"], "8.33 ms")
+        self.assertEqual(l_rows[0]["detail"], "(avg fallback) · Hz-clamped")
+        self.assertEqual(l_rows[1]["detail"], "Med 30.00 · P95 35.00")
+        self.assertEqual(l_rows[2]["detail"], "× 0.33 · 3:1 Smoothness-First")
+        self.assertEqual(legacy_model["footer"], "Lower is better · Legacy avg fallback (no tail samples)")
+
+        # End-to-end Workbench KPI card with legacy summary-only display frametime (avg_ft_ms only)
+        legacy_case_data = {
+            "runs": [{"id": 99, "has_osltt": False}],
+            "case_primary_metric": "pm_pc_latency_ms",
+            "aggregate_stats": {"count": 50, "geomean": 24.0, "median": 24.0, "p95": 28.0},
+            "aggregate_display_framerate_stats": {
+                "source": "display",
+                "is_full_frame": False,
+                "count": 0,
+                "avg_fps": 125.0,
+                "avg_ft_ms": 8.0,
+            },
+        }
+        cards = {c["key"]: c for c in build_case_kpi_cards(legacy_case_data, laft_preset="balanced")}
+        laft_card = cards["laft"]
+        self.assertTrue(laft_card["available"])
+        self.assertTrue(laft_card["laft"]["ft_is_avg_fallback"])
+        self.assertFalse(laft_card["laft"]["latency_is_avg_fallback"])
+        self.assertEqual(laft_card["tooltip_model"]["rows"][0]["detail"], "(avg fallback)")
+        self.assertEqual(laft_card["tooltip_model"]["rows"][3]["value"], "Software PC (PresentMon)")
+        self.assertEqual(
+            laft_card["tooltip_model"]["footer"],
+            "Lower is better · Legacy avg fallback (no tail samples)",
+        )
 
 
 if __name__ == "__main__":

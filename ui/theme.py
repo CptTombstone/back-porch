@@ -1661,6 +1661,78 @@ body.body--light .ll-kpi-card-active {
     border-color: var(--ll-accent) !important;
     color: var(--ll-text) !important;
 }
+.ll-kpi-tooltip {
+    padding: 8px 12px !important;
+    border-radius: 6px !important;
+    max-width: 360px !important;
+    min-width: 220px;
+    font-size: 0.75rem !important;
+    line-height: 1.35 !important;
+    pointer-events: none;
+}
+body.body--dark .ll-kpi-tooltip {
+    background-color: #16181D !important;
+    color: #E8E8EA !important;
+    border: 1px solid rgba(255, 255, 255, 0.15) !important;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55) !important;
+}
+body.body--light .ll-kpi-tooltip {
+    background-color: #FFFFFF !important;
+    color: #1E1E22 !important;
+    border: 1px solid var(--ll-border) !important;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16) !important;
+}
+.ll-kpi-tip-grid {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 16px;
+    row-gap: 5px;
+    align-items: baseline;
+}
+.ll-kpi-tip-label {
+    font-size: 0.72rem;
+    white-space: nowrap;
+    color: var(--ll-text-muted);
+}
+.ll-kpi-tip-val-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    text-align: right;
+    min-width: 0;
+}
+.ll-kpi-tip-val {
+    font-family: var(--ll-font-mono) !important;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: var(--ll-text);
+    white-space: nowrap;
+}
+.ll-kpi-tip-detail {
+    font-size: 11px;
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+    color: var(--ll-text-subtle);
+    white-space: nowrap;
+    line-height: 1.25;
+}
+.ll-kpi-tip-footer {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--ll-border-subtle);
+    font-size: 11px;
+    color: var(--ll-text-subtle);
+    line-height: 1.3;
+}
+body.body--dark .ll-kpi-tip-footer {
+    border-top-color: rgba(255, 255, 255, 0.10);
+}
+.ll-kpi-tip-footer-only {
+    font-size: 11px;
+    color: var(--ll-text-muted);
+    line-height: 1.35;
+}
 .ll-chart-footer {
     display: flex;
     align-items: center;

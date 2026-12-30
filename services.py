@@ -6225,8 +6225,9 @@ def list_test_runs(
     elif isinstance(agg_display_fps_stats, dict):
         laft_display_ft_stats = compute_effective_display_frametime(
             None,
-            ft_median_ms=agg_display_fps_stats.get("median_ft_ms") or agg_display_fps_stats.get("avg_ft_ms"),
-            ft_p99_ms=agg_display_fps_stats.get("p99_ft_ms") or agg_display_fps_stats.get("avg_ft_ms"),
+            ft_median_ms=agg_display_fps_stats.get("median_ft_ms"),
+            ft_p99_ms=agg_display_fps_stats.get("p99_ft_ms"),
+            ft_avg_fallback_ms=agg_display_fps_stats.get("avg_ft_ms"),
             refresh_hz=effective_refresh_hz,
             clamp_to_refresh=True,
         )
