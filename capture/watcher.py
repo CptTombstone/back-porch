@@ -220,6 +220,7 @@ class CaptureSettings:
     overlay_scale: float = 1.15
     overlay_visibility_mode: str = "always"  # 'always' | 'auto_cloak_capture'
     overlay_toggle_hotkey: str = ""
+    overlay_hidden: bool = False
     author_id: str = ""
     author_name: str = ""
 
@@ -273,6 +274,7 @@ class CaptureSettings:
         self.overlay_scale = clamp_overlay_scale(self.overlay_scale)
         self.overlay_visibility_mode = normalize_overlay_visibility_mode(self.overlay_visibility_mode)
         self.overlay_toggle_hotkey = str(self.overlay_toggle_hotkey or "").strip()
+        self.overlay_hidden = bool(self.overlay_hidden)
 
         # Keep legacy target_precision_ms and ci_target_latency_ms synchronized & clamped
         try:
@@ -1553,8 +1555,14 @@ class CaptureManager:
         return self.overlay_hotkey_listener.status()
 
     def toggle_overlay_visibility(self) -> bool:
-        """Toggle manual overlay visibility (used by Live Capture UI button and toggle hotkey)."""
+        """Toggle manual overlay visibility (UI button or toggle hotkey) and persist ``overlay_hidden``."""
         vis = self.overlay.toggle_manual_hidden()
+        new_hidden = bool(self.overlay.is_manual_hidden())
+        self.settings.overlay_hidden = new_hidden
+        try:
+            update_settings_file({"overlay_hidden": new_hidden}, settings_path=self._settings_path)
+        except (OSError, ValueError):
+            pass
         self.events.put({"source": "OVERLAY", "kind": "visibility", "visible": vis})
         return vis
 
@@ -1577,6 +1585,8 @@ class CaptureManager:
     def _sync_overlay_config_and_hotkey(self) -> None:
         cfg = self._overlay_config_from_settings().normalized()
         try:
+            if cfg.enabled:
+                self.overlay.set_manual_hidden(bool(self.settings.overlay_hidden))
             self.overlay.configure(cfg)
         except Exception as exc:
             self._log("WARNING", f"Overlay configuration skipped: {exc}")

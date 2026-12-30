@@ -449,9 +449,11 @@ class TestOverlayClientLifecycleAndVisibility:
             overlay_scale=2.5,
             overlay_visibility_mode="auto_cloak_capture",
             overlay_toggle_hotkey="Ctrl+Shift+O",
+            overlay_hidden=True,
         )
         assert s.overlay_corner == "br"
         assert s.overlay_scale == 1.75
+        assert s.overlay_hidden is True
         s.save(sp)
 
         loaded = CaptureSettings.load(sp)
@@ -461,6 +463,71 @@ class TestOverlayClientLifecycleAndVisibility:
         assert loaded.overlay_scale == 1.75
         assert loaded.overlay_visibility_mode == "auto_cloak_capture"
         assert loaded.overlay_toggle_hotkey == "Ctrl+Shift+O"
+        assert loaded.overlay_hidden is True
+
+    def test_overlay_hidden_persists_across_toggle_and_restart(self, tmp_path: Path) -> None:
+        from capture.watcher import CaptureManager
+        from identity import read_settings_file
+
+        repo = _make_fake_repo(tmp_path)
+        sp = tmp_path / "lab_settings.json"
+        CaptureSettings(
+            overlay_enabled=True,
+            overlay_monitor_index=0,
+            overlay_corner="tl",
+            overlay_scale=1.15,
+            overlay_visibility_mode="always",
+            overlay_hidden=False,
+        ).save(sp)
+
+        spawned_1: list[_FakeProc] = []
+        client_1 = NativeOverlayClient(
+            repo_root=repo,
+            popen_factory=lambda cmd, **_kw: (spawned_1.append(_FakeProc(cmd)) or spawned_1[-1]),
+        )
+        mgr_1 = CaptureManager(
+            settings_path=sp,
+            overlay_client=client_1,
+            start_health_monitor=False,
+        )
+        try:
+            assert len(spawned_1) == 1
+            first_cfg_1 = json.loads(spawned_1[0].stdin.lines[0])
+            assert first_cfg_1["visible"] is True
+
+            # Hide overlay via toggle -> cloaks and persists overlay_hidden=True
+            assert mgr_1.toggle_overlay_visibility() is False
+            assert mgr_1.settings.overlay_hidden is True
+            assert read_settings_file(sp)["overlay_hidden"] is True
+            assert json.loads(spawned_1[0].stdin.lines[-1])["visible"] is False
+        finally:
+            mgr_1.shutdown()
+
+        # Restart with a fresh CaptureManager + NativeOverlayClient: starts already cloaked (zero flash)
+        spawned_2: list[_FakeProc] = []
+        client_2 = NativeOverlayClient(
+            repo_root=repo,
+            popen_factory=lambda cmd, **_kw: (spawned_2.append(_FakeProc(cmd)) or spawned_2[-1]),
+        )
+        mgr_2 = CaptureManager(
+            settings_path=sp,
+            overlay_client=client_2,
+            start_health_monitor=False,
+        )
+        try:
+            assert mgr_2.settings.overlay_hidden is True
+            assert client_2.is_manual_hidden() is True
+            assert len(spawned_2) == 1
+            first_cfg_2 = json.loads(spawned_2[0].stdin.lines[0])
+            assert first_cfg_2["visible"] is False
+
+            # Un-hide via hotkey handler -> restores visibility and persists overlay_hidden=False
+            assert mgr_2.handle_overlay_toggle_hotkey() is True
+            assert mgr_2.settings.overlay_hidden is False
+            assert read_settings_file(sp)["overlay_hidden"] is False
+            assert json.loads(spawned_2[0].stdin.lines[-1])["visible"] is True
+        finally:
+            mgr_2.shutdown()
 
     def test_release_manifest_schema_and_version_comparison(self, tmp_path: Path) -> None:
         manifest = load_overlay_release_manifest()

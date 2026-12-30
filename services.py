@@ -33,6 +33,7 @@ from analysis.frametime_series import (
     decode_float32_series,
     encode_float32_series,
 )
+from analysis.misplaced_runs import detect_misplaced_runs
 from analysis.metrics import (
     DEFAULT_CI_TARGET_MODE,
     DEFAULT_CI_TARGET_PCT,
@@ -137,6 +138,7 @@ from db import (
     get_hardware_snapshots_bulk,
     get_pm_frame_count,
     get_profiles_for_cases as _get_profiles_for_cases_conn,
+    get_suppressed_warnings as _get_suppressed_warnings_conn,
     get_test_case_profiles as _get_test_case_profiles_conn,
     iter_id_chunks,
     list_component_profiles as _list_component_profiles_conn,
@@ -146,14 +148,18 @@ from db import (
     read_cfx_frame_series_bulk,
     read_hwinfo_summaries,
     read_pm_frame_series_bulk,
+    reassign_run_to_case as _reassign_run_to_case_conn,
+    reset_suppressed_warnings as _reset_suppressed_warnings_conn,
     save_local_author,
     schema_has_author_provenance,
     set_test_case_profiles as _set_test_case_profiles_conn,
+    set_warning_suppressed as _set_warning_suppressed_conn,
     slugify_catalog_key,
     sort_hardware_local_first,
     split_frame_sample_id,
     table_columns,
     table_names,
+    undo_run_reassignment as _undo_run_reassignment_conn,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
     upsert_author,
@@ -3988,11 +3994,13 @@ def list_test_cases_with_stats(
 
         runs_meta_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
         all_run_ids: list[int] = []
+        has_hw_snap_col = "hw_snapshot_hash" in set(table_columns(conn, "test_run"))
+        hw_snap_sel = ", tr.hw_snapshot_hash" if has_hw_snap_col else ", NULL AS hw_snapshot_hash"
         for rr in conn.execute(
-            """
+            f"""
             SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp,
                    tr.author_id, rha.display_name AS author_name,
-                   tr.game_exe, tr.game_pid, tr.game_start_time_ms, tr.game_session_key
+                   tr.game_exe, tr.game_pid, tr.game_start_time_ms, tr.game_session_key{hw_snap_sel}
             FROM test_run tr
             LEFT JOIN hub_author rha ON rha.author_id = tr.author_id
             JOIN test_case tc ON tc.id = tr.test_case_id
@@ -4008,6 +4016,14 @@ def list_test_cases_with_stats(
         session_warnings = _get_project_session_warnings_conn(conn, pid)
         hw_by_run, hw_src_by_run, ft_by_run, _pm_ft_by_run = _load_hw_and_ft_for_runs(conn, all_run_ids)
         sc_meta_by_run = _load_sc_meta_for_runs(conn, all_run_ids)
+        env_by_run = _load_run_environments_for_runs(conn, all_run_ids)
+        hw_snap_hashes = {
+            str(rm.get("hw_snapshot_hash") or "").strip()
+            for c_runs in runs_meta_by_case.values()
+            for rm in c_runs
+            if rm.get("hw_snapshot_hash")
+        }
+        hw_snaps_by_hash = get_hardware_snapshots_bulk(conn, hw_snap_hashes) if hw_snap_hashes else {}
 
         run_telemetry_by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
         case_hw_ft_agg: dict[int, dict[str, float | None]] = {}
@@ -4020,6 +4036,8 @@ def list_test_cases_with_stats(
             vram_vals: list[float] = []
             disp_vals: list[float] = []
             pres_vals: list[float] = []
+            p99_disp_vals: list[float] = []
+            p99_pres_vals: list[float] = []
             active_vals: list[float] = []
             busy_pct_vals: list[float] = []
             for rm in c_runs:
@@ -4033,6 +4051,8 @@ def list_test_cases_with_stats(
                 r_vram = hw.get("avg_vram_used_mb") if (hw and hw.get("avg_vram_used_mb") is not None and float(hw["avg_vram_used_mb"]) > 0) else None
                 r_disp = ft.get("avg_ms_between_display_change") if (ft and ft.get("avg_ms_between_display_change") is not None and float(ft["avg_ms_between_display_change"]) > 0) else None
                 r_pres = ft.get("avg_ms_between_presents") if (ft and ft.get("avg_ms_between_presents") is not None and float(ft["avg_ms_between_presents"]) > 0) else None
+                r_p99_disp = ft.get("p99_ms_between_display_change") if (ft and ft.get("p99_ms_between_display_change") is not None and float(ft["p99_ms_between_display_change"]) > 0) else None
+                r_p99_pres = ft.get("p99_ms_between_presents") if (ft and ft.get("p99_ms_between_presents") is not None and float(ft["p99_ms_between_presents"]) > 0) else None
                 r_act = ft.get("avg_gpu_busy_ms") if (ft and ft.get("avg_gpu_busy_ms") is not None and float(ft["avg_gpu_busy_ms"]) > 0) else None
                 r_bpct = ft.get("avg_gpu_busy_pct") if ft else None
 
@@ -4050,6 +4070,10 @@ def list_test_cases_with_stats(
                     disp_vals.append(float(r_disp))
                 if r_pres is not None:
                     pres_vals.append(float(r_pres))
+                if r_p99_disp is not None:
+                    p99_disp_vals.append(float(r_p99_disp))
+                if r_p99_pres is not None:
+                    p99_pres_vals.append(float(r_p99_pres))
                 if r_act is not None:
                     active_vals.append(float(r_act))
                 if r_bpct is not None:
@@ -4068,19 +4092,42 @@ def list_test_cases_with_stats(
                         "avg_vram_used_mb": r_vram,
                         "avg_disp_ms": r_disp,
                         "avg_present_ms": r_pres,
+                        "p99_disp_ms": r_p99_disp,
+                        "p99_present_ms": r_p99_pres,
                         "avg_gpu_active_ms": r_act,
                         "avg_gpu_busy_pct": r_bpct,
                     }
                 )
+            avg_disp_case = (sum(disp_vals) / len(disp_vals)) if disp_vals else None
+            avg_pres_case = (sum(pres_vals) / len(pres_vals)) if pres_vals else None
+            p99_disp_case = (sum(p99_disp_vals) / len(p99_disp_vals)) if p99_disp_vals else None
+            p99_pres_case = (sum(p99_pres_vals) / len(p99_pres_vals)) if p99_pres_vals else None
+            eff_ft_case = avg_disp_case if avg_disp_case is not None else avg_pres_case
+            eff_p99_case = p99_disp_case if p99_disp_case is not None else p99_pres_case
+            avg_fps_case = (1000.0 / eff_ft_case) if (eff_ft_case is not None and eff_ft_case > 0.0) else None
+            p1_low_case = (1000.0 / eff_p99_case) if (eff_p99_case is not None and eff_p99_case > 0.0) else None
+            avg_pwr_case = (sum(pwr_vals) / len(pwr_vals)) if pwr_vals else None
+            fps_per_w_case = (
+                (avg_fps_case / avg_pwr_case)
+                if (avg_fps_case is not None and avg_pwr_case is not None and avg_pwr_case > 0.0)
+                else None
+            )
             case_hw_ft_agg[cid] = {
                 "run_count": len(c_runs),
                 "avg_gpu_load_pct": (sum(load_vals) / len(load_vals)) if load_vals else None,
-                "avg_gpu_power_w": (sum(pwr_vals) / len(pwr_vals)) if pwr_vals else None,
+                "avg_gpu_power_w": avg_pwr_case,
                 "avg_gpu_temp_c": (sum(temp_vals) / len(temp_vals)) if temp_vals else None,
                 "avg_gpu_clock_mhz": (sum(clk_vals) / len(clk_vals)) if clk_vals else None,
                 "avg_vram_used_mb": (sum(vram_vals) / len(vram_vals)) if vram_vals else None,
-                "avg_disp_ms": (sum(disp_vals) / len(disp_vals)) if disp_vals else None,
-                "avg_present_ms": (sum(pres_vals) / len(pres_vals)) if pres_vals else None,
+                "avg_disp_ms": avg_disp_case,
+                "avg_present_ms": avg_pres_case,
+                "p99_disp_ms": p99_disp_case,
+                "p99_present_ms": p99_pres_case,
+                "avg_ft_ms": eff_ft_case,
+                "p99_ft_ms": eff_p99_case,
+                "avg_fps": avg_fps_case,
+                "p1_low_fps": p1_low_case,
+                "fps_per_watt": fps_per_w_case,
                 "avg_gpu_active_ms": (sum(active_vals) / len(active_vals)) if active_vals else None,
                 "avg_gpu_busy_pct": (sum(busy_pct_vals) / len(busy_pct_vals)) if busy_pct_vals else None,
             }
@@ -4157,6 +4204,24 @@ def list_test_cases_with_stats(
             out_cnt = int(out_info["count"])
             ts_raw = str(rm.get("run_timestamp") or "")
             time_str = ts_raw[11:16] if len(ts_raw) >= 16 else ts_raw[:10]
+            r_ft_d = ft_by_run.get(rid) or {}
+            r_hw_d = hw_by_run.get(rid) or {}
+            r_disp_ms = r_ft_d.get("avg_ms_between_display_change")
+            r_disp_ms = float(r_disp_ms) if (r_disp_ms is not None and float(r_disp_ms) > 0) else None
+            r_pres_ms = r_ft_d.get("avg_ms_between_presents")
+            r_pres_ms = float(r_pres_ms) if (r_pres_ms is not None and float(r_pres_ms) > 0) else None
+            r_p99_disp = r_ft_d.get("p99_ms_between_display_change")
+            r_p99_disp = float(r_p99_disp) if (r_p99_disp is not None and float(r_p99_disp) > 0) else None
+            r_p99_pres = r_ft_d.get("p99_ms_between_presents")
+            r_p99_pres = float(r_p99_pres) if (r_p99_pres is not None and float(r_p99_pres) > 0) else None
+            r_eff_ft = r_disp_ms if r_disp_ms is not None else r_pres_ms
+            r_eff_p99 = r_p99_disp if r_p99_disp is not None else r_p99_pres
+            r_avg_fps = (1000.0 / r_eff_ft) if (r_eff_ft is not None and r_eff_ft > 0) else None
+            r_p1_low = (1000.0 / r_eff_p99) if (r_eff_p99 is not None and r_eff_p99 > 0) else None
+            r_gpu_w = r_hw_d.get("avg_gpu_power_w")
+            r_gpu_w = float(r_gpu_w) if (r_gpu_w is not None and float(r_gpu_w) > 0) else None
+            r_fps_per_w = (r_avg_fps / r_gpu_w) if (r_avg_fps is not None and r_gpu_w is not None) else None
+            r_mj_frame = (r_gpu_w * r_eff_ft) if (r_gpu_w is not None and r_eff_ft is not None) else None
             run_summaries.append(
                 {
                     "id": rid,
@@ -4165,8 +4230,20 @@ def list_test_cases_with_stats(
                     "run_timestamp": ts_raw,
                     "time_str": time_str or "—",
                     "geomean": r_st["geomean"],
+                    "median": r_st["median"],
                     "stddev": r_st["stddev"],
                     "count": r_st["count"],
+                    "avg_disp_ms": r_disp_ms,
+                    "avg_present_ms": r_pres_ms,
+                    "p99_disp_ms": r_p99_disp,
+                    "p99_present_ms": r_p99_pres,
+                    "avg_ft_ms": r_eff_ft,
+                    "p99_ft_ms": r_eff_p99,
+                    "avg_fps": r_avg_fps,
+                    "p1_low_fps": r_p1_low,
+                    "avg_gpu_power_w": r_gpu_w,
+                    "fps_per_watt": r_fps_per_w,
+                    "mj_per_frame": r_mj_frame,
                     "hard_outlier_count": hard_cnt,
                     "soft_tail_count": soft_cnt,
                     "outlier_count": out_cnt,
@@ -4405,6 +4482,49 @@ def list_test_cases_with_stats(
                 tel_stats[fps_key]["mean"] = 1000.0 / float(np.mean(ft_list))
         tc["telemetry_stats"] = tel_stats
         tc["telemetry_sources"] = {k: sorted(srcs) for k, srcs in run_sources.items() if srcs}
+
+    # Two-tier misplaced-run detection across all pre-loaded runs in this project (zero DB I/O)
+    detector_runs: list[dict[str, Any]] = []
+    for tc in cases:
+        cid_i = int(tc["id"])
+        rm_by_id = {int(rm["id"]): rm for rm in runs_meta_by_case.get(cid_i, [])}
+        for rs in tc.get("run_summaries") or []:
+            rid_i = int(rs["id"])
+            rm_d = rm_by_id.get(rid_i, {})
+            ft_d = ft_by_run.get(rid_i) or {}
+            pm_ft_d = _pm_ft_by_run.get(rid_i) or {}
+            detector_runs.append(
+                {
+                    "id": rid_i,
+                    "test_case_id": cid_i,
+                    "hw_snapshot_hash": rm_d.get("hw_snapshot_hash"),
+                    "game_exe": rm_d.get("game_exe"),
+                    "app_exe": pm_ft_d.get("app_exe"),
+                    "run_environment": env_by_run.get(rid_i),
+                    "sc_telemetry": sc_meta_by_run.get(rid_i),
+                    "avg_ms_between_display_change": ft_d.get("avg_ms_between_display_change"),
+                    "avg_ms_between_presents": ft_d.get("avg_ms_between_presents"),
+                    "geomean": rs.get("geomean"),
+                }
+            )
+    misplaced_by_run = detect_misplaced_runs(
+        cases,
+        detector_runs,
+        profiles_by_case=profiles_by_case,
+        snapshots_by_hash=hw_snaps_by_hash,
+    )
+    for tc in cases:
+        c_mis: dict[int, dict[str, Any]] = {}
+        for rs in tc.get("run_summaries") or []:
+            rid_i = int(rs["id"])
+            finding = misplaced_by_run.get(rid_i)
+            rs["misplaced"] = finding
+            if finding is not None:
+                c_mis[rid_i] = finding
+        tc["misplaced_runs"] = c_mis
+        tc["misplaced_likely_count"] = sum(
+            1 for f in c_mis.values() if f.get("severity") == "misplaced_likely"
+        )
 
     classes = {g["measurement_class"] for g in omnibus_groups if g.get("measurement_class")}
     if len(classes) > 1:
@@ -7487,6 +7607,60 @@ def run_exists(run_id: int) -> bool:
     with get_connection() as conn:
         row = conn.execute("SELECT 1 FROM test_run WHERE id = ?;", (int(run_id),)).fetchone()
         return row is not None
+
+
+def get_suppressed_warnings(project_id: int, author_id: str | None = None) -> set[str]:
+    """Return suppressed warning codes for ``(project_id, author_id)`` (presentation-only)."""
+    with get_connection() as conn:
+        return _get_suppressed_warnings_conn(conn, int(project_id), author_id)
+
+
+def set_warning_suppressed(
+    project_id: int,
+    author_id: str | None,
+    warning_code: str,
+    suppressed: bool,
+) -> set[str]:
+    """Persist a single warning suppression toggle for ``(project_id, author_id)`` and return the updated set."""
+    with get_connection() as conn:
+        _set_warning_suppressed_conn(conn, int(project_id), author_id, warning_code, bool(suppressed))
+        return _get_suppressed_warnings_conn(conn, int(project_id), author_id)
+
+
+def reset_suppressed_warnings(project_id: int, author_id: str | None = None) -> set[str]:
+    """Unmute all warnings for ``(project_id, author_id)`` and return the empty set."""
+    with get_connection() as conn:
+        _reset_suppressed_warnings_conn(conn, int(project_id), author_id)
+        return _get_suppressed_warnings_conn(conn, int(project_id), author_id)
+
+
+def reassign_run_to_case(capture_id: int, target_case_id: int) -> dict[str, Any]:
+    """Atomically move a logical run (and all linked companion captures) to ``target_case_id``."""
+    t0 = time.perf_counter()
+    with get_connection() as conn:
+        receipt = _reassign_run_to_case_conn(conn, int(capture_id), int(target_case_id))
+    if not receipt.get("noop"):
+        proj_ids = {
+            int(p)
+            for p in (receipt.get("source_project_id"), receipt.get("target_project_id"))
+            if p is not None
+        }
+        _mark_services_mutation(affected_project_ids=proj_ids)
+        log_slow_operation(
+            "reassign_run_to_case",
+            (time.perf_counter() - t0) * 1000.0,
+            detail=f"run={capture_id} {receipt['source_case_id']}->{receipt['target_case_id']}",
+        )
+    return receipt
+
+
+def undo_run_reassignment(receipt: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Atomically revert a prior ``reassign_run_to_case()`` receipt and invalidate affected caches."""
+    with get_connection() as conn:
+        res = _undo_run_reassignment_conn(conn, receipt)
+    if res.get("undone"):
+        _mark_services_mutation(affected_project_ids=res.get("affected_project_ids") or [])
+    return res
 
 
 def delete_test_run(run_id: int) -> None:

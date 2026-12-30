@@ -7,7 +7,7 @@ units, precision, and estimators.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import html as _html
 import math
 from typing import Any
@@ -18,6 +18,7 @@ from analysis.metrics import (
     format_metric_delta,
     format_metric_value,
     get_metric_spec,
+    normalize_project_domain,
 )
 from analysis.sc_telemetry import (
     SC_MENU_OPEN_WARN_PCT,
@@ -1022,3 +1023,593 @@ def render_pairwise_matrix_html(matrix: dict[str, Any]) -> str:
         '</div>'
     )
     return "".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Project-Domain-Aware Outliner & Group View KPI Helpers
+# ---------------------------------------------------------------------------
+
+_DOMAIN_FALLBACK_ORDER: tuple[str, ...] = ("framerate", "frametime", "latency", "efficiency")
+
+
+def _extract_case_domain_values(case_stats: Mapping[str, Any] | None) -> dict[str, float | None]:
+    """Extract normalized domain values from a test-case summary dict (or flat test fixture)."""
+    tc = case_stats if isinstance(case_stats, Mapping) else {}
+    st = tc.get("stats") if isinstance(tc.get("stats"), Mapping) else {}
+    tel = tc.get("telemetry_stats") if isinstance(tc.get("telemetry_stats"), Mapping) else {}
+    gw = tc.get("gpu_work_metrics") if isinstance(tc.get("gpu_work_metrics"), Mapping) else {}
+
+    avg_ft = (
+        _finite(tc.get("avg_disp_ms"), positive=True)
+        or _finite(tc.get("avg_ft_ms"), positive=True)
+        or _finite(tc.get("avg_present_ms"), positive=True)
+    )
+    p99_ft = (
+        _finite(tc.get("p99_disp_ms"), positive=True)
+        or _finite(tc.get("p99_ft_ms"), positive=True)
+        or _finite(tc.get("p99_present_ms"), positive=True)
+    )
+
+    eff_fps_tel = tel.get("effective_fps") if isinstance(tel.get("effective_fps"), Mapping) else {}
+    avg_fps = (
+        _finite(tc.get("avg_fps"), positive=True)
+        or _finite(eff_fps_tel.get("mean"), positive=True)
+        or ((1000.0 / avg_ft) if avg_ft is not None else None)
+    )
+    if avg_ft is None and avg_fps is not None:
+        avg_ft = 1000.0 / avg_fps
+
+    p1_low_fps = _finite(tc.get("p1_low_fps"), positive=True)
+    if p1_low_fps is None and p99_ft is not None:
+        p1_low_fps = 1000.0 / p99_ft
+    if p99_ft is None and p1_low_fps is not None:
+        p99_ft = 1000.0 / p1_low_fps
+
+    fps_sd = _finite(tc.get("fps_stddev"), nonneg=True)
+    if fps_sd is None:
+        fps_sd = _finite(eff_fps_tel.get("stddev"), nonneg=True)
+
+    lat_val = (
+        _finite(st.get("geomean"), positive=True)
+        or _finite(st.get("median"), positive=True)
+        or _finite(tc.get("geomean"), positive=True)
+        or _finite(tc.get("median"), positive=True)
+        or _finite(tc.get("latency_ms"), positive=True)
+    )
+    lat_sd = _finite(st.get("stddev"), nonneg=True)
+    if lat_sd is None:
+        lat_sd = _finite(tc.get("stddev"), nonneg=True)
+
+    avg_pwr = _finite(tc.get("avg_gpu_power_w"), positive=True)
+    if avg_pwr is None:
+        pwr_tel = tel.get("gpu_power_w") if isinstance(tel.get("gpu_power_w"), Mapping) else {}
+        avg_pwr = _finite(pwr_tel.get("mean"), positive=True)
+
+    mj_frame = _finite(tc.get("mj_per_frame"), positive=True)
+    if mj_frame is None:
+        mj_frame = _finite(gw.get("mj_per_frame"), positive=True)
+    if mj_frame is None and avg_pwr is not None and avg_ft is not None:
+        mj_frame = avg_pwr * avg_ft
+
+    fps_per_w = _finite(tc.get("fps_per_watt"), positive=True)
+    if fps_per_w is None and avg_fps is not None and avg_pwr is not None:
+        fps_per_w = avg_fps / avg_pwr
+    if fps_per_w is None and mj_frame is not None:
+        fps_per_w = 1000.0 / mj_frame
+
+    return {
+        "avg_fps": avg_fps,
+        "p1_low_fps": p1_low_fps,
+        "fps_sd": fps_sd,
+        "avg_ft_ms": avg_ft,
+        "p99_ft_ms": p99_ft,
+        "lat_val": lat_val,
+        "lat_sd": lat_sd,
+        "avg_pwr": avg_pwr,
+        "fps_per_w": fps_per_w,
+        "mj_per_frame": mj_frame,
+    }
+
+
+def _build_domain_tooltip(vals: Mapping[str, float | None], *, is_fallback: bool = False, requested: str = "") -> str:
+    lines: list[str] = []
+    if is_fallback and requested:
+        lines.append(f"Fallback display ({requested.title()} telemetry unavailable)")
+    if vals.get("avg_fps") is not None:
+        fps_line = f"Framerate: {format_metric_value('pm_fps_display', vals['avg_fps'])}"
+        if vals.get("p1_low_fps") is not None:
+            fps_line += f" (1%L {vals['p1_low_fps']:.1f})"
+        lines.append(fps_line)
+    if vals.get("avg_ft_ms") is not None:
+        ft_line = f"Frametime: {format_metric_value('pm_frametime_display_ms', vals['avg_ft_ms'])}"
+        if vals.get("p99_ft_ms") is not None:
+            ft_line += f" (P99 {vals['p99_ft_ms']:.2f} ms)"
+        lines.append(ft_line)
+    if vals.get("lat_val") is not None:
+        lat_line = f"Latency: {format_metric_value('osltt_stock_ms', vals['lat_val'])}"
+        if vals.get("lat_sd") is not None:
+            lat_line += f" ±{vals['lat_sd']:.1f}"
+        lines.append(lat_line)
+    if vals.get("fps_per_w") is not None:
+        eff_line = f"Efficiency: {format_metric_value('pm_fps_per_watt', vals['fps_per_w'])}"
+        extras: list[str] = []
+        if vals.get("avg_pwr") is not None:
+            extras.append(f"{vals['avg_pwr']:.0f}W")
+        if vals.get("mj_per_frame") is not None:
+            extras.append(f"{vals['mj_per_frame']:.0f} mJ/f")
+        if extras:
+            eff_line += f" ({' · '.join(extras)})"
+        lines.append(eff_line)
+    elif vals.get("avg_pwr") is not None:
+        lines.append(f"GPU Power: {vals['avg_pwr']:.0f}W")
+    return "\n".join(lines)
+
+
+def format_outliner_case_kpi(
+    case_stats: Mapping[str, Any] | None,
+    primary_domain: str | None,
+) -> dict[str, Any]:
+    """Format a Case's Outliner summary KPI respecting ``primary_domain`` with deterministic fallback."""
+    req = normalize_project_domain(primary_domain)
+    vals = _extract_case_domain_values(case_stats)
+
+    def _fmt_domain(dom: str) -> tuple[str, str] | None:
+        if dom == "framerate":
+            if vals["avg_fps"] is None:
+                return None
+            prim = format_metric_value("pm_fps_display", vals["avg_fps"])
+            if vals["p1_low_fps"] is not None:
+                sec = f"1%L {vals['p1_low_fps']:.1f}"
+            elif vals["fps_sd"] is not None:
+                sec = f"±{vals['fps_sd']:.1f}"
+            else:
+                sec = ""
+            return prim, sec
+        if dom == "frametime":
+            if vals["avg_ft_ms"] is None:
+                return None
+            prim = format_metric_value("pm_frametime_display_ms", vals["avg_ft_ms"])
+            if vals["p99_ft_ms"] is not None:
+                sec = f"P99 {vals['p99_ft_ms']:.2f} ms"
+            elif vals["avg_fps"] is not None:
+                sec = f"{round(vals['avg_fps'])} FPS"
+            else:
+                sec = ""
+            return prim, sec
+        if dom == "latency":
+            if vals["lat_val"] is None:
+                return None
+            prim = format_metric_value("osltt_stock_ms", vals["lat_val"])
+            if vals["lat_sd"] is not None:
+                prim = f"{prim} ±{vals['lat_sd']:.1f}"
+            sec = f"{round(vals['avg_fps'])} FPS" if vals["avg_fps"] is not None else ""
+            return prim, sec
+        if dom == "efficiency":
+            if vals["fps_per_w"] is None:
+                return None
+            prim = format_metric_value("pm_fps_per_watt", vals["fps_per_w"])
+            bits: list[str] = []
+            if vals["avg_pwr"] is not None:
+                bits.append(f"{vals['avg_pwr']:.0f}W")
+            if vals["avg_fps"] is not None:
+                bits.append(f"{round(vals['avg_fps'])} FPS")
+            return prim, " · ".join(bits)
+        return None
+
+    order = (req,) + tuple(d for d in _DOMAIN_FALLBACK_ORDER if d != req)
+    for dom in order:
+        rendered = _fmt_domain(dom)
+        if rendered is not None:
+            is_fb = dom != req
+            return {
+                "primary": rendered[0],
+                "secondary": rendered[1],
+                "domain_used": dom,
+                "is_fallback": is_fb,
+                "tooltip": _build_domain_tooltip(vals, is_fallback=is_fb, requested=req),
+            }
+
+    return {
+        "primary": "",
+        "secondary": "",
+        "domain_used": req,
+        "is_fallback": False,
+        "tooltip": "",
+    }
+
+
+def format_outliner_run_kpi(
+    run_stats: Mapping[str, Any] | None,
+    primary_domain: str | None,
+) -> dict[str, Any]:
+    """Format a nested Outliner Run row KPI respecting ``primary_domain`` with deterministic fallback."""
+    req = normalize_project_domain(primary_domain)
+    vals = _extract_case_domain_values(run_stats)
+
+    def _fmt_run_domain(dom: str) -> str | None:
+        if dom == "framerate":
+            return format_metric_value("pm_fps_display", vals["avg_fps"]) if vals["avg_fps"] is not None else None
+        if dom == "frametime":
+            return (
+                format_metric_value("pm_frametime_display_ms", vals["avg_ft_ms"])
+                if vals["avg_ft_ms"] is not None
+                else None
+            )
+        if dom == "latency":
+            return f"{vals['lat_val']:.1f} ms" if vals["lat_val"] is not None else None
+        if dom == "efficiency":
+            return format_metric_value("pm_fps_per_watt", vals["fps_per_w"]) if vals["fps_per_w"] is not None else None
+        return None
+
+    order = (req,) + tuple(d for d in _DOMAIN_FALLBACK_ORDER if d != req)
+    for dom in order:
+        prim = _fmt_run_domain(dom)
+        if prim is not None:
+            is_fb = dom != req
+            return {
+                "primary": prim,
+                "domain_used": dom,
+                "is_fallback": is_fb,
+                "tooltip": _build_domain_tooltip(vals, is_fallback=is_fb, requested=req),
+            }
+
+    return {
+        "primary": "—",
+        "domain_used": req,
+        "is_fallback": False,
+        "tooltip": "",
+    }
+
+
+def resolve_group_view_metric_spec(primary_domain: str | None) -> dict[str, Any]:
+    """Return Group View visualization & comparison-table metadata for ``primary_domain``."""
+    dom = normalize_project_domain(primary_domain)
+    if dom == "framerate":
+        spec = get_metric_spec("pm_fps_display")
+        return {
+            "domain": "framerate",
+            "metric_id": spec.id,
+            "label": "Avg FPS",
+            "axis_label": "Average Framerate (FPS) · higher is better",
+            "direction_cue": "higher is better",
+            "higher_is_better": True,
+            "primary_col": "Avg FPS",
+            "secondary_col": "1% Low",
+            "unit": spec.unit,
+            "decimals": spec.decimals,
+            "delta_tol": 1.0,
+            "positive_delta_is_good": True,
+        }
+    if dom == "frametime":
+        spec = get_metric_spec("pm_frametime_display_ms")
+        return {
+            "domain": "frametime",
+            "metric_id": spec.id,
+            "label": "Frametime",
+            "axis_label": "Average Frametime (ms) · lower is better",
+            "direction_cue": "lower is better",
+            "higher_is_better": False,
+            "primary_col": "Avg ms",
+            "secondary_col": "P99",
+            "unit": spec.unit,
+            "decimals": spec.decimals,
+            "delta_tol": 0.25,
+            "positive_delta_is_good": False,
+        }
+    if dom == "efficiency":
+        spec = get_metric_spec("pm_fps_per_watt")
+        return {
+            "domain": "efficiency",
+            "metric_id": spec.id,
+            "label": "Efficiency",
+            "axis_label": "Efficiency (FPS/W) · higher is better",
+            "direction_cue": "higher is better",
+            "higher_is_better": True,
+            "primary_col": "FPS/W",
+            "secondary_col": "Avg W",
+            "unit": spec.unit,
+            "decimals": spec.decimals,
+            "delta_tol": 0.02,
+            "positive_delta_is_good": True,
+        }
+    # Default: latency
+    spec = get_metric_spec("osltt_stock_ms")
+    return {
+        "domain": "latency",
+        "metric_id": spec.id,
+        "label": "Latency",
+        "axis_label": "Latency (ms) · lower is better",
+        "direction_cue": "lower is better",
+        "higher_is_better": False,
+        "primary_col": "Geomean",
+        "secondary_col": "SD",
+        "unit": spec.unit,
+        "decimals": spec.decimals,
+        "delta_tol": 0.5,
+        "positive_delta_is_good": False,
+    }
+
+
+def extract_case_group_metric(case_dict: Mapping[str, Any] | None, domain: str | None) -> dict[str, Any]:
+    """Extract primary value, spread, range endpoints, and secondary column text for Group View."""
+    dom = normalize_project_domain(domain)
+    tc = case_dict if isinstance(case_dict, Mapping) else {}
+    vals = _extract_case_domain_values(tc)
+    tel = tc.get("telemetry_stats") if isinstance(tc.get("telemetry_stats"), Mapping) else {}
+    st = tc.get("stats") if isinstance(tc.get("stats"), Mapping) else {}
+
+    def _dist_from_tel(tel_key: str, primary_v: float) -> dict[str, float]:
+        t = tel.get(tel_key) if isinstance(tel.get(tel_key), Mapping) else {}
+        med = _finite(t.get("median"), positive=True) or primary_v
+        v_min = _finite(t.get("min"), positive=True) or primary_v
+        v_max = _finite(t.get("max"), positive=True) or primary_v
+        p5 = _finite(t.get("p5"), positive=True) or v_min
+        p95 = _finite(t.get("p95"), positive=True) or v_max
+        sd = _finite(t.get("stddev"), nonneg=True) or 0.0
+        return {
+            "value": primary_v,
+            "median": med,
+            "min": min(v_min, primary_v),
+            "max": max(v_max, primary_v),
+            "p5": p5,
+            "p95": p95,
+            "sd": sd,
+        }
+
+    if dom == "framerate":
+        v = vals["avg_fps"]
+        if v is None:
+            return {"value": None, "secondary_text": "—"}
+        d = _dist_from_tel("effective_fps", v)
+        d["secondary_text"] = f"{vals['p1_low_fps']:.1f}" if vals["p1_low_fps"] is not None else "—"
+        return d
+
+    if dom == "frametime":
+        v = vals["avg_ft_ms"]
+        if v is None:
+            return {"value": None, "secondary_text": "—"}
+        # Derive per-run frametime spread from run_summaries if available
+        r_fts = [
+            _finite(rs.get("avg_ft_ms"), positive=True)
+            for rs in (tc.get("run_summaries") or ())
+            if isinstance(rs, Mapping)
+        ]
+        ft_nums = [x for x in r_fts if x is not None]
+        if len(ft_nums) >= 2:
+            ft_nums.sort()
+            mean_ft = sum(ft_nums) / len(ft_nums)
+            var_ft = sum((x - mean_ft) ** 2 for x in ft_nums) / max(1, len(ft_nums) - 1)
+            sd_ft = math.sqrt(var_ft)
+            v_min, v_max = ft_nums[0], ft_nums[-1]
+            med_ft = ft_nums[len(ft_nums) // 2]
+        else:
+            sd_ft = 0.0
+            v_min = v_max = med_ft = v
+        p99 = vals["p99_ft_ms"]
+        return {
+            "value": v,
+            "median": med_ft,
+            "min": min(v_min, v),
+            "max": max(v_max, p99 if p99 is not None else v),
+            "p5": v_min,
+            "p95": p99 if p99 is not None else v_max,
+            "sd": sd_ft,
+            "secondary_text": f"{p99:.2f} ms" if p99 is not None else "—",
+        }
+
+    if dom == "efficiency":
+        v = vals["fps_per_w"]
+        if v is None:
+            return {"value": None, "secondary_text": "—"}
+        d = _dist_from_tel("fps_per_watt", v)
+        d["secondary_text"] = f"{vals['avg_pwr']:.0f}W" if vals["avg_pwr"] is not None else "—"
+        return d
+
+    # Latency
+    v = vals["lat_val"]
+    if v is None:
+        return {"value": None, "secondary_text": "—"}
+    med = _finite(st.get("median"), positive=True) or v
+    v_min = _finite(st.get("min"), positive=True) or v
+    v_max = _finite(st.get("max"), positive=True) or v
+    p5 = _finite(st.get("p5"), positive=True) or v_min
+    p95 = _finite(st.get("p95"), positive=True) or v_max
+    sd = _finite(st.get("stddev"), nonneg=True) or 0.0
+    return {
+        "value": v,
+        "median": med,
+        "min": v_min,
+        "max": v_max,
+        "p5": p5,
+        "p95": p95,
+        "sd": sd,
+        "secondary_text": f"±{sd:.2f}" if vals["lat_sd"] is not None else "—",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Canonical Warning Registry & Presentation-Only Suppression Filter
+# ---------------------------------------------------------------------------
+
+WARNING_TIERS: tuple[dict[str, str], ...] = (
+    {
+        "key": "protocol_confounds",
+        "label": "Protocol & Confounds",
+        "hint": "Experimental setup & session advisories",
+    },
+    {
+        "key": "data_integrity",
+        "label": "Data Integrity",
+        "hint": "Recommended to keep visible",
+    },
+)
+
+WARNING_REGISTRY: tuple[dict[str, str], ...] = (
+    # Tier 1: Protocol & Confounds
+    {
+        "code": "same_session",
+        "tier": "protocol_confounds",
+        "label": "Same Session / Shared PID",
+        "description": "Runs captured within the same game launch without restarting between runs or cases.",
+        "icon": "warning_amber",
+    },
+    {
+        "code": "mixed_locations",
+        "tier": "protocol_confounds",
+        "label": "Mixed Locations / Context",
+        "description": "Runs inside one case were captured across multiple in-game locations (e.g., Star Citizen zones).",
+        "icon": "public",
+    },
+    {
+        "code": "sc_confounds",
+        "tier": "protocol_confounds",
+        "label": "Server / Network Confounds",
+        "description": "Mixed Star Citizen shards, low or diverging server tickrate (sFPS), packet loss, or pause menu open.",
+        "icon": "dns",
+    },
+    {
+        "code": "env_confounds",
+        "tier": "protocol_confounds",
+        "label": "Host Environment Drift",
+        "description": "Mixed GPU drivers, OS build drift, or active display resolution/refresh mismatch across runs.",
+        "icon": "computer",
+    },
+    {
+        "code": "bimodal",
+        "tier": "protocol_confounds",
+        "label": "Bimodal / Distribution Pattern",
+        "description": "Time-series pattern advisories (Bimodal, Phase Drift, Spikes, Regime Shift) in Case View.",
+        "icon": "compare_arrows",
+    },
+    {
+        "code": "metric_outlier",
+        "tier": "protocol_confounds",
+        "label": "Metric Outlier (Advisory)",
+        "description": "Tier 2 performance-only outlier indicator where all observed hardware/location context matches.",
+        "icon": "query_stats",
+    },
+    # Tier 2: Data Integrity
+    {
+        "code": "hw_mismatch",
+        "tier": "data_integrity",
+        "label": "Hardware Tuning Mismatch",
+        "description": "Live SMBIOS/HWiNFO hardware snapshot disagrees with a case's linked Component Profiles.",
+        "icon": "memory",
+    },
+    {
+        "code": "misplaced_run",
+        "tier": "data_integrity",
+        "label": "Potentially Misplaced Run",
+        "description": "Tier 1 hardware, app, location, or Frame Gen ratio contradicts current case and matches another.",
+        "icon": "swap_horiz",
+    },
+    {
+        "code": "sensor_anomalies",
+        "tier": "data_integrity",
+        "label": "Capture / Sensor Anomalies",
+        "description": "Hard anomaly / soft tail flags from pooled case fences or photodiode waveform faults.",
+        "icon": "flag",
+    },
+)
+
+WARNING_REGISTRY_BY_CODE: dict[str, dict[str, str]] = {w["code"]: w for w in WARNING_REGISTRY}
+
+
+def map_confound_kind_to_warning_code(kind: str | None, group: str = "") -> str:
+    """Map an existing confound warning ``kind`` (SC / Env / Session) to a canonical ``WARNING_REGISTRY`` code."""
+    k = str(kind or "").strip().lower()
+    g = str(group or "").strip().lower()
+    if k in ("same_session", "shared_launch", "same_case_duplicate", "cross_case_duplicate") or g == "session":
+        return "same_session"
+    if k == "location_mismatch":
+        return "mixed_locations"
+    if k in ("mixed_shards", "server_fps_divergence", "low_server_fps", "menu_open", "sc_sfps", "sc_loss", "sc_menu"):
+        return "sc_confounds"
+    if k in ("mixed_gpu_drivers", "os_build_drift", "refresh_rate_mismatch", "resolution_mismatch") or g == "environment":
+        return "env_confounds"
+    if g == "star citizen":
+        return "sc_confounds"
+    return k or "sc_confounds"
+
+
+def filter_warnings_for_view(
+    warnings: Sequence[Mapping[str, Any]],
+    suppressed_codes: set[str] | frozenset[str] | Sequence[str] | None,
+) -> dict[str, Any]:
+    """Filter warning objects for presentation without mutating inputs.
+
+    Returns ``{"visible": [...], "hidden": [...], "hidden_counts_by_code": {code: int}}``.
+    """
+    sup = {str(c).strip() for c in (suppressed_codes or ()) if str(c).strip()}
+    visible: list[dict[str, Any]] = []
+    hidden: list[dict[str, Any]] = []
+    hidden_counts: dict[str, int] = {}
+
+    for item in warnings or ():
+        if not isinstance(item, Mapping):
+            continue
+        code = str(item.get("code") or "").strip()
+        if code and code in sup:
+            hidden.append(item)  # type: ignore[arg-type]
+            hidden_counts[code] = hidden_counts.get(code, 0) + 1
+        else:
+            visible.append(item)  # type: ignore[arg-type]
+
+    return {
+        "visible": visible,
+        "hidden": hidden,
+        "hidden_counts_by_code": hidden_counts,
+    }
+
+
+def count_project_active_warnings(
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    armed_tuning_verification: Mapping[str, Any] | None = None,
+) -> dict[str, int]:
+    """Count active warning occurrences per canonical warning code across a project (ignores suppressions)."""
+    counts: dict[str, int] = {w["code"]: 0 for w in WARNING_REGISTRY}
+    for tc in cases or ():
+        if not isinstance(tc, Mapping):
+            continue
+        c_sw = tc.get("session_warning")
+        if isinstance(c_sw, Mapping) and int(c_sw.get("same_case_duplicate_run_count") or 0) > 0:
+            counts["same_session"] += int(c_sw.get("same_case_duplicate_run_count") or 1)
+        else:
+            for rs in tc.get("run_summaries") or ():
+                r_sw = rs.get("session_warning") if isinstance(rs, Mapping) else None
+                if isinstance(r_sw, Mapping) and (r_sw.get("same_case_duplicate") or r_sw.get("cross_case_duplicate")):
+                    counts["same_session"] += 1
+
+        c_sc = tc.get("sc_telemetry_summary")
+        if isinstance(c_sc, Mapping):
+            for w in c_sc.get("warnings") or ():
+                code = map_confound_kind_to_warning_code(w.get("kind") if isinstance(w, Mapping) else "", "star citizen")
+                if code in counts:
+                    counts[code] += 1
+
+        c_env = tc.get("env_confounds")
+        if isinstance(c_env, Mapping) and c_env.get("has_warnings"):
+            counts["env_confounds"] += len(c_env.get("warnings") or ())
+
+        pat = tc.get("pattern")
+        if isinstance(pat, Mapping) and str(pat.get("code") or "") in ("bimodal", "sawtooth_drift", "spikes", "regime_shift"):
+            counts["bimodal"] += 1
+
+        for rs in tc.get("run_summaries") or ():
+            if not isinstance(rs, Mapping):
+                continue
+            if int(rs.get("outlier_count") or 0) > 0:
+                counts["sensor_anomalies"] += 1
+            mis = rs.get("misplaced")
+            if isinstance(mis, Mapping):
+                sev = str(mis.get("severity") or "")
+                if sev == "misplaced_likely":
+                    counts["misplaced_run"] += 1
+                elif sev == "metric_outlier":
+                    counts["metric_outlier"] += 1
+
+    if isinstance(armed_tuning_verification, Mapping) and str(armed_tuning_verification.get("status") or "") == "mismatch":
+        counts["hw_mismatch"] += 1
+
+    return counts

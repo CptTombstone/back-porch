@@ -856,6 +856,11 @@ class NativeOverlayClient:
                     self._last_config_line = cfg_line
         return vis
 
+    def is_manual_hidden(self) -> bool:
+        """Return whether the user manually hid/cloaked the overlay."""
+        with self._lock:
+            return bool(self._manual_hidden)
+
     def set_manual_hidden(self, hidden: bool) -> bool:
         """Manually hide or show the overlay (from UI button or toggle hotkey). Returns new `visible` state."""
         with self._lock:

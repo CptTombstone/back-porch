@@ -785,6 +785,11 @@ body {
     border-color: var(--ll-border);
     color: var(--ll-text-muted);
 }
+.ll-badge-misplaced {
+    background-color: var(--ll-warning-bg);
+    border-color: var(--ll-warning-border);
+    color: var(--ll-warning);
+}
 
 /* Compact flat color-coded tags for Pipeline Tech matrix scannability */
 .ll-tag {
@@ -1118,6 +1123,49 @@ body.ll-resizing-col * {
     border-color: var(--ll-accent) !important;
     border-left: 3px solid var(--ll-accent) !important;
 }
+.ll-ol-case--drop-valid {
+    outline: 2px solid var(--ll-accent) !important;
+    outline-offset: -1px;
+    background-color: var(--ll-accent-bg) !important;
+    border-color: var(--ll-accent) !important;
+}
+.ll-ol-case--drop-valid::after {
+    content: attr(data-drop-badge);
+    position: absolute;
+    top: 3px;
+    right: 6px;
+    padding: 1px 6px;
+    border-radius: 2px;
+    font-size: 0.65rem;
+    font-weight: 600;
+    line-height: 1.4;
+    background-color: var(--ll-accent);
+    color: #FFFFFF;
+    pointer-events: none;
+    z-index: 6;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+.ll-ol-case--drop-invalid {
+    outline: 1.5px dashed var(--ll-danger) !important;
+    outline-offset: -1px;
+    opacity: 0.78;
+}
+.ll-ol-case--drop-invalid::after {
+    content: attr(data-drop-badge);
+    position: absolute;
+    top: 3px;
+    right: 6px;
+    padding: 1px 6px;
+    border-radius: 2px;
+    font-size: 0.65rem;
+    font-weight: 600;
+    line-height: 1.4;
+    background-color: var(--ll-danger-bg);
+    border: 1px solid var(--ll-danger-border);
+    color: var(--ll-danger);
+    pointer-events: none;
+    z-index: 6;
+}
 .ll-ol-case-arm {
     opacity: 0.72;
     transition: opacity 0.1s ease;
@@ -1172,16 +1220,84 @@ body.ll-resizing-col * {
 .ll-ol-run--hard-outlier {
     border-left-color: var(--ll-danger) !important;
 }
+.ll-ol-run--misplaced {
+    border-left-color: var(--ll-warning) !important;
+}
+.ll-ol-run--dragging {
+    opacity: 0.42 !important;
+    outline: 1px dashed var(--ll-accent);
+}
+.ll-ol-run-grip {
+    display: inline-flex;
+    align-items: center;
+    font-size: 13px;
+    line-height: 1;
+    opacity: 0.3;
+    cursor: grab;
+    color: var(--ll-text-subtle);
+    transition: opacity 0.1s ease, color 0.1s ease;
+    flex-shrink: 0;
+    user-select: none;
+    margin-left: -3px;
+    padding: 1px 0;
+}
+.ll-ol-run:hover .ll-ol-run-grip {
+    opacity: 0.85;
+    color: var(--ll-text-muted);
+}
+.ll-ol-run-grip:active {
+    cursor: grabbing;
+}
+.ll-ol-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--ll-text-muted);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+    overflow: hidden;
+    transition: opacity 0.1s ease, background-color 0.1s ease, color 0.1s ease;
+}
+button.material-icons,
+.ll-ol-icon-btn.material-icons {
+    font-family: 'Material Icons' !important;
+    font-weight: normal;
+    font-style: normal;
+    letter-spacing: normal;
+    text-transform: none;
+    white-space: nowrap;
+    -webkit-font-feature-settings: 'liga';
+    font-feature-settings: 'liga';
+    -webkit-font-smoothing: antialiased;
+}
+.ll-ol-icon-btn:hover {
+    background-color: var(--ll-hover-strong, rgba(128, 128, 128, 0.16));
+    color: var(--ll-text);
+}
+.ll-ol-icon-btn--danger:hover {
+    color: var(--ll-danger);
+    background-color: var(--ll-danger-bg);
+}
 .ll-ol-run--selected {
     background-color: var(--ll-selected) !important;
     border-color: var(--ll-accent) !important;
     border-left: 2px solid var(--ll-accent) !important;
     color: var(--ll-text) !important;
 }
+.ll-ol-run-action,
 .ll-ol-run-trash {
     opacity: 0;
     transition: opacity 0.1s ease;
 }
+.ll-ol-run:hover .ll-ol-run-action,
 .ll-ol-run:hover .ll-ol-run-trash {
     opacity: 1;
 }

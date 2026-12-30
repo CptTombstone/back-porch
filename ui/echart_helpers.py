@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 import json
 import math
 from typing import Any
@@ -823,47 +823,73 @@ def build_group_bars_option(
     labels: list[str],
     pal: dict[str, Any],
     colors: list[str],
+    *,
+    metric_spec: dict[str, Any] | None = None,
+    values_by_case: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts horizontal bars + custom ±1 SD error bars option for Level 1 (Group)."""
+    spec = metric_spec or {}
+    domain = str(spec.get("domain") or "latency")
+    unit = str(spec.get("unit") or "ms")
+    decimals = int(spec.get("decimals") if spec.get("decimals") is not None else 2)
+    sd_decimals = 1 if decimals <= 1 else (2 if domain == "efficiency" else 1)
+    series_name = f"{spec.get('primary_col') or 'Geomean'} ({unit})"
+    axis_title = (
+        _latency_axis_title(cases_rev)
+        if domain == "latency"
+        else str(spec.get("axis_label") or f"{spec.get('label') or 'Metric'} ({unit})")
+    )
+
     bar_data: list[dict[str, Any]] = []
     err_data: list[list[float | int]] = []
     valid_labels: list[str] = []
     for idx, c in enumerate(cases_rev):
-        st = c.get("stats") or {}
-        if st.get("geomean") is None:
-            continue
-        gm = float(st["geomean"])
-        sd = float(st.get("stddev") or 0.0)
+        cid = int(c["id"])
+        if values_by_case is not None and cid in values_by_case:
+            vm = values_by_case[cid]
+            raw_v = vm.get("value")
+            if raw_v is None:
+                continue
+            val = float(raw_v)
+            sd = float(vm.get("sd") or 0.0)
+        else:
+            st = c.get("stats") or {}
+            if st.get("geomean") is None:
+                continue
+            val = float(st["geomean"])
+            sd = float(st.get("stddev") or 0.0)
+
         row_idx = len(bar_data)
-        valid_labels.append(labels[idx] if idx < len(labels) else f"#{c['id']}")
+        valid_labels.append(labels[idx] if idx < len(labels) else f"#{cid}")
         bar_data.append(
             {
-                "value": round(gm, 2),
-                "caseId": int(c["id"]),
+                "value": round(val, decimals),
+                "caseId": cid,
                 "itemStyle": {"color": _contrast_series_color(colors[idx], pal)},
             }
         )
         err_data.append(
             [
                 row_idx,
-                round(max(0.0, gm - sd), 2),
-                round(gm + sd, 2),
-                round(gm, 2),
-                round(sd, 1),
+                round(max(0.0, val - sd), decimals),
+                round(val + sd, decimals),
+                round(val, decimals),
+                round(sd, sd_decimals),
             ]
         )
     max_upper = max((float(row[2]) for row in err_data), default=10.0)
-    x_max = _round_group_x_max(max_upper)
+    x_max = _round_group_x_max(max_upper) if max_upper >= 2.0 else round(max_upper * 1.25 + 0.1, 2)
 
     fs = _fonts(pal)
+    unit_js = unit.replace("'", "\\'")
     render_err_js = (
         "function(params, api) {"
         "  const yIdx = api.value(0);"
         "  const low = api.coord([api.value(1), yIdx]);"
         "  const high = api.coord([api.value(2), yIdx]);"
-        "  const gm = Number(api.value(3)).toFixed(2);"
+        f"  const valTxt = Number(api.value(3)).toFixed({decimals});"
         "  const sd = Number(api.value(4));"
-        "  const lbl = sd > 0 ? (gm + ' ms (±' + sd.toFixed(1) + ')') : (gm + ' ms');"
+        f"  const lbl = sd > 0 ? (valTxt + ' {unit_js} (±' + sd.toFixed({sd_decimals}) + ')') : (valTxt + ' {unit_js}');"
         "  const children = ["
         f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1], x2: high[0], y2: high[1] }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
         f"    {{ type: 'line', shape: {{ x1: low[0], y1: low[1] - 4, x2: low[0], y2: low[1] + 4 }}, style: {{ stroke: '{pal['danger']}', lineWidth: 1.6 }} }},"
@@ -884,7 +910,7 @@ def build_group_bars_option(
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
-        "grid": {"left": 245 if is_comfy else 225, "right": 150 if is_comfy else 135, "top": 14, "bottom": 36},
+        "grid": {"left": 245 if is_comfy else 225, "right": 155 if is_comfy else 140, "top": 14, "bottom": 36},
         "tooltip": echart_tooltip(
             pal,
             trigger="axis",
@@ -892,7 +918,7 @@ def build_group_bars_option(
         ),
         "xAxis": echart_value_axis(
             pal,
-            name=_latency_axis_title(cases_rev),
+            name=axis_title,
             min_val=0,
             max_val=x_max,
             show_grid=True,
@@ -907,7 +933,7 @@ def build_group_bars_option(
         ),
         "series": [
             {
-                "name": "Geomean (ms)",
+                "name": series_name,
                 "type": "bar",
                 "barWidth": 18,
                 "data": bar_data,
@@ -931,33 +957,59 @@ def build_group_range_option(
     labels: list[str],
     pal: dict[str, Any],
     colors: list[str],
+    *,
+    metric_spec: dict[str, Any] | None = None,
+    values_by_case: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts horizontal distribution range plot option for Level 1 (Group).
 
-    Draws Min–Max whiskers, P5–P95 range bars, a vertical Median tick, and a Geomean
+    Draws Min–Max whiskers, P5–P95 range bars, a vertical Median tick, and a primary
     diamond marker for each measured case in ``cases_rev``.
     """
+    spec = metric_spec or {}
+    domain = str(spec.get("domain") or "latency")
+    unit = str(spec.get("unit") or "ms")
+    decimals = int(spec.get("decimals") if spec.get("decimals") is not None else 2)
+    prim_label = str(spec.get("primary_col") or "Geomean")
+    axis_title = (
+        _latency_axis_title(cases_rev)
+        if domain == "latency"
+        else str(spec.get("axis_label") or f"{spec.get('label') or 'Metric'} ({unit})")
+    )
+
     range_data: list[dict[str, Any]] = []
     gm_data: list[dict[str, Any]] = []
     valid_labels: list[str] = []
-    max_upper = 10.0
+    max_upper = 0.0
 
     for idx, c in enumerate(cases_rev):
-        st = c.get("stats") or {}
-        if st.get("geomean") is None:
-            continue
-        gm = float(st["geomean"])
-        med = float(st["median"]) if st.get("median") is not None else gm
-        v_min = float(st["min"]) if st.get("min") is not None else gm
-        v_max = float(st["max"]) if st.get("max") is not None else gm
-        p5 = float(st["p5"]) if st.get("p5") is not None else v_min
-        p95 = float(st["p95"]) if st.get("p95") is not None else v_max
-        sd = float(st.get("stddev") or 0.0)
-        max_upper = max(max_upper, v_max)
+        cid = int(c["id"])
+        if values_by_case is not None and cid in values_by_case:
+            vm = values_by_case[cid]
+            if vm.get("value") is None:
+                continue
+            gm = float(vm["value"])
+            med = float(vm.get("median") if vm.get("median") is not None else gm)
+            v_min = float(vm.get("min") if vm.get("min") is not None else gm)
+            v_max = float(vm.get("max") if vm.get("max") is not None else gm)
+            p5 = float(vm.get("p5") if vm.get("p5") is not None else v_min)
+            p95 = float(vm.get("p95") if vm.get("p95") is not None else v_max)
+            sd = float(vm.get("sd") or 0.0)
+        else:
+            st = c.get("stats") or {}
+            if st.get("geomean") is None:
+                continue
+            gm = float(st["geomean"])
+            med = float(st["median"]) if st.get("median") is not None else gm
+            v_min = float(st["min"]) if st.get("min") is not None else gm
+            v_max = float(st["max"]) if st.get("max") is not None else gm
+            p5 = float(st["p5"]) if st.get("p5") is not None else v_min
+            p95 = float(st["p95"]) if st.get("p95") is not None else v_max
+            sd = float(st.get("stddev") or 0.0)
+        max_upper = max(max_upper, v_max, gm)
 
         row_idx = len(range_data)
         vis_clr = _contrast_series_color(colors[idx], pal)
-        cid = int(c["id"])
         lbl = labels[idx] if idx < len(labels) else f"#{cid}"
         valid_labels.append(lbl)
 
@@ -965,13 +1017,13 @@ def build_group_range_option(
             {
                 "value": [
                     row_idx,
-                    round(v_min, 2),
-                    round(p5, 2),
-                    round(med, 2),
-                    round(p95, 2),
-                    round(v_max, 2),
-                    round(gm, 2),
-                    round(sd, 2),
+                    round(v_min, decimals),
+                    round(p5, decimals),
+                    round(med, decimals),
+                    round(p95, decimals),
+                    round(v_max, decimals),
+                    round(gm, decimals),
+                    round(sd, decimals),
                 ],
                 "caseId": cid,
                 "label": lbl,
@@ -980,16 +1032,16 @@ def build_group_range_option(
         )
         gm_data.append(
             {
-                "value": [round(gm, 2), row_idx],
+                "value": [round(gm, decimals), row_idx],
                 "caseId": cid,
                 "label": lbl,
-                "geomean": round(gm, 2),
-                "median": round(med, 2),
-                "p5": round(p5, 2),
-                "p95": round(p95, 2),
-                "min": round(v_min, 2),
-                "max": round(v_max, 2),
-                "sd": round(sd, 2),
+                "geomean": round(gm, decimals),
+                "median": round(med, decimals),
+                "p5": round(p5, decimals),
+                "p95": round(p95, decimals),
+                "min": round(v_min, decimals),
+                "max": round(v_max, decimals),
+                "sd": round(sd, decimals),
                 "itemStyle": {
                     "color": vis_clr,
                     "borderColor": pal["surface"],
@@ -998,11 +1050,15 @@ def build_group_range_option(
             }
         )
 
-    x_max = _round_group_x_max(max_upper)
+    if max_upper <= 0.0:
+        max_upper = 10.0
+    x_max = _round_group_x_max(max_upper) if max_upper >= 2.0 else round(max_upper * 1.25 + 0.1, 2)
 
     fill_opacity = 0.30 if pal.get("is_dark", True) else 0.24
     fs = _fonts(pal)
     is_comfy = pal.get("density") == "comfortable"
+    unit_js = unit.replace("'", "\\'")
+    prim_js = prim_label.replace("'", "\\'")
     render_range_js = (
         "function(params, api) {"
         "  const yIdx = api.value(0);"
@@ -1011,7 +1067,7 @@ def build_group_range_option(
         "  const pMed = api.coord([api.value(3), yIdx]);"
         "  const p95  = api.coord([api.value(4), yIdx]);"
         "  const pMax = api.coord([api.value(5), yIdx]);"
-        "  const gm   = Number(api.value(6)).toFixed(2);"
+        f"  const gm   = Number(api.value(6)).toFixed({decimals});"
         "  const clr  = api.visual('color');"
         "  const barH = 12;"
         "  const barW = Math.max(2, p95[0] - p5[0]);"
@@ -1022,7 +1078,7 @@ def build_group_range_option(
         f"    {{ type: 'rect', shape: {{ x: p5[0], y: p5[1] - barH / 2, width: barW, height: barH, r: 2 }}, style: {{ fill: clr, opacity: {fill_opacity}, stroke: clr, lineWidth: 1.6 }} }},"
         f"    {{ type: 'line', shape: {{ x1: pMed[0], y1: pMed[1] - 7, x2: pMed[0], y2: pMed[1] + 7 }}, style: {{ stroke: '{pal['text']}', lineWidth: 2 }} }},"
         "    { type: 'text', style: {"
-        "        text: gm + ' ms', x: pMax[0] + 8, y: pMax[1],"
+        f"        text: gm + ' {unit_js}', x: pMax[0] + 8, y: pMax[1],"
         f"        fill: '{pal['text']}',"
         f"        font: '600 {fs['data_label']}px JetBrains Mono, Consolas, monospace',"
         "        textVerticalAlign: 'middle', textAlign: 'left'"
@@ -1034,15 +1090,15 @@ def build_group_range_option(
     tooltip_js = (
         "function(params) {"
         "  const arr = Array.isArray(params) ? params : [params];"
-        "  const gmItem = arr.find(function(x) { return x && x.seriesName === 'Geomean'; }) || arr[0];"
+        f"  const gmItem = arr.find(function(x) {{ return x && x.seriesName === '{prim_js}'; }}) || arr[0];"
         "  const d = (gmItem && gmItem.data) || {};"
         "  if (d.geomean === undefined) return '';"
         f"  return '<div style=\"font-family:JetBrains Mono,Consolas,monospace;font-size:{fs['tooltip']}px;line-height:1.45\">'"
         "    + '<b>' + (d.label || '') + '</b><br/>'"
-        "    + 'Geomean: <b>' + Number(d.geomean).toFixed(2) + ' ms</b> (±' + Number(d.sd || 0).toFixed(2) + ')<br/>'"
-        "    + 'Median:&nbsp; ' + Number(d.median).toFixed(2) + ' ms<br/>'"
-        "    + 'P5–P95:&nbsp; ' + Number(d.p5).toFixed(2) + ' – ' + Number(d.p95).toFixed(2) + ' ms<br/>'"
-        "    + 'Min–Max: ' + Number(d.min).toFixed(2) + ' – ' + Number(d.max).toFixed(2) + ' ms<br/>'"
+        f"    + '{prim_js}: <b>' + Number(d.geomean).toFixed({decimals}) + ' {unit_js}</b> (±' + Number(d.sd || 0).toFixed({decimals}) + ')<br/>'"
+        f"    + 'Median:&nbsp; ' + Number(d.median).toFixed({decimals}) + ' {unit_js}<br/>'"
+        f"    + 'P5–P95:&nbsp; ' + Number(d.p5).toFixed({decimals}) + ' – ' + Number(d.p95).toFixed({decimals}) + ' {unit_js}<br/>'"
+        f"    + 'Min–Max: ' + Number(d.min).toFixed({decimals}) + ' – ' + Number(d.max).toFixed({decimals}) + ' {unit_js}<br/>'"
         f"    + '<span style=\"color:{pal['text_muted']}\">Click row to inspect case</span></div>';"
         "}"
     )
@@ -1051,7 +1107,7 @@ def build_group_range_option(
         "backgroundColor": pal["surface"],
         "textStyle": {"fontFamily": SANS_FONT},
         "animationDuration": 180,
-        "grid": {"left": 245 if is_comfy else 225, "right": 112 if is_comfy else 98, "top": 26, "bottom": 36},
+        "grid": {"left": 245 if is_comfy else 225, "right": 118 if is_comfy else 104, "top": 26, "bottom": 36},
         "tooltip": echart_tooltip(
             pal,
             trigger="axis",
@@ -1065,7 +1121,7 @@ def build_group_range_option(
                 "top": 5,
                 "silent": True,
                 "style": {
-                    "text": "│—│ Min–Max   ▬ P5–P95   ┃ Median   ◆ Geomean",
+                    "text": f"│—│ Min–Max   ▬ P5–P95   ┃ Median   ◆ {prim_label}",
                     "fill": pal["text_muted"],
                     "font": f"500 {fs['legend']}px {SANS_FONT}",
                 },
@@ -1073,7 +1129,7 @@ def build_group_range_option(
         ],
         "xAxis": echart_value_axis(
             pal,
-            name=_latency_axis_title(cases_rev),
+            name=axis_title,
             min_val=0,
             max_val=x_max,
             show_grid=True,
@@ -1095,7 +1151,7 @@ def build_group_range_option(
                 ":renderItem": render_range_js,
             },
             {
-                "name": "Geomean",
+                "name": prim_label,
                 "type": "scatter",
                 "symbol": "diamond",
                 "symbolSize": 11,
@@ -1590,6 +1646,44 @@ def build_live_osltt_series_patch(
     return patch
 
 
+def _build_run_boundary_marks(
+    run_ends: Sequence[tuple[str, float]],
+    pal: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Build vertical run-divider markLines with each run's label on the left of its right-hand boundary.
+
+    With ECharts ``insideEndTop`` on a vertical ``xAxis`` markLine, the rotated label renders
+    immediately to the left of the line — so placing ``Run k`` at the end of Run k aligns
+    ``Run 1`` to the left of the 1st divider, ``Run 2`` to the left of the 2nd divider, ...,
+    and ``Run N`` inside the right edge of the chart (never colliding with the Y-axis).
+    """
+    if not run_ends:
+        return []
+    fs = _fonts(pal)
+    last_idx = len(run_ends) - 1
+    marks: list[dict[str, Any]] = []
+    for idx, (run_lbl, x_end) in enumerate(run_ends):
+        is_divider = idx < last_idx
+        marks.append(
+            {
+                "xAxis": x_end,
+                "lineStyle": (
+                    {"type": "dotted", "color": pal["spine"], "width": 1.5}
+                    if is_divider
+                    else {"color": "transparent", "width": 0}
+                ),
+                "label": {
+                    "position": "insideEndTop",
+                    "formatter": str(run_lbl),
+                    "color": pal["text_muted"],
+                    "fontFamily": SANS_FONT,
+                    "fontSize": fs["mark_label"],
+                },
+            }
+        )
+    return marks
+
+
 def build_case_timeline_option(
     runs_with_vals: list[tuple[int, dict[str, Any], list[float], set[int]]],
     agg: dict[str, Any],
@@ -1626,6 +1720,7 @@ def build_case_timeline_option(
     )
 
     fs = _fonts(pal)
+    run_ends: list[tuple[str, float]] = []
     for run_pos, (orig_idx, r, _vals, _legacy_outs) in enumerate(runs_with_vals):
         rid = int(r["id"])
         run_lbl = f"Run {orig_idx + 1}"
@@ -1640,34 +1735,8 @@ def build_case_timeline_option(
         reasons_map = {int(k): str(v) for k, v in (pa.get("outlier_reasons") or {}).items()}
         if run_pos > 0:
             line_pts.append(None)
-            boundary_marks.append(
-                {
-                    "xAxis": cursor - 0.5,
-                    "lineStyle": {"type": "dotted", "color": pal["spine"], "width": 1.5},
-                    "label": {
-                        "position": "insideEndTop",
-                        "formatter": run_lbl,
-                        "color": pal["text_muted"],
-                        "fontFamily": SANS_FONT,
-                        "fontSize": fs["mark_label"],
-                    },
-                }
-            )
-        else:
-            boundary_marks.append(
-                {
-                    "xAxis": 0,
-                    "lineStyle": {"color": "transparent", "width": 0},
-                    "label": {
-                        "position": "insideEndTop",
-                        "formatter": run_lbl,
-                        "color": pal["text_muted"],
-                        "fontFamily": SANS_FONT,
-                        "fontSize": fs["mark_label"],
-                    },
-                }
-            )
 
+        run_start_cursor = cursor
         active_all = [m for m in r["measurements"] if not m.get("is_excluded")]
         active_ms = _downsample_preserving_outliers(active_all, step, hard_ids | soft_ids)
         for m in active_ms:
@@ -1694,6 +1763,10 @@ def build_case_timeline_option(
                     pt["reason"] = reason_txt
             scatter_pts_all.append(pt)
             cursor += 1
+        if cursor > run_start_cursor:
+            run_ends.append((run_lbl, float(cursor) - 0.5))
+
+    boundary_marks = _build_run_boundary_marks(run_ends, pal)
 
     if all_y_vals:
         horiz_marks, mark_areas_all, ref_y_vals = build_sd_reference_overlays(
@@ -2467,7 +2540,10 @@ def build_case_framerate_timeline_option(
     raw_pts: list[list[float] | None] = []
     pres_smooth_pts: list[dict[str, Any] | None] = []
     pres_raw_pts: list[list[float] | None] = []
-    boundary_marks: list[dict[str, Any]] = []
+    boundary_marks = _build_run_boundary_marks(
+        [(str(seg["run_label"]), float(int(seg["offset"]) + int(seg["indices"].size)) - 0.5) for seg in layout],
+        pal,
+    )
     primary_y_vals: list[float] = []
     raw_fps_segments: list[np.ndarray] = []
     disp_clr = pal.get("display_trace", "#FFFFFF") if has_dual else pal["positive"]
@@ -2490,33 +2566,6 @@ def build_case_framerate_timeline_option(
             if has_dual:
                 pres_smooth_pts.append(None)
                 pres_raw_pts.append(None)
-            boundary_marks.append(
-                {
-                    "xAxis": offset - 0.5,
-                    "lineStyle": {"type": "dotted", "color": pal["spine"], "width": 1.5},
-                    "label": {
-                        "position": "insideEndTop",
-                        "formatter": run_lbl,
-                        "color": pal["text_muted"],
-                        "fontFamily": SANS_FONT,
-                        "fontSize": fs["mark_label"],
-                    },
-                }
-            )
-        else:
-            boundary_marks.append(
-                {
-                    "xAxis": 0,
-                    "lineStyle": {"color": "transparent", "width": 0},
-                    "label": {
-                        "position": "insideEndTop",
-                        "formatter": run_lbl,
-                        "color": pal["text_muted"],
-                        "fontFamily": SANS_FONT,
-                        "fontSize": fs["mark_label"],
-                    },
-                }
-            )
 
         raw_fps_full = np.clip(1000.0 / np.maximum(ft_ms, 0.05), 0.1, 2000.0)
         raw_fps_segments.append(raw_fps_full)
@@ -2935,7 +2984,10 @@ def build_case_frametime_timeline_option(
 
     disp_pts: list[dict[str, Any] | None] = []
     pres_pts: list[dict[str, Any] | None] = []
-    boundary_marks: list[dict[str, Any]] = []
+    boundary_marks = _build_run_boundary_marks(
+        [(str(seg["run_label"]), float(int(seg["offset"]) + int(seg["indices"].size)) - 0.5) for seg in layout],
+        pal,
+    )
     all_y_vals: list[float] = []
     raw_ft_segments: list[np.ndarray] = []
     pres_clr = pal["accent"]
@@ -2959,33 +3011,6 @@ def build_case_frametime_timeline_option(
             disp_pts.append(None)
             if has_dual:
                 pres_pts.append(None)
-            boundary_marks.append(
-                {
-                    "xAxis": offset - 0.5,
-                    "lineStyle": {"type": "dotted", "color": pal["spine"], "width": 1.5},
-                    "label": {
-                        "position": "insideEndTop",
-                        "formatter": run_lbl,
-                        "color": pal["text_muted"],
-                        "fontFamily": SANS_FONT,
-                        "fontSize": fs["mark_label"],
-                    },
-                }
-            )
-        else:
-            boundary_marks.append(
-                {
-                    "xAxis": 0,
-                    "lineStyle": {"color": "transparent", "width": 0},
-                    "label": {
-                        "position": "insideEndTop",
-                        "formatter": run_lbl,
-                        "color": pal["text_muted"],
-                        "fontFamily": SANS_FONT,
-                        "fontSize": fs["mark_label"],
-                    },
-                }
-            )
 
         for local_pos, raw_i in enumerate(idxs.tolist()):
             gx = offset + local_pos

@@ -419,6 +419,488 @@ def ensure_hardware_snapshots_schema(conn: sqlite3.Connection) -> bool:
     return changed
 
 
+def ensure_reassignment_timestamps_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently add nullable ``updated_at`` columns to ``test_case`` and ``test_run`` for merge sync."""
+    tables = table_names(conn)
+    changed = False
+    for tbl in ("test_case", "test_run"):
+        if tbl not in tables:
+            continue
+        cols = set(table_columns(conn, tbl))
+        if "updated_at" not in cols:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN updated_at TEXT;")
+            changed = True
+    return changed
+
+
+def ensure_warning_prefs_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently create ``project_author_warning_prefs`` for per-(project, author) warning suppression."""
+    tables = table_names(conn)
+    if "project" not in tables:
+        return False
+    changed = False
+    if "project_author_warning_prefs" not in tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS project_author_warning_prefs (
+                project_id   INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+                author_id    TEXT NOT NULL,
+                warning_code TEXT NOT NULL,
+                suppressed   INTEGER NOT NULL DEFAULT 0 CHECK (suppressed IN (0, 1)),
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (project_id, author_id, warning_code)
+            );
+            """
+        )
+        changed = True
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_proj_author_warn_prefs_lookup ON project_author_warning_prefs(project_id, author_id);"
+    )
+    return changed
+
+
+def _norm_warning_author_id(conn: sqlite3.Connection, author_id: str | None) -> str:
+    raw = str(author_id or "").strip()
+    if raw:
+        canon = canonicalize_uuid(raw)
+        return canon if canon is not None else raw
+    local_aid = get_db_local_author_id(conn)
+    if local_aid:
+        return str(local_aid).strip()
+    return "local"
+
+
+def get_suppressed_warnings(
+    conn: sqlite3.Connection,
+    project_id: int,
+    author_id: str | None,
+) -> set[str]:
+    """Return all ``warning_code`` values currently suppressed for ``(project_id, author_id)``."""
+    if "project_author_warning_prefs" not in table_names(conn):
+        return set()
+    aid = _norm_warning_author_id(conn, author_id)
+    rows = conn.execute(
+        """
+        SELECT warning_code
+        FROM project_author_warning_prefs
+        WHERE project_id = ? AND author_id = ? AND suppressed = 1;
+        """,
+        (int(project_id), aid),
+    ).fetchall()
+    return {str(r["warning_code"]).strip() for r in rows if str(r["warning_code"] or "").strip()}
+
+
+def set_warning_suppressed(
+    conn: sqlite3.Connection,
+    project_id: int,
+    author_id: str | None,
+    warning_code: str,
+    suppressed: bool,
+    *,
+    updated_at: str | None = None,
+) -> None:
+    """Upsert a per-(project, author) warning suppression flag with explicit ``updated_at`` for LWW merge."""
+    code = str(warning_code or "").strip()
+    if not code:
+        raise ValueError("warning_code must be non-empty.")
+    ensure_warning_prefs_schema(conn)
+    aid = _norm_warning_author_id(conn, author_id)
+    now = str(updated_at or _identity_utc_now_iso()).strip() or _identity_utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO project_author_warning_prefs (project_id, author_id, warning_code, suppressed, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(project_id, author_id, warning_code)
+        DO UPDATE SET suppressed = excluded.suppressed, updated_at = excluded.updated_at;
+        """,
+        (int(project_id), aid, code, 1 if suppressed else 0, now),
+    )
+
+
+def reset_suppressed_warnings(
+    conn: sqlite3.Connection,
+    project_id: int,
+    author_id: str | None,
+    *,
+    updated_at: str | None = None,
+) -> int:
+    """Set ``suppressed = 0`` and bump ``updated_at`` for all warning prefs of ``(project_id, author_id)``."""
+    if "project_author_warning_prefs" not in table_names(conn):
+        return 0
+    aid = _norm_warning_author_id(conn, author_id)
+    now = str(updated_at or _identity_utc_now_iso()).strip() or _identity_utc_now_iso()
+    cur = conn.execute(
+        """
+        UPDATE project_author_warning_prefs
+        SET suppressed = 0, updated_at = ?
+        WHERE project_id = ? AND author_id = ? AND suppressed = 1;
+        """,
+        (now, int(project_id), aid),
+    )
+    return int(cur.rowcount or 0)
+
+
+def _format_case_brief_label(conn: sqlite3.Connection, case_id: int) -> str:
+    row = conn.execute(
+        """
+        SELECT tc.id, a.title AS app_title, sc.name AS scene_name
+        FROM test_case tc
+        LEFT JOIN application a ON a.id = tc.application_id
+        LEFT JOIN application_scene sc ON sc.id = tc.scene_id
+        WHERE tc.id = ?;
+        """,
+        (int(case_id),),
+    ).fetchone()
+    if row is None:
+        return f"#{int(case_id)}"
+    bits = [f"#{int(row['id'])}"]
+    if row["scene_name"]:
+        bits.append(str(row["scene_name"]).strip())
+    elif row["app_title"]:
+        bits.append(str(row["app_title"]).strip())
+    return " · ".join(bits)
+
+
+def _update_case_status_and_ts(
+    conn: sqlite3.Connection,
+    case_id: int,
+    *,
+    new_status: str | None,
+    now_iso: str,
+    has_case_updated_at: bool,
+) -> None:
+    if new_status is not None and has_case_updated_at:
+        conn.execute(
+            "UPDATE test_case SET status = ?, updated_at = ? WHERE id = ?;",
+            (new_status, now_iso, int(case_id)),
+        )
+    elif new_status is not None:
+        conn.execute(
+            "UPDATE test_case SET status = ? WHERE id = ?;",
+            (new_status, int(case_id)),
+        )
+    elif has_case_updated_at:
+        conn.execute(
+            "UPDATE test_case SET updated_at = ? WHERE id = ?;",
+            (now_iso, int(case_id)),
+        )
+
+
+def reassign_run_to_case(
+    conn: sqlite3.Connection,
+    capture_id: int,
+    target_case_id: int,
+) -> dict[str, Any]:
+    """Atomically reassign a logical ``test_run`` (and all linked companion ``hub_capture`` rows) to another case.
+
+    Preserves all raw samples, waveforms, telemetry satellites, timestamps, and ``hw_snapshot_hash``.
+    Updates ``test_case_id``, refreshes ``updated_at`` on moved run and affected cases, applies case
+    status lifecycle rules, updates split-plot queue references, and returns a deterministic Undo receipt.
+    """
+    run_id = int(capture_id)
+    tgt_cid = int(target_case_id)
+    now = _identity_utc_now_iso()
+
+    conn.execute("SAVEPOINT bp_reassign_run;")
+    try:
+        run_row = conn.execute(
+            "SELECT id, test_case_id, title FROM test_run WHERE id = ?;",
+            (run_id,),
+        ).fetchone()
+        if run_row is None:
+            raise ValueError(f"Test run #{run_id} not found.")
+
+        src_cid = int(run_row["test_case_id"])
+        tgt_row = conn.execute(
+            "SELECT id, project_id, status FROM test_case WHERE id = ?;",
+            (tgt_cid,),
+        ).fetchone()
+        if tgt_row is None:
+            raise ValueError(f"Target test case #{tgt_cid} not found.")
+
+        if src_cid == tgt_cid:
+            conn.execute("RELEASE SAVEPOINT bp_reassign_run;")
+            return {
+                "noop": True,
+                "run_id": run_id,
+                "moved_run_ids": [],
+                "moved_capture_ids": [],
+                "source_case_id": src_cid,
+                "target_case_id": tgt_cid,
+            }
+
+        src_row = conn.execute(
+            "SELECT id, project_id, status FROM test_case WHERE id = ?;",
+            (src_cid,),
+        ).fetchone()
+        if src_row is None:
+            raise ValueError(f"Source test case #{src_cid} not found.")
+
+        src_proj_id = int(src_row["project_id"])
+        tgt_proj_id = int(tgt_row["project_id"])
+        prev_src_status = str(src_row["status"] or "PLANNED")
+        prev_tgt_status = str(tgt_row["status"] or "PLANNED")
+
+        # Determine 1-based Run index inside source case before moving
+        sib_ids = [
+            int(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM test_run WHERE test_case_id = ? ORDER BY id ASC;",
+                (src_cid,),
+            ).fetchall()
+        ]
+        try:
+            run_index = sib_ids.index(run_id) + 1
+        except ValueError:
+            run_index = 1
+        run_label = f"Run {run_index}"
+
+        # All companion hub_capture rows linked to this logical run move atomically with test_run
+        cap_rows = conn.execute(
+            """
+            SELECT lrc.capture_id, hc.source_system
+            FROM lnk_run_capture lrc
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            WHERE lrc.test_run_id = ?
+            ORDER BY lrc.capture_id ASC;
+            """,
+            (run_id,),
+        ).fetchall()
+        linked_capture_ids = [int(r["capture_id"]) for r in cap_rows]
+        linked_sources = [str(r["source_system"]) for r in cap_rows]
+        companion_count = max(0, len(linked_capture_ids) - 1)
+
+        src_case_label = _format_case_brief_label(conn, src_cid)
+        tgt_case_label = _format_case_brief_label(conn, tgt_cid)
+
+        has_run_updated = "updated_at" in set(table_columns(conn, "test_run"))
+        has_case_updated = "updated_at" in set(table_columns(conn, "test_case"))
+
+        if has_run_updated:
+            conn.execute(
+                "UPDATE test_run SET test_case_id = ?, updated_at = ? WHERE id = ?;",
+                (tgt_cid, now, run_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE test_run SET test_case_id = ? WHERE id = ?;",
+                (tgt_cid, run_id),
+            )
+
+        # Target case lifecycle: promote PLANNED -> IN-PROGRESS on receiving a run
+        new_tgt_status = "IN-PROGRESS" if prev_tgt_status == "PLANNED" else prev_tgt_status
+        _update_case_status_and_ts(
+            conn,
+            tgt_cid,
+            new_status=(new_tgt_status if new_tgt_status != prev_tgt_status else None),
+            now_iso=now,
+            has_case_updated_at=has_case_updated,
+        )
+
+        # Source case lifecycle: demote IN-PROGRESS -> PLANNED if no runs remain
+        remaining_src = int(
+            conn.execute("SELECT COUNT(*) FROM test_run WHERE test_case_id = ?;", (src_cid,)).fetchone()[0]
+        )
+        new_src_status = "PLANNED" if (remaining_src == 0 and prev_src_status == "IN-PROGRESS") else prev_src_status
+        _update_case_status_and_ts(
+            conn,
+            src_cid,
+            new_status=(new_src_status if new_src_status != prev_src_status else None),
+            now_iso=now,
+            has_case_updated_at=has_case_updated,
+        )
+
+        # Keep split-plot project_run_queue completion pointers consistent & reversible
+        queue_changes: list[dict[str, Any]] = []
+        if "project_run_queue" in table_names(conn):
+            linked_q_rows = conn.execute(
+                "SELECT id, status, completed_run_id FROM project_run_queue WHERE completed_run_id = ?;",
+                (run_id,),
+            ).fetchall()
+            for qr in linked_q_rows:
+                queue_changes.append(
+                    {
+                        "id": int(qr["id"]),
+                        "prev_status": str(qr["status"]),
+                        "prev_completed_run_id": int(qr["completed_run_id"]) if qr["completed_run_id"] is not None else None,
+                    }
+                )
+                conn.execute(
+                    "UPDATE project_run_queue SET status = 'pending', completed_run_id = NULL WHERE id = ?;",
+                    (int(qr["id"]),),
+                )
+            if src_proj_id == tgt_proj_id:
+                tgt_pending = conn.execute(
+                    """
+                    SELECT id, status, completed_run_id
+                    FROM project_run_queue
+                    WHERE project_id = ? AND test_case_id = ? AND status = 'pending'
+                    ORDER BY block_index ASC, position ASC, id ASC
+                    LIMIT 1;
+                    """,
+                    (tgt_proj_id, tgt_cid),
+                ).fetchone()
+                if tgt_pending is not None:
+                    queue_changes.append(
+                        {
+                            "id": int(tgt_pending["id"]),
+                            "prev_status": str(tgt_pending["status"]),
+                            "prev_completed_run_id": None,
+                        }
+                    )
+                    conn.execute(
+                        "UPDATE project_run_queue SET status = 'completed', completed_run_id = ? WHERE id = ?;",
+                        (run_id, int(tgt_pending["id"])),
+                    )
+
+        for pid in sorted({src_proj_id, tgt_proj_id}):
+            conn.execute("UPDATE project SET ts_last_modified = ? WHERE id = ?;", (now, pid))
+
+        conn.execute("RELEASE SAVEPOINT bp_reassign_run;")
+        return {
+            "noop": False,
+            "run_id": run_id,
+            "moved_run_ids": [run_id],
+            "moved_capture_ids": linked_capture_ids if linked_capture_ids else [run_id],
+            "linked_capture_ids": linked_capture_ids,
+            "linked_sources": linked_sources,
+            "companion_count": companion_count,
+            "source_case_id": src_cid,
+            "target_case_id": tgt_cid,
+            "source_project_id": src_proj_id,
+            "target_project_id": tgt_proj_id,
+            "prev_source_status": prev_src_status,
+            "prev_target_status": prev_tgt_status,
+            "new_source_status": new_src_status,
+            "new_target_status": new_tgt_status,
+            "run_label": run_label,
+            "source_case_label": src_case_label,
+            "target_case_label": tgt_case_label,
+            "queue_changes": queue_changes,
+        }
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT bp_reassign_run;")
+        conn.execute("RELEASE SAVEPOINT bp_reassign_run;")
+        raise
+
+
+def undo_run_reassignment(
+    conn: sqlite3.Connection,
+    receipt: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Atomically revert a previous ``reassign_run_to_case()`` receipt. Fails soft if records were deleted."""
+    if not isinstance(receipt, Mapping) or receipt.get("noop"):
+        return {"undone": False, "reason": "noop"}
+
+    raw_src = receipt.get("source_case_id")
+    raw_tgt = receipt.get("target_case_id")
+    if raw_src is None:
+        return {"undone": False, "reason": "invalid_receipt"}
+    src_cid = int(raw_src)
+    tgt_cid = int(raw_tgt) if raw_tgt is not None else None
+
+    raw_run_ids = receipt.get("moved_run_ids")
+    if isinstance(raw_run_ids, Sequence) and not isinstance(raw_run_ids, (str, bytes)) and raw_run_ids:
+        run_ids = [int(x) for x in raw_run_ids if x is not None]
+    elif receipt.get("run_id") is not None:
+        run_ids = [int(receipt["run_id"])]
+    elif isinstance(receipt.get("moved_capture_ids"), Sequence) and not isinstance(receipt.get("moved_capture_ids"), (str, bytes)):
+        run_ids = [int(x) for x in receipt["moved_capture_ids"] if x is not None]
+    else:
+        run_ids = []
+
+    if not run_ids:
+        return {"undone": False, "reason": "invalid_receipt"}
+
+    now = _identity_utc_now_iso()
+    conn.execute("SAVEPOINT bp_undo_reassign_run;")
+    try:
+        src_row = conn.execute("SELECT id, project_id FROM test_case WHERE id = ?;", (src_cid,)).fetchone()
+        if src_row is None:
+            conn.execute("RELEASE SAVEPOINT bp_undo_reassign_run;")
+            return {"undone": False, "reason": "source_case_deleted"}
+
+        ph = ", ".join("?" for _ in run_ids)
+        existing_runs = [
+            int(r["id"])
+            for r in conn.execute(f"SELECT id FROM test_run WHERE id IN ({ph});", run_ids).fetchall()
+        ]
+        if not existing_runs:
+            conn.execute("RELEASE SAVEPOINT bp_undo_reassign_run;")
+            return {"undone": False, "reason": "run_deleted"}
+
+        has_run_updated = "updated_at" in set(table_columns(conn, "test_run"))
+        has_case_updated = "updated_at" in set(table_columns(conn, "test_case"))
+
+        eph = ", ".join("?" for _ in existing_runs)
+        if has_run_updated:
+            conn.execute(
+                f"UPDATE test_run SET test_case_id = ?, updated_at = ? WHERE id IN ({eph});",
+                [src_cid, now, *existing_runs],
+            )
+        else:
+            conn.execute(
+                f"UPDATE test_run SET test_case_id = ? WHERE id IN ({eph});",
+                [src_cid, *existing_runs],
+            )
+
+        prev_src_status = str(receipt.get("prev_source_status") or "").strip() or None
+        _update_case_status_and_ts(
+            conn,
+            src_cid,
+            new_status=prev_src_status,
+            now_iso=now,
+            has_case_updated_at=has_case_updated,
+        )
+
+        touched_projects = {int(src_row["project_id"])}
+        if tgt_cid is not None:
+            tgt_row = conn.execute("SELECT id, project_id FROM test_case WHERE id = ?;", (tgt_cid,)).fetchone()
+            if tgt_row is not None:
+                prev_tgt_status = str(receipt.get("prev_target_status") or "").strip() or None
+                _update_case_status_and_ts(
+                    conn,
+                    tgt_cid,
+                    new_status=prev_tgt_status,
+                    now_iso=now,
+                    has_case_updated_at=has_case_updated,
+                )
+                touched_projects.add(int(tgt_row["project_id"]))
+
+        if "project_run_queue" in table_names(conn):
+            for qc in reversed(list(receipt.get("queue_changes") or [])):
+                if not isinstance(qc, Mapping) or qc.get("id") is None:
+                    continue
+                qid = int(qc["id"])
+                q_exists = conn.execute("SELECT 1 FROM project_run_queue WHERE id = ?;", (qid,)).fetchone()
+                if q_exists is None:
+                    continue
+                prev_q_status = str(qc.get("prev_status") or "pending")
+                prev_q_rid = qc.get("prev_completed_run_id")
+                conn.execute(
+                    "UPDATE project_run_queue SET status = ?, completed_run_id = ? WHERE id = ?;",
+                    (prev_q_status, int(prev_q_rid) if prev_q_rid is not None else None, qid),
+                )
+
+        for pid in sorted(touched_projects):
+            conn.execute("UPDATE project SET ts_last_modified = ? WHERE id = ?;", (now, pid))
+
+        conn.execute("RELEASE SAVEPOINT bp_undo_reassign_run;")
+        return {
+            "undone": True,
+            "run_id": existing_runs[0],
+            "moved_run_ids": existing_runs,
+            "moved_capture_ids": list(receipt.get("moved_capture_ids") or existing_runs),
+            "source_case_id": src_cid,
+            "target_case_id": tgt_cid,
+            "affected_project_ids": sorted(touched_projects),
+        }
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT bp_undo_reassign_run;")
+        conn.execute("RELEASE SAVEPOINT bp_undo_reassign_run;")
+        raise
+
+
 COMPONENT_PROFILE_DOMAINS: tuple[str, ...] = ("motherboard", "ram", "cpu", "gpu")
 
 COMPONENT_SATELLITE_TABLES: dict[str, str] = {
@@ -4059,6 +4541,8 @@ def migrate_db(
         ensure_compressed_frame_series_schema(conn)
         ensure_run_environment_schema(conn)
         ensure_hardware_snapshots_schema(conn)
+        ensure_reassignment_timestamps_schema(conn)
+        ensure_warning_prefs_schema(conn)
         ensure_component_profiles_schema(conn)
         ensure_pipeline_upscaling_schema(conn)
         ensure_application_scene_schema(conn)

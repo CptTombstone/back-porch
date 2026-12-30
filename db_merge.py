@@ -1632,10 +1632,19 @@ def _merge_tier3_observational(
     if "hw_snapshot_hash" in run_copy_cols and "hardware_snapshots" not in main_tables:
         run_copy_cols = [c for c in run_copy_cols if c != "hw_snapshot_hash"]
 
-    existing_run_by_uid = {
-        str(r["uid"]): int(r["id"])
-        for r in conn.execute("SELECT id, uid FROM main.test_run WHERE uid IS NOT NULL;").fetchall()
-    }
+    has_run_updated_main = "updated_at" in run_main_cols
+    has_run_updated_src = "updated_at" in run_src_cols
+    existing_run_by_uid: dict[str, tuple[int, int, str | None]] = {}
+    if has_run_updated_main:
+        for r in conn.execute(
+            "SELECT id, uid, test_case_id, updated_at FROM main.test_run WHERE uid IS NOT NULL;"
+        ).fetchall():
+            existing_run_by_uid[str(r["uid"])] = (int(r["id"]), int(r["test_case_id"]), r["updated_at"])
+    else:
+        for r in conn.execute(
+            "SELECT id, uid, test_case_id FROM main.test_run WHERE uid IS NOT NULL;"
+        ).fetchall():
+            existing_run_by_uid[str(r["uid"])] = (int(r["id"]), int(r["test_case_id"]), None)
     run_map: dict[int, int] = {}
     src_runs = _select_src_rows(
         conn,
@@ -1645,9 +1654,32 @@ def _merge_tier3_observational(
     for row in src_runs:
         src_id = int(row["id"])
         uid = str(row["uid"]).strip()
-        local_id = existing_run_by_uid.get(uid)
-        if local_id is not None:
+        existing_entry = existing_run_by_uid.get(uid)
+        if existing_entry is not None:
+            local_id, local_tc_id, local_upd = existing_entry
             run_map[src_id] = local_id
+            src_tc_id = int(row["test_case_id"])
+            src_upd = row.get("updated_at") if has_run_updated_src else None
+            # Sync reassigned test_case_id when incoming updated_at is strictly newer
+            if (
+                has_run_updated_main
+                and src_upd
+                and src_tc_id in case_map
+                and case_map[src_tc_id] != local_tc_id
+            ):
+                in_ts = parse_timestamp_utc(str(src_upd))
+                ex_ts = parse_timestamp_utc(str(local_upd)) if local_upd else None
+                is_newer = (
+                    (in_ts is not None and (ex_ts is None or in_ts > ex_ts))
+                    or (in_ts is None and ex_ts is None and str(src_upd) > str(local_upd or ""))
+                )
+                if is_newer:
+                    new_tc_id = case_map[src_tc_id]
+                    conn.execute(
+                        "UPDATE main.test_run SET test_case_id = ?, updated_at = ? WHERE id = ?;",
+                        (new_tc_id, str(src_upd), local_id),
+                    )
+                    existing_run_by_uid[uid] = (local_id, new_tc_id, str(src_upd))
             report.runs_skipped += 1
             continue
 
@@ -1661,7 +1693,7 @@ def _merge_tier3_observational(
                 conn, payload.get("author_id"), known_authors, report
             )
         new_run_id = _insert_row_returning_id(conn, "test_run", payload)
-        existing_run_by_uid[uid] = new_run_id
+        existing_run_by_uid[uid] = (new_run_id, int(payload["test_case_id"]), payload.get("updated_at"))
         run_map[src_id] = new_run_id
         report.runs_added += 1
 
@@ -1753,6 +1785,81 @@ def _merge_tier3_observational(
                 ),
             )
             existing_q.add(key)
+
+    # --- 6. Project × Author Warning Preferences (LWW on updated_at, strictly author-isolated) ---
+    if (
+        "project_author_warning_prefs" in main_tables
+        and "project_author_warning_prefs" in src_tables
+        and proj_map
+    ):
+        if is_filtered:
+            wp_rows = _fetch_chunked_rows(
+                conn,
+                """
+                SELECT project_id, author_id, warning_code, suppressed, updated_at
+                FROM src.project_author_warning_prefs
+                WHERE project_id IN ({ph});
+                """,
+                sorted(proj_map.keys()),
+            )
+        else:
+            wp_rows = conn.execute(
+                """
+                SELECT project_id, author_id, warning_code, suppressed, updated_at
+                FROM src.project_author_warning_prefs;
+                """
+            ).fetchall()
+
+        existing_wp: dict[tuple[int, str, str], tuple[int, str]] = {
+            (int(r["project_id"]), str(r["author_id"]), str(r["warning_code"])): (
+                int(r["suppressed"] or 0),
+                str(r["updated_at"] or ""),
+            )
+            for r in conn.execute(
+                "SELECT project_id, author_id, warning_code, suppressed, updated_at FROM main.project_author_warning_prefs;"
+            ).fetchall()
+        }
+        for wr in wp_rows:
+            s_pid = int(wr["project_id"])
+            if s_pid not in proj_map:
+                continue
+            l_pid = proj_map[s_pid]
+            w_aid = str(wr["author_id"] or "").strip()
+            w_code = str(wr["warning_code"] or "").strip()
+            if not w_aid or not w_code:
+                continue
+            w_sup = 1 if int(wr["suppressed"] or 0) else 0
+            w_upd = str(wr["updated_at"] or "").strip()
+            key = (l_pid, w_aid, w_code)
+            ex = existing_wp.get(key)
+            if ex is None:
+                conn.execute(
+                    """
+                    INSERT INTO main.project_author_warning_prefs (
+                        project_id, author_id, warning_code, suppressed, updated_at
+                    ) VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (l_pid, w_aid, w_code, w_sup, w_upd),
+                )
+                existing_wp[key] = (w_sup, w_upd)
+            else:
+                _ex_sup, ex_upd = ex
+                in_ts = parse_timestamp_utc(w_upd)
+                ex_ts = parse_timestamp_utc(ex_upd)
+                is_newer = (
+                    (in_ts is not None and (ex_ts is None or in_ts > ex_ts))
+                    or (in_ts is None and ex_ts is None and w_upd > ex_upd)
+                )
+                if is_newer:
+                    conn.execute(
+                        """
+                        UPDATE main.project_author_warning_prefs
+                        SET suppressed = ?, updated_at = ?
+                        WHERE project_id = ? AND author_id = ? AND warning_code = ?;
+                        """,
+                        (w_sup, w_upd, l_pid, w_aid, w_code),
+                    )
+                    existing_wp[key] = (w_sup, w_upd)
 
 
 def _merge_prepared_source(

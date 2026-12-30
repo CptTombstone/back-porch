@@ -345,7 +345,8 @@ CREATE TABLE IF NOT EXISTS test_case (
     tech_stack_key                TEXT NOT NULL DEFAULT '',  -- Canonical ordered config IDs e.g. '12>45' for fast identity match
     status                        TEXT NOT NULL DEFAULT 'PLANNED' CHECK (
         status IN ('PLANNED', 'IN-PROGRESS', 'COMPLETED', 'COMPLETED-PRIVATE')
-    )
+    ),
+    updated_at                    TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_test_case_uid ON test_case(uid);
@@ -412,7 +413,8 @@ CREATE TABLE IF NOT EXISTS test_run (
     scaler_pid           INTEGER,
     scaler_start_time_ms INTEGER,
     scaler_session_key   TEXT,
-    hw_snapshot_hash     TEXT REFERENCES hardware_snapshots(snapshot_hash)
+    hw_snapshot_hash     TEXT REFERENCES hardware_snapshots(snapshot_hash),
+    updated_at           TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_test_run_uid ON test_run(uid);
@@ -435,6 +437,17 @@ CREATE TABLE IF NOT EXISTS project_run_queue (
 CREATE INDEX IF NOT EXISTS idx_project_run_queue_proj_block_pos ON project_run_queue(project_id, block_index, position);
 CREATE INDEX IF NOT EXISTS idx_project_run_queue_case ON project_run_queue(test_case_id);
 CREATE INDEX IF NOT EXISTS idx_project_run_queue_completed_run ON project_run_queue(completed_run_id);
+
+CREATE TABLE IF NOT EXISTS project_author_warning_prefs (
+    project_id   INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    author_id    TEXT NOT NULL,
+    warning_code TEXT NOT NULL,
+    suppressed   INTEGER NOT NULL DEFAULT 0 CHECK (suppressed IN (0, 1)),
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (project_id, author_id, warning_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_proj_author_warn_prefs_lookup ON project_author_warning_prefs(project_id, author_id);
 
 
 -- ============================================================================

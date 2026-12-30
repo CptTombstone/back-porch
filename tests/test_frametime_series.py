@@ -385,6 +385,68 @@ class TestFrametimeSeriesSatellite(unittest.TestCase):
         self.assertIn("chart.getModel()", _NEAREST_TOOLTIP_JS)
         self.assertIn("_segCache", _NEAREST_TOOLTIP_JS)
 
+    def test_run_boundary_labels_sit_to_left_of_each_runs_right_divider(self) -> None:
+        from ui.echart_helpers import (
+            build_case_framerate_timeline_option,
+            build_case_frametime_timeline_option,
+            build_case_timeline_option,
+            echart_palette,
+        )
+
+        pal = echart_palette(dark=True)
+
+        # 3 runs of lengths 10, 15, 20 -> dividers at 9.5, 24.5; right edge at 44.5
+        def _make_fps_run(rid: int, n: int) -> tuple[int, dict, list[dict]]:
+            samples = [
+                {"sample_index": i + 1, "timestamp_s": i * 0.01, "frametime_ms": 8.0, "fps": 125.0}
+                for i in range(n)
+            ]
+            return (rid - 1, {"id": rid, "title": f"Run {rid}"}, samples)
+
+        runs_fps = [_make_fps_run(1, 10), _make_fps_run(2, 15), _make_fps_run(3, 20)]
+        agg_fps = {"avg_ft_ms": 8.0, "p99_ft_ms": 8.0, "avg_fps": 125.0}
+
+        for opt in (
+            build_case_frametime_timeline_option(runs_fps, agg_fps, pal),
+            build_case_framerate_timeline_option(runs_fps, agg_fps, pal),
+        ):
+            marks = [
+                m
+                for s in opt["series"]
+                for m in (s.get("markLine") or {}).get("data", [])
+                if "xAxis" in m
+            ]
+            self.assertEqual([m["label"]["formatter"] for m in marks], ["Run 1", "Run 2", "Run 3"])
+            self.assertEqual([m["xAxis"] for m in marks], [9.5, 24.5, 44.5])
+            # Run 1 & Run 2 sit on visible dotted dividers; Run 3 sits on transparent right edge
+            self.assertEqual(marks[0]["lineStyle"].get("type"), "dotted")
+            self.assertEqual(marks[1]["lineStyle"].get("type"), "dotted")
+            self.assertEqual(marks[2]["lineStyle"].get("color"), "transparent")
+            # No markLine at x=0 colliding with the Y-axis
+            self.assertNotIn(0, [m["xAxis"] for m in marks])
+
+        # Shots Over Time (Latency) follows the exact same convention
+        def _make_lat_run(rid: int, n: int) -> tuple[int, dict, list[float], set[int]]:
+            meas = [
+                {"id": rid * 100 + i, "sample_index": i + 1, "latency_ms": 20.0, "is_excluded": 0}
+                for i in range(n)
+            ]
+            return (rid - 1, {"id": rid, "measurements": meas}, [20.0] * n, set())
+
+        runs_lat = [_make_lat_run(1, 10), _make_lat_run(2, 15), _make_lat_run(3, 20)]
+        opt_lat = build_case_timeline_option(runs_lat, {"median": 20.0, "mean": 20.0, "stddev": 0.0}, pal)
+        lat_marks = [
+            m
+            for s in opt_lat["series"]
+            for m in (s.get("markLine") or {}).get("data", [])
+            if "xAxis" in m
+        ]
+        self.assertEqual([m["label"]["formatter"] for m in lat_marks], ["Run 1", "Run 2", "Run 3"])
+        self.assertEqual([m["xAxis"] for m in lat_marks], [9.5, 24.5, 44.5])
+        self.assertEqual(lat_marks[0]["lineStyle"].get("type"), "dotted")
+        self.assertEqual(lat_marks[1]["lineStyle"].get("type"), "dotted")
+        self.assertEqual(lat_marks[2]["lineStyle"].get("color"), "transparent")
+
 
 if __name__ == "__main__":
     unittest.main()
