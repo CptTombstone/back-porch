@@ -580,6 +580,7 @@ def render_pipeline_tech_tags(
     invariants: dict[str, Any] | None = None,
     dark_mode: bool = True,
     show_scene_tag: bool = True,
+    hoisted_dimensions: set[str] | frozenset[str] | None = None,
     split_groups: bool = False,
 ) -> None:
     """Render compact, flat vendor-colored tags with group invariant collapsing and version shading."""
@@ -588,6 +589,7 @@ def render_pipeline_tech_tags(
         invariants=invariants,
         dark_mode=dark_mode,
         show_scene_tag=show_scene_tag,
+        hoisted_dimensions=hoisted_dimensions,
         include_run_counter=False,
     )
     if not pills:

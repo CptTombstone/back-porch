@@ -3968,6 +3968,10 @@ def list_test_cases_with_stats(
                    sc.load_profile AS scene_load_profile,
                    sc.route_notes AS scene_route_notes,
                    d.model AS display_model,
+                   sp.cpu AS system_cpu,
+                   sp.gpu AS system_gpu,
+                   os.type AS os_type,
+                   os.version AS os_version,
                    sp.gpu_ref_clock_mhz,
                    sp.gpu_idle_power_w,
                    sp.gpu_tdp_w
@@ -3978,6 +3982,7 @@ def list_test_cases_with_stats(
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
+            LEFT JOIN operating_system os ON os.id = tc.operating_system_id
             JOIN display d ON d.id = tc.display_id
             WHERE tc.project_id = ?
             ORDER BY tc.id ASC;

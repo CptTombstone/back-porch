@@ -721,6 +721,7 @@ def build_case_pill_specs(
     invariants: dict[str, Any] | None = None,
     dark_mode: bool = True,
     show_scene_tag: bool = True,
+    hoisted_dimensions: set[str] | frozenset[str] | None = None,
     include_run_counter: bool = False,
     run_count: int | None = None,
     target_runs: int | None = None,
@@ -742,9 +743,11 @@ def build_case_pill_specs(
     app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
     show_app_ver = bool(app_ver) and (invariants is None or bool(invariants.get("app_version_varies")))
 
+    hoisted = frozenset(hoisted_dimensions or ())
     scene_name = str(tc.get("scene_name") or "").strip()
     show_scene = (
         show_scene_tag
+        and ("scene" not in hoisted)
         and bool(scene_name)
         and (invariants is None or bool(invariants.get("scene_varies")))
     )
@@ -755,10 +758,14 @@ def build_case_pill_specs(
         if invariants is not None
         else {"motherboard", "ram", "cpu", "gpu"}
     )
-    visible_comp_domains = [
-        dom for dom in ("motherboard", "ram", "cpu", "gpu")
-        if str(comp_badges.get(dom) or "").strip() and (invariants is None or dom in varying_doms)
-    ]
+    visible_comp_domains = (
+        []
+        if "hw_profile" in hoisted
+        else [
+            dom for dom in ("motherboard", "ram", "cpu", "gpu")
+            if str(comp_badges.get(dom) or "").strip() and (invariants is None or dom in varying_doms)
+        ]
+    )
 
     show_ups = bool(ups_stages) and (invariants is None or bool(invariants.get("upscaling_varies")))
     show_den = bool(den_stages) and (invariants is None or bool(invariants.get("denoiser_varies")))

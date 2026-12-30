@@ -235,6 +235,11 @@ body.body--dark {
     --ll-ol-l1-bg: #2B2D33;
     --ll-ol-l1-border: #4A4E59;
     --ll-ol-l1-accent: #5C9CE6;
+    --ll-ol-sub-bg: #262930;
+    --ll-ol-sub-border: #3F4450;
+    --ll-ol-sub-accent: #4B89CC;
+    --ll-ol-sub-scene-accent: #29B6F6;
+    --ll-ol-sub-profile-accent: #AB7AE0;
     --ll-ol-l2-bg: #222429;
     --ll-ol-l2-border: #383D47;
     --ll-ol-l2-accent: #3A6EA5;
@@ -280,6 +285,11 @@ body.body--light {
     --ll-ol-l1-bg: #FFFFFF;
     --ll-ol-l1-border: #B4BCC8;
     --ll-ol-l1-accent: #1976D2;
+    --ll-ol-sub-bg: #FCFDFE;
+    --ll-ol-sub-border: #BCC4D0;
+    --ll-ol-sub-accent: #2B79C2;
+    --ll-ol-sub-scene-accent: #0288D1;
+    --ll-ol-sub-profile-accent: #7E57C2;
     --ll-ol-l2-bg: #F9FAFC;
     --ll-ol-l2-border: #C5CCD6;
     --ll-ol-l2-accent: #3A6EA5;
@@ -1058,6 +1068,84 @@ body.ll-resizing-col * {
     background-color: var(--ll-selected) !important;
     border-color: var(--ll-accent) !important;
     border-left: 3px solid var(--ll-accent) !important;
+}
+
+/* Nested Sub-Group Card (Depth >= 1: Scene, HW Profile, HW Config, Tech) */
+.ll-ol-subgroup {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.375rem;
+    padding: 0.28rem 0.5rem;
+    background-color: var(--ll-ol-sub-bg);
+    border: 1px solid var(--ll-ol-sub-border);
+    border-left: 3px solid var(--ll-ol-sub-accent);
+    border-radius: 2px;
+    cursor: pointer;
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--ll-text);
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    transition: background-color 0.1s ease, border-color 0.1s ease, color 0.1s ease;
+}
+.ll-ol-subgroup--scene {
+    border-left-color: var(--ll-ol-sub-scene-accent);
+}
+.ll-ol-subgroup--hw_profile {
+    border-left-color: var(--ll-ol-sub-profile-accent);
+}
+.ll-ol-subgroup::before {
+    content: '';
+    position: absolute;
+    left: -15px;
+    top: 50%;
+    width: 12px;
+    height: 1px;
+    background-color: var(--ll-ol-rail);
+}
+.ll-ol-subgroup:hover {
+    background-color: var(--ll-hover);
+    color: var(--ll-text);
+}
+.ll-ol-subgroup--selected {
+    background-color: var(--ll-selected) !important;
+    border-color: var(--ll-accent) !important;
+    border-left: 3px solid var(--ll-accent) !important;
+    color: var(--ll-text) !important;
+}
+.ll-ol-subgroup--drag-hover {
+    background-color: var(--ll-accent-bg) !important;
+    border-color: var(--ll-accent) !important;
+    border-left: 3px solid var(--ll-accent) !important;
+    color: var(--ll-text) !important;
+}
+.ll-ol-subchildren {
+    position: relative;
+    margin-left: 8px;
+    padding-left: 10px;
+    border-left: 1px solid var(--ll-ol-rail);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    box-sizing: border-box;
+}
+.ll-ol-subchildren > .ll-ol-case-block > .ll-ol-case::before,
+.ll-ol-subchildren > .ll-ol-group-block > .ll-ol-subgroup::before {
+    left: -13px;
+    width: 10px;
+}
+.ll-breadcrumb-btn {
+    cursor: pointer;
+    color: var(--ll-text-muted);
+    transition: color 0.1s ease;
+}
+.ll-breadcrumb-btn:hover {
+    color: var(--ll-accent);
+    text-decoration: underline;
 }
 
 /* Level 2: Test Case (indented 22px with vertical rail + horizontal elbow) */

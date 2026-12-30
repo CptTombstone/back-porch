@@ -1645,3 +1645,509 @@ def format_run_note_preview(note: str | None) -> dict[str, Any]:
         "tooltip": cleaned,
         "menu_label": "Edit Note",
     }
+
+
+# ---------------------------------------------------------------------------
+# Multi-Level Outliner Hierarchy & Depth-Aware Width Helpers
+# ---------------------------------------------------------------------------
+
+OUTLINER_GROUP_DIMENSIONS: tuple[str, ...] = (
+    "hw_config",
+    "app_cap",
+    "scene",
+    "hw_profile",
+    "tech",
+)
+
+OUTLINER_DIMENSION_LABELS: dict[str, str] = {
+    "hw_config": "HW Config",
+    "app_cap": "App · Cap",
+    "scene": "Scene",
+    "hw_profile": "HW Profile",
+    "tech": "Tech",
+}
+
+DEFAULT_AUTO_LEVELS: tuple[str, ...] = (
+    "hw_config",
+    "app_cap",
+    "scene",
+    "hw_profile",
+)
+
+_HW_PROFILE_DOMAIN_ORDER: tuple[str, ...] = ("motherboard", "ram", "cpu", "gpu")
+_HW_PROFILE_DOMAIN_PREFIX: dict[str, str] = {
+    "motherboard": "MB",
+    "ram": "RAM",
+    "cpu": "CPU",
+    "gpu": "GPU",
+}
+
+
+def normalize_outliner_grouping(
+    mode: str | None = "auto",
+    custom_levels: Sequence[str] | None = None,
+    smart_collapse: bool = True,
+) -> dict[str, Any]:
+    """Normalize Outliner grouping configuration into canonical ``auto`` / ``custom`` settings."""
+    norm_mode = str(mode or "auto").strip().lower()
+    if norm_mode not in ("auto", "custom"):
+        norm_mode = "auto"
+
+    valid_set = set(OUTLINER_GROUP_DIMENSIONS)
+    clean_custom: list[str] = []
+    for lv in (custom_levels or ()):
+        tok = str(lv or "").strip().lower()
+        if tok in valid_set and tok not in clean_custom:
+            clean_custom.append(tok)
+    if not clean_custom:
+        clean_custom = ["app_cap"]
+
+    eff_collapse = True if norm_mode == "auto" else bool(smart_collapse)
+    active_levels = list(DEFAULT_AUTO_LEVELS) if norm_mode == "auto" else list(clean_custom)
+    summary_label = (
+        "Auto"
+        if norm_mode == "auto"
+        else " › ".join(OUTLINER_DIMENSION_LABELS[lv] for lv in active_levels)
+    )
+    return {
+        "mode": norm_mode,
+        "custom_levels": clean_custom,
+        "smart_collapse": eff_collapse,
+        "active_levels": active_levels,
+        "summary_label": summary_label,
+    }
+
+
+def _format_cap_pure(cap: Any, provider: Any) -> str:
+    if cap in (None, "", 0, "0"):
+        return "Uncapped"
+    try:
+        cap_f = float(cap)
+        cap_s = f"{int(cap_f)}" if cap_f.is_integer() else f"{cap_f:g}"
+    except (TypeError, ValueError):
+        cap_s = str(cap).strip()
+    prov = str(provider or "").strip()
+    return f"Cap {cap_s} ({prov})" if prov else f"Cap {cap_s}"
+
+
+def _extract_case_hw_config(
+    tc: Mapping[str, Any],
+    ref_data: Mapping[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    """Return ``(key, short_label, tooltip)`` for a case's physical Hardware Configuration."""
+    explicit_lbl = str(tc.get("hw_config_label") or "").strip()
+    explicit_key = str(tc.get("hw_config_key") or "").strip()
+
+    cpu = str(tc.get("system_cpu") or tc.get("cpu") or "").strip()
+    gpu = str(tc.get("system_gpu") or tc.get("gpu") or "").strip()
+    disp = str(tc.get("display_model") or "").strip()
+    os_type = str(tc.get("os_type") or "").strip()
+    os_ver = str(tc.get("os_version") or "").strip()
+    os_lbl = " ".join(p for p in (os_type, os_ver) if p).strip()
+
+    sp_id = tc.get("system_profile_id")
+    if (not cpu or not gpu) and sp_id not in (None, "") and isinstance(ref_data, Mapping):
+        for sp in (ref_data.get("systems") or ref_data.get("system_profiles") or ()):
+            if isinstance(sp, Mapping) and str(sp.get("id")) == str(sp_id):
+                cpu = cpu or str(sp.get("cpu") or "").strip()
+                gpu = gpu or str(sp.get("gpu") or "").strip()
+                break
+    os_id = tc.get("operating_system_id")
+    if not os_lbl and os_id not in (None, "") and isinstance(ref_data, Mapping):
+        for os_r in (ref_data.get("operating_systems") or ()):
+            if isinstance(os_r, Mapping) and str(os_r.get("id")) == str(os_id):
+                os_lbl = " ".join(
+                    p for p in (str(os_r.get("type") or "").strip(), str(os_r.get("version") or "").strip()) if p
+                ).strip()
+                break
+
+    if explicit_lbl:
+        short_lbl = explicit_lbl
+    else:
+        rig_bits = [b for b in (cpu, gpu) if b]
+        if rig_bits:
+            short_lbl = " · ".join(rig_bits)
+        elif disp:
+            short_lbl = disp
+        elif sp_id not in (None, ""):
+            short_lbl = f"System #{sp_id}"
+        else:
+            short_lbl = "Default System"
+
+    tip_bits = [b for b in (short_lbl, disp if disp and disp not in short_lbl else "", os_lbl) if b]
+    tooltip = " · ".join(tip_bits) if tip_bits else short_lbl
+
+    if explicit_key:
+        key = explicit_key.lower()
+    elif cpu or gpu or disp or os_lbl:
+        key = "|".join(
+            [
+                cpu.lower(),
+                gpu.lower(),
+                disp.lower(),
+                os_lbl.lower(),
+            ]
+        )
+    elif sp_id not in (None, ""):
+        key = f"sp:{sp_id}|disp:{tc.get('display_id') or ''}|os:{os_id or ''}"
+    else:
+        key = "__default_hw__"
+
+    return key, short_lbl, tooltip
+
+
+def _extract_case_app_cap(tc: Mapping[str, Any]) -> tuple[str, str, str]:
+    app = str(tc.get("tested_app") or tc.get("app_title") or tc.get("application") or "Unknown App").strip()
+    cap_str = _format_cap_pure(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+    raw_hz = tc.get("tested_refresh_rate_hz")
+    hz_str = ""
+    if raw_hz not in (None, ""):
+        try:
+            hz_str = f"{float(raw_hz):g}Hz"
+        except (TypeError, ValueError):
+            hz_str = str(raw_hz).strip()
+    vrr_raw = tc.get("tested_vrr_condition")
+    vrr_str = "" if vrr_raw is None else ("VRR ON" if bool(vrr_raw) else "VRR OFF")
+
+    disp_tail = " ".join(p for p in (hz_str, vrr_str) if p).strip()
+    label = " · ".join(p for p in (app, cap_str, disp_tail) if p)
+    key = f"{app.lower()}|{cap_str.lower()}|{hz_str.lower()}|{vrr_str.lower()}"
+    return key, label, label
+
+
+def _extract_case_scene(tc: Mapping[str, Any]) -> tuple[str, str, str]:
+    sc_name = str(tc.get("scene_name") or "").strip()
+    if not sc_name:
+        return "__unassigned_scene__", "Unassigned Scene", "No scene assigned"
+    lp = str(tc.get("scene_load_profile") or "").strip()
+    tip = f"{sc_name} ({lp})" if lp else sc_name
+    return sc_name.lower(), sc_name, tip
+
+
+def _extract_case_hw_profile_domains(tc: Mapping[str, Any]) -> dict[str, str]:
+    """Extract normalized 4-domain Data Vault tuning labels (``motherboard``, ``ram``, ``cpu``, ``gpu``)."""
+    resolved = tc.get("resolved_profiles") if isinstance(tc.get("resolved_profiles"), Mapping) else None
+    badges = tc.get("component_profile_badges") if isinstance(tc.get("component_profile_badges"), Mapping) else None
+
+    if resolved is None and badges is None and isinstance(tc.get("component_profiles"), Mapping) and tc["component_profiles"]:
+        try:
+            from capture.hw_snapshot import resolve_effective_profiles
+
+            resolved = resolve_effective_profiles(tc["component_profiles"])
+        except Exception:
+            resolved = None
+
+    dom_badges = (
+        resolved.get("domain_badges")
+        if isinstance(resolved, Mapping) and isinstance(resolved.get("domain_badges"), Mapping)
+        else (badges or {})
+    )
+    comp_profs = tc.get("component_profiles") if isinstance(tc.get("component_profiles"), Mapping) else {}
+
+    out: dict[str, str] = {}
+    for dom in _HW_PROFILE_DOMAIN_ORDER:
+        val = str(dom_badges.get(dom) or "").strip()
+        if not val and isinstance(comp_profs.get(dom), Mapping):
+            val = str(comp_profs[dom].get("name") or "").strip()
+        out[dom] = val
+    return out
+
+
+def _extract_case_hw_profile_key(tc: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
+    doms = _extract_case_hw_profile_domains(tc)
+    if not any(doms.values()):
+        return "__default_profile__", doms
+    key = "|".join(f"{d}={doms[d].lower()}" for d in _HW_PROFILE_DOMAIN_ORDER)
+    return key, doms
+
+
+def _extract_case_tech(tc: Mapping[str, Any]) -> tuple[str, str, str]:
+    explicit = str(tc.get("tech_label") or "").strip()
+    if explicit:
+        return explicit.lower(), explicit, explicit
+    stack = tc.get("tech_stack")
+    if isinstance(stack, Sequence) and not isinstance(stack, (str, bytes)):
+        names: list[str] = []
+        for st in stack:
+            if not isinstance(st, Mapping):
+                continue
+            nm = str(st.get("display_name") or st.get("short_name") or st.get("technology_name") or "").strip()
+            mode = str(st.get("mode") or "").strip()
+            if nm:
+                names.append(f"{nm} {mode}".strip() if mode and mode.upper() not in ("ON", "ENABLED") else nm)
+        if names:
+            lbl = " + ".join(names)
+            return lbl.lower(), lbl, lbl
+    fg = str(tc.get("tested_frame_generation_tech") or "").strip()
+    if fg and fg.upper() not in ("NONE", "OFF"):
+        return fg.lower(), fg, fg
+    return "__baseline__", "Baseline / Native", "Baseline / Native"
+
+
+def _format_hw_profile_sibling_labels(
+    bucket_doms_by_key: Mapping[str, dict[str, str]],
+) -> dict[str, dict[str, Any]]:
+    """Diff 4-domain Data Vault signatures across sibling ``hw_profile`` buckets.
+
+    Returns ``{bucket_key: {"label": str, "pills": list[dict], "tooltip": str, "varying_domains": list[str]}}``.
+    """
+    keys = list(bucket_doms_by_key.keys())
+    varying_doms: list[str] = []
+    for dom in _HW_PROFILE_DOMAIN_ORDER:
+        distinct_vals = {bucket_doms_by_key[k].get(dom, "").strip().lower() for k in keys}
+        if len(distinct_vals) >= 2:
+            varying_doms.append(dom)
+
+    result: dict[str, dict[str, Any]] = {}
+    for bk in keys:
+        doms = bucket_doms_by_key[bk]
+        populated_all = [
+            f"{_HW_PROFILE_DOMAIN_PREFIX[d]}: {doms[d]}"
+            for d in _HW_PROFILE_DOMAIN_ORDER
+            if doms.get(d)
+        ]
+        full_tip = " · ".join(populated_all) if populated_all else "Default / No Profile"
+
+        if not populated_all:
+            result[bk] = {
+                "label": "Default / No Profile",
+                "pills": [{"domain": "default", "prefix": "", "text": "Default / No Profile"}],
+                "tooltip": full_tip,
+                "varying_domains": list(varying_doms),
+            }
+            continue
+
+        show_doms = varying_doms if varying_doms else [d for d in _HW_PROFILE_DOMAIN_ORDER if doms.get(d)]
+        pills: list[dict[str, Any]] = []
+        label_parts: list[str] = []
+        for dom in show_doms:
+            pref = _HW_PROFILE_DOMAIN_PREFIX[dom]
+            val = doms.get(dom, "").strip()
+            disp_val = val if val else "Default"
+            pill_txt = f"{pref}: {disp_val}"
+            pills.append({"domain": dom, "prefix": pref, "text": pill_txt, "value": disp_val})
+            label_parts.append(pill_txt)
+
+        result[bk] = {
+            "label": " · ".join(label_parts) if label_parts else full_tip,
+            "pills": pills,
+            "tooltip": full_tip,
+            "varying_domains": list(varying_doms),
+        }
+    return result
+
+
+def build_outliner_tree(
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    mode: str = "auto",
+    custom_levels: Sequence[str] | None = None,
+    smart_collapse: bool = True,
+    ref_data: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Recursively partition cases into a multi-level Outliner hierarchy with Smart Variance Collapse.
+
+    Pure, deterministic, and NiceGUI-free. Returns:
+      ``{"roots": [...], "max_group_depth": int, "nodes_by_id": {...}, "config": {...}}``.
+    """
+    cfg = normalize_outliner_grouping(mode, custom_levels, smart_collapse)
+    active_levels: list[str] = list(cfg["active_levels"])
+    eff_collapse: bool = bool(cfg["smart_collapse"])
+    case_list = [c for c in (cases or ()) if isinstance(c, Mapping)]
+
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+
+    if not case_list:
+        return {
+            "roots": [],
+            "max_group_depth": 0,
+            "nodes_by_id": nodes_by_id,
+            "config": cfg,
+        }
+
+    def _partition_by_level(
+        branch_cases: list[Mapping[str, Any]],
+        level_type: str,
+    ) -> list[dict[str, Any]]:
+        buckets: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        hw_prof_doms_by_key: dict[str, dict[str, str]] = {}
+
+        for tc in branch_cases:
+            if level_type == "hw_config":
+                bkey, blbl, btip = _extract_case_hw_config(tc, ref_data)
+                pills = [{"domain": "hw_config", "text": blbl}]
+            elif level_type == "app_cap":
+                bkey, blbl, btip = _extract_case_app_cap(tc)
+                pills = []
+            elif level_type == "scene":
+                bkey, blbl, btip = _extract_case_scene(tc)
+                pills = [{"domain": "scene", "text": blbl}]
+            elif level_type == "hw_profile":
+                bkey, doms = _extract_case_hw_profile_key(tc)
+                hw_prof_doms_by_key[bkey] = doms
+                blbl, btip, pills = "", "", []
+            else:
+                bkey, blbl, btip = _extract_case_tech(tc)
+                pills = [{"domain": "tech", "text": blbl}]
+
+            if bkey not in buckets:
+                order.append(bkey)
+                buckets[bkey] = {
+                    "bucket_key": bkey,
+                    "label": blbl,
+                    "tooltip": btip,
+                    "pills": pills,
+                    "cases": [],
+                }
+            buckets[bkey]["cases"].append(tc)
+
+        if level_type == "hw_profile":
+            diffed = _format_hw_profile_sibling_labels(hw_prof_doms_by_key)
+            for bk in order:
+                d_info = diffed[bk]
+                buckets[bk]["label"] = d_info["label"]
+                buckets[bk]["tooltip"] = d_info["tooltip"]
+                buckets[bk]["pills"] = d_info["pills"]
+                buckets[bk]["varying_domains"] = d_info["varying_domains"]
+        elif level_type == "hw_config" and len(order) >= 2:
+            # If two distinct rigs share the same CPU+GPU label (differing only in display/OS),
+            # disambiguate their labels using their full tooltip cleanly.
+            lbl_counts: dict[str, int] = {}
+            for bk in order:
+                lb = buckets[bk]["label"]
+                lbl_counts[lb] = lbl_counts.get(lb, 0) + 1
+            for bk in order:
+                if lbl_counts.get(buckets[bk]["label"], 0) > 1 and buckets[bk]["tooltip"]:
+                    buckets[bk]["label"] = buckets[bk]["tooltip"]
+                    buckets[bk]["pills"] = [{"domain": "hw_config", "text": buckets[bk]["label"]}]
+
+        return [buckets[bk] for bk in order]
+
+    def _build_branch(
+        branch_cases: list[Mapping[str, Any]],
+        remaining_levels: list[str],
+        depth: int,
+        ancestor_path: tuple[tuple[str, str], ...],
+        ancestor_breadcrumb: tuple[str, ...],
+        ancestor_hoisted: frozenset[str],
+        parent_id: str | None,
+    ) -> list[dict[str, Any]]:
+        if not branch_cases or not remaining_levels:
+            return []
+
+        for idx, level_type in enumerate(remaining_levels):
+            buckets = _partition_by_level(branch_cases, level_type)
+            tail_levels = remaining_levels[idx + 1 :]
+            can_skip = (
+                eff_collapse
+                and len(buckets) < 2
+                and level_type != "app_cap"
+                and (depth >= 1 or len(tail_levels) > 0)
+            )
+            if can_skip:
+                continue
+
+            nodes: list[dict[str, Any]] = []
+            for b in buckets:
+                b_cases = b["cases"]
+                b_key = str(b["bucket_key"])
+                b_lbl = str(b["label"])
+                node_path = ancestor_path + ((level_type, b_key),)
+                node_id = "/".join(f"{lt}:{bk}" for lt, bk in node_path)
+                breadcrumb = list(ancestor_breadcrumb) + [b_lbl]
+                hoisted = ancestor_hoisted | frozenset((level_type,))
+
+                children = _build_branch(
+                    b_cases,
+                    tail_levels,
+                    depth + 1,
+                    node_path,
+                    tuple(breadcrumb),
+                    hoisted,
+                    node_id,
+                )
+
+                if children:
+                    desc_ids: list[int] = []
+                    for ch in children:
+                        desc_ids.extend(ch["case_ids"])
+                    direct_cases: list[dict[str, Any]] = []
+                else:
+                    desc_ids = [int(c["id"]) for c in b_cases if c.get("id") is not None]
+                    direct_cases = list(b_cases)  # type: ignore[arg-type]
+
+                node: dict[str, Any] = {
+                    "node_id": node_id,
+                    "parent_id": parent_id,
+                    "level_type": level_type,
+                    "depth": depth,
+                    "label": b_lbl,
+                    "pills": list(b.get("pills") or ()),
+                    "tooltip": str(b.get("tooltip") or b_lbl),
+                    "breadcrumb": breadcrumb,
+                    "breadcrumb_ids": [
+                        "/".join(f"{lt}:{bk}" for lt, bk in node_path[: k + 1])
+                        for k in range(len(node_path))
+                    ],
+                    "case_ids": desc_ids,
+                    "all_cases": list(b_cases),
+                    "hoisted_dimensions": hoisted,
+                    "children": children,
+                    "cases": direct_cases,
+                }
+                if "varying_domains" in b:
+                    node["varying_domains"] = list(b["varying_domains"])
+                nodes_by_id[node_id] = node
+                nodes.append(node)
+            return nodes
+
+        return []
+
+    roots = _build_branch(
+        case_list,
+        active_levels,
+        0,
+        (),
+        (),
+        frozenset(),
+        None,
+    )
+    max_group_depth = max((int(n["depth"]) + 1 for n in nodes_by_id.values()), default=0)
+
+    return {
+        "roots": roots,
+        "max_group_depth": max_group_depth,
+        "nodes_by_id": nodes_by_id,
+        "config": cfg,
+    }
+
+
+def compute_outliner_min_width(
+    max_group_depth: int,
+    viewport_width: int | None = None,
+    *,
+    base_min_px: int = 310,
+    indent_step_px: int = 16,
+    hard_min_px: int = 260,
+    max_viewport_ratio: float = 0.38,
+) -> dict[str, int]:
+    """Compute depth-aware Outliner minimum width floor and double-click auto-fit snap width."""
+    depth_i = max(0, int(max_group_depth or 0))
+    extra_levels = max(0, depth_i - 1)
+    raw_floor = int(base_min_px) + extra_levels * int(indent_step_px)
+
+    if viewport_width is not None and int(viewport_width) > 0:
+        vp_cap = int(float(viewport_width) * float(max_viewport_ratio))
+        min_width_px = max(int(hard_min_px), min(raw_floor, vp_cap))
+        auto_fit_px = max(min_width_px, min(min_width_px + 48, max(min_width_px, vp_cap)))
+    else:
+        min_width_px = max(int(hard_min_px), raw_floor)
+        auto_fit_px = min_width_px + 48
+
+    return {
+        "extra_levels": extra_levels,
+        "raw_floor_px": raw_floor,
+        "min_width_px": min_width_px,
+        "auto_fit_px": auto_fit_px,
+    }

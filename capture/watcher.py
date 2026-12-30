@@ -221,6 +221,9 @@ class CaptureSettings:
     overlay_visibility_mode: str = "always"  # 'always' | 'auto_cloak_capture'
     overlay_toggle_hotkey: str = ""
     overlay_hidden: bool = False
+    outliner_group_mode: str = "auto"  # 'auto' | 'custom'
+    outliner_custom_levels: list[str] = field(default_factory=lambda: ["hw_config", "app_cap", "scene", "hw_profile"])
+    outliner_smart_collapse: bool = True
     author_id: str = ""
     author_name: str = ""
 
@@ -275,6 +278,13 @@ class CaptureSettings:
         self.overlay_visibility_mode = normalize_overlay_visibility_mode(self.overlay_visibility_mode)
         self.overlay_toggle_hotkey = str(self.overlay_toggle_hotkey or "").strip()
         self.overlay_hidden = bool(self.overlay_hidden)
+        raw_gm = str(self.outliner_group_mode or "auto").strip().lower()
+        self.outliner_group_mode = raw_gm if raw_gm in ("auto", "custom") else "auto"
+        valid_dims = ("hw_config", "app_cap", "scene", "hw_profile", "tech")
+        raw_cl = self.outliner_custom_levels if isinstance(self.outliner_custom_levels, list) else []
+        clean_cl = [str(x).strip().lower() for x in raw_cl if str(x).strip().lower() in valid_dims]
+        self.outliner_custom_levels = list(dict.fromkeys(clean_cl)) or ["app_cap"]
+        self.outliner_smart_collapse = bool(self.outliner_smart_collapse)
 
         # Keep legacy target_precision_ms and ci_target_latency_ms synchronized & clamped
         try:
