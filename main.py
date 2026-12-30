@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import importlib
+import math
 import os
 from pathlib import Path
 import socket
 import sys
+import threading
 import time
 from typing import Any, Callable, TextIO
 import warnings
@@ -42,6 +44,7 @@ from nicegui import app, background_tasks, native as nicegui_native, run, ui
 from capture.watcher import CaptureSettings, get_capture_manager, shutdown_capture_manager
 from catalog_sync import sync_catalog_db
 from db import get_env_bool, init_db, resolve_db_path
+from identity import read_settings_file, update_settings_file
 import services
 from ui.capture_deck import create_capture_drawer
 from ui.chart_studio import render_chart_studio_workspace
@@ -64,11 +67,19 @@ DEFAULT_PORT = 8080
 DEFAULT_NATIVE_HOST = "127.0.0.1"
 DEFAULT_NATIVE_WINDOW_SIZE: tuple[int, int] = (1480, 920)
 DEFAULT_NATIVE_MIN_SIZE: tuple[int, int] = (1100, 720)
+MAX_NATIVE_WINDOW_SIZE: tuple[int, int] = (16384, 16384)
+_WINDOW_WIDTH_KEY = "window_width"
+_WINDOW_HEIGHT_KEY = "window_height"
+_WINDOW_MAXIMIZED_KEY = "window_maximized"
+_WINDOW_SAVE_DEBOUNCE_S = 0.4
+_MIN_VALID_WINDOW_EVENT_DIM = 100
 _RELOAD_WORKER_ENV = "_BACK_PORCH_RELOAD_WORKER"
 _WEBVIEW2_ARGS_ENV = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
 _WEBVIEW2_DISABLE_GPU_FLAG = "--disable-gpu"
 _WE_ADDED_WEBVIEW2_DISABLE_GPU = False
 _LIFECYCLE_REGISTERED = False
+_NATIVE_WINDOW_EVENTS_REGISTERED = False
+_WINDOW_TRACKER: NativeWindowStateTracker | None = None
 
 
 def _is_env_truthy(env_map: dict[str, str], suffix: str) -> bool:
@@ -1013,9 +1024,269 @@ class LaunchConfig:
     devtools: bool
     window_size: tuple[int, int] | None
     favicon: Path | None
+    window_maximized: bool = False
     webview_gpu: bool = False
     fallback_reason: str | None = None
     port_fallback_note: str | None = None
+
+
+def _parse_window_dim(raw: Any, default: int, minimum: int, maximum: int) -> int:
+    """Parse a positive integer window dimension and clamp it to ``[minimum, maximum]``."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        if isinstance(raw, int):
+            val = raw
+        elif isinstance(raw, float):
+            if not math.isfinite(raw):
+                return default
+            val = int(round(raw))
+        elif isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return default
+            fval = float(text)
+            if not math.isfinite(fval):
+                return default
+            val = int(round(fval))
+        else:
+            return default
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return default
+    return max(minimum, min(maximum, val))
+
+
+def _clamp_window_size(width: int, height: int) -> tuple[int, int]:
+    return (
+        max(DEFAULT_NATIVE_MIN_SIZE[0], min(MAX_NATIVE_WINDOW_SIZE[0], int(width))),
+        max(DEFAULT_NATIVE_MIN_SIZE[1], min(MAX_NATIVE_WINDOW_SIZE[1], int(height))),
+    )
+
+
+def load_native_window_state(
+    settings_path: Path | str | None = None,
+) -> tuple[tuple[int, int], bool]:
+    """Load persisted native window ``((width, height), maximized)`` from ``lab_settings.json``."""
+    raw = read_settings_file(settings_path)
+    width = _parse_window_dim(
+        raw.get(_WINDOW_WIDTH_KEY),
+        DEFAULT_NATIVE_WINDOW_SIZE[0],
+        DEFAULT_NATIVE_MIN_SIZE[0],
+        MAX_NATIVE_WINDOW_SIZE[0],
+    )
+    height = _parse_window_dim(
+        raw.get(_WINDOW_HEIGHT_KEY),
+        DEFAULT_NATIVE_WINDOW_SIZE[1],
+        DEFAULT_NATIVE_MIN_SIZE[1],
+        MAX_NATIVE_WINDOW_SIZE[1],
+    )
+    maximized = raw.get(_WINDOW_MAXIMIZED_KEY) is True
+    return (width, height), maximized
+
+
+def save_native_window_state(
+    width: int,
+    height: int,
+    *,
+    maximized: bool = False,
+    settings_path: Path | str | None = None,
+) -> bool:
+    """Persist native window dimensions and maximized state to ``lab_settings.json``."""
+    clamped_w, clamped_h = _clamp_window_size(width, height)
+    try:
+        update_settings_file(
+            {
+                _WINDOW_WIDTH_KEY: clamped_w,
+                _WINDOW_HEIGHT_KEY: clamped_h,
+                _WINDOW_MAXIMIZED_KEY: bool(maximized),
+            },
+            settings_path=settings_path,
+        )
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+class NativeWindowStateTracker:
+    """Track native window resize/maximize transitions and persist debounced updates."""
+
+    def __init__(
+        self,
+        initial_size: tuple[int, int],
+        *,
+        initial_maximized: bool = False,
+        settings_path: Path | str | None = None,
+        debounce_s: float = _WINDOW_SAVE_DEBOUNCE_S,
+        persist_fn: Callable[[int, int, bool], Any] | None = None,
+    ) -> None:
+        w, h = _clamp_window_size(initial_size[0], initial_size[1])
+        self._width = w
+        self._height = h
+        self._maximized = bool(initial_maximized)
+        self._minimized = False
+        self._dirty = False
+        self._settings_path = settings_path
+        self._debounce_s = max(0.0, float(debounce_s))
+        self._persist_fn = persist_fn
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+
+    @property
+    def state(self) -> tuple[int, int, bool]:
+        with self._lock:
+            return (self._width, self._height, self._maximized)
+
+    def _schedule_locked(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._debounce_s <= 0.0:
+            return
+        timer = threading.Timer(self._debounce_s, self.flush)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def on_resized(self, width: Any, height: Any) -> None:
+        if width is None or height is None or isinstance(width, bool) or isinstance(height, bool):
+            return
+        try:
+            fw = float(width)
+            fh = float(height)
+            if not (math.isfinite(fw) and math.isfinite(fh)):
+                return
+            raw_w = int(round(fw))
+            raw_h = int(round(fh))
+        except (TypeError, ValueError, OverflowError):
+            return
+        if raw_w < _MIN_VALID_WINDOW_EVENT_DIM or raw_h < _MIN_VALID_WINDOW_EVENT_DIM:
+            return
+
+        flush_now = False
+        with self._lock:
+            if self._maximized or self._minimized:
+                return
+            clamped_w, clamped_h = _clamp_window_size(raw_w, raw_h)
+            if abs(clamped_w - self._width) <= 1 and abs(clamped_h - self._height) <= 1:
+                return
+            self._width = clamped_w
+            self._height = clamped_h
+            self._dirty = True
+            if self._debounce_s <= 0.0:
+                flush_now = True
+            else:
+                self._schedule_locked()
+        if flush_now:
+            self.flush()
+
+    def on_maximized(self) -> None:
+        flush_now = False
+        with self._lock:
+            self._minimized = False
+            if self._maximized:
+                return
+            self._maximized = True
+            self._dirty = True
+            if self._debounce_s <= 0.0:
+                flush_now = True
+            else:
+                self._schedule_locked()
+        if flush_now:
+            self.flush()
+
+    def on_minimized(self) -> None:
+        with self._lock:
+            self._minimized = True
+
+    def on_restored(self) -> None:
+        flush_now = False
+        with self._lock:
+            was_maximized = self._maximized
+            self._minimized = False
+            self._maximized = False
+            if not was_maximized:
+                return
+            self._dirty = True
+            if self._debounce_s <= 0.0:
+                flush_now = True
+            else:
+                self._schedule_locked()
+        if flush_now:
+            self.flush()
+
+    def on_closed(self) -> None:
+        self.flush()
+
+    def flush(self) -> bool:
+        with self._write_lock:
+            with self._lock:
+                if self._timer is not None:
+                    self._timer.cancel()
+                    self._timer = None
+                if not self._dirty:
+                    return False
+                width = self._width
+                height = self._height
+                maximized = self._maximized
+                self._dirty = False
+
+            if self._persist_fn is not None:
+                self._persist_fn(width, height, maximized)
+                return True
+            return save_native_window_state(
+                width,
+                height,
+                maximized=maximized,
+                settings_path=self._settings_path,
+            )
+
+
+def _on_native_window_resized(e: Any) -> None:
+    tracker = _WINDOW_TRACKER
+    if tracker is None:
+        return
+    args = getattr(e, "args", None)
+    if isinstance(args, dict):
+        tracker.on_resized(args.get("width"), args.get("height"))
+
+
+def _on_native_window_maximized(_e: Any = None) -> None:
+    tracker = _WINDOW_TRACKER
+    if tracker is not None:
+        tracker.on_maximized()
+
+
+def _on_native_window_minimized(_e: Any = None) -> None:
+    tracker = _WINDOW_TRACKER
+    if tracker is not None:
+        tracker.on_minimized()
+
+
+def _on_native_window_restored(_e: Any = None) -> None:
+    tracker = _WINDOW_TRACKER
+    if tracker is not None:
+        tracker.on_restored()
+
+
+def _on_native_window_closed(_e: Any = None) -> None:
+    tracker = _WINDOW_TRACKER
+    if tracker is not None:
+        tracker.on_closed()
+
+
+def _attach_native_window_tracker(tracker: NativeWindowStateTracker | None) -> None:
+    global _WINDOW_TRACKER, _NATIVE_WINDOW_EVENTS_REGISTERED
+    _WINDOW_TRACKER = tracker
+    if tracker is not None and not _NATIVE_WINDOW_EVENTS_REGISTERED:
+        app.native.on("resized", _on_native_window_resized)
+        app.native.on("maximized", _on_native_window_maximized)
+        app.native.on("minimized", _on_native_window_minimized)
+        app.native.on("restored", _on_native_window_restored)
+        app.native.on("closed", _on_native_window_closed)
+        _NATIVE_WINDOW_EVENTS_REGISTERED = True
 
 
 def can_use_native_mode(
@@ -1116,6 +1387,7 @@ def resolve_launch_config(
     native_check: Callable[[], tuple[bool, str]] | None = None,
     port_available_fn: Callable[[str, int], bool] | None = None,
     find_open_port_fn: Callable[[], int] | None = None,
+    settings_path: Path | str | None = None,
 ) -> LaunchConfig:
     """Resolve effective native/browser launch settings from CLI flags and environment variables."""
     plat = platform_name if platform_name is not None else sys.platform
@@ -1165,13 +1437,20 @@ def resolve_launch_config(
     else:
         host = None
 
+    if use_native:
+        window_size, window_maximized = load_native_window_state(settings_path)
+    else:
+        window_size = None
+        window_maximized = False
+
     return LaunchConfig(
         native=use_native,
         port=resolved_port,
         host=host,
         reload=reload_enabled,
         devtools=devtools,
-        window_size=DEFAULT_NATIVE_WINDOW_SIZE if use_native else None,
+        window_size=window_size,
+        window_maximized=window_maximized,
         favicon=_resolve_favicon(use_native, platform_name=plat),
         webview_gpu=webview_gpu,
         fallback_reason=fallback_reason,
@@ -1196,7 +1475,10 @@ def _startup_backend() -> None:
 
 
 def _shutdown_backend() -> None:
-    """Stop CaptureManager, health monitor, hotkeys, native overlay, and PresentMon Bridge cleanly."""
+    """Flush persisted native window state and stop CaptureManager cleanly."""
+    tracker = _WINDOW_TRACKER
+    if tracker is not None:
+        tracker.flush()
     shutdown_capture_manager()
 
 
@@ -1255,10 +1537,23 @@ def main(argv: list[str] | None = None) -> int:
         "native": cfg.native,
     }
     if cfg.native:
+        if cfg.window_maximized:
+            app.native.window_args["maximized"] = True
+        else:
+            app.native.window_args.pop("maximized", None)
+        _attach_native_window_tracker(
+            NativeWindowStateTracker(
+                cfg.window_size or DEFAULT_NATIVE_WINDOW_SIZE,
+                initial_maximized=cfg.window_maximized,
+            )
+        )
         run_kwargs["window_size"] = cfg.window_size
         run_kwargs["host"] = cfg.host or DEFAULT_NATIVE_HOST
-    elif cfg.host is not None:
-        run_kwargs["host"] = cfg.host
+    else:
+        app.native.window_args.pop("maximized", None)
+        _attach_native_window_tracker(None)
+        if cfg.host is not None:
+            run_kwargs["host"] = cfg.host
 
     ui.run(**run_kwargs)
     return 0
