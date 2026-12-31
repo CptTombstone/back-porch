@@ -1,0 +1,1021 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from capture.hotkey_listener import GlobalHotkeyListener, HotkeyListenerStatus
+from capture.overlay_client import (
+    NativeOverlayClient,
+    OverlayConfig,
+    build_overlay_live_stats,
+)
+from capture.overlay_live import (
+    DEFAULT_GRAPH_REFRESH_HZ,
+    Foreground3DState,
+    Foreground3DTracker,
+    LiveFrametimeRingBuffer,
+    MAX_GRAPH_REFRESH_HZ,
+    MIN_GRAPH_REFRESH_HZ,
+    PassivePresentMonLiveStream,
+    clamp_overlay_graph_hz,
+    migrate_overlay_settings,
+    resolve_overlay_runtime_state,
+)
+from capture.watcher import CaptureManager, CaptureSettings
+from identity import read_settings_file
+
+
+class _FakeClock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, delta: float) -> None:
+        self.t += delta
+
+
+class _FakeStdin:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self.closed = False
+
+    def write(self, text: str) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        for ln in text.splitlines():
+            if ln:
+                self.lines.append(ln)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeProc:
+    def __init__(self, cmd: list[str], pid: int = 99991) -> None:
+        self.cmd = list(cmd)
+        self.pid = pid
+        self.stdin = _FakeStdin()
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.returncode = 0
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+
+class _FakeHotkeyListener:
+    def __init__(self) -> None:
+        self.active = False
+        self.combo = ""
+        self.rebind_calls: list[str] = []
+        self.stop_calls = 0
+
+    def status(self) -> HotkeyListenerStatus:
+        return HotkeyListenerStatus(
+            active=self.active,
+            paused=False,
+            combo=self.combo,
+            backend_mode="register_hotkey" if self.active else "inactive",
+            status_detail="Active" if self.active else "Inactive",
+            last_error=None,
+        )
+
+    def rebind(self, combo: str, **_kwargs: Any) -> HotkeyListenerStatus:
+        self.combo = combo
+        self.active = True
+        self.rebind_calls.append(combo)
+        return self.status()
+
+    def stop(self, **_kwargs: Any) -> HotkeyListenerStatus:
+        self.active = False
+        self.stop_calls += 1
+        return self.status()
+
+    def pause(self, _reason: str = "manual") -> None:
+        pass
+
+    def resume(self, _reason: str = "manual") -> None:
+        pass
+
+
+class _FakeLiveStream:
+    def __init__(self) -> None:
+        self.running = False
+        self.start_calls = 0
+        self.stop_calls = 0
+        self.paused_push = False
+        self.excluded_pids: list[int] = []
+        self.hz_updates: list[int] = []
+        self._fg_state = Foreground3DState(
+            is_3d_app_focused=False,
+            active_pid=None,
+            active_exe="",
+            foreground_pid=None,
+            foreground_exe="",
+            presents_in_window=0,
+            debouncing_hide=False,
+        )
+        self.ring = LiveFrametimeRingBuffer()
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def start(self) -> bool:
+        self.running = True
+        self.start_calls += 1
+        return True
+
+    def stop(self, **_kwargs: Any) -> None:
+        self.running = False
+        self.stop_calls += 1
+
+    def set_excluded_pids(self, pids: Any) -> None:
+        self.excluded_pids = list(pids)
+
+    def set_push_paused(self, paused: bool) -> None:
+        self.paused_push = bool(paused)
+
+    def set_update_hz(self, hz: int) -> int:
+        c = clamp_overlay_graph_hz(hz)
+        self.hz_updates.append(c)
+        return c
+
+    def current_state(self) -> Foreground3DState:
+        return self._fg_state
+
+    def set_fg_state(self, state: Foreground3DState) -> None:
+        self._fg_state = state
+
+    def snapshot_live_metrics_and_graph(self, *, frozen: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+        return self.ring.summary(), self.ring.snapshot_graph_payload(frozen=frozen)
+
+
+def _make_fake_repo(tmp_path: Path) -> Path:
+    exe = tmp_path / "native" / "overlay" / "build" / "backporch-overlay.exe"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"MZ")
+    return tmp_path
+
+
+class TestResolveOverlayRuntimeState:
+    @pytest.mark.parametrize("vis_mode", ["auto", "always_on"])
+    @pytest.mark.parametrize("cap_beh", ["auto_cloak", "freeze_graph", "keep_live"])
+    @pytest.mark.parametrize("focused", [False, True])
+    @pytest.mark.parametrize("sess", ["idle", "armed", "capturing", "saved"])
+    def test_module_disabled_always_off(
+        self,
+        vis_mode: str,
+        cap_beh: str,
+        focused: bool,
+        sess: str,
+    ) -> None:
+        res = resolve_overlay_runtime_state(
+            module_enabled=False,
+            visibility_mode=vis_mode,
+            capture_behavior=cap_beh,
+            is_3d_app_focused=focused,
+            session_state=sess,
+            saved_grace_active=True,
+        )
+        assert res == {
+            "process_running": False,
+            "passive_stream_active": False,
+            "cloaked": True,
+            "draw_graph": False,
+            "hud_mode": "off",
+        }
+
+    def test_auto_visibility_mode_matrix(self) -> None:
+        # Desktop idle -> cloaked & hidden
+        r_idle_desk = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="auto",
+            capture_behavior="auto_cloak",
+            is_3d_app_focused=False,
+            session_state="idle",
+        )
+        assert r_idle_desk["process_running"] is True
+        assert r_idle_desk["passive_stream_active"] is True
+        assert r_idle_desk["cloaked"] is True
+        assert r_idle_desk["draw_graph"] is False
+        assert r_idle_desk["hud_mode"] == "hidden"
+
+        # Focused 3D app idle -> visible live HUD with graph
+        r_idle_3d = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="auto",
+            capture_behavior="auto_cloak",
+            is_3d_app_focused=True,
+            session_state="idle",
+        )
+        assert r_idle_3d["cloaked"] is False
+        assert r_idle_3d["draw_graph"] is True
+        assert r_idle_3d["hud_mode"] == "live"
+
+        # Desktop armed -> ALWAYS visible, graph auto-collapsed
+        r_armed_desk = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="auto",
+            capture_behavior="auto_cloak",
+            is_3d_app_focused=False,
+            session_state="armed",
+        )
+        assert r_armed_desk["cloaked"] is False
+        assert r_armed_desk["draw_graph"] is False
+        assert r_armed_desk["hud_mode"] == "armed"
+
+        # 3D app armed -> visible + live graph expanded
+        r_armed_3d = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="auto",
+            capture_behavior="auto_cloak",
+            is_3d_app_focused=True,
+            session_state="armed",
+        )
+        assert r_armed_3d["cloaked"] is False
+        assert r_armed_3d["draw_graph"] is True
+        assert r_armed_3d["hud_mode"] == "armed"
+
+    def test_always_on_visibility_mode_matrix(self) -> None:
+        r_desk = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="always_on",
+            capture_behavior="auto_cloak",
+            is_3d_app_focused=False,
+            session_state="idle",
+        )
+        assert r_desk["cloaked"] is False
+        assert r_desk["draw_graph"] is False
+        assert r_desk["hud_mode"] == "standby"
+
+        r_3d = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="always_on",
+            capture_behavior="auto_cloak",
+            is_3d_app_focused=True,
+            session_state="idle",
+        )
+        assert r_3d["cloaked"] is False
+        assert r_3d["draw_graph"] is True
+        assert r_3d["hud_mode"] == "live"
+
+    def test_capturing_across_all_three_behaviors(self) -> None:
+        r_cloak = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="always_on",
+            capture_behavior="auto_cloak",
+            is_3d_app_focused=True,
+            session_state="capturing",
+        )
+        assert r_cloak["cloaked"] is True
+        assert r_cloak["draw_graph"] is False
+        assert r_cloak["hud_mode"] == "capturing"
+
+        r_freeze = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="auto",
+            capture_behavior="freeze_graph",
+            is_3d_app_focused=True,
+            session_state="capturing",
+        )
+        assert r_freeze["cloaked"] is False
+        assert r_freeze["draw_graph"] is False
+        assert r_freeze["hud_mode"] == "capturing_frozen"
+
+        r_live = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="auto",
+            capture_behavior="keep_live",
+            is_3d_app_focused=True,
+            session_state="capturing",
+        )
+        assert r_live["cloaked"] is False
+        assert r_live["draw_graph"] is True
+        assert r_live["hud_mode"] == "capturing_live"
+
+    def test_saved_grace_window_and_fallthrough(self) -> None:
+        r_grace = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="auto",
+            capture_behavior="auto_cloak",
+            is_3d_app_focused=False,
+            session_state="saved",
+            saved_grace_active=True,
+        )
+        assert r_grace["cloaked"] is False
+        assert r_grace["hud_mode"] == "saved"
+
+        # Once grace window expires on desktop under auto -> re-cloaks
+        r_expired = resolve_overlay_runtime_state(
+            module_enabled=True,
+            visibility_mode="auto",
+            capture_behavior="auto_cloak",
+            is_3d_app_focused=False,
+            session_state="saved",
+            saved_grace_active=False,
+        )
+        assert r_expired["cloaked"] is True
+        assert r_expired["hud_mode"] == "hidden"
+
+
+class TestLegacyOverlaySettingsMigration:
+    def test_migration_rules(self) -> None:
+        # Fresh install
+        assert migrate_overlay_settings({}) == ("auto", "auto_cloak")
+        assert migrate_overlay_settings(None) == ("auto", "auto_cloak")
+
+        # Legacy "always" / "always_on" -> always_on + keep_live
+        assert migrate_overlay_settings({"overlay_visibility_mode": "always"}) == ("always_on", "keep_live")
+        assert migrate_overlay_settings({"overlay_visibility_mode": "always_on"}) == ("always_on", "keep_live")
+        assert migrate_overlay_settings({"visibility_mode": "always_on"}) == ("always_on", "keep_live")
+
+        # Legacy "auto_cloak" / "auto_cloak_capture" -> always_on + auto_cloak
+        assert migrate_overlay_settings({"overlay_visibility_mode": "auto_cloak"}) == ("always_on", "auto_cloak")
+        assert migrate_overlay_settings({"overlay_visibility_mode": "auto_cloak_capture"}) == ("always_on", "auto_cloak")
+
+        # Explicit new orthogonal pairs preserved verbatim
+        assert migrate_overlay_settings(
+            {"overlay_visibility_mode": "auto", "overlay_capture_behavior": "freeze_graph"}
+        ) == ("auto", "freeze_graph")
+        assert migrate_overlay_settings(
+            {"overlay_visibility_mode": "always_on", "overlay_capture_behavior": "auto_cloak"}
+        ) == ("always_on", "auto_cloak")
+        assert migrate_overlay_settings(
+            {"overlay_visibility_mode": "auto", "overlay_capture_behavior": "keep_live"}
+        ) == ("auto", "keep_live")
+
+    def test_capture_settings_loads_legacy_json_cleanly(self, tmp_path: Path) -> None:
+        sp = tmp_path / "lab_settings.json"
+        sp.write_text(
+            json.dumps(
+                {
+                    "overlay_enabled": True,
+                    "overlay_visibility_mode": "auto_cloak_capture",
+                    "overlay_corner": "tr",
+                    "overlay_scale": 1.25,
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded = CaptureSettings.load(sp)
+        assert loaded.overlay_visibility_mode == "always_on"
+        assert loaded.overlay_capture_behavior == "auto_cloak"
+        assert loaded.overlay_corner == "tr"
+        assert loaded.overlay_scale == 1.25
+
+        sp2 = tmp_path / "lab_settings_always.json"
+        sp2.write_text(json.dumps({"overlay_visibility_mode": "always"}), encoding="utf-8")
+        loaded2 = CaptureSettings.load(sp2)
+        assert loaded2.overlay_visibility_mode == "always_on"
+        assert loaded2.overlay_capture_behavior == "keep_live"
+
+
+class TestForeground3DTracker:
+    def test_denylisted_and_own_processes_never_trigger(self) -> None:
+        clock = _FakeClock(10.0)
+        tracker = Foreground3DTracker(clock=clock, excluded_pids=[55555])
+
+        for idx, exe in enumerate(
+            ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "code.exe", "explorer.exe", "dwm.exe", "python.exe", "discord.exe"),
+            start=100,
+        ):
+            tracker.update_foreground(idx, exe, now=clock())
+            st = tracker.record_presents(idx, count=30, now=clock(), exe_name=exe)
+            assert st.is_3d_app_focused is False, exe
+
+        # Own PID and excluded overlay PID never trigger even with a game-like exe name
+        tracker.update_foreground(os.getpid(), "hl2.exe", now=clock())
+        assert tracker.record_presents(os.getpid(), count=30, now=clock(), exe_name="hl2.exe").is_3d_app_focused is False
+        tracker.update_foreground(55555, "hl2.exe", now=clock())
+        assert tracker.record_presents(55555, count=30, now=clock(), exe_name="hl2.exe").is_3d_app_focused is False
+
+    def test_sustained_presents_trigger_and_debounce_holds_transient_drop(self) -> None:
+        clock = _FakeClock(50.0)
+        tracker = Foreground3DTracker(
+            min_presents_in_window=10,
+            present_window_s=0.5,
+            hide_debounce_s=1.0,
+            clock=clock,
+        )
+
+        tracker.update_foreground(4242, "hl2.exe", now=clock())
+        # Below threshold (9 presents in 500 ms) -> still inactive
+        st = tracker.record_presents(4242, count=9, now=clock(), exe_name="hl2.exe")
+        assert st.is_3d_app_focused is False
+
+        # 10th present within 500 ms -> active!
+        clock.advance(0.1)
+        st = tracker.record_presents(4242, count=1, now=clock(), exe_name="hl2.exe")
+        assert st.is_3d_app_focused is True
+        assert st.active_pid == 4242
+        assert st.active_exe == "hl2.exe"
+        assert st.debouncing_hide is False
+
+        # Transient focus drop to explorer.exe for 0.6s (< 1.0s debounce) -> holds visibility!
+        clock.advance(0.1)
+        st_drop = tracker.update_foreground(888, "explorer.exe", now=clock())
+        assert st_drop.is_3d_app_focused is True
+        assert st_drop.debouncing_hide is True
+
+        clock.advance(0.6)
+        st_hold = tracker.evaluate(now=clock())
+        assert st_hold.is_3d_app_focused is True
+        assert st_hold.debouncing_hide is True
+
+        # Return to hl2.exe before 1.0s expires -> cancels debounce seamlessly
+        clock.advance(0.2)
+        tracker.update_foreground(4242, "hl2.exe", now=clock())
+        st_back = tracker.record_presents(4242, count=12, now=clock(), exe_name="hl2.exe")
+        assert st_back.is_3d_app_focused is True
+        assert st_back.debouncing_hide is False
+
+        # Now drop focus for >= 1.0s -> hides cleanly
+        clock.advance(0.1)
+        tracker.update_foreground(888, "explorer.exe", now=clock())
+        clock.advance(1.05)
+        st_gone = tracker.evaluate(now=clock())
+        assert st_gone.is_3d_app_focused is False
+        assert st_gone.active_pid is None
+
+
+class TestLiveFrametimeRingBuffer:
+    def test_preserves_single_frame_spike_inside_400fps_burst(self) -> None:
+        clock = _FakeClock(100.0)
+        buf = LiveFrametimeRingBuffer(window_s=6.0, bucket_count=240, clock=clock)
+
+        # Feed 40 frames at 400 FPS (2.5 ms each) + ONE 22.1 ms hitch inside the same 25 ms bucket
+        t0 = 100.000
+        for i in range(40):
+            ft = 22.1 if i == 5 else 2.5
+            buf.push_frame(
+                pid=1001,
+                exe_name="hl2.exe",
+                ts_s=t0 + i * 0.0025,
+                present_ms=2.5 if i != 5 else 18.4,
+                display_ms=ft,
+                pc_latency_ms=7.8,
+                present_mode="Hardware Composed: Independent Flip",
+            )
+
+        graph = buf.snapshot_graph_payload(now_s=t0 + 40 * 0.0025)
+        assert graph["enabled"] is True
+        assert graph["buckets"] == 240
+        assert max(graph["d_max"]) == pytest.approx(22.1, abs=0.01)
+        assert max(graph["p_max"]) == pytest.approx(18.4, abs=0.01)
+
+        # Locate the exact spike bucket: d_min is still 2.5 while d_max is 22.1 (zero smoothing loss!)
+        spike_idx = graph["d_max"].index(max(graph["d_max"]))
+        assert graph["d_min"][spike_idx] == pytest.approx(2.5, abs=0.01)
+        assert graph["d_max"][spike_idx] == pytest.approx(22.1, abs=0.01)
+
+        # Harmonic FPS invariant: 1000 / mean(ft_ms), NOT mean(1000 / ft_ms)
+        summ = buf.summary(now_s=t0 + 0.1)
+        expected_mean_ft = (39 * 2.5 + 22.1) / 40.0
+        assert summ["display_fps"] == pytest.approx(1000.0 / expected_mean_ft, rel=1e-4)
+        assert summ["pc_latency_ms"] == pytest.approx(7.8, abs=0.01)
+        assert summ["present_mode_short"] == "HW Indep. Flip"
+
+        stats = build_overlay_live_stats(summ)
+        assert any(s["label"] == "DISPLAY" for s in stats)
+        assert any(s["label"] == "PC LAT" for s in stats)
+        assert any(s["label"] == "MODE" and s["value"] == "HW Indep. Flip" for s in stats)
+
+    def test_rolling_window_evicts_expired_buckets_and_resets_on_pid_switch(self) -> None:
+        clock = _FakeClock(200.0)
+        buf = LiveFrametimeRingBuffer(window_s=6.0, bucket_count=240, clock=clock)
+
+        # Push spike at t=200.0 for hl2.exe (PID 1001)
+        buf.push_frame(pid=1001, exe_name="hl2.exe", ts_s=200.0, present_ms=4.0, display_ms=25.0)
+        g1 = buf.snapshot_graph_payload(now_s=200.0)
+        assert max(g1["d_max"]) == pytest.approx(25.0, abs=0.01)
+
+        # Advance 6.5 s (> 6.0 s window) -> old spike evicted cleanly
+        buf.push_frame(pid=1001, exe_name="hl2.exe", ts_s=206.5, present_ms=4.0, display_ms=4.0)
+        g2 = buf.snapshot_graph_payload(now_s=206.5)
+        assert max(g2["d_max"]) == pytest.approx(4.0, abs=0.01)
+
+        # Push spike for hl2.exe, then switch to ds2.exe (PID 2002) -> history resets immediately!
+        buf.push_frame(pid=1001, exe_name="hl2.exe", ts_s=206.6, present_ms=4.0, display_ms=38.0)
+        buf.push_frame(pid=2002, exe_name="ds2.exe", ts_s=206.7, present_ms=8.3, display_ms=8.3)
+        assert buf.tracked_pid == 2002
+        assert buf.tracked_exe == "ds2.exe"
+        g3 = buf.snapshot_graph_payload(now_s=206.7)
+        assert max(g3["d_max"]) == pytest.approx(8.3, abs=0.01)
+        assert sum(1 for v in g3["d_max"] if v > 0.0) == 1
+
+
+class TestMasterHotkeyAndFreezeGraphIntegration:
+    def test_master_hotkey_toggles_module_without_mutating_settings(self, tmp_path: Path) -> None:
+        repo = _make_fake_repo(tmp_path)
+        sp = tmp_path / "lab_settings.json"
+        CaptureSettings(
+            overlay_enabled=True,
+            overlay_monitor_index=1,
+            overlay_corner="br",
+            overlay_scale=1.25,
+            overlay_visibility_mode="auto",
+            overlay_capture_behavior="freeze_graph",
+            overlay_toggle_hotkey="Ctrl+Shift+O",
+        ).save(sp)
+
+        spawned: list[_FakeProc] = []
+        client = NativeOverlayClient(
+            repo_root=repo,
+            popen_factory=lambda cmd, **_kw: (spawned.append(_FakeProc(cmd)) or spawned[-1]),
+        )
+        hk = _FakeHotkeyListener()
+        stream = _FakeLiveStream()
+        mgr = CaptureManager(
+            settings_path=sp,
+            overlay_client=client,
+            overlay_hotkey_listener=hk,  # type: ignore[arg-type]
+            overlay_live_stream=stream,  # type: ignore[arg-type]
+            start_health_monitor=False,
+        )
+        try:
+            # Initially enabled: native process running, passive stream running, hotkey bound
+            assert len(spawned) == 1
+            assert stream.is_running() is True
+            assert hk.active is True
+            assert hk.combo == "Ctrl+Shift+O"
+
+            # Press Ctrl+Shift+O -> stops overlay module + passive stream, keeps hotkey listener active!
+            assert mgr.handle_overlay_toggle_hotkey() is False
+            assert mgr.settings.overlay_enabled is False
+            assert stream.is_running() is False
+            assert spawned[0].stdin.closed is True
+            assert hk.active is True
+            assert hk.combo == "Ctrl+Shift+O"
+
+            # Verify ALL orthogonal settings remained completely untouched (in memory AND persisted)
+            persisted_off = read_settings_file(sp)
+            for src in (mgr.settings.__dict__, persisted_off):
+                assert src["overlay_visibility_mode"] == "auto"
+                assert src["overlay_capture_behavior"] == "freeze_graph"
+                assert src["overlay_monitor_index"] == 1
+                assert src["overlay_corner"] == "br"
+                assert src["overlay_scale"] == 1.25
+                assert src["overlay_toggle_hotkey"] == "Ctrl+Shift+O"
+
+            # Press Ctrl+Shift+O again while stopped -> restarts overlay module + passive stream with exact settings!
+            assert mgr.handle_overlay_toggle_hotkey() is True
+            assert mgr.settings.overlay_enabled is True
+            assert len(spawned) == 2
+            assert stream.is_running() is True
+            assert "--monitor" in spawned[1].cmd and "1" in spawned[1].cmd
+            assert "--corner" in spawned[1].cmd and "br" in spawned[1].cmd
+            assert "--scale" in spawned[1].cmd and "1.25" in spawned[1].cmd
+            assert mgr.settings.overlay_visibility_mode == "auto"
+            assert mgr.settings.overlay_capture_behavior == "freeze_graph"
+        finally:
+            mgr.shutdown()
+
+    def test_freeze_graph_halts_redraws_during_capture(self, tmp_path: Path) -> None:
+        repo = _make_fake_repo(tmp_path)
+        sp = tmp_path / "lab_settings.json"
+        CaptureSettings(
+            overlay_enabled=True,
+            overlay_visibility_mode="auto",
+            overlay_capture_behavior="freeze_graph",
+        ).save(sp)
+
+        spawned: list[_FakeProc] = []
+        client = NativeOverlayClient(
+            repo_root=repo,
+            popen_factory=lambda cmd, **_kw: (spawned.append(_FakeProc(cmd)) or spawned[-1]),
+        )
+        hk = _FakeHotkeyListener()
+        stream = _FakeLiveStream()
+        stream.set_fg_state(
+            Foreground3DState(
+                is_3d_app_focused=True,
+                active_pid=4242,
+                active_exe="hl2.exe",
+                foreground_pid=4242,
+                foreground_exe="hl2.exe",
+                presents_in_window=20,
+            )
+        )
+        stream.ring.push_frame(pid=4242, exe_name="hl2.exe", ts_s=100.0, present_ms=4.0, display_ms=4.0)
+
+        mgr = CaptureManager(
+            settings_path=sp,
+            overlay_client=client,
+            overlay_hotkey_listener=hk,  # type: ignore[arg-type]
+            overlay_live_stream=stream,  # type: ignore[arg-type]
+            start_health_monitor=False,
+        )
+        try:
+            # Simulate active PresentMon Bridge recording
+            with mgr.bridge._lock:
+                mgr.bridge._snap.state = "RECORDING"
+                mgr.bridge._snap.frames = 100
+
+            mgr.sync_overlay_state()
+            lines_after_first = len(spawned[0].stdin.lines)
+            frozen_msg = json.loads(spawned[0].stdin.lines[-1])
+            assert frozen_msg["visible"] is True
+            assert frozen_msg["header"]["status"] == "CAPTURING"
+            assert frozen_msg["graph"]["frozen"] is True
+            assert stream.paused_push is True
+
+            # Subsequent bridge frame ticks during capture MUST NOT write a single IPC line (zero redraws/commits!)
+            for fr in (200, 300, 400):
+                with mgr.bridge._lock:
+                    mgr.bridge._snap.frames = fr
+                mgr.sync_overlay_state()
+            assert len(spawned[0].stdin.lines) == lines_after_first
+
+            # Capture ends -> unfreezes and resumes live graph
+            with mgr.bridge._lock:
+                mgr.bridge._snap.state = "IDLE"
+            mgr.sync_overlay_state()
+            resumed_msg = json.loads(spawned[0].stdin.lines[-1])
+            assert resumed_msg["header"]["status"] == "LIVE"
+            assert resumed_msg["graph"]["frozen"] is False
+            assert stream.paused_push is False
+        finally:
+            mgr.shutdown()
+
+
+class TestPresentMonSDKBlobUnpacking:
+    def test_consume_frames_unpacks_ctypes_char_buffer_without_memoryview_error(self, tmp_path: Path) -> None:
+        import ctypes
+        import struct
+        from capture.overlay_live import (
+            _PM_METRIC_BETWEEN_DISPLAY_CHANGE,
+            _PM_METRIC_BETWEEN_PRESENTS,
+            _PM_METRIC_CLICK_TO_PHOTON_LATENCY,
+            _PM_METRIC_DROPPED_FRAMES,
+            _PM_METRIC_PC_LATENCY,
+            _PM_METRIC_PRESENT_MODE,
+            _PM_METRIC_PRESENT_START_TIME,
+            _PM_METRIC_SWAP_CHAIN_ADDRESS,
+            _PresentMonSDKClient,
+        )
+
+        stride = 64
+        offsets = {
+            _PM_METRIC_SWAP_CHAIN_ADDRESS: 0,
+            _PM_METRIC_PRESENT_START_TIME: 8,
+            _PM_METRIC_BETWEEN_PRESENTS: 16,
+            _PM_METRIC_BETWEEN_DISPLAY_CHANGE: 24,
+            _PM_METRIC_PRESENT_MODE: 32,
+            _PM_METRIC_PC_LATENCY: 40,
+            _PM_METRIC_CLICK_TO_PHOTON_LATENCY: 48,
+            _PM_METRIC_DROPPED_FRAMES: 56,
+        }
+
+        class _FakeDll:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def pmConsumeFrames(self, _fq: Any, _pid: int, buf: Any, num_ptr: Any) -> int:
+                self.calls += 1
+                if self.calls > 1:
+                    num_ptr._obj.value = 0
+                    return 0
+                mv = memoryview(buf).cast("B")
+                # Frame 0: normal displayed frame (165 FPS / 6.06 ms, HW Composed Indep Flip, 14.2 ms PC lat)
+                # PM_METRIC_PRESENT_START_TIME is reported in PM_UNIT_MILLISECONDS (10006.0 ms -> 10.006 s)
+                struct.pack_into("<Q", mv, 0 * stride + 0, 0x1234ABCD)
+                struct.pack_into("<d", mv, 0 * stride + 8, 10006.0)
+                struct.pack_into("<d", mv, 0 * stride + 16, 5.8)
+                struct.pack_into("<d", mv, 0 * stride + 24, 6.06)
+                struct.pack_into("<i", mv, 0 * stride + 32, 8)
+                struct.pack_into("<d", mv, 0 * stride + 40, 14.2)
+                struct.pack_into("<?", mv, 0 * stride + 56, False)
+                # Frame 1: dropped frame (present valid, display ignored because dropped=True)
+                struct.pack_into("<Q", mv, 1 * stride + 0, 0x1234ABCD)
+                struct.pack_into("<d", mv, 1 * stride + 8, 10012.0)
+                struct.pack_into("<d", mv, 1 * stride + 16, 5.9)
+                struct.pack_into("<d", mv, 1 * stride + 24, 0.0)
+                struct.pack_into("<i", mv, 1 * stride + 32, 8)
+                struct.pack_into("<d", mv, 1 * stride + 40, 0.0)
+                struct.pack_into("<d", mv, 1 * stride + 48, 18.5)
+                struct.pack_into("<?", mv, 1 * stride + 56, True)
+                num_ptr._obj.value = 2
+                return 0
+
+        client = _PresentMonSDKClient(tmp_path / "PresentMonAPI2Loader.dll")
+        client._dll = _FakeDll()
+        client._session = ctypes.c_void_p(1)
+        client._frame_query = ctypes.c_void_p(2)
+        client._blob_size = stride
+        client._offsets = offsets
+        client._tracked_pid = 4242
+        client._blob_buf = ctypes.create_string_buffer(stride * 4)
+
+        frames = client.consume_frames()
+        assert len(frames) == 2
+        assert frames[0] == (10.006, 5.8, 6.06, 14.2, "Hardware Composed: Independent Flip", 0x1234ABCD)
+        assert frames[1] == (10.012, 5.9, None, 18.5, "Hardware Composed: Independent Flip", 0x1234ABCD)
+
+    def test_batched_etw_flushes_with_qpc_timestamps_have_zero_gaps(self) -> None:
+        # Simulate 4 ETW batches spaced 250 ms apart, each delivering 40 frames at 160 FPS (6.25 ms)
+        buf = LiveFrametimeRingBuffer(window_s=6.0, bucket_count=240)
+        ts = 50.0
+        for _batch in range(4):
+            for _f in range(40):
+                ts += 0.00625
+                buf.push_frame(
+                    pid=4242,
+                    exe_name="DS2.exe",
+                    ts_s=ts,
+                    present_ms=6.25,
+                    display_ms=6.25,
+                    present_mode="Hardware Composed: Independent Flip",
+                )
+        graph = buf.snapshot_graph_payload(now_s=None)
+        # 1.0 s of continuous frames = 40 contiguous 25 ms buckets at the right edge, ZERO interior gaps!
+        tail = graph["d_max"][-40:]
+        assert all(v > 0.0 for v in tail), f"Found unexpected gap in continuous 1.0 s stream: {tail}"
+
+    def test_present_start_time_milliseconds_does_not_wipe_ring_buckets(self, tmp_path: Path) -> None:
+        """Regression guard: PresentMon reports PM_METRIC_PRESENT_START_TIME in ms; verify seconds conversion."""
+        import ctypes
+        import struct
+        from capture.overlay_live import (
+            _PM_METRIC_BETWEEN_DISPLAY_CHANGE,
+            _PM_METRIC_BETWEEN_PRESENTS,
+            _PM_METRIC_DROPPED_FRAMES,
+            _PM_METRIC_PRESENT_MODE,
+            _PM_METRIC_PRESENT_START_TIME,
+            _PM_METRIC_SWAP_CHAIN_ADDRESS,
+            _PresentMonSDKClient,
+        )
+
+        stride = 48
+        offsets = {
+            _PM_METRIC_SWAP_CHAIN_ADDRESS: 0,
+            _PM_METRIC_PRESENT_START_TIME: 8,
+            _PM_METRIC_BETWEEN_PRESENTS: 16,
+            _PM_METRIC_BETWEEN_DISPLAY_CHANGE: 24,
+            _PM_METRIC_PRESENT_MODE: 32,
+            _PM_METRIC_DROPPED_FRAMES: 40,
+        }
+
+        class _FakeDll:
+            def __init__(self) -> None:
+                self.done = False
+
+            def pmConsumeFrames(self, _fq: Any, _pid: int, buf: Any, num_ptr: Any) -> int:
+                if self.done:
+                    num_ptr._obj.value = 0
+                    return 0
+                self.done = True
+                mv = memoryview(buf).cast("B")
+                # Pack 50 consecutive 6.1 ms frames with PM_UNIT_MILLISECONDS timestamps (50000.0 ms .. 50305.0 ms)
+                for i in range(50):
+                    base = i * stride
+                    struct.pack_into("<Q", mv, base + 0, 0xAAAA)
+                    struct.pack_into("<d", mv, base + 8, 50000.0 + i * 6.1)
+                    struct.pack_into("<d", mv, base + 16, 6.1)
+                    struct.pack_into("<d", mv, base + 24, 6.1)
+                    struct.pack_into("<i", mv, base + 32, 8)
+                    struct.pack_into("<?", mv, base + 40, False)
+                num_ptr._obj.value = 50
+                return 0
+
+        client = _PresentMonSDKClient(tmp_path / "PresentMonAPI2Loader.dll")
+        client._dll = _FakeDll()
+        client._session = ctypes.c_void_p(1)
+        client._frame_query = ctypes.c_void_p(2)
+        client._blob_size = stride
+        client._offsets = offsets
+        client._tracked_pid = 4242
+        client._blob_buf = ctypes.create_string_buffer(stride * 64)
+
+        frames = client.consume_frames()
+        assert len(frames) == 50
+        buf = LiveFrametimeRingBuffer(window_s=6.0, bucket_count=240)
+        for ts_s, p_ms, d_ms, pc_ms, pm_str, _sc in frames:
+            buf.push_frame(pid=4242, exe_name="hl2.exe", ts_s=ts_s, present_ms=p_ms, display_ms=d_ms, pc_latency_ms=pc_ms, present_mode=pm_str)
+
+        graph = buf.snapshot_graph_payload(now_s=None)
+        # 50 * 6.1 ms = 305 ms -> spans ~12-13 contiguous 25 ms buckets (NOT 1 wiped bucket!)
+        nonzero = [v for v in graph["d_max"] if v > 0.0]
+        assert len(nonzero) >= 12
+        assert all(v > 0.0 for v in graph["d_max"][-12:])
+
+    def test_passive_stream_primary_swapchain_filter_and_etw_burst_continuity(self, tmp_path: Path) -> None:
+        """End-to-end PassivePresentMonLiveStream test for burst continuity + secondary swapchain filtering."""
+        import threading
+
+        fake_dll = tmp_path / "PresentMonAPI2Loader.dll"
+        fake_dll.write_bytes(b"MZ")
+
+        delivered_ev = threading.Event()
+        batches_sent = 0
+
+        class _BurstSdk:
+            def __init__(self, _path: Path) -> None:
+                self.is_open = False
+                self.tracked_pid: int | None = None
+                self._ts = 100.0
+
+            def open(self) -> bool:
+                self.is_open = True
+                return True
+
+            def set_tracked_pid(self, pid: int | None) -> bool:
+                self.tracked_pid = pid
+                return True
+
+            def consume_frames(self) -> list[tuple[float | None, float | None, float | None, float | None, str | None, int | None]]:
+                nonlocal batches_sent
+                if batches_sent >= 3:
+                    delivered_ev.set()
+                    return []
+                batches_sent += 1
+                out = []
+                # Each ETW burst spans ~250 ms (40 primary frames @ 6.25 ms + 2 secondary UI frames @ 16.67 ms)
+                for i in range(40):
+                    self._ts += 0.00625
+                    out.append((self._ts, 6.25, 6.25, 12.0, "Hardware Composed: Independent Flip", 0xAAAA))
+                    if i in (10, 30):
+                        out.append((self._ts, 16.67, 16.67, None, "Composed: Flip", 0xBBBB))
+                return out
+
+            def close(self) -> None:
+                self.is_open = False
+
+        stream = PassivePresentMonLiveStream(
+            dll_path_resolver=lambda: fake_dll,
+            foreground_query=lambda: (4242, "DS2.exe"),
+            sdk_factory=_BurstSdk,
+            poll_interval_s=0.02,
+            fg_poll_interval_s=0.02,
+            emit_interval_s=0.05,
+        )
+        try:
+            stream.start()
+            assert delivered_ev.wait(timeout=2.0), "Fake burst SDK did not finish delivering frames"
+            fg = stream.current_state()
+            assert fg.is_3d_app_focused is True
+            assert fg.active_exe == "DS2.exe"
+
+            summ, graph = stream.snapshot_live_metrics_and_graph()
+            # 3 bursts * 250 ms = 750 ms -> 30 contiguous 25 ms buckets with ZERO gaps
+            tail = graph["d_max"][-28:]
+            assert all(v > 0.0 for v in tail), f"Unexpected gap in ETW burst tail: {tail}"
+            # Secondary swapchain (16.67 ms on 0xBBBB) must be filtered out; max must stay ~6.25 ms!
+            assert max(graph["d_max"]) == pytest.approx(6.25, abs=0.02)
+            assert summ["display_fps"] == pytest.approx(160.0, abs=1.0)
+        finally:
+            stream.stop()
+
+    def test_passive_stream_recovers_from_transient_sdk_exception(self, tmp_path: Path) -> None:
+        """Regression guard: a transient exception in consume_frames must never kill the live stream thread."""
+        import threading
+
+        fake_dll = tmp_path / "PresentMonAPI2Loader.dll"
+        fake_dll.write_bytes(b"MZ")
+
+        recovered_ev = threading.Event()
+        attempts = {"open": 0}
+
+        class _FlakySdk:
+            def __init__(self, _path: Path) -> None:
+                self.is_open = False
+                self.tracked_pid: int | None = None
+                self._id = attempts["open"]
+                attempts["open"] += 1
+
+            def open(self) -> bool:
+                self.is_open = True
+                return True
+
+            def set_tracked_pid(self, pid: int | None) -> bool:
+                self.tracked_pid = pid
+                return True
+
+            def consume_frames(self) -> list[tuple[float | None, float | None, float | None, float | None, str | None, int | None]]:
+                if self._id == 0:
+                    raise RuntimeError("transient SDK read error")
+                recovered_ev.set()
+                return [(200.0 + i * 0.005, 5.0, 5.0, None, "Hardware: Independent Flip", 0xCCCC) for i in range(15)]
+
+            def close(self) -> None:
+                self.is_open = False
+
+        # Use a fast-advancing clock so the 5s reopen backoff triggers immediately in tests
+        t_val = [100.0]
+
+        def _fast_clock() -> float:
+            t_val[0] += 6.0
+            return t_val[0]
+
+        stream = PassivePresentMonLiveStream(
+            dll_path_resolver=lambda: fake_dll,
+            foreground_query=lambda: (4242, "hl2.exe"),
+            sdk_factory=_FlakySdk,
+            clock=_fast_clock,
+            poll_interval_s=0.02,
+            fg_poll_interval_s=0.02,
+        )
+        try:
+            stream.start()
+            assert recovered_ev.wait(timeout=2.0), "Passive stream thread died instead of recovering"
+            assert stream.is_running() is True
+            assert attempts["open"] >= 2
+        finally:
+            stream.stop()
+
+
+class TestGraphUpdateRateConfig:
+    def test_clamp_overlay_graph_hz_and_settings_roundtrip(self, tmp_path: Path) -> None:
+        assert clamp_overlay_graph_hz(None) == DEFAULT_GRAPH_REFRESH_HZ
+        assert clamp_overlay_graph_hz("bad") == DEFAULT_GRAPH_REFRESH_HZ
+        assert clamp_overlay_graph_hz(5) == MIN_GRAPH_REFRESH_HZ == 20
+        assert clamp_overlay_graph_hz(20) == 20
+        assert clamp_overlay_graph_hz(45) == 45
+        assert clamp_overlay_graph_hz(60) == 60
+        assert clamp_overlay_graph_hz(144) == MAX_GRAPH_REFRESH_HZ == 60
+
+        sp = tmp_path / "lab_settings.json"
+        s = CaptureSettings(overlay_enabled=True, overlay_graph_hz=60)
+        assert s.overlay_graph_hz == 60
+        s.save(sp)
+        loaded = CaptureSettings.load(sp)
+        assert loaded.overlay_graph_hz == 60
+
+        # Out-of-range values clamp cleanly on load
+        sp2 = tmp_path / "lab_settings_low.json"
+        sp2.write_text(json.dumps({"overlay_graph_hz": 5}), encoding="utf-8")
+        assert CaptureSettings.load(sp2).overlay_graph_hz == 20
+
+    def test_passive_stream_set_update_hz_updates_emit_and_flush_cadence(self, tmp_path: Path) -> None:
+        stream = PassivePresentMonLiveStream(
+            dll_path_resolver=lambda: None,
+            update_hz=20,
+        )
+        assert stream.update_hz() == 20
+        assert stream.ring.emit_interval_s == pytest.approx(1.0 / 20.0, rel=1e-4)
+        assert stream._etw_flush_ms == 50
+
+        assert stream.set_update_hz(60) == 60
+        assert stream.update_hz() == 60
+        assert stream.ring.emit_interval_s == pytest.approx(1.0 / 60.0, rel=1e-4)
+        assert stream._etw_flush_ms == 17
+        assert stream._poll_interval_s <= (1.0 / 60.0)
+
+        # Clamping bounds enforced live
+        assert stream.set_update_hz(120) == 60
+        assert stream.set_update_hz(1) == 20
+
+    def test_master_hotkey_preserves_overlay_graph_hz(self, tmp_path: Path) -> None:
+        repo = _make_fake_repo(tmp_path)
+        sp = tmp_path / "lab_settings.json"
+        CaptureSettings(
+            overlay_enabled=True,
+            overlay_graph_hz=45,
+            overlay_toggle_hotkey="Ctrl+Shift+O",
+        ).save(sp)
+
+        spawned: list[_FakeProc] = []
+        client = NativeOverlayClient(
+            repo_root=repo,
+            popen_factory=lambda cmd, **_kw: (spawned.append(_FakeProc(cmd)) or spawned[-1]),
+        )
+        hk = _FakeHotkeyListener()
+        stream = _FakeLiveStream()
+        mgr = CaptureManager(
+            settings_path=sp,
+            overlay_client=client,
+            overlay_hotkey_listener=hk,  # type: ignore[arg-type]
+            overlay_live_stream=stream,  # type: ignore[arg-type]
+            start_health_monitor=False,
+        )
+        try:
+            assert stream.hz_updates[-1] == 45
+            assert mgr.handle_overlay_toggle_hotkey() is False
+            assert mgr.settings.overlay_graph_hz == 45
+            assert mgr.handle_overlay_toggle_hotkey() is True
+            assert mgr.settings.overlay_graph_hz == 45
+            assert stream.hz_updates[-1] == 45
+        finally:
+            mgr.shutdown()
+
+
+
+

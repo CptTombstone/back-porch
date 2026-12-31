@@ -28,8 +28,23 @@ from capture._native_binary import (
     load_release_manifest,
     query_binary_version,
 )
+from capture.overlay_live import (
+    DEFAULT_CAPTURE_BEHAVIOR,
+    DEFAULT_GRAPH_REFRESH_HZ,
+    DEFAULT_VISIBILITY_MODE,
+    MAX_GRAPH_REFRESH_HZ,
+    MIN_GRAPH_REFRESH_HZ,
+    OVERLAY_CAPTURE_BEHAVIOR_OPTIONS,
+    OVERLAY_VISIBILITY_OPTIONS,
+    clamp_overlay_graph_hz,
+    migrate_overlay_settings,
+    normalize_overlay_capture_behavior,
+    normalize_overlay_visibility_mode,
+    resolve_overlay_runtime_state,
+)
 from db import BASE_DIR
 from ui.colors import (
+    OVERLAY_GRAPH_COLORS,
     OVERLAY_SOURCE_COLORS,
     OVERLAY_STAT_COLORS,
     OVERLAY_STATUS_STYLES,
@@ -54,13 +69,7 @@ OVERLAY_SCALE_OPTIONS: dict[float, str] = {
     1.5: "1.5x",
 }
 
-OVERLAY_VISIBILITY_OPTIONS: dict[str, str] = {
-    "always": "Always On",
-    "auto_cloak_capture": "Auto-Cloak During Capture",
-}
-
 _VALID_CORNERS = frozenset(OVERLAY_CORNER_OPTIONS.keys())
-_VALID_VISIBILITY_MODES = frozenset(OVERLAY_VISIBILITY_OPTIONS.keys())
 _MIN_SCALE = 0.75
 _MAX_SCALE = 1.75
 _MAX_AUTO_RESTARTS = 3
@@ -115,11 +124,6 @@ def clamp_overlay_scale(value: Any, *, default: float = 1.15) -> float:
 def normalize_overlay_corner(value: Any, *, default: str = "tl") -> str:
     raw = str(value or "").strip().lower()
     return raw if raw in _VALID_CORNERS else default
-
-
-def normalize_overlay_visibility_mode(value: Any, *, default: str = "always") -> str:
-    raw = str(value or "").strip().lower()
-    return raw if raw in _VALID_VISIBILITY_MODES else default
 
 
 def resolve_overlay_exe_path(repo_root: Path = BASE_DIR) -> Path | None:
@@ -228,16 +232,26 @@ class OverlayConfig:
     monitor_index: int = 0
     corner: str = "tl"
     scale: float = 1.15
-    visibility_mode: str = "always"
+    visibility_mode: str = DEFAULT_VISIBILITY_MODE
+    capture_behavior: str = ""
+    graph_hz: int = DEFAULT_GRAPH_REFRESH_HZ
     toggle_hotkey: str = ""
 
     def normalized(self) -> OverlayConfig:
+        vis, cap = migrate_overlay_settings(
+            {
+                "overlay_visibility_mode": self.visibility_mode,
+                "overlay_capture_behavior": self.capture_behavior,
+            }
+        )
         return OverlayConfig(
             enabled=bool(self.enabled),
             monitor_index=max(0, int(self.monitor_index)),
             corner=normalize_overlay_corner(self.corner),
             scale=clamp_overlay_scale(self.scale),
-            visibility_mode=normalize_overlay_visibility_mode(self.visibility_mode),
+            visibility_mode=vis,
+            capture_behavior=cap,
+            graph_hz=clamp_overlay_graph_hz(self.graph_hz),
             toggle_hotkey=str(self.toggle_hotkey or "").strip(),
         )
 
@@ -250,6 +264,10 @@ class OverlayStatus:
     visible: bool = False
     cloaked: bool = False
     manual_hidden: bool = False
+    hud_mode: str = "off"
+    active_app: str = ""
+    passive_stream_active: bool = False
+    draw_graph: bool = False
     exe_path: str = ""
     reason: str = ""
     installed_version: str | None = None
@@ -264,15 +282,31 @@ def resolve_overlay_visibility(
     enabled: bool,
     visibility_mode: str,
     is_capturing: bool,
-    manual_hidden: bool,
+    manual_hidden: bool = False,
+    capture_behavior: str | None = None,
+    is_3d_app_focused: bool = False,
+    session_state: str | None = None,
+    saved_grace_active: bool = False,
 ) -> bool:
-    """Compute effective overlay visibility from settings, capture state, and manual override."""
+    """Compute effective overlay visibility via the canonical orthogonal runtime state machine."""
     if not enabled or manual_hidden:
         return False
-    mode = normalize_overlay_visibility_mode(visibility_mode)
-    if mode == "auto_cloak_capture" and is_capturing:
-        return False
-    return True
+    vis, cap = migrate_overlay_settings(
+        {
+            "overlay_visibility_mode": visibility_mode,
+            "overlay_capture_behavior": capture_behavior,
+        }
+    )
+    eff_sess = session_state if session_state is not None else ("capturing" if is_capturing else "idle")
+    rt = resolve_overlay_runtime_state(
+        module_enabled=True,
+        visibility_mode=vis,
+        capture_behavior=cap,
+        is_3d_app_focused=is_3d_app_focused,
+        session_state=eff_sess,
+        saved_grace_active=saved_grace_active,
+    )
+    return not bool(rt["cloaked"])
 
 
 def build_overlay_case_title(
@@ -609,6 +643,90 @@ def build_overlay_stats_from_run(
     return stats
 
 
+def build_overlay_live_stats(
+    live_summary: Mapping[str, Any] | None,
+    *,
+    hwinfo_gpu: Mapping[str, float] | None = None,
+) -> list[dict[str, str]]:
+    """Build compact live performance monitor stat columns (Display FPS/ms, Present FPS/ms, PC Lat, Mode)."""
+    if not isinstance(live_summary, Mapping):
+        return []
+    stats: list[dict[str, str]] = []
+
+    disp_fps = live_summary.get("display_fps")
+    disp_ft = live_summary.get("display_ft_avg")
+    pres_fps = live_summary.get("present_fps")
+    pres_ft = live_summary.get("present_ft_avg")
+    pc_lat = live_summary.get("pc_latency_ms")
+    p99_ft = live_summary.get("p99_ft")
+    pm_short = str(live_summary.get("present_mode_short") or "").strip()
+    pm_status = str(live_summary.get("present_mode_status") or "neutral")
+    fg_split = bool(live_summary.get("frame_gen_split"))
+
+    if disp_fps is not None and disp_ft is not None:
+        lbl = "DISPLAY (FG)" if fg_split else "DISPLAY"
+        stats.append(
+            {
+                "label": lbl,
+                "value": f"{float(disp_fps):.0f} · {float(disp_ft):.1f}ms",
+                "value_color": OVERLAY_GRAPH_COLORS["display"],
+            }
+        )
+    if pres_fps is not None and pres_ft is not None:
+        stats.append(
+            {
+                "label": "PRESENT",
+                "value": f"{float(pres_fps):.0f} · {float(pres_ft):.1f}ms",
+                "value_color": OVERLAY_STAT_COLORS["pc"] if fg_split else "#7CC4FA",
+            }
+        )
+    if pc_lat is not None and float(pc_lat) > 0.0:
+        stats.append(
+            {
+                "label": "PC LAT",
+                "value": f"{float(pc_lat):.1f} ms",
+                "value_color": OVERLAY_STAT_COLORS["pc"],
+            }
+        )
+    elif hwinfo_gpu and (hwinfo_gpu.get("power_w") is not None or hwinfo_gpu.get("temp_c") is not None):
+        bits: list[str] = []
+        if hwinfo_gpu.get("power_w") is not None:
+            bits.append(f"{float(hwinfo_gpu['power_w']):.0f}W")
+        if hwinfo_gpu.get("temp_c") is not None:
+            bits.append(f"{float(hwinfo_gpu['temp_c']):.0f}°C")
+        stats.append(
+            {
+                "label": "GPU",
+                "value": " · ".join(bits),
+                "value_color": OVERLAY_STAT_COLORS["primary"],
+            }
+        )
+    elif p99_ft is not None and float(p99_ft) > 0.0:
+        stats.append(
+            {
+                "label": "P99 FT",
+                "value": f"{float(p99_ft):.1f} ms",
+                "value_color": OVERLAY_STAT_COLORS["primary"],
+            }
+        )
+
+    if pm_short:
+        pm_clr = (
+            OVERLAY_STAT_COLORS["positive"]
+            if pm_status == "ok"
+            else (OVERLAY_STAT_COLORS["warn"] if pm_status == "warn" else OVERLAY_STAT_COLORS["muted"])
+        )
+        stats.append(
+            {
+                "label": "MODE",
+                "value": pm_short,
+                "value_color": pm_clr,
+            }
+        )
+
+    return stats[:4]
+
+
 def build_overlay_state_payload(
     *,
     status: str,
@@ -616,12 +734,14 @@ def build_overlay_state_payload(
     armed_tc: Mapping[str, Any] | None = None,
     sibling_cases: Sequence[Mapping[str, Any]] | None = None,
     identity: Mapping[str, Any] | None = None,
+    title_override: str | None = None,
     run_count: int | None = None,
     target_runs: int | None = None,
     sources: list[dict[str, str]] | None = None,
     progress: dict[str, Any] | None = None,
     stats: list[dict[str, str]] | None = None,
     warning: dict[str, str] | None = None,
+    graph: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the canonical newline-delimited JSON `state` message for `backporch-overlay.exe`."""
     st_key = str(status or "IDLE").strip().upper()
@@ -632,6 +752,7 @@ def build_overlay_state_payload(
         prog_obj["mode"] = "none"
 
     warn_obj = dict(warning) if (isinstance(warning, dict) and str(warning.get("text") or "").strip()) else None
+    graph_obj = dict(graph) if isinstance(graph, dict) else None
 
     eff_identity: Mapping[str, Any] | None = None
     if armed_tc is not None:
@@ -646,11 +767,17 @@ def build_overlay_state_payload(
             )
         )
 
-    return {
+    header_title = (
+        str(title_override).strip()
+        if str(title_override or "").strip()
+        else build_overlay_case_title(armed_tc, sibling_cases=sibling_cases, identity=eff_identity)
+    )
+
+    out: dict[str, Any] = {
         "type": "state",
         "visible": bool(visible),
         "header": {
-            "title": build_overlay_case_title(armed_tc, sibling_cases=sibling_cases, identity=eff_identity),
+            "title": header_title,
             "status": st_key,
             "status_bg": st_style["bg"],
             "status_border": st_style["border"],
@@ -669,6 +796,9 @@ def build_overlay_state_payload(
         "warning": warn_obj,
         "stats": list(stats or [])[:4],
     }
+    if graph_obj is not None:
+        out["graph"] = graph_obj
+    return out
 
 
 def _canonical_json(obj: dict[str, Any]) -> str:
@@ -701,10 +831,22 @@ class NativeOverlayClient:
         self._manual_hidden: bool = False
         self._last_visible: bool = False
         self._last_is_capturing: bool = False
+        self._last_hud_mode: str = "off"
+        self._last_active_app: str = ""
+        self._last_draw_graph: bool = False
+        self._last_passive_stream_active: bool = False
         self._last_config_line: str | None = None
         self._last_state_line: str | None = None
         self._last_state_payload: dict[str, Any] | None = None
         self._last_throttle_sent: dict[str, float] = {}
+
+    @property
+    def child_pid(self) -> int | None:
+        with self._lock:
+            if self._is_proc_alive_locked() and self._proc is not None:
+                raw_pid = getattr(self._proc, "pid", None)
+                return int(raw_pid) if raw_pid else None
+            return None
 
     def _log(self, level: str, msg: str) -> None:
         if self._on_log is not None:
@@ -859,6 +1001,10 @@ class NativeOverlayClient:
             if not norm.enabled:
                 self._manual_hidden = False
                 self._last_visible = False
+                self._last_hud_mode = "off"
+                self._last_active_app = ""
+                self._last_draw_graph = False
+                self._last_passive_stream_active = False
                 self._restart_count = 0
                 self._stop_proc_locked(graceful=True)
             else:
@@ -869,10 +1015,12 @@ class NativeOverlayClient:
                 vis = resolve_overlay_visibility(
                     enabled=norm.enabled,
                     visibility_mode=norm.visibility_mode,
+                    capture_behavior=norm.capture_behavior,
                     is_capturing=self._last_is_capturing,
                     manual_hidden=self._manual_hidden,
                 )
                 self._last_visible = vis
+                self._last_hud_mode = "standby" if vis else "hidden"
                 if self._ensure_running_locked():
                     cfg_line = _canonical_json(self._build_config_msg_locked(vis))
                     if cfg_line != self._last_config_line:
@@ -893,6 +1041,7 @@ class NativeOverlayClient:
         vis = resolve_overlay_visibility(
             enabled=self._config.enabled,
             visibility_mode=self._config.visibility_mode,
+            capture_behavior=self._config.capture_behavior,
             is_capturing=self._last_is_capturing,
             manual_hidden=self._manual_hidden,
         )
@@ -910,12 +1059,12 @@ class NativeOverlayClient:
             return bool(self._manual_hidden)
 
     def set_manual_hidden(self, hidden: bool) -> bool:
-        """Manually hide or show the overlay (from UI button or toggle hotkey). Returns new `visible` state."""
+        """Manually hide or show the overlay (legacy compatibility). Returns new `visible` state."""
         with self._lock:
             return self._set_manual_hidden_locked(hidden)
 
     def toggle_manual_hidden(self) -> bool:
-        """Atomically toggle manual visibility override. Returns new `visible` state."""
+        """Atomically toggle manual visibility override (legacy compatibility). Returns new `visible` state."""
         with self._lock:
             return self._set_manual_hidden_locked(not self._manual_hidden)
 
@@ -924,23 +1073,39 @@ class NativeOverlayClient:
         payload: dict[str, Any],
         *,
         is_capturing: bool = False,
+        visible_override: bool | None = None,
+        hud_mode: str | None = None,
+        active_app: str = "",
+        draw_graph: bool = False,
+        passive_stream_active: bool = False,
         throttle_key: str | None = None,
         min_interval_s: float = 0.0,
     ) -> bool:
-        """Send a state update (with deduplication, visibility state machine, and optional throttling).
+        """Send a state update (with deduplication, orthogonal state machine, and optional throttling).
 
         Returns ``True`` if a line was written to the overlay process, ``False`` if skipped/disabled.
         """
         with self._lock:
             self._last_is_capturing = bool(is_capturing)
-            vis = resolve_overlay_visibility(
-                enabled=self._config.enabled,
-                visibility_mode=self._config.visibility_mode,
-                is_capturing=self._last_is_capturing,
-                manual_hidden=self._manual_hidden,
-            )
+            if visible_override is not None:
+                vis = bool(self._config.enabled and visible_override and not self._manual_hidden)
+            else:
+                vis = resolve_overlay_visibility(
+                    enabled=self._config.enabled,
+                    visibility_mode=self._config.visibility_mode,
+                    capture_behavior=self._config.capture_behavior,
+                    is_capturing=self._last_is_capturing,
+                    manual_hidden=self._manual_hidden,
+                )
             vis_changed = vis != self._last_visible
             self._last_visible = vis
+            if hud_mode is not None:
+                self._last_hud_mode = str(hud_mode)
+            else:
+                self._last_hud_mode = "off" if not self._config.enabled else ("standby" if vis else "hidden")
+            self._last_active_app = str(active_app or "")
+            self._last_draw_graph = bool(draw_graph)
+            self._last_passive_stream_active = bool(passive_stream_active)
 
             out_payload = dict(payload)
             out_payload["type"] = "state"
@@ -967,24 +1132,39 @@ class NativeOverlayClient:
                 return True
             return False
 
-    def _status_fields_locked(self) -> tuple[bool, bool, bool, bool, int, str | None]:
+    def _status_fields_locked(self) -> tuple[bool, bool, bool, bool, str, str, bool, bool, int, str | None]:
         running = self._is_proc_alive_locked()
         return (
             bool(self._config.enabled),
             running,
             bool(self._last_visible),
             bool(self._manual_hidden),
+            str(self._last_hud_mode if self._config.enabled else "off"),
+            str(self._last_active_app if self._config.enabled else ""),
+            bool(self._last_passive_stream_active if self._config.enabled else False),
+            bool(self._last_draw_graph if self._config.enabled else False),
             int(self._restart_count),
             self._last_error,
         )
 
     def _build_status(
         self,
-        fields: tuple[bool, bool, bool, bool, int, str | None],
+        fields: tuple[bool, bool, bool, bool, str, str, bool, bool, int, str | None],
         *,
         query_version: bool = True,
     ) -> OverlayStatus:
-        enabled, running, last_visible, manual_hidden, restart_count, last_error = fields
+        (
+            enabled,
+            running,
+            last_visible,
+            manual_hidden,
+            hud_mode,
+            active_app,
+            passive_stream_active,
+            draw_graph,
+            restart_count,
+            last_error,
+        ) = fields
         avail = check_overlay_availability(self._repo_root, query_version=query_version)
         visible = bool(enabled and running and last_visible)
         cloaked = bool(enabled and running and not last_visible)
@@ -995,6 +1175,10 @@ class NativeOverlayClient:
             visible=visible,
             cloaked=cloaked,
             manual_hidden=manual_hidden,
+            hud_mode=hud_mode,
+            active_app=active_app,
+            passive_stream_active=passive_stream_active,
+            draw_graph=draw_graph,
             exe_path=str(avail["exe_path"]),
             reason=str(avail["reason"]),
             installed_version=avail.get("installed_version"),
@@ -1014,4 +1198,8 @@ class NativeOverlayClient:
         with self._lock:
             self._config = replace(self._config, enabled=False)
             self._last_visible = False
+            self._last_hud_mode = "off"
+            self._last_active_app = ""
+            self._last_draw_graph = False
+            self._last_passive_stream_active = False
             self._stop_proc_locked(graceful=True)

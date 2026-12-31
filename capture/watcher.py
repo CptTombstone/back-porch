@@ -33,14 +33,27 @@ from capture.overlay_client import (
     OverlayConfig,
     OverlayStatus,
     build_hw_tuning_mismatch_banner,
+    build_overlay_live_stats,
     build_overlay_sources,
     build_overlay_state_payload,
     build_overlay_stats_and_warning_from_run,
     build_overlay_stats_from_run,
     build_setup_change_warning_banner,
+    clamp_overlay_graph_hz,
     clamp_overlay_scale,
+    migrate_overlay_settings,
+    normalize_overlay_capture_behavior,
     normalize_overlay_corner,
     normalize_overlay_visibility_mode,
+    resolve_overlay_runtime_state,
+)
+from capture.overlay_live import (
+    DEFAULT_CAPTURE_BEHAVIOR,
+    DEFAULT_GRAPH_REFRESH_HZ,
+    DEFAULT_VISIBILITY_MODE,
+    SAVED_GRACE_WINDOW_S,
+    Foreground3DState,
+    PassivePresentMonLiveStream,
 )
 from parsers.presentmon import extract_present_mode_counts_from_csv
 from capture.presentmon_bridge import (
@@ -50,6 +63,7 @@ from capture.presentmon_bridge import (
     infer_target_process_from_case,
     is_lossless_scaling_process,
     play_audio_cue,
+    resolve_bridge_exe_path,
 )
 from capture.process_identity import (
     CaptureProcessSnapshot,
@@ -218,7 +232,9 @@ class CaptureSettings:
     overlay_monitor_index: int = 0
     overlay_corner: str = "tl"
     overlay_scale: float = 1.15
-    overlay_visibility_mode: str = "always"  # 'always' | 'auto_cloak_capture'
+    overlay_visibility_mode: str = DEFAULT_VISIBILITY_MODE  # 'auto' | 'always_on'
+    overlay_capture_behavior: str = ""  # 'auto_cloak' | 'freeze_graph' | 'keep_live' (migrated in __post_init__)
+    overlay_graph_hz: int = DEFAULT_GRAPH_REFRESH_HZ  # 20..60 Hz live frametime graph refresh rate
     overlay_toggle_hotkey: str = ""
     overlay_hidden: bool = False
     outliner_group_mode: str = "auto"  # 'auto' | 'custom'
@@ -276,7 +292,15 @@ class CaptureSettings:
             self.overlay_monitor_index = 0
         self.overlay_corner = normalize_overlay_corner(self.overlay_corner)
         self.overlay_scale = clamp_overlay_scale(self.overlay_scale)
-        self.overlay_visibility_mode = normalize_overlay_visibility_mode(self.overlay_visibility_mode)
+        vis_m, cap_b = migrate_overlay_settings(
+            {
+                "overlay_visibility_mode": self.overlay_visibility_mode,
+                "overlay_capture_behavior": self.overlay_capture_behavior,
+            }
+        )
+        self.overlay_visibility_mode = vis_m
+        self.overlay_capture_behavior = cap_b
+        self.overlay_graph_hz = clamp_overlay_graph_hz(self.overlay_graph_hz)
         self.overlay_toggle_hotkey = str(self.overlay_toggle_hotkey or "").strip()
         self.overlay_hidden = bool(self.overlay_hidden)
         raw_gm = str(self.outliner_group_mode or "auto").strip().lower()
@@ -358,6 +382,10 @@ class CaptureSettings:
                             break
                 elif "target_precision_ms" not in merged:
                     merged["target_precision_ms"] = merged["ci_target_latency_ms"]
+                # Backward-compatible migration from legacy single overlay_visibility_mode dropdown
+                vis_m, cap_b = migrate_overlay_settings(merged)
+                merged["overlay_visibility_mode"] = vis_m
+                merged["overlay_capture_behavior"] = cap_b
                 valid_fields = set(cls.__dataclass_fields__)
                 return cls(**{k: v for k, v in merged.items() if k in valid_fields})
             except Exception:
@@ -544,6 +572,8 @@ class CaptureManager:
         beep_fn: Callable[[int, int], Any] | None = None,
         overlay_client: NativeOverlayClient | None = None,
         overlay_hotkey_listener: GlobalHotkeyListener | None = None,
+        overlay_live_stream: PassivePresentMonLiveStream | None = None,
+        start_overlay_live_stream: bool = True,
         health_probe_interval_s: float = 5.0,
         hwinfo_probe_timeout_s: float = 0.8,
         start_health_monitor: bool = True,
@@ -647,14 +677,26 @@ class CaptureManager:
         self.overlay_hotkey_listener = overlay_hotkey_listener or GlobalHotkeyListener(
             self.handle_overlay_toggle_hotkey
         )
+        self._start_overlay_live_stream = bool(start_overlay_live_stream)
+        self.overlay_live_stream = overlay_live_stream or PassivePresentMonLiveStream(
+            dll_path_resolver=self._resolve_pm_api_dll_path,
+            on_update=self._on_overlay_live_stream_update,
+            update_hz=clamp_overlay_graph_hz(self.settings.overlay_graph_hz),
+        )
         self._overlay_cache_lock = threading.Lock()
         self._overlay_brief_cache: tuple[int | None, dict[str, Any] | None] = (None, None)
         self._overlay_siblings_cache: tuple[int | None, list[dict[str, Any]]] = (None, [])
+        self._overlay_bridge_avail_cache: tuple[float, str, dict[str, Any]] = (0.0, "", {})
         self._overlay_saved_case_id: int | None = None
         self._overlay_saved_pm_summary: dict[str, Any] | None = None
         self._overlay_saved_pm_mode_counts: dict[str, int] | None = None
         self._overlay_saved_osltt_summary: dict[str, Any] | None = None
         self._overlay_saved_active: bool = False
+        self._overlay_saved_at: float = 0.0
+        self._overlay_saved_grace_timer: threading.Timer | None = None
+        self._overlay_frozen_sent: bool = False
+        self._overlay_last_status_sig: tuple[str, str] = ("", "")
+        self._live_hwinfo_gpu_cache: tuple[float, dict[str, float]] = (0.0, {})
         self._overlay_setup_cue: dict[str, str] | None = None
         self._overlay_tuning_cue: dict[str, str] | None = None
         self._tuning_verification_lock = threading.Lock()
@@ -831,6 +873,18 @@ class CaptureManager:
             pass
         try:
             self.overlay_hotkey_listener.stop()
+        except Exception:
+            pass
+        try:
+            with self._overlay_cache_lock:
+                gt = self._overlay_saved_grace_timer
+                self._overlay_saved_grace_timer = None
+            if gt is not None:
+                gt.cancel()
+        except Exception:
+            pass
+        try:
+            self.overlay_live_stream.stop()
         except Exception:
             pass
         try:
@@ -1568,28 +1622,92 @@ class CaptureManager:
 
     # --- Native DirectComposition Overlay Integration ---
 
+    def _resolve_pm_api_dll_path(self) -> Path | None:
+        exe = resolve_bridge_exe_path(self.settings.presentmon_bridge_path)
+        if exe is not None:
+            cand = exe.parent / "PresentMonAPI2Loader.dll"
+            if cand.is_file():
+                return cand
+        fallback = Path(BASE_DIR).resolve() / "native" / "presentmon-bridge" / "PresentMonAPI2Loader.dll"
+        return fallback if fallback.is_file() else None
+
+    def _on_overlay_live_stream_update(self, _fg_state: Foreground3DState, is_transition: bool) -> None:
+        if not self.settings.overlay_enabled:
+            return
+        if is_transition:
+            self._enqueue_overlay_sync()
+        else:
+            hz = clamp_overlay_graph_hz(self.settings.overlay_graph_hz)
+            min_iv = max(0.012, (1.0 / float(hz)) * 0.9)
+            self._enqueue_overlay_sync(throttle_key="pm_live_graph", min_interval_s=min_iv)
+
+    def _sample_live_hwinfo_gpu_telemetry(self) -> dict[str, float]:
+        """Lazily extract GPU power (W) and temp (C) from HWiNFO cache when ready (fail-soft, max ~1 Hz)."""
+        if not self.settings.hwinfo_enabled:
+            return {}
+        if self.source_health("hwinfo").state not in ("ready", "recording"):
+            return {}
+        now = time.monotonic()
+        with self._overlay_cache_lock:
+            ts_cached, cached_val = self._live_hwinfo_gpu_cache
+            if (now - ts_cached) < 1.5:
+                return dict(cached_val)
+        out: dict[str, float] = {}
+        try:
+            snap, sdb = self.hwinfo.latest_full_snapshot()
+            if snap is None or not sdb:
+                snap, sdb = self.hwinfo.snapshot_full_once(
+                    base_url=self.settings.hwinfo_base_url,
+                    verify_tls=bool(self.settings.hwinfo_verify_tls),
+                    timeout_s=0.35,
+                    max_cache_age_s=2.0,
+                )
+            if snap is not None and sdb:
+                readings = getattr(snap, "values", None) or {}
+                for sid, meta in sdb.items():
+                    val = readings.get(sid)
+                    if val is None or not math.isfinite(float(val)):
+                        continue
+                    s_name = str(getattr(meta, "sensor_name", "") or "").lower()
+                    r_name = str(getattr(meta, "reading_name", "") or "").lower()
+                    if "gpu" not in s_name and "gpu" not in r_name:
+                        continue
+                    if "power_w" not in out and r_name in ("gpu power", "total board power", "gpu core power", "gpu chip power"):
+                        out["power_w"] = float(val)
+                    elif "temp_c" not in out and r_name in ("gpu temperature", "gpu temp"):
+                        out["temp_c"] = float(val)
+                    if "power_w" in out and "temp_c" in out:
+                        break
+        except Exception:
+            out = {}
+        with self._overlay_cache_lock:
+            self._live_hwinfo_gpu_cache = (now, dict(out))
+        return out
+
     def overlay_status(self) -> OverlayStatus:
         return self.overlay.status()
 
     def overlay_hotkey_status(self) -> HotkeyListenerStatus:
         return self.overlay_hotkey_listener.status()
 
+    def toggle_overlay_module(self) -> bool:
+        """Start or stop the entire Native Overlay module (process + passive PM live feed).
+
+        Preserves Visibility Mode, During Capture, Monitor, Corner, UI Scale, and Hotkey untouched.
+        Returns the new `overlay_enabled` boolean state.
+        """
+        new_enabled = not bool(self.settings.overlay_enabled)
+        self.patch_settings(overlay_enabled=new_enabled)
+        self.events.put({"source": "OVERLAY", "kind": "module_toggled", "enabled": new_enabled})
+        return new_enabled
+
     def toggle_overlay_visibility(self) -> bool:
-        """Toggle manual overlay visibility (UI button or toggle hotkey) and persist ``overlay_hidden``."""
-        vis = self.overlay.toggle_manual_hidden()
-        new_hidden = bool(self.overlay.is_manual_hidden())
-        self.settings.overlay_hidden = new_hidden
-        try:
-            update_settings_file({"overlay_hidden": new_hidden}, settings_path=self._settings_path)
-        except (OSError, ValueError):
-            pass
-        self.events.put({"source": "OVERLAY", "kind": "visibility", "visible": vis})
-        return vis
+        """Toggle the Native Overlay module on/off (unified with master toggle & status bar click)."""
+        return self.toggle_overlay_module()
 
     def handle_overlay_toggle_hotkey(self) -> bool:
-        if not self.settings.overlay_enabled:
-            return False
-        return self.toggle_overlay_visibility()
+        """Host-side global hotkey (`Ctrl+Shift+O`) starts/stops the entire overlay module."""
+        return self.toggle_overlay_module()
 
     def _overlay_config_from_settings(self) -> OverlayConfig:
         s = self.settings
@@ -1598,20 +1716,38 @@ class CaptureManager:
             monitor_index=int(s.overlay_monitor_index),
             corner=str(s.overlay_corner or "tl"),
             scale=float(s.overlay_scale),
-            visibility_mode=str(s.overlay_visibility_mode or "always"),
+            visibility_mode=str(s.overlay_visibility_mode or DEFAULT_VISIBILITY_MODE),
+            capture_behavior=str(s.overlay_capture_behavior or DEFAULT_CAPTURE_BEHAVIOR),
+            graph_hz=clamp_overlay_graph_hz(s.overlay_graph_hz),
             toggle_hotkey=str(s.overlay_toggle_hotkey or "").strip(),
         )
 
     def _sync_overlay_config_and_hotkey(self) -> None:
         cfg = self._overlay_config_from_settings().normalized()
         try:
-            if cfg.enabled:
-                self.overlay.set_manual_hidden(bool(self.settings.overlay_hidden))
+            # Always keep manual_hidden cleared; master on/off + orthogonal modes govern visibility
+            self.overlay.set_manual_hidden(False)
             self.overlay.configure(cfg)
         except Exception as exc:
             self._log("WARNING", f"Overlay configuration skipped: {exc}")
 
-        should_listen = cfg.enabled and bool(cfg.toggle_hotkey)
+        if hasattr(self.overlay_live_stream, "set_update_hz"):
+            self.overlay_live_stream.set_update_hz(cfg.graph_hz)
+
+        if cfg.enabled:
+            excluded: list[int] = []
+            if self.overlay.child_pid:
+                excluded.append(self.overlay.child_pid)
+            self.overlay_live_stream.set_excluded_pids(excluded)
+            if self._start_overlay_live_stream:
+                self.overlay_live_stream.start()
+        else:
+            with self._overlay_cache_lock:
+                self._overlay_frozen_sent = False
+            self.overlay_live_stream.stop()
+
+        # Host-side master hotkey stays registered whenever configured, even when overlay is OFF!
+        should_listen = bool(cfg.toggle_hotkey)
         if not should_listen:
             self.overlay_hotkey_listener.stop()
         else:
@@ -1724,8 +1860,27 @@ class CaptureManager:
             if osltt_summary is not None:
                 self._overlay_saved_osltt_summary = osltt_summary
             self._overlay_saved_active = True
+            self._overlay_saved_at = time.monotonic()
+            old_t = self._overlay_saved_grace_timer
+            if old_t is not None:
+                try:
+                    old_t.cancel()
+                except Exception:
+                    pass
+            gt = threading.Timer(SAVED_GRACE_WINDOW_S + 0.1, self._on_overlay_saved_grace_expired)
+            gt.daemon = True
+            gt.name = "overlay-saved-grace"
+            self._overlay_saved_grace_timer = gt
+            gt.start()
 
         self.sync_overlay_state(refresh_case=True)
+
+    def _on_overlay_saved_grace_expired(self) -> None:
+        with self._overlay_cache_lock:
+            self._overlay_saved_grace_timer = None
+            if (time.monotonic() - self._overlay_saved_at) >= SAVED_GRACE_WINDOW_S:
+                self._overlay_saved_active = False
+        self._enqueue_overlay_sync()
 
     def _enqueue_overlay_sync(
         self,
@@ -1947,7 +2102,16 @@ class CaptureManager:
             b_snap = self.bridge.snapshot()
             st_snap = self.standalone_bridge_snapshot()
             ac_snap = self.auto_converge.snapshot()
-            b_avail = check_bridge_availability(self.settings.presentmon_bridge_path, query_version=False)
+            now_mono = time.monotonic()
+            b_path_key = str(self.settings.presentmon_bridge_path or "")
+            with self._overlay_cache_lock:
+                ba_ts, ba_key, ba_cached = self._overlay_bridge_avail_cache
+            if ba_cached and ba_key == b_path_key and (now_mono - ba_ts) < 2.0:
+                b_avail = ba_cached
+            else:
+                b_avail = check_bridge_availability(b_path_key, query_version=False)
+                with self._overlay_cache_lock:
+                    self._overlay_bridge_avail_cache = (now_mono, b_path_key, b_avail)
             hw_st = self.hwinfo.snapshot_status()
             pm_health = self.source_health("pm_bridge")
             osltt_health = self.source_health("osltt")
@@ -1959,6 +2123,9 @@ class CaptureManager:
                     self._overlay_saved_active
                     and armed_cid is not None
                     and self._overlay_saved_case_id == armed_cid
+                )
+                saved_grace_active = (
+                    saved_active and (time.monotonic() - self._overlay_saved_at) < SAVED_GRACE_WINDOW_S
                 )
                 saved_pm = self._overlay_saved_pm_summary if saved_active else None
                 saved_pm_counts = self._overlay_saved_pm_mode_counts if saved_active else None
@@ -1973,13 +2140,66 @@ class CaptureManager:
             )
 
             if is_capturing:
-                status = "CAPTURING"
+                session_state = "capturing"
             elif is_cooldown:
-                status = "COOLDOWN"
-            elif saved_active and (saved_pm is not None or saved_osltt is not None):
-                status = "SAVED"
+                session_state = "cooldown"
+            elif saved_active and saved_grace_active and (saved_pm is not None or saved_osltt is not None):
+                session_state = "saved"
             elif armed_tc is not None:
+                session_state = "armed"
+            else:
+                session_state = "idle"
+
+            fg_state = self.overlay_live_stream.current_state()
+            rt = resolve_overlay_runtime_state(
+                module_enabled=bool(s.overlay_enabled),
+                visibility_mode=s.overlay_visibility_mode,
+                capture_behavior=s.overlay_capture_behavior,
+                is_3d_app_focused=fg_state.is_3d_app_focused,
+                session_state=session_state,
+                saved_grace_active=saved_grace_active,
+            )
+
+            visible = not bool(rt["cloaked"])
+            draw_graph = bool(rt["draw_graph"])
+            hud_mode = str(rt["hud_mode"])
+            active_app = fg_state.active_exe if fg_state.is_3d_app_focused else ""
+
+            # Pause high-frequency passive pushes whenever cloaked or graph drawing is disabled
+            self.overlay_live_stream.set_push_paused((not visible) or (not draw_graph))
+
+            # Under `During Capture == "freeze_graph"`, send ONE static CAPTURING frame and then
+            # halt all redraws/commits until capture completes.
+            if hud_mode == "capturing_frozen":
+                with self._overlay_cache_lock:
+                    already_frozen = self._overlay_frozen_sent
+                if already_frozen:
+                    return
+            else:
+                with self._overlay_cache_lock:
+                    self._overlay_frozen_sent = False
+
+            live_summary: dict[str, Any] = {}
+            graph_payload: dict[str, Any] | None = None
+            hw_gpu: dict[str, float] = {}
+            if draw_graph and visible:
+                live_summary, graph_payload = self.overlay_live_stream.snapshot_live_metrics_and_graph(frozen=False)
+                hw_gpu = self._sample_live_hwinfo_gpu_telemetry()
+            elif hud_mode == "capturing_frozen":
+                live_summary, graph_payload = self.overlay_live_stream.snapshot_live_metrics_and_graph(frozen=True)
+
+            title_override: str | None = None
+            if session_state == "capturing":
+                status = "CAPTURING"
+            elif session_state == "cooldown":
+                status = "COOLDOWN"
+            elif session_state == "saved":
+                status = "SAVED"
+            elif session_state == "armed":
                 status = "ARMED"
+            elif hud_mode == "live":
+                status = "LIVE"
+                title_override = active_app or str(live_summary.get("exe") or "3D Application")
             else:
                 status = "IDLE"
 
@@ -2025,25 +2245,38 @@ class CaptureManager:
                     rec_mono = self.bridge.recording_started_mono
                     elapsed = max(0.0, time.monotonic() - rec_mono) if rec_mono is not None else 0.0
                     dur = 0.0
-                if dur > 0.0:
-                    frac = min(1.0, elapsed / dur)
-                    lbl = f"Capturing {int(round(elapsed))}/{int(round(dur))}s {frames:,} frames"
+                if hud_mode == "capturing_frozen":
+                    lbl = f"Capturing ({int(round(dur))}s) · Graph paused" if dur > 0.0 else "Capturing · Graph paused"
+                    progress = {
+                        "mode": "presentmon",
+                        "current": 0,
+                        "total": int(round(dur)),
+                        "fraction": 0.0,
+                        "label": lbl,
+                        "sublabel": "Zero redraws active",
+                    }
                 else:
-                    frac = 1.0 if frames > 0 else 0.0
-                    lbl = f"Capturing {int(round(elapsed))}s {frames:,} frames"
-                sub_bits: list[str] = []
-                if b_snap.lock_fps and float(b_snap.lock_fps) > 0:
-                    sub_bits.append(f"{float(b_snap.lock_fps):.0f} FPS")
-                if b_snap.gpu_power_w is not None:
-                    sub_bits.append(f"{float(b_snap.gpu_power_w):.0f} W")
-                progress = {
-                    "mode": "presentmon",
-                    "current": int(round(elapsed)),
-                    "total": int(round(dur)),
-                    "fraction": round(frac, 4),
-                    "label": lbl,
-                    "sublabel": " ".join(sub_bits),
-                }
+                    if dur > 0.0:
+                        frac = min(1.0, elapsed / dur)
+                        lbl = f"Capturing {int(round(elapsed))}/{int(round(dur))}s {frames:,} frames"
+                    else:
+                        frac = 1.0 if frames > 0 else 0.0
+                        lbl = f"Capturing {int(round(elapsed))}s {frames:,} frames"
+                    sub_bits: list[str] = []
+                    if b_snap.lock_fps and float(b_snap.lock_fps) > 0:
+                        sub_bits.append(f"{float(b_snap.lock_fps):.0f} FPS")
+                    if b_snap.gpu_power_w is not None:
+                        sub_bits.append(f"{float(b_snap.gpu_power_w):.0f} W")
+                    progress = {
+                        "mode": "presentmon",
+                        "current": int(round(elapsed)),
+                        "total": int(round(dur)),
+                        "fraction": round(frac, 4),
+                        "label": lbl,
+                        "sublabel": " ".join(sub_bits),
+                    }
+                if draw_graph and live_summary.get("sample_count", 0) > 0:
+                    stats = build_overlay_live_stats(live_summary, hwinfo_gpu=hw_gpu)
             elif is_cooldown:
                 if st_snap.active and st_snap.phase == "COUNTDOWN":
                     rem = max(0.0, float(st_snap.countdown_remaining_s))
@@ -2071,7 +2304,7 @@ class CaptureManager:
                     osltt_summary=saved_osltt,
                     present_mode_counts=saved_pm_counts,
                 )
-            elif status == "ARMED" and warning_banner is None:
+            elif status == "ARMED":
                 with self._overlay_cache_lock:
                     tuning_cue_now = self._overlay_tuning_cue
                     setup_cue_now = self._overlay_setup_cue
@@ -2079,7 +2312,12 @@ class CaptureManager:
                     warning_banner = dict(tuning_cue_now)
                 elif setup_cue_now is not None:
                     warning_banner = dict(setup_cue_now)
-            elif is_capturing:
+                if draw_graph and live_summary.get("sample_count", 0) > 0:
+                    stats = build_overlay_live_stats(live_summary, hwinfo_gpu=hw_gpu)
+            elif status == "LIVE":
+                stats = build_overlay_live_stats(live_summary, hwinfo_gpu=hw_gpu)
+
+            if is_capturing:
                 with self._overlay_cache_lock:
                     self._overlay_setup_cue = None
 
@@ -2097,25 +2335,53 @@ class CaptureManager:
                 osltt_health_state=osltt_health.state,
                 hwinfo_health_state=hw_health_reg.state,
             )
+            if hw_gpu and not any(st.get("label") == "GPU" for st in stats):
+                gpu_bits: list[str] = []
+                if hw_gpu.get("power_w") is not None:
+                    gpu_bits.append(f"{float(hw_gpu['power_w']):.0f}W")
+                if hw_gpu.get("temp_c") is not None:
+                    gpu_bits.append(f"{float(hw_gpu['temp_c']):.0f}°C")
+                if gpu_bits:
+                    sources.append({"label": "GPU", "state": " · ".join(gpu_bits), "color": "#FB923C"})
 
             payload = build_overlay_state_payload(
                 status=status,
-                visible=True,
-                armed_tc=armed_tc,
-                sibling_cases=sibling_tcs,
-                run_count=armed_tc.get("run_count") if armed_tc else None,
-                target_runs=armed_tc.get("target_runs_per_case") if armed_tc else None,
+                visible=visible,
+                armed_tc=armed_tc if status != "LIVE" else None,
+                sibling_cases=sibling_tcs if status != "LIVE" else None,
+                title_override=title_override,
+                run_count=armed_tc.get("run_count") if (armed_tc and status != "LIVE") else None,
+                target_runs=armed_tc.get("target_runs_per_case") if (armed_tc and status != "LIVE") else None,
                 sources=sources,
                 progress=progress,
                 stats=stats,
                 warning=warning_banner,
+                graph=graph_payload,
             )
             self.overlay.send_state(
                 payload,
                 is_capturing=is_capturing,
+                visible_override=visible,
+                hud_mode=hud_mode,
+                active_app=active_app,
+                draw_graph=draw_graph,
+                passive_stream_active=bool(rt["passive_stream_active"]) and self.overlay_live_stream.is_running(),
                 throttle_key=throttle_key,
                 min_interval_s=min_interval_s,
             )
+            if hud_mode == "capturing_frozen":
+                with self._overlay_cache_lock:
+                    self._overlay_frozen_sent = True
+
+            # Edge-triggered UI status bar refresh when HUD mode or focused 3D app changes
+            status_sig = (hud_mode, active_app)
+            emit_status_ev = False
+            with self._overlay_cache_lock:
+                if status_sig != self._overlay_last_status_sig:
+                    self._overlay_last_status_sig = status_sig
+                    emit_status_ev = True
+            if emit_status_ev:
+                self.events.put({"source": "OVERLAY", "kind": "state_changed", "hud_mode": hud_mode, "active_app": active_app})
         except Exception:
             # Strictly fail-soft: overlay errors must never impact capture
             pass
