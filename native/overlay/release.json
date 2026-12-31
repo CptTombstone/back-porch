@@ -1,6 +1,6 @@
 {
   "repo": "CptTombstone/back-porch",
-  "tag": "overlay-v1.2.0",
+  "tag": "overlay-v1.2.1",
   "asset": "backporch-overlay.exe",
   "checksum_asset": "backporch-overlay.exe.sha256"
 }

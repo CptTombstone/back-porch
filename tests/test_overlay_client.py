@@ -677,17 +677,38 @@ class TestOverlayBinaryIntegration:
                     "frozen": False,
                     "window_s": 6.0,
                     "buckets": 240,
-                    "ref_ms": 2.6,
-                    "ref_label": "med 2.6 ms",
-                    "p_min": [2.5] * 240,
-                    "p_max": [2.6 if i != 120 else 18.4 for i in range(240)],
-                    "d_min": [2.5] * 240,
-                    "d_max": [2.6 if i != 120 else 22.1 for i in range(240)],
+                    "ref_ms": 6.1,
+                    "ref_label": "med 6.1 ms",
+                    "y_max_ms": 12.2,
+                    "y_mid_ms": 6.1,
+                    "clipped_peak_ms": 48.2,
+                    "clipped_peak_source": "display",
+                    "p_min": [6.0] * 240,
+                    "p_max": [6.2 if i != 120 else 22.4 for i in range(240)],
+                    "d_min": [6.0] * 240,
+                    "d_max": [6.2 if i != 120 else 48.2 for i in range(240)],
                 },
             )
-            proc.stdin.write(json.dumps(live_payload) + "\n")
+            for sc in (1.0, 1.15, 1.5):
+                proc.stdin.write(
+                    json.dumps({"type": "config", "monitor": 0, "corner": "tl", "scale": sc, "visible": True}) + "\n"
+                )
+                proc.stdin.write(json.dumps(live_payload) + "\n")
+                proc.stdin.flush()
+                time.sleep(0.12)
+                assert proc.poll() is None
+
+            # Verify present-only clip (amber) and clean unclipped states render without error
+            pres_clip_payload = dict(live_payload)
+            pres_clip_payload["graph"] = {
+                **live_payload["graph"],
+                "clipped_peak_ms": 20.4,
+                "clipped_peak_source": "present",
+                "d_max": [6.2] * 240,
+            }
+            proc.stdin.write(json.dumps(pres_clip_payload) + "\n")
             proc.stdin.flush()
-            time.sleep(0.25)
+            time.sleep(0.12)
             assert proc.poll() is None
 
             frozen_payload = dict(live_payload)

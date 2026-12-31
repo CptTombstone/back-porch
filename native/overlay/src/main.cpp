@@ -122,6 +122,15 @@ struct Palette {
     static D2D1_COLOR_F GraphFrozenScrim(){ return FromHex(0x141417, 0.38f); }
     static D2D1_COLOR_F GraphFrozenBg()  { return FromHex(0x2D2615, 0.92f); }
     static D2D1_COLOR_F GraphFrozenBd()  { return FromHex(0xF5A623, 0.58f); }
+    // Clipped spike indicators (display hitch = red-orange, present-only = warm amber)
+    static D2D1_COLOR_F GraphClipDisplay()     { return FromHex(0xEF4444, 1.00f); }
+    static D2D1_COLOR_F GraphClipDisplayBg()   { return FromHex(0xEF4444, 0.22f); }
+    static D2D1_COLOR_F GraphClipDisplayBd()   { return FromHex(0xEF4444, 0.62f); }
+    static D2D1_COLOR_F GraphClipDisplayText() { return FromHex(0xFCA5A5, 1.00f); }
+    static D2D1_COLOR_F GraphClipPresent()     { return FromHex(0xF59E0B, 1.00f); }
+    static D2D1_COLOR_F GraphClipPresentBg()   { return FromHex(0xF59E0B, 0.20f); }
+    static D2D1_COLOR_F GraphClipPresentBd()   { return FromHex(0xF59E0B, 0.60f); }
+    static D2D1_COLOR_F GraphClipPresentText() { return FromHex(0xFCD34D, 1.00f); }
 };
 
 enum class Corner {
@@ -196,6 +205,10 @@ struct GraphSpec {
     float windowSec = 6.0f;
     float refMs = 0.0f;
     std::wstring refLabel;
+    float yMaxMs = 0.0f;
+    float yMidMs = 0.0f;
+    float clippedPeakMs = 0.0f;
+    std::wstring clippedPeakSource; // L"display" | L"present" | empty
     std::vector<float> pMin;
     std::vector<float> pMax;
     std::vector<float> dMin;
@@ -649,11 +662,14 @@ HudPayload MakeDemoLivePayload(int tick) {
     p.graph.windowSec = 6.0f;
     p.graph.refMs = 2.55f;
     p.graph.refLabel = L"med 2.6 ms";
+    p.graph.yMaxMs = 5.10f;
+    p.graph.yMidMs = 2.55f;
     constexpr size_t kN = 240;
     p.graph.pMin.resize(kN);
     p.graph.pMax.resize(kN);
     p.graph.dMin.resize(kN);
     p.graph.dMax.resize(kN);
+    float peakClip = 0.0f;
     for (size_t i = 0; i < kN; ++i) {
         const size_t idx = i + static_cast<size_t>(tick * 3);
         const float wave = 2.5f + 0.25f * std::sin(static_cast<float>(idx) * 0.14f);
@@ -664,7 +680,12 @@ HudPayload MakeDemoLivePayload(int tick) {
         if (idx % 95 == 40) {
             p.graph.pMax[i] = 19.4f;
             p.graph.dMax[i] = 22.1f;
+            peakClip = std::max(peakClip, 22.1f);
         }
+    }
+    if (peakClip > p.graph.yMaxMs) {
+        p.graph.clippedPeakMs = peakClip;
+        p.graph.clippedPeakSource = L"display";
     }
     return p;
 }
@@ -845,6 +866,21 @@ HudPayload ParseStateJson(const json& j) {
         }
         if (g.contains("ref_label") && g["ref_label"].is_string()) {
             p.graph.refLabel = Utf8ToWide(g["ref_label"].get<std::string>());
+        }
+        if (g.contains("y_max_ms") && g["y_max_ms"].is_number()) {
+            const float ym = g["y_max_ms"].get<float>();
+            if (std::isfinite(ym) && ym > 0.0f) p.graph.yMaxMs = ym;
+        }
+        if (g.contains("y_mid_ms") && g["y_mid_ms"].is_number()) {
+            const float ymid = g["y_mid_ms"].get<float>();
+            if (std::isfinite(ymid) && ymid > 0.0f) p.graph.yMidMs = ymid;
+        }
+        if (g.contains("clipped_peak_ms") && g["clipped_peak_ms"].is_number()) {
+            const float cp = g["clipped_peak_ms"].get<float>();
+            if (std::isfinite(cp) && cp > 0.0f) p.graph.clippedPeakMs = cp;
+        }
+        if (g.contains("clipped_peak_source") && g["clipped_peak_source"].is_string()) {
+            p.graph.clippedPeakSource = Utf8ToWide(LowerAscii(g["clipped_peak_source"].get<std::string>()));
         }
         ReadFloatArray(g, "p_min", p.graph.pMin);
         ReadFloatArray(g, "p_max", p.graph.pMax);
@@ -1593,59 +1629,39 @@ private:
         return plan;
     }
 
-    static float SnapGraphCeiling(float desiredMs) {
-        constexpr float kTicks[] = {10.0f, 16.7f, 20.0f, 33.3f, 50.0f, 100.0f, 150.0f, 200.0f};
-        for (float t : kTicks) {
-            if (desiredMs <= t) return t;
-        }
-        return std::ceil(desiredMs / 50.0f) * 50.0f;
-    }
-
     static std::wstring FormatAxisMs(float ms) {
         wchar_t buf[24]{};
-        const float rounded = std::round(ms);
-        if (std::fabs(ms - rounded) < 0.08f) {
-            std::swprintf(buf, std::size(buf), L"%.0f ms", rounded);
-        } else {
+        if (ms < 20.0f) {
             std::swprintf(buf, std::size(buf), L"%.1f ms", ms);
+        } else {
+            std::swprintf(buf, std::size(buf), L"%.0f ms", std::round(ms));
         }
         return std::wstring(buf);
     }
 
-    void UpdateGraphYScale(const GraphSpec& g) {
-        if (g.frozen && m_graphYInitialized) {
-            return;
+    static std::wstring FormatClippedPeakLabel(float ms) {
+        wchar_t buf[32]{};
+        if (ms >= 100.0f) {
+            std::swprintf(buf, std::size(buf), L"\u25B2 %.0f ms", std::round(ms));
+        } else {
+            std::swprintf(buf, std::size(buf), L"\u25B2 %.1f ms", ms);
         }
-        float peakMs = g.refMs;
-        for (float v : g.pMax) {
-            if (v > peakMs) peakMs = v;
-        }
-        for (float v : g.dMax) {
-            if (v > peakMs) peakMs = v;
-        }
-        const float desired = std::max(peakMs * 1.15f, 8.0f);
-        const float targetTick = SnapGraphCeiling(desired);
+        return std::wstring(buf);
+    }
 
-        if (!m_graphYInitialized || targetTick > m_graphYMax) {
-            // Expand ceiling immediately on any new spike
-            m_graphYMax = targetTick;
-            m_graphYInitialized = true;
-            m_graphPeakHoldFrames = 12; // ~1.5s hold at 8 Hz before smooth decay
-        } else if (targetTick < m_graphYMax) {
-            if (m_graphPeakHoldFrames > 0) {
-                --m_graphPeakHoldFrames;
-            } else {
-                m_graphYMax += (targetTick - m_graphYMax) * 0.14f;
-                if (std::fabs(m_graphYMax - targetTick) < 0.35f) {
-                    m_graphYMax = targetTick;
-                }
-            }
+    float ResolveGraphYMax(const GraphSpec& g) const {
+        if (g.yMaxMs > 0.0f && std::isfinite(g.yMaxMs)) {
+            return std::max(4.0f, g.yMaxMs);
         }
+        if (g.refMs > 0.0f && std::isfinite(g.refMs)) {
+            return std::max(4.0f, 2.0f * g.refMs);
+        }
+        return 16.67f;
     }
 
     void DrawFrametimeGraph(float x, float y, float w, float h, const GraphSpec& g) {
-        UpdateGraphYScale(g);
-        const float yMax = std::max(10.0f, m_graphYMax);
+        const float yMax = ResolveGraphYMax(g);
+        const float yMid = (g.yMidMs > 0.0f && std::isfinite(g.yMidMs)) ? g.yMidMs : (yMax * 0.5f);
 
         const D2D1_ROUNDED_RECT boxRect = D2D1::RoundedRect(
             D2D1::RectF(x + 0.5f, y + 0.5f, x + w - 0.5f, y + h - 0.5f),
@@ -1656,55 +1672,82 @@ private:
         m_brush->SetColor(Palette::GraphBorder());
         m_d2dContext->DrawRoundedRectangle(boxRect, m_brush.Get(), 1.0f);
 
-        constexpr float kAxisRightW = 38.0f;
+        constexpr float kAxisRightW = 42.0f;
         const float plotL = x + 5.0f;
         const float plotR = x + w - kAxisRightW;
-        const float plotT = y + 13.0f;
-        const float plotB = y + h - 4.0f;
+        const float plotT = y + 16.0f;
+        const float plotB = y + h - 5.0f;
         const float plotW = std::max(1.0f, plotR - plotL);
         const float plotH = std::max(1.0f, plotB - plotT);
+
+        // Optional right-aligned transient clipped-peak badge in graph header strip
+        float headerRightLimit = x + w - 4.0f;
+        if (g.clippedPeakMs > yMax && !g.clippedPeakSource.empty()) {
+            const bool isDisp = (g.clippedPeakSource == L"display");
+            const std::wstring peakTxt = FormatClippedPeakLabel(g.clippedPeakMs);
+            const float txtW = std::ceil(MeasureTextWidth(peakTxt, m_fmtGraphBadge.Get()));
+            const float pillW = std::min(96.0f, txtW + 10.0f);
+            const float pillH = 12.5f;
+            const float pillX = (x + w - 4.0f) - pillW;
+            const float pillY = y + 2.0f;
+            DrawPill(
+                pillX,
+                pillY,
+                pillW,
+                pillH,
+                peakTxt,
+                isDisp ? Palette::GraphClipDisplayBg() : Palette::GraphClipPresentBg(),
+                isDisp ? Palette::GraphClipDisplayBd() : Palette::GraphClipPresentBd(),
+                isDisp ? Palette::GraphClipDisplayText() : Palette::GraphClipPresentText(),
+                false,
+                isDisp ? Palette::GraphClipDisplay() : Palette::GraphClipPresent(),
+                m_fmtGraphBadge.Get(),
+                4.5f);
+            headerRightLimit = pillX - 5.0f;
+        }
 
         // Top-left compact legend: Present (blue) + Display (white) + optional ref median
         float lx = plotL;
         m_brush->SetColor(Palette::GraphPresent());
-        m_d2dContext->FillRectangle(D2D1::RectF(lx, y + 4.5f, lx + 6.0f, y + 8.5f), m_brush.Get());
+        m_d2dContext->FillRectangle(D2D1::RectF(lx, y + 6.0f, lx + 6.0f, y + 10.0f), m_brush.Get());
         lx += 8.0f;
         m_brush->SetColor(Palette::TextMuted());
         m_d2dContext->DrawTextW(
             L"Present", 7, m_fmtGraphLegend.Get(),
-            D2D1::RectF(lx, y + 1.0f, lx + 40.0f, y + 12.0f), m_brush.Get());
+            D2D1::RectF(lx, y + 2.0f, lx + 40.0f, y + 14.0f), m_brush.Get());
         lx += 40.0f;
 
         m_brush->SetColor(Palette::GraphDisplay());
-        m_d2dContext->FillRectangle(D2D1::RectF(lx, y + 4.5f, lx + 6.0f, y + 8.5f), m_brush.Get());
+        m_d2dContext->FillRectangle(D2D1::RectF(lx, y + 6.0f, lx + 6.0f, y + 10.0f), m_brush.Get());
         lx += 8.0f;
         m_brush->SetColor(Palette::TextMuted());
         m_d2dContext->DrawTextW(
             L"Display", 7, m_fmtGraphLegend.Get(),
-            D2D1::RectF(lx, y + 1.0f, lx + 42.0f, y + 12.0f), m_brush.Get());
+            D2D1::RectF(lx, y + 2.0f, lx + 42.0f, y + 14.0f), m_brush.Get());
         lx += 44.0f;
 
-        if (!g.refLabel.empty()) {
+        if (!g.refLabel.empty() && lx + 12.0f < headerRightLimit) {
             m_brush->SetColor(Palette::TextSubtle());
             m_d2dContext->DrawTextW(
                 g.refLabel.c_str(),
                 static_cast<UINT32>(g.refLabel.size()),
                 m_fmtGraphLegend.Get(),
-                D2D1::RectF(lx, y + 1.0f, plotR - 2.0f, y + 12.0f),
+                D2D1::RectF(lx, y + 2.0f, headerRightLimit, y + 14.0f),
                 m_brush.Get(),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
 
-        // Right-side compact Y-axis ticks (ceiling, midpoint, floor)
+        // Right-side compact Y-axis ticks (ceiling, 50% center median, floor)
         const std::wstring topLbl = FormatAxisMs(yMax);
-        const std::wstring midLbl = FormatAxisMs(yMax * 0.5f);
+        const std::wstring midLbl = FormatAxisMs(yMid);
+        const float centerY = plotT + plotH * 0.5f;
         m_brush->SetColor(Palette::GraphAxisText());
         m_d2dContext->DrawTextW(
             topLbl.c_str(), static_cast<UINT32>(topLbl.size()), m_fmtGraphAxis.Get(),
             D2D1::RectF(plotR + 2.0f, plotT - 5.0f, x + w - 4.0f, plotT + 7.0f), m_brush.Get());
         m_d2dContext->DrawTextW(
             midLbl.c_str(), static_cast<UINT32>(midLbl.size()), m_fmtGraphAxis.Get(),
-            D2D1::RectF(plotR + 2.0f, plotT + plotH * 0.5f - 6.0f, x + w - 4.0f, plotT + plotH * 0.5f + 6.0f), m_brush.Get());
+            D2D1::RectF(plotR + 2.0f, centerY - 6.0f, x + w - 4.0f, centerY + 6.0f), m_brush.Get());
         m_d2dContext->DrawTextW(
             L"0", 1, m_fmtGraphAxis.Get(),
             D2D1::RectF(plotR + 2.0f, plotB - 9.0f, x + w - 4.0f, plotB + 3.0f), m_brush.Get());
@@ -1718,7 +1761,7 @@ private:
             D2D1::RectF(plotL, plotT, plotR, plotB),
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-        // Subtle horizontal guides (25%, 50%, 75%) so frametime variances read cleanly across the taller plot
+        // Faint 25% & 75% guides + crisp 50% center median guide
         m_brush->SetColor(WithAlpha(Palette::GraphGrid(), 0.14f));
         for (float frac : {0.25f, 0.75f}) {
             const float gy = std::floor(plotT + plotH * frac) + 0.5f;
@@ -1729,25 +1772,27 @@ private:
                 0.75f,
                 m_dashedStroke.Get());
         }
-        m_brush->SetColor(WithAlpha(Palette::GraphGrid(), 0.24f));
-        const float midY = std::floor(plotT + plotH * 0.5f) + 0.5f;
+        m_brush->SetColor(WithAlpha(Palette::GraphGrid(), 0.42f));
+        const float midY = std::floor(centerY) + 0.5f;
         m_d2dContext->DrawLine(
             D2D1::Point2F(plotL, midY),
             D2D1::Point2F(plotR, midY),
             m_brush.Get(),
-            0.75f,
+            1.0f,
             m_dashedStroke.Get());
 
-        // Dashed horizontal reference line (rolling median frametime)
+        // Optional secondary median guide when Frame Gen shifts Display median off the 50% center line
         if (g.refMs > 0.0f && g.refMs < yMax) {
             const float refY = std::floor(mapY(g.refMs)) + 0.5f;
-            m_brush->SetColor(Palette::GraphGrid());
-            m_d2dContext->DrawLine(
-                D2D1::Point2F(plotL, refY),
-                D2D1::Point2F(plotR, refY),
-                m_brush.Get(),
-                1.0f,
-                m_dashedStroke.Get());
+            if (std::fabs(refY - midY) > 3.0f) {
+                m_brush->SetColor(WithAlpha(Palette::GraphGrid(), 0.28f));
+                m_d2dContext->DrawLine(
+                    D2D1::Point2F(plotL, refY),
+                    D2D1::Point2F(plotR, refY),
+                    m_brush.Get(),
+                    0.85f,
+                    m_dashedStroke.Get());
+            }
         }
 
         const size_t nBuckets = std::max({g.pMax.size(), g.dMax.size(), static_cast<size_t>(1)});
@@ -1770,12 +1815,12 @@ private:
                 const float cx = plotL + (static_cast<float>(i) + 0.5f) * stepX;
                 const float yHi = mapY(hi);
                 const float yLo = mapY(lo);
-                const float yMid = 0.5f * (yHi + yLo);
+                const float yMidPt = 0.5f * (yHi + yLo);
 
                 if (hasPrev && (i - prevIdx) <= 4) {
                     m_d2dContext->DrawLine(
                         D2D1::Point2F(prevX, prevY),
-                        D2D1::Point2F(cx, yMid),
+                        D2D1::Point2F(cx, yMidPt),
                         m_brush.Get(),
                         lineW);
                 }
@@ -1787,7 +1832,7 @@ private:
                         spanW);
                 }
                 prevX = cx;
-                prevY = yMid;
+                prevY = yMidPt;
                 prevIdx = i;
                 hasPrev = true;
             }
@@ -1797,6 +1842,21 @@ private:
         drawSeries(g.pMin, g.pMax, Palette::GraphPresent(), 1.15f, 1.35f);
         // Pass 2 (in front): Display Frametime in crisp white (#FFFFFF)
         drawSeries(g.dMin, g.dMax, Palette::GraphDisplay(), 1.30f, 1.50f);
+
+        // Pass 3 (top border): Per-column clipped spike cap pips (never overflow above plotT)
+        const float pipHalfW = std::max(1.4f, stepX * 0.65f);
+        for (size_t i = 0; i < nBuckets; ++i) {
+            const bool dispClip = (i < g.dMax.size() && g.dMax[i] > yMax);
+            const bool presClip = (i < g.pMax.size() && g.pMax[i] > yMax);
+            if (!dispClip && !presClip) continue;
+            const float cx = plotL + (static_cast<float>(i) + 0.5f) * stepX;
+            const float pipL = std::max(plotL, cx - pipHalfW);
+            const float pipR = std::min(plotR, cx + pipHalfW);
+            m_brush->SetColor(dispClip ? Palette::GraphClipDisplay() : Palette::GraphClipPresent());
+            m_d2dContext->FillRectangle(
+                D2D1::RectF(pipL, plotT, pipR, plotT + 2.5f),
+                m_brush.Get());
+        }
 
         m_d2dContext->PopAxisAlignedClip();
 
@@ -2194,7 +2254,7 @@ private:
         }
 
         if (batch.hasState) {
-            // Preserve last plotted samples if a frozen state omits bucket arrays
+            // Preserve last plotted samples & scale metadata if a frozen state omits bucket arrays
             if (batch.state.graph.enabled && batch.state.graph.frozen &&
                 batch.state.graph.dMax.empty() && batch.state.graph.pMax.empty() &&
                 m_payload.graph.enabled) {
@@ -2206,9 +2266,14 @@ private:
                     batch.state.graph.refMs = m_payload.graph.refMs;
                     batch.state.graph.refLabel = m_payload.graph.refLabel;
                 }
-            } else if (!batch.state.graph.enabled) {
-                m_graphYInitialized = false;
-                m_graphPeakHoldFrames = 0;
+                if (batch.state.graph.yMaxMs <= 0.0f) {
+                    batch.state.graph.yMaxMs = m_payload.graph.yMaxMs;
+                    batch.state.graph.yMidMs = m_payload.graph.yMidMs;
+                }
+                if (batch.state.graph.clippedPeakMs <= 0.0f) {
+                    batch.state.graph.clippedPeakMs = m_payload.graph.clippedPeakMs;
+                    batch.state.graph.clippedPeakSource = m_payload.graph.clippedPeakSource;
+                }
             }
             m_payload = std::move(batch.state);
             needRender = true;
@@ -2412,9 +2477,6 @@ private:
     HudPayload m_payload;
     int m_demoShots = 18;
     int m_demoLiveTick = 0;
-    float m_graphYMax = 20.0f;
-    bool m_graphYInitialized = false;
-    int m_graphPeakHoldFrames = 0;
 
     HINSTANCE m_hInstance = nullptr;
     HWND m_hwnd = nullptr;

@@ -12,6 +12,8 @@ from capture.overlay_client import (
     NativeOverlayClient,
     OverlayConfig,
     build_overlay_live_stats,
+    build_overlay_stats_and_warning_from_run,
+    build_pso_warning_banner,
 )
 from capture.overlay_live import (
     DEFAULT_GRAPH_REFRESH_HZ,
@@ -21,7 +23,10 @@ from capture.overlay_live import (
     MAX_GRAPH_REFRESH_HZ,
     MIN_GRAPH_REFRESH_HZ,
     PassivePresentMonLiveStream,
+    SmoothYScaleTracker,
     clamp_overlay_graph_hz,
+    compute_target_y_max,
+    compute_visible_clipped_peak,
     migrate_overlay_settings,
     resolve_overlay_runtime_state,
 )
@@ -727,8 +732,8 @@ class TestPresentMonSDKBlobUnpacking:
 
         frames = client.consume_frames()
         assert len(frames) == 2
-        assert frames[0] == (10.006, 5.8, 6.06, 14.2, "Hardware Composed: Independent Flip", 0x1234ABCD)
-        assert frames[1] == (10.012, 5.9, None, 18.5, "Hardware Composed: Independent Flip", 0x1234ABCD)
+        assert frames[0] == (10.006, 5.8, 6.06, 14.2, "Hardware Composed: Independent Flip", 0x1234ABCD, 0, 0.0)
+        assert frames[1] == (10.012, 5.9, None, 18.5, "Hardware Composed: Independent Flip", 0x1234ABCD, 0, 0.0)
 
     def test_batched_etw_flushes_with_qpc_timestamps_have_zero_gaps(self) -> None:
         # Simulate 4 ETW batches spaced 250 ms apart, each delivering 40 frames at 160 FPS (6.25 ms)
@@ -808,8 +813,18 @@ class TestPresentMonSDKBlobUnpacking:
         frames = client.consume_frames()
         assert len(frames) == 50
         buf = LiveFrametimeRingBuffer(window_s=6.0, bucket_count=240)
-        for ts_s, p_ms, d_ms, pc_ms, pm_str, _sc in frames:
-            buf.push_frame(pid=4242, exe_name="hl2.exe", ts_s=ts_s, present_ms=p_ms, display_ms=d_ms, pc_latency_ms=pc_ms, present_mode=pm_str)
+        for ts_s, p_ms, d_ms, pc_ms, pm_str, _sc, pso_cnt, pso_ms in frames:
+            buf.push_frame(
+                pid=4242,
+                exe_name="hl2.exe",
+                ts_s=ts_s,
+                present_ms=p_ms,
+                display_ms=d_ms,
+                pc_latency_ms=pc_ms,
+                present_mode=pm_str,
+                pso_compile_count=pso_cnt,
+                pso_compile_ms=pso_ms,
+            )
 
         graph = buf.snapshot_graph_payload(now_s=None)
         # 50 * 6.1 ms = 305 ms -> spans ~12-13 contiguous 25 ms buckets (NOT 1 wiped bucket!)
@@ -1015,6 +1030,234 @@ class TestGraphUpdateRateConfig:
             assert stream.hz_updates[-1] == 45
         finally:
             mgr.shutdown()
+
+
+class TestMedianCenteredYScaleAndClippedSpikes:
+    def test_compute_target_y_max_non_fg_fg_floor_and_fallbacks(self) -> None:
+        # Steady non-FG trace: display_med sits at exact 50% vertical height
+        assert compute_target_y_max(6.1, 6.1) == pytest.approx(12.2, abs=1e-6)
+        assert compute_target_y_max(6.1, 6.5) == pytest.approx(12.2, abs=1e-6)
+
+        # Frame Gen split (4x FG: Display 4.0 ms, Present 16.0 ms -> max(8.0, 1.35 * 16.0 = 21.6))
+        assert compute_target_y_max(4.0, 16.0) == pytest.approx(21.6, abs=1e-6)
+        # 2x FG (Display 6.0 ms, Present 12.0 ms -> max(12.0, 1.35 * 12.0 = 16.2))
+        assert compute_target_y_max(6.0, 12.0) == pytest.approx(16.2, abs=1e-6)
+
+        # Ultra-high FPS menu respects min_y_max_ms=4.0 floor
+        assert compute_target_y_max(1.2, 1.2) == pytest.approx(4.0, abs=1e-6)
+
+        # Present-only and empty fallbacks
+        assert compute_target_y_max(None, 8.0) == pytest.approx(16.0, abs=1e-6)
+        assert compute_target_y_max(None, None) == pytest.approx(16.67, abs=1e-6)
+
+    def test_smooth_y_scale_tracker_snap_deadband_glide_and_reset(self) -> None:
+        tracker = SmoothYScaleTracker(tau_s=1.2, deadband_ratio=0.015, min_y_max_ms=4.0)
+
+        # Instant snap on first update (never slowly ramping up from 0)
+        y0 = tracker.update(12.2, now_s=100.0)
+        assert y0 == pytest.approx(12.2, abs=1e-6)
+
+        # Micro-jitter deadband (< 1.5% fluctuation holds y_max_ms completely constant)
+        for delta in (0.05, -0.08, 0.12, -0.15):
+            assert tracker.update(12.2 + delta, dt_s=0.125) == pytest.approx(12.2, abs=1e-6)
+
+        # Sustained shift from 6.1 ms (y_max=12.2) to 12.5 ms (y_max=25.0) glides smoothly without overshoot
+        vals: list[float] = []
+        prev = y0
+        for _ in range(30):
+            cur = tracker.update(25.0, dt_s=0.2)
+            assert cur >= prev
+            assert cur <= 25.0
+            vals.append(cur)
+            prev = cur
+        # After 1.2 s (6 steps of 0.2 s), EMA covers ~63.2% of gap -> ~20.3 ms
+        assert vals[5] == pytest.approx(12.2 + (1.0 - 2.718281828 ** -1.0) * (25.0 - 12.2), abs=0.1)
+        # After 6.0 s (30 steps), converged closely toward 25.0 ms
+        assert vals[-1] > 24.5
+
+        # Reset (PID switch) snaps instantly to the new game's target
+        tracker.reset()
+        assert tracker.value is None
+        assert tracker.update(8.0, now_s=200.0) == pytest.approx(8.0, abs=1e-6)
+
+    def test_ring_buffer_outlier_immunity_and_clipped_peak_lifecycle(self) -> None:
+        clock = _FakeClock(100.0)
+        buf = LiveFrametimeRingBuffer(window_s=6.0, bucket_count=240, clock=clock)
+
+        # 1. Steady 164 FPS (6.1 ms) baseline + ONE massive 75.0 ms single-frame display spike
+        t = 100.0
+        for i in range(60):
+            d_ft = 75.0 if i == 30 else 6.1
+            p_ft = 22.0 if i == 30 else 6.1
+            buf.push_frame(
+                pid=4242,
+                exe_name="DS2.exe",
+                ts_s=t + i * 0.0061,
+                present_ms=p_ft,
+                display_ms=d_ft,
+                present_mode="Hardware Composed: Independent Flip",
+            )
+
+        g1 = buf.snapshot_graph_payload(now_s=t + 60 * 0.0061)
+        # Outlier immunity: y_max_ms stays anchored at 2 * median (~12.2 ms), NOT blown out to 75 ms!
+        assert g1["y_max_ms"] == pytest.approx(12.2, abs=0.15)
+        assert g1["y_mid_ms"] == pytest.approx(6.1, abs=0.1)
+        assert g1["clipped_peak_ms"] == pytest.approx(75.0, abs=0.01)
+        assert g1["clipped_peak_source"] == "display"
+
+        # 2. Advance past the 6.0 s rolling window with steady 6.1 ms frames -> spike scrolls off & clears
+        t2 = t + 6.4
+        for i in range(40):
+            buf.push_frame(
+                pid=4242,
+                exe_name="DS2.exe",
+                ts_s=t2 + i * 0.0061,
+                present_ms=6.1,
+                display_ms=6.1,
+                present_mode="Hardware Composed: Independent Flip",
+            )
+        g2 = buf.snapshot_graph_payload(now_s=t2 + 40 * 0.0061)
+        assert g2["y_max_ms"] == pytest.approx(12.2, abs=0.15)
+        assert g2["clipped_peak_ms"] is None
+        assert g2["clipped_peak_source"] is None
+
+        # 3. Present-only 20.0 ms spike (while Display stays smooth at 6.1 ms) -> source == "present"
+        t3 = t2 + 0.3
+        buf.push_frame(
+            pid=4242,
+            exe_name="DS2.exe",
+            ts_s=t3,
+            present_ms=20.0,
+            display_ms=6.1,
+            present_mode="Hardware Composed: Independent Flip",
+        )
+        g3 = buf.snapshot_graph_payload(now_s=t3)
+        assert g3["y_max_ms"] == pytest.approx(12.2, abs=0.15)
+        assert g3["clipped_peak_ms"] == pytest.approx(20.0, abs=0.01)
+        assert g3["clipped_peak_source"] == "present"
+
+        # 4. Direct helper edge check: display clip takes priority over higher/lower present clip
+        pk, src = compute_visible_clipped_peak([6.1, 18.0, 6.1], [6.1, 24.5, 6.1], 12.2)
+        assert pk == pytest.approx(24.5, abs=0.01)
+        assert src == "display"
+
+
+class TestOverlayPsoCompileWarnings:
+    def test_live_sdk_unpacks_pso_uint64_and_ring_window_evicts_cleanly(self, tmp_path: Path) -> None:
+        import ctypes
+        import struct
+        from capture.overlay_live import (
+            _PM_METRIC_BETWEEN_DISPLAY_CHANGE,
+            _PM_METRIC_BETWEEN_PRESENTS,
+            _PM_METRIC_DROPPED_FRAMES,
+            _PM_METRIC_PRESENT_MODE,
+            _PM_METRIC_PRESENT_START_TIME,
+            _PM_METRIC_PSO_COMPILE_COUNT,
+            _PM_METRIC_PSO_COMPILE_TIME,
+            _PM_METRIC_SWAP_CHAIN_ADDRESS,
+            _PresentMonSDKClient,
+        )
+
+        stride = 64
+        offsets = {
+            _PM_METRIC_SWAP_CHAIN_ADDRESS: 0,
+            _PM_METRIC_PRESENT_START_TIME: 8,
+            _PM_METRIC_BETWEEN_PRESENTS: 16,
+            _PM_METRIC_BETWEEN_DISPLAY_CHANGE: 24,
+            _PM_METRIC_PRESENT_MODE: 32,
+            _PM_METRIC_DROPPED_FRAMES: 40,
+            _PM_METRIC_PSO_COMPILE_COUNT: 48,
+            _PM_METRIC_PSO_COMPILE_TIME: 56,
+        }
+
+        class _PsoDll:
+            def __init__(self) -> None:
+                self.done = False
+
+            def pmConsumeFrames(self, _fq: Any, _pid: int, buf: Any, num_ptr: Any) -> int:
+                if self.done:
+                    num_ptr._obj.value = 0
+                    return 0
+                self.done = True
+                mv = memoryview(buf).cast("B")
+                struct.pack_into("<Q", mv, 0, 0xAAAA)
+                struct.pack_into("<d", mv, 8, 100000.0)
+                struct.pack_into("<d", mv, 16, 6.1)
+                struct.pack_into("<d", mv, 24, 6.1)
+                struct.pack_into("<i", mv, 32, 8)
+                struct.pack_into("<?", mv, 40, False)
+                struct.pack_into("<Q", mv, 48, 42)
+                struct.pack_into("<d", mv, 56, 18.4)
+                num_ptr._obj.value = 1
+                return 0
+
+        client = _PresentMonSDKClient(tmp_path / "PresentMonAPI2Loader.dll")
+        client._dll = _PsoDll()
+        client._session = ctypes.c_void_p(1)
+        client._frame_query = ctypes.c_void_p(2)
+        client._blob_size = stride
+        client._offsets = offsets
+        client._tracked_pid = 4242
+        client._blob_buf = ctypes.create_string_buffer(stride * 4)
+
+        frames = client.consume_frames()
+        assert len(frames) == 1
+        assert frames[0][6] == 42
+        assert frames[0][7] == pytest.approx(18.4, abs=1e-4)
+
+        buf = LiveFrametimeRingBuffer(window_s=6.0, bucket_count=240)
+        ts_s, p_ms, d_ms, pc_ms, pm_str, _sc, pso_cnt, pso_ms = frames[0]
+        buf.push_frame(
+            pid=4242,
+            exe_name="DS2.exe",
+            ts_s=ts_s,
+            present_ms=p_ms,
+            display_ms=d_ms,
+            present_mode=pm_str,
+            pso_compile_count=pso_cnt,
+            pso_compile_ms=pso_ms,
+        )
+        s1 = buf.summary(now_s=ts_s)
+        assert s1["pso_compile_count"] == 42
+        assert s1["pso_compile_ms"] == pytest.approx(18.4, abs=0.01)
+
+        live_banner = build_pso_warning_banner(s1["pso_compile_count"], s1["pso_compile_ms"], live=True)
+        assert live_banner is not None
+        assert live_banner["text"] == "PSO COMPILING · 42 shaders (18.4 ms)"
+
+        # Advance > 6.0 s with clean frames -> PSO count scrolls off & banner clears!
+        buf.push_frame(pid=4242, exe_name="DS2.exe", ts_s=ts_s + 6.5, present_ms=6.1, display_ms=6.1)
+        s2 = buf.summary(now_s=ts_s + 6.5)
+        assert s2["pso_compile_count"] == 0
+        assert build_pso_warning_banner(s2["pso_compile_count"], s2["pso_compile_ms"], live=True) is None
+
+    def test_saved_run_pso_warning_standalone_and_combined_with_mpo(self) -> None:
+        # Clean MPO + 2,076 PSO compiles -> amber PSO banner
+        run_pso = {
+            "framerate_stats": {"geomean_ft_ms": 6.10, "p99_ft_ms": 11.40},
+            "frame_time": {
+                "present_mode": "Hardware Composed: Independent Flip",
+                "pso_compile_count": 2076,
+            },
+        }
+        _stats, warn = build_overlay_stats_and_warning_from_run(run_pso)
+        assert warn is not None
+        assert "2,076 shader PSO compile(s) during capture" in warn["text"]
+
+        # Composed: Flip + 2,076 PSO compiles -> combined warning preserves both
+        run_both = {
+            "framerate_stats": {"geomean_ft_ms": 6.10, "p99_ft_ms": 11.40},
+            "frame_time": {
+                "present_mode": "Composed: Flip",
+                "pso_compile_count": 2076,
+            },
+        }
+        _stats2, warn2 = build_overlay_stats_and_warning_from_run(run_both)
+        assert warn2 is not None
+        assert "MPO FALLBACK" in warn2["text"]
+        assert "2,076 PSO compiles" in warn2["text"]
+
+
 
 
 

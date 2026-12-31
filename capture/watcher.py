@@ -38,6 +38,7 @@ from capture.overlay_client import (
     build_overlay_state_payload,
     build_overlay_stats_and_warning_from_run,
     build_overlay_stats_from_run,
+    build_pso_warning_banner,
     build_setup_change_warning_banner,
     clamp_overlay_graph_hz,
     clamp_overlay_scale,
@@ -2316,6 +2317,14 @@ class CaptureManager:
                     stats = build_overlay_live_stats(live_summary, hwinfo_gpu=hw_gpu)
             elif status == "LIVE":
                 stats = build_overlay_live_stats(live_summary, hwinfo_gpu=hw_gpu)
+
+            # Surface live PresentMon shader PSO compile warning (during LIVE, ARMED, or Keep-Live capture)
+            if warning_banner is None and status in ("LIVE", "ARMED", "CAPTURING") and live_summary.get("pso_compile_count"):
+                warning_banner = build_pso_warning_banner(
+                    live_summary.get("pso_compile_count"),
+                    live_summary.get("pso_compile_ms"),
+                    live=True,
+                )
 
             if is_capturing:
                 with self._overlay_cache_lock:

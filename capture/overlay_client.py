@@ -521,6 +521,42 @@ def build_mpo_warning_banner(
     }
 
 
+def build_pso_warning_banner(
+    pso_count: int | None,
+    pso_ms: float | None = None,
+    *,
+    live: bool = False,
+) -> dict[str, str] | None:
+    """Return a styled amber warning banner dict when PresentMon reports shader PSO compilations."""
+    try:
+        cnt = int(pso_count or 0)
+    except (TypeError, ValueError):
+        cnt = 0
+    if cnt <= 0:
+        return None
+    ms_val: float | None = None
+    if pso_ms is not None:
+        try:
+            cand = float(pso_ms)
+            if cand > 0.0:
+                ms_val = cand
+        except (TypeError, ValueError):
+            ms_val = None
+
+    if live:
+        noun = "shader" if cnt == 1 else "shaders"
+        ms_part = f" ({ms_val:.1f} ms)" if ms_val is not None else ""
+        txt = f"PSO COMPILING \u00b7 {cnt:,} {noun}{ms_part}"
+    else:
+        txt = f"PSO COMPILE \u00b7 {cnt:,} shader PSO compile(s) during capture"
+    return {
+        "text": txt,
+        "bg": OVERLAY_WARNING_BANNER_STYLE["bg"],
+        "border": OVERLAY_WARNING_BANNER_STYLE["border"],
+        "fg": OVERLAY_WARNING_BANNER_STYLE["fg"],
+    }
+
+
 def build_overlay_stats_and_warning_from_run(
     run_summary: dict[str, Any] | None = None,
     *,
@@ -572,6 +608,21 @@ def build_overlay_stats_and_warning_from_run(
         else (OVERLAY_STAT_COLORS["warn"] if pm_status == "warn" else OVERLAY_STAT_COLORS["muted"])
     )
     warning_banner = build_mpo_warning_banner(raw_pm_mode, eff_counts)
+    pm_ft = rs.get("pm_frametime") if isinstance(rs.get("pm_frametime"), dict) else {}
+    raw_pso_cnt = ft.get("pso_compile_count")
+    if raw_pso_cnt is None:
+        raw_pso_cnt = pm_ft.get("pso_compile_count")
+    if raw_pso_cnt is None:
+        raw_pso_cnt = rs.get("pso_compile_count")
+    pso_banner = build_pso_warning_banner(raw_pso_cnt, live=False)
+    if pso_banner is not None:
+        if warning_banner is None:
+            warning_banner = pso_banner
+        else:
+            warning_banner = {
+                **warning_banner,
+                "text": f"{warning_banner['text']} \u00b7 {int(raw_pso_cnt):,} PSO compiles",
+            }
 
     # OSLTT summary fields
     e2e_avg = os_sum.get("e2e_geomean_ms") or os_sum.get("e2e_avg_ms")

@@ -595,13 +595,15 @@ OVERLAY_STATUS_STYLES: dict[str, dict[str, str]] = {
 }
 
 OVERLAY_GRAPH_COLORS: dict[str, str] = {
-    "present":   "#2E86DE",  # Back Porch blue (Present Frametime — drawn behind)
-    "display":   "#FFFFFF",  # Crisp white (Display Frametime — drawn in front)
-    "bg":        "#141417F0",
-    "border":    "#323238",
-    "grid":      "#6E6E7873",
-    "axis_text": "#8E8E98",
-    "frozen_fg": "#FCD34D",
+    "present":      "#2E86DE",  # Back Porch blue (Present Frametime — drawn behind)
+    "display":      "#FFFFFF",  # Crisp white (Display Frametime — drawn in front)
+    "bg":           "#141417F0",
+    "border":       "#323238",
+    "grid":         "#6E6E7873",
+    "axis_text":    "#8E8E98",
+    "frozen_fg":    "#FCD34D",
+    "clip_display": "#EF4444",  # Bright red-orange clip pip & badge (real display hitch)
+    "clip_present": "#F59E0B",  # Warm amber clip pip & badge (present-only spike)
 }
 
 OVERLAY_SOURCE_COLORS: dict[str, str] = {

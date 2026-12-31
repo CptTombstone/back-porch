@@ -470,6 +470,152 @@ class Foreground3DTracker:
 
 
 # ---------------------------------------------------------------------------
+# Median-Centered Y-Axis Auto-Scaling & Clipped-Peak Detection
+# ---------------------------------------------------------------------------
+
+DEFAULT_Y_MAX_FALLBACK_MS = 16.67
+
+
+def compute_target_y_max(
+    display_med_ms: float | None,
+    present_med_ms: float | None,
+    *,
+    min_y_max_ms: float = 4.0,
+    fg_split_ratio: float = 1.15,
+    fg_present_headroom: float = 1.35,
+) -> float:
+    """Resolve the steady-state linear Y-axis ceiling strictly from rolling medians.
+
+    - Steady non-FG gameplay: `2.0 * display_med_ms` so the steady-state trace sits at exact 50%
+      vertical height and the top edge acts as an intuitive 2x frame-drop threshold.
+    - Frame Gen split (`present_med_ms > display_med_ms * fg_split_ratio`): ensures steady-state
+      blue Present bars fit cleanly with `fg_present_headroom * present_med_ms` headroom while
+      outlier hitches still clip cleanly.
+    - Outlier hitches (raw bucket maxes) are NEVER used as inputs here.
+    """
+    d_med = (
+        float(display_med_ms)
+        if (display_med_ms is not None and math.isfinite(float(display_med_ms)) and float(display_med_ms) > 0.0)
+        else None
+    )
+    p_med = (
+        float(present_med_ms)
+        if (present_med_ms is not None and math.isfinite(float(present_med_ms)) and float(present_med_ms) > 0.0)
+        else None
+    )
+
+    if d_med is not None:
+        base = 2.0 * d_med
+        if p_med is not None and p_med > d_med * float(fg_split_ratio):
+            target = max(base, float(fg_present_headroom) * p_med)
+        else:
+            target = base
+    elif p_med is not None:
+        target = 2.0 * p_med
+    else:
+        target = DEFAULT_Y_MAX_FALLBACK_MS
+
+    return max(float(target), float(min_y_max_ms))
+
+
+class SmoothYScaleTracker:
+    """Time-constant EMA smoother for `y_max_ms` with instant startup/reset and label deadband."""
+
+    def __init__(
+        self,
+        *,
+        tau_s: float = 1.2,
+        deadband_ratio: float = 0.015,
+        min_y_max_ms: float = 4.0,
+    ) -> None:
+        self.tau_s = max(0.05, float(tau_s))
+        self.deadband_ratio = max(0.0, float(deadband_ratio))
+        self.min_y_max_ms = max(0.5, float(min_y_max_ms))
+        self._y_max_ms: float | None = None
+        self._last_ts_s: float | None = None
+
+    @property
+    def value(self) -> float | None:
+        return self._y_max_ms
+
+    def reset(self) -> None:
+        self._y_max_ms = None
+        self._last_ts_s = None
+
+    def update(
+        self,
+        target_y_max_ms: float,
+        *,
+        now_s: float | None = None,
+        dt_s: float | None = None,
+    ) -> float:
+        raw_t = float(target_y_max_ms)
+        target = max(raw_t if (math.isfinite(raw_t) and raw_t > 0.0) else DEFAULT_Y_MAX_FALLBACK_MS, self.min_y_max_ms)
+
+        if self._y_max_ms is None:
+            self._y_max_ms = target
+            if now_s is not None:
+                self._last_ts_s = float(now_s)
+            return self._y_max_ms
+
+        if dt_s is not None:
+            dt = max(0.0, float(dt_s))
+        elif now_s is not None and self._last_ts_s is not None:
+            dt = max(0.0, float(now_s) - self._last_ts_s)
+        else:
+            dt = 0.125
+
+        if now_s is not None:
+            self._last_ts_s = float(now_s)
+
+        # Micro-jitter deadband keeps right-hand axis labels rock steady during locked-FPS play
+        if abs(target - self._y_max_ms) / max(self._y_max_ms, 1e-6) < self.deadband_ratio:
+            return self._y_max_ms
+
+        if dt <= 0.0:
+            return self._y_max_ms
+
+        alpha = 1.0 - math.exp(-dt / self.tau_s)
+        self._y_max_ms = self._y_max_ms + alpha * (target - self._y_max_ms)
+        return self._y_max_ms
+
+
+def compute_visible_clipped_peak(
+    d_max: Iterable[float],
+    p_max: Iterable[float],
+    y_max_ms: float,
+) -> tuple[float | None, str | None]:
+    """Scan active visible buckets for spikes strictly exceeding `y_max_ms`.
+
+    Returns `(clipped_peak_ms, clipped_peak_source)` where `clipped_peak_source` is:
+    - `"display"` if any visible `display_max > y_max_ms` (prioritizing on-screen hitches),
+    - `"present"` if only `present_max > y_max_ms`,
+    - `None` if zero visible buckets exceed `y_max_ms`.
+    """
+    ceil_ms = float(y_max_ms)
+    disp_peak: float | None = None
+    for v in d_max:
+        fv = float(v)
+        if math.isfinite(fv) and fv > ceil_ms:
+            if disp_peak is None or fv > disp_peak:
+                disp_peak = fv
+
+    pres_peak: float | None = None
+    for v in p_max:
+        fv = float(v)
+        if math.isfinite(fv) and fv > ceil_ms:
+            if pres_peak is None or fv > pres_peak:
+                pres_peak = fv
+
+    if disp_peak is None and pres_peak is None:
+        return None, None
+
+    overall = max(v for v in (disp_peak, pres_peak) if v is not None)
+    source = "display" if disp_peak is not None else "present"
+    return round(overall, 2), source
+
+
+# ---------------------------------------------------------------------------
 # Min/Max Time-Bucketed Frametime Ring Buffer
 # ---------------------------------------------------------------------------
 
@@ -481,6 +627,8 @@ class _TimeBucket:
     present_max: float = 0.0
     display_min: float = 0.0
     display_max: float = 0.0
+    pso_count: int = 0
+    pso_ms: float = 0.0
 
     def clear(self, idx: int = -1) -> None:
         self.bucket_idx = idx
@@ -488,8 +636,16 @@ class _TimeBucket:
         self.present_max = 0.0
         self.display_min = 0.0
         self.display_max = 0.0
+        self.pso_count = 0
+        self.pso_ms = 0.0
 
-    def update(self, present_ms: float | None, display_ms: float | None) -> None:
+    def update(
+        self,
+        present_ms: float | None,
+        display_ms: float | None,
+        pso_count: int = 0,
+        pso_ms: float = 0.0,
+    ) -> None:
         if present_ms is not None and math.isfinite(present_ms) and present_ms > 0.0:
             if self.present_min <= 0.0 or present_ms < self.present_min:
                 self.present_min = present_ms
@@ -500,6 +656,10 @@ class _TimeBucket:
                 self.display_min = display_ms
             if display_ms > self.display_max:
                 self.display_max = display_ms
+        if pso_count > 0:
+            self.pso_count += int(pso_count)
+        if math.isfinite(pso_ms) and pso_ms > 0.0:
+            self.pso_ms += float(pso_ms)
 
 
 class LiveFrametimeRingBuffer:
@@ -531,6 +691,7 @@ class LiveFrametimeRingBuffer:
         self._tracked_pid: int | None = None
         self._tracked_exe: str = ""
         self._last_emit_ts: float = -1e9
+        self._y_scale = SmoothYScaleTracker()
 
         # Rolling 1-second raw sample tuples: (ts_s, present_ms, display_ms, pc_lat_ms, present_mode)
         self._recent: deque[tuple[float, float | None, float | None, float | None, str | None]] = deque()
@@ -548,6 +709,7 @@ class LiveFrametimeRingBuffer:
             b.clear(-1)
         self._head_bucket_idx = None
         self._recent.clear()
+        self._y_scale.reset()
         self._tracked_pid = int(pid) if (pid is not None and int(pid) > 0) else None
         self._tracked_exe = Path(str(exe_name or "").strip()).name
         self._last_emit_ts = -1e9
@@ -583,6 +745,8 @@ class LiveFrametimeRingBuffer:
         display_ms: float | None = None,
         pc_latency_ms: float | None = None,
         present_mode: str | None = None,
+        pso_compile_count: int = 0,
+        pso_compile_ms: float = 0.0,
     ) -> None:
         """Ingest one PresentMon frame sample strictly in memory."""
         if pid is not None and int(pid) > 0:
@@ -601,8 +765,10 @@ class LiveFrametimeRingBuffer:
         d_val = float(display_ms) if (display_ms is not None and math.isfinite(float(display_ms)) and float(display_ms) > 0.0) else None
         pc_val = float(pc_latency_ms) if (pc_latency_ms is not None and math.isfinite(float(pc_latency_ms)) and float(pc_latency_ms) > 0.0) else None
         pm_val = str(present_mode).strip() if present_mode else None
+        pso_cnt = max(0, int(pso_compile_count or 0))
+        pso_t = float(pso_compile_ms) if (pso_compile_ms is not None and math.isfinite(float(pso_compile_ms)) and float(pso_compile_ms) > 0.0) else 0.0
 
-        if p_val is None and d_val is None:
+        if p_val is None and d_val is None and pso_cnt == 0:
             return
 
         b_idx = int(math.floor(t / self.bucket_s))
@@ -614,7 +780,7 @@ class LiveFrametimeRingBuffer:
         slot = self._buckets[b_idx % self.bucket_count]
         if slot.bucket_idx != b_idx:
             slot.clear(b_idx)
-        slot.update(p_val, d_val)
+        slot.update(p_val, d_val, pso_count=pso_cnt, pso_ms=pso_t)
 
         self._recent.append((t, p_val, d_val, pc_val, pm_val))
         # Guard against unbounded memory at extreme FPS (>2000 FPS)
@@ -656,6 +822,7 @@ class LiveFrametimeRingBuffer:
         disp_ft_avg = (sum(disp_vals) / float(len(disp_vals))) if disp_vals else None
         disp_ft_med = float(statistics.median(disp_vals)) if disp_vals else None
         pres_ft_avg = (sum(pres_vals) / float(len(pres_vals))) if pres_vals else None
+        pres_ft_med = float(statistics.median(pres_vals)) if pres_vals else None
 
         p99_source = disp_vals if disp_vals else pres_vals
         p99_ft: float | None = None
@@ -674,6 +841,18 @@ class LiveFrametimeRingBuffer:
             rel_diff = abs(disp_fps - pres_fps) / max(pres_fps, disp_fps, 1.0)
             fg_split = rel_diff >= 0.15
 
+        # Rolling visible-window (6.0 s) shader PSO compile totals (auto-clears when scrolled off)
+        pso_total = 0
+        pso_ms_total = 0.0
+        if self._head_bucket_idx is not None:
+            min_idx = self._head_bucket_idx - self.bucket_count + 1
+            for b in self._buckets:
+                if b.bucket_idx >= min_idx and b.bucket_idx <= self._head_bucket_idx:
+                    if b.pso_count > 0:
+                        pso_total += b.pso_count
+                    if b.pso_ms > 0.0:
+                        pso_ms_total += b.pso_ms
+
         return {
             "pid": self._tracked_pid,
             "exe": self._tracked_exe,
@@ -683,12 +862,15 @@ class LiveFrametimeRingBuffer:
             "display_ft_avg": disp_ft_avg,
             "display_ft_med": disp_ft_med,
             "present_ft_avg": pres_ft_avg,
+            "present_ft_med": pres_ft_med,
             "p99_ft": p99_ft,
             "pc_latency_ms": pc_lat_ms,
             "present_mode": dom_pm,
             "present_mode_short": pm_cls["short_label"],
             "present_mode_status": pm_cls["status"],
             "frame_gen_split": fg_split,
+            "pso_compile_count": pso_total,
+            "pso_compile_ms": round(pso_ms_total, 2),
         }
 
     def snapshot_graph_payload(
@@ -723,8 +905,19 @@ class LiveFrametimeRingBuffer:
                         d_max[out_i] = round(b.display_max, 2)
 
         summ = self.summary(now_s=now_s)
-        ref_ms = summ.get("display_ft_med") or summ.get("display_ft_avg") or summ.get("present_ft_avg") or 0.0
+        ref_ms = summ.get("display_ft_med") or summ.get("display_ft_avg") or summ.get("present_ft_med") or summ.get("present_ft_avg") or 0.0
         ref_lbl = f"med {float(ref_ms):.1f} ms" if ref_ms and float(ref_ms) > 0.0 else ""
+
+        if frozen and self._y_scale.value is not None:
+            y_max_ms = float(self._y_scale.value)
+        else:
+            target_y_max = compute_target_y_max(summ.get("display_ft_med"), summ.get("present_ft_med"))
+            scale_ts = float(now_s) if now_s is not None else float(self._clock())
+            y_max_ms = self._y_scale.update(target_y_max, now_s=scale_ts)
+
+        y_max_rounded = round(y_max_ms, 2)
+        y_mid_rounded = round(y_max_ms * 0.5, 2)
+        clipped_peak_ms, clipped_peak_source = compute_visible_clipped_peak(d_max, p_max, y_max_ms)
 
         return {
             "enabled": True,
@@ -733,6 +926,10 @@ class LiveFrametimeRingBuffer:
             "buckets": n,
             "ref_ms": round(float(ref_ms), 2) if ref_ms else 0.0,
             "ref_label": ref_lbl,
+            "y_max_ms": y_max_rounded,
+            "y_mid_ms": y_mid_rounded,
+            "clipped_peak_ms": clipped_peak_ms,
+            "clipped_peak_source": clipped_peak_source,
             "p_min": p_min,
             "p_max": p_max,
             "d_min": d_min,
@@ -795,6 +992,8 @@ _PM_METRIC_PRESENT_START_TIME = 76
 _PM_METRIC_BETWEEN_PRESENTS = 78
 _PM_METRIC_BETWEEN_DISPLAY_CHANGE = 80
 _PM_METRIC_PC_LATENCY = 84
+_PM_METRIC_PSO_COMPILE_COUNT = 89
+_PM_METRIC_PSO_COMPILE_TIME = 90
 _PM_STAT_NONE = 0
 
 _PM_PRESENT_MODE_NAMES: dict[int, str] = {
@@ -914,6 +1113,8 @@ class _PresentMonSDKClient:
                 _PM_METRIC_PC_LATENCY,
                 _PM_METRIC_CLICK_TO_PHOTON_LATENCY,
                 _PM_METRIC_DROPPED_FRAMES,
+                _PM_METRIC_PSO_COMPILE_COUNT,
+                _PM_METRIC_PSO_COMPILE_TIME,
             )
             elems = (_PM_QUERY_ELEMENT * len(metrics))(
                 *(_PM_QUERY_ELEMENT(m, _PM_STAT_NONE, 0, 0, 0, 0) for m in metrics)
@@ -976,17 +1177,17 @@ class _PresentMonSDKClient:
             return False
         return True
 
-    def consume_frames(self) -> list[tuple[float | None, float | None, float | None, float | None, str | None, int | None]]:
+    def consume_frames(self) -> list[tuple[Any, ...]]:
         """Consume buffered frames for the tracked PID.
 
-        Returns list of `(ts_s, present_ms, display_ms, pc_latency_ms, present_mode_str, swapchain_addr)` tuples.
+        Returns list of `(ts_s, present_ms, display_ms, pc_latency_ms, present_mode_str, swapchain_addr, pso_count, pso_ms)` tuples.
         """
         if not self.is_open or self._tracked_pid is None or self._blob_buf is None:
             return []
         import struct
 
         ctypes = self._ctypes
-        out: list[tuple[float | None, float | None, float | None, float | None, str | None, int | None]] = []
+        out: list[tuple[Any, ...]] = []
         off_sc = self._offsets.get(_PM_METRIC_SWAP_CHAIN_ADDRESS)
         off_ts = self._offsets.get(_PM_METRIC_PRESENT_START_TIME)
         off_pres = self._offsets.get(_PM_METRIC_BETWEEN_PRESENTS)
@@ -995,6 +1196,8 @@ class _PresentMonSDKClient:
         off_pc = self._offsets.get(_PM_METRIC_PC_LATENCY)
         off_c2p = self._offsets.get(_PM_METRIC_CLICK_TO_PHOTON_LATENCY)
         off_drop = self._offsets.get(_PM_METRIC_DROPPED_FRAMES)
+        off_pso_cnt = self._offsets.get(_PM_METRIC_PSO_COMPILE_COUNT)
+        off_pso_ms = self._offsets.get(_PM_METRIC_PSO_COMPILE_TIME)
         stride = self._blob_size
 
         # Drain up to 4 batches (1024 frames) per tick to stay bounded at 500+ FPS
@@ -1027,6 +1230,8 @@ class _PresentMonSDKClient:
                     c2p_val = struct.unpack_from("<d", raw_mv, base + off_c2p)[0]
                     if math.isfinite(c2p_val) and c2p_val > 0.0:
                         pc_val = c2p_val
+                pso_cnt = int(struct.unpack_from("<Q", raw_mv, base + off_pso_cnt)[0]) if off_pso_cnt is not None else 0
+                pso_ms_raw = struct.unpack_from("<d", raw_mv, base + off_pso_ms)[0] if off_pso_ms is not None else 0.0
 
                 # PM_METRIC_PRESENT_START_TIME is reported by PresentMon API2 in PM_UNIT_MILLISECONDS -> convert to seconds
                 ts_clean = (ts_raw / 1000.0) if (math.isfinite(ts_raw) and ts_raw > 0.0) else None
@@ -1034,7 +1239,8 @@ class _PresentMonSDKClient:
                 d_clean = disp_ms if ((not dropped) and math.isfinite(disp_ms) and disp_ms > 0.0) else None
                 pc_clean = pc_val if (math.isfinite(pc_val) and pc_val > 0.0) else None
                 pm_str = _PM_PRESENT_MODE_NAMES.get(pm_code)
-                out.append((ts_clean, p_clean, d_clean, pc_clean, pm_str, sc_addr if sc_addr else None))
+                pso_ms_clean = pso_ms_raw if (math.isfinite(pso_ms_raw) and pso_ms_raw > 0.0) else 0.0
+                out.append((ts_clean, p_clean, d_clean, pc_clean, pm_str, sc_addr if sc_addr else None, pso_cnt, pso_ms_clean))
 
             if count < self._max_batch:
                 break
@@ -1277,7 +1483,9 @@ class PassivePresentMonLiveStream:
                                 pushed_count = 0
                                 with self._lock:
                                     for fr in frames:
-                                        ts_s, p_ms, d_ms, pc_ms, pm_str, sc_addr = fr
+                                        ts_s, p_ms, d_ms, pc_ms, pm_str, sc_addr = fr[:6]
+                                        pso_cnt = int(fr[6]) if len(fr) >= 7 and fr[6] else 0
+                                        pso_ms = float(fr[7]) if len(fr) >= 8 and fr[7] else 0.0
                                         if primary_sc is not None and sc_addr is not None and sc_addr != primary_sc:
                                             continue
                                         if ts_s is not None:
@@ -1293,6 +1501,8 @@ class PassivePresentMonLiveStream:
                                             display_ms=d_ms,
                                             pc_latency_ms=pc_ms,
                                             present_mode=pm_str,
+                                            pso_compile_count=pso_cnt,
+                                            pso_compile_ms=pso_ms,
                                         )
                                         pushed_count += 1
                                     fg_state = self.tracker.record_presents(
