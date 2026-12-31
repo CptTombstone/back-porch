@@ -7834,6 +7834,10 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
                    sc.load_profile AS scene_load_profile,
                    sc.route_notes AS scene_route_notes,
                    d.model AS display_model,
+                   sp.cpu AS system_cpu,
+                   sp.gpu AS system_gpu,
+                   os.type AS os_type,
+                   os.version AS os_version,
                    p.name AS project_name,
                    p.target_runs_per_case,
                    p.min_valid_shots_per_run,
@@ -7849,6 +7853,8 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
             LEFT JOIN application_version av ON av.id = tc.application_version_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
             LEFT JOIN application_scene sc ON sc.id = tc.scene_id
+            LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
+            LEFT JOIN operating_system os ON os.id = tc.operating_system_id
             JOIN display d ON d.id = tc.display_id
             JOIN project p ON p.id = tc.project_id
             WHERE tc.id = ?;
@@ -7862,6 +7868,86 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
         stacks = _load_tech_stacks_for_cases(conn, [int(test_case_id)])
         _attach_stack_summary(tc, stacks.get(int(test_case_id), []))
         return tc
+
+
+def get_test_case_brief_with_siblings(
+    test_case_id: int,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Fetch the target case brief alongside lightweight same-project/same-app sibling briefs.
+
+    Hot-path safe: reads strictly metadata tables (never touches cold series/waveform BLOBs)
+    so the Live Capture Overlay can compute sibling-aware titles and ordered pills identically
+    to the Workbench Case Identity Header.
+    """
+    tid = int(test_case_id)
+    with get_connection() as conn:
+        anchor = conn.execute(
+            "SELECT project_id, application_id FROM test_case WHERE id = ?;",
+            (tid,),
+        ).fetchone()
+        if not anchor:
+            return None, []
+        pid = int(anchor["project_id"])
+        aid = int(anchor["application_id"])
+        rows = conn.execute(
+            """
+            SELECT tc.*,
+                   a.title AS app_title,
+                   a.executable_name AS app_executable,
+                   COALESCE(av.version_label, a.version) AS app_version,
+                   av.version_label AS app_version_label,
+                   ap.name AS app_preset_name,
+                   ap.settings_json AS app_settings_json,
+                   sc.name AS scene_name,
+                   sc.load_profile AS scene_load_profile,
+                   sc.route_notes AS scene_route_notes,
+                   d.model AS display_model,
+                   sp.cpu AS system_cpu,
+                   sp.gpu AS system_gpu,
+                   os.type AS os_type,
+                   os.version AS os_version,
+                   p.name AS project_name,
+                   p.target_runs_per_case,
+                   p.min_valid_shots_per_run,
+                   p.target_ci_moe_ms AS project_target_ci_moe_ms,
+                   p.ci_target_mode AS project_ci_target_mode,
+                   p.ci_target_pct AS project_ci_target_pct,
+                   p.require_restart_between_cases,
+                   p.block_queue_by_scene,
+                   p.target_game_exe,
+                   (SELECT COUNT(*) FROM test_run tr WHERE tr.test_case_id = tc.id) AS run_count
+            FROM test_case tc
+            JOIN application a ON a.id = tc.application_id
+            LEFT JOIN application_version av ON av.id = tc.application_version_id
+            LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
+            LEFT JOIN application_scene sc ON sc.id = tc.scene_id
+            LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
+            LEFT JOIN operating_system os ON os.id = tc.operating_system_id
+            JOIN display d ON d.id = tc.display_id
+            JOIN project p ON p.id = tc.project_id
+            WHERE tc.project_id = ? AND tc.application_id = ?
+            ORDER BY tc.id ASC;
+            """,
+            (pid, aid),
+        ).fetchall()
+        if not rows:
+            return None, []
+
+        all_cids = [int(r["id"]) for r in rows]
+        stacks_by_case = _load_tech_stacks_for_cases(conn, all_cids)
+        profiles_by_case = _get_profiles_for_cases_conn(conn, all_cids)
+
+        siblings: list[dict[str, Any]] = []
+        target_brief: dict[str, Any] | None = None
+        for r in rows:
+            tc = dict(r)
+            cid = int(tc["id"])
+            _attach_component_profiles_summary(tc, profiles_by_case.get(cid, {}))
+            _attach_stack_summary(tc, stacks_by_case.get(cid, []))
+            siblings.append(tc)
+            if cid == tid:
+                target_brief = tc
+        return target_brief, siblings
 
 
 def get_db_status_summary() -> dict[str, Any]:

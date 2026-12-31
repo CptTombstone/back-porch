@@ -240,6 +240,8 @@ body.body--dark {
     --ll-ol-sub-accent: #4B89CC;
     --ll-ol-sub-scene-accent: #29B6F6;
     --ll-ol-sub-profile-accent: #AB7AE0;
+    --ll-ol-sub-preset-accent: #C084FC;
+    --ll-ol-sub-sync-accent: #2DD4BF;
     --ll-ol-l2-bg: #222429;
     --ll-ol-l2-border: #383D47;
     --ll-ol-l2-accent: #3A6EA5;
@@ -290,6 +292,8 @@ body.body--light {
     --ll-ol-sub-accent: #2B79C2;
     --ll-ol-sub-scene-accent: #0288D1;
     --ll-ol-sub-profile-accent: #7E57C2;
+    --ll-ol-sub-preset-accent: #7C3AED;
+    --ll-ol-sub-sync-accent: #0D9488;
     --ll-ol-l2-bg: #F9FAFC;
     --ll-ol-l2-border: #C5CCD6;
     --ll-ol-l2-accent: #3A6EA5;
@@ -822,6 +826,13 @@ body {
     font-size: 0.72rem;
     font-weight: 500;
 }
+.ll-tag-varying {
+    font-weight: 700;
+    box-shadow: 0 0 0 1px currentColor inset;
+}
+.ll-tag-constant {
+    opacity: 0.84;
+}
 
 /* Dark mode tag tones (parameter & stimulus badges; vendor tech pills use ui/colors.py) */
 body.body--dark .ll-tag-dxgi      { background: rgba(32, 201, 151, 0.13);  border-color: rgba(32, 201, 151, 0.38);  color: #63E6BE; }
@@ -830,6 +841,9 @@ body.body--dark .ll-tag-qt0       { background: rgba(41, 182, 246, 0.13);  borde
 body.body--dark .ll-tag-qt1       { background: rgba(245, 166, 35, 0.13);  border-color: rgba(245, 166, 35, 0.38);  color: #FFD54F; }
 body.body--dark .ll-tag-qt2       { background: rgba(239, 83, 80, 0.15);   border-color: rgba(239, 83, 80, 0.42);   color: #EF9A9A; }
 body.body--dark .ll-tag-stim      { background: rgba(121, 134, 203, 0.16); border-color: rgba(121, 134, 203, 0.44); color: #9FA8DA; }
+body.body--dark .ll-tag-sync      { background: rgba(20, 184, 166, 0.15);  border-color: rgba(45, 212, 191, 0.44);  color: #5EEAD4; }
+body.body--dark .ll-tag-preset    { background: rgba(192, 132, 252, 0.15); border-color: rgba(192, 132, 252, 0.42); color: #D8B4FE; }
+body.body--dark .ll-tag-setting   { background: rgba(251, 146, 60, 0.14);  border-color: rgba(251, 146, 60, 0.42);  color: #FDBA74; }
 body.body--dark .ll-tag-neutral   { background: var(--ll-surface-alt);     border-color: var(--ll-border);         color: var(--ll-text-muted); }
 
 /* Light mode tag tones (high-contrast text on subtle tinted fills) */
@@ -839,6 +853,9 @@ body.body--light .ll-tag-qt0       { background: #E1F5FE; border-color: #81D4FA;
 body.body--light .ll-tag-qt1       { background: #FFF8E1; border-color: #FFE082; color: #8D5500; }
 body.body--light .ll-tag-qt2       { background: #FFEBEE; border-color: #EF9A9A; color: #B71C1C; }
 body.body--light .ll-tag-stim      { background: #E8EAF6; border-color: #9FA8DA; color: #283593; }
+body.body--light .ll-tag-sync      { background: #E0F2F1; border-color: #4DB6AC; color: #00695C; }
+body.body--light .ll-tag-preset    { background: #F3E8FF; border-color: #C084FC; color: #6B21A8; }
+body.body--light .ll-tag-setting   { background: #FFF7ED; border-color: #FDBA74; color: #9A3412; }
 body.body--light .ll-tag-neutral   { background: var(--ll-surface-alt); border-color: var(--ll-border); color: var(--ll-text-muted); }
 
 /* Callouts (left-bordered flat strips instead of nested cards) */
@@ -1141,6 +1158,27 @@ body.ll-resizing-col * {
 }
 .ll-ol-subgroup--hw_profile {
     border-left-color: var(--ll-ol-sub-profile-accent);
+}
+.ll-ol-subgroup--preset {
+    border-left-color: var(--ll-ol-sub-preset-accent);
+}
+.ll-ol-subgroup--sync {
+    border-left-color: var(--ll-ol-sub-sync-accent);
+}
+.ll-ol-const-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 0.25rem;
+    border-radius: 2px;
+    font-size: 0.61rem;
+    font-weight: 500;
+    line-height: 1.35;
+    border: 1px solid var(--ll-border);
+    background-color: var(--ll-surface-alt);
+    color: var(--ll-text-muted);
+    white-space: nowrap;
+    max-width: 100%;
+    opacity: 0.88;
 }
 .ll-ol-subgroup::before {
     content: '';

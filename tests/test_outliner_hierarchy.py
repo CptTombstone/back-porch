@@ -7,9 +7,12 @@ from ui.colors import build_case_pill_specs
 from ui.workbench_helpers import (
     DEFAULT_AUTO_LEVELS,
     OUTLINER_GROUP_DIMENSIONS,
+    SUPPORTED_DIMENSIONS,
     build_outliner_tree,
     compute_outliner_min_width,
+    compute_sibling_pill_plan,
     normalize_outliner_grouping,
+    resolve_group_baseline,
 )
 
 
@@ -17,10 +20,17 @@ def _make_case(
     cid: int,
     *,
     app: str = "Star Citizen (Ultra)",
+    app_title: str | None = None,
+    application_id: int | None = None,
+    preset: str | None = None,
+    app_settings: dict | None = None,
+    setting_overrides: dict | None = None,
     cap: int | None = 158,
     cap_prov: str | None = "DRIVER",
     hz: float = 165.0,
     vrr: bool = True,
+    vsync: str | None = None,
+    vsync_prov: str | None = None,
     scene: str | None = "Nyx I Surface",
     cpu: str = "9800X3D",
     gpu: str = "RTX 5090",
@@ -33,6 +43,7 @@ def _make_case(
     no_profile: bool = False,
     tech: str = "DLSS-SR Quality",
     tech_stack: list[dict] | None = None,
+    is_baseline: bool = False,
 ) -> dict:
     badges = (
         {}
@@ -51,9 +62,10 @@ def _make_case(
         eff_stack = [{"technology_name": tech, "generates_frames": 1, "mode": "ON"}]
     else:
         eff_stack = []
-    return {
+    tested_app = f"{app_title} ({preset})" if (app_title and preset) else (app_title or app)
+    out: dict = {
         "id": cid,
-        "tested_app": app,
+        "tested_app": tested_app,
         "tested_framerate_cap": cap,
         "tested_framerate_cap_provider": cap_prov,
         "tested_refresh_rate_hz": hz,
@@ -71,7 +83,23 @@ def _make_case(
         "tech_label": tech,
         "tested_frame_generation_tech": tech,
         "input_stimulus": "CLICK",
+        "is_baseline": is_baseline,
     }
+    if app_title is not None:
+        out["app_title"] = app_title
+    if application_id is not None:
+        out["application_id"] = application_id
+    if preset is not None:
+        out["app_preset_name"] = preset
+    if app_settings is not None:
+        out["app_settings_json"] = dict(app_settings)
+    if setting_overrides is not None:
+        out["setting_overrides_json"] = dict(setting_overrides)
+    if vsync is not None:
+        out["tested_v_sync_condition"] = vsync
+    if vsync_prov is not None:
+        out["tested_v_sync_provider"] = vsync_prov
+    return out
 
 
 class TestOutlinerHierarchyAutoAndCustom(unittest.TestCase):
@@ -362,8 +390,369 @@ class TestOutlinerDepthWidthAndSettings(unittest.TestCase):
         s_empty = CaptureSettings(outliner_group_mode="bogus", outliner_custom_levels=[])
         self.assertEqual(s_empty.outliner_group_mode, "auto")
         self.assertEqual(s_empty.outliner_custom_levels, ["app_cap"])
-        self.assertEqual(DEFAULT_AUTO_LEVELS, ("hw_config", "app_cap", "scene", "hw_profile"))
-        self.assertEqual(OUTLINER_GROUP_DIMENSIONS, ("hw_config", "app_cap", "scene", "hw_profile", "tech"))
+        self.assertEqual(DEFAULT_AUTO_LEVELS, ("hw_config", "app_cap", "preset", "scene", "hw_profile"))
+        self.assertEqual(
+            OUTLINER_GROUP_DIMENSIONS,
+            ("hw_config", "app_cap", "preset", "sync", "scene", "hw_profile", "tech"),
+        )
+        self.assertEqual(SUPPORTED_DIMENSIONS, OUTLINER_GROUP_DIMENSIONS)
+
+        s_preset_sync = CaptureSettings(
+            outliner_group_mode="custom",
+            outliner_custom_levels=["app_cap", "sync", "preset"],
+        )
+        self.assertEqual(s_preset_sync.outliner_custom_levels, ["app_cap", "sync", "preset"])
+
+        # Legacy custom_levels (without preset/sync) continue to normalize cleanly
+        s_legacy = CaptureSettings(
+            outliner_group_mode="custom",
+            outliner_custom_levels=["hw_config", "app_cap", "scene", "hw_profile"],
+        )
+        self.assertEqual(s_legacy.outliner_custom_levels, ["hw_config", "app_cap", "scene", "hw_profile"])
+
+
+class TestMultiPresetAndGeneralizedVariancePills(unittest.TestCase):
+    @staticmethod
+    def _dlss_fg_reflex_stack(multiplier: int = 6) -> list[dict]:
+        return [
+            {
+                "technology_name": "DLSS-FG",
+                "vendor": "NVIDIA",
+                "generates_frames": 1,
+                "mode": "FIXED",
+                "multiplier": multiplier,
+            },
+            {
+                "technology_name": "Reflex",
+                "vendor": "NVIDIA",
+                "reduces_latency": 1,
+                "generates_frames": 0,
+                "mode": "ON",
+            },
+        ]
+
+    def _death_stranding_2_cases(self) -> list[dict]:
+        stack = self._dlss_fg_reflex_stack(6)
+        specs = [
+            (176, "Max Settings", {"ambient_occlusion": "Ray Tracing", "shadows": "Max"}, "OFF", None),
+            (177, "Max Settings", {"ambient_occlusion": "Ray Tracing", "shadows": "Max"}, "TRIPLE_BUFFER", "DRIVER"),
+            (178, "Max Settings", {"ambient_occlusion": "Ray Tracing", "shadows": "Max"}, "MAILBOX", "DRIVER"),
+            (179, "Very High", {"ambient_occlusion": "Very High", "shadows": "Max"}, "OFF", None),
+            (180, "Very High", {"ambient_occlusion": "Very High", "shadows": "Max"}, "TRIPLE_BUFFER", "DRIVER"),
+            (181, "Very High", {"ambient_occlusion": "Very High", "shadows": "Max"}, "MAILBOX", "DRIVER"),
+        ]
+        return [
+            _make_case(
+                cid,
+                application_id=42,
+                app_title="Death Stranding 2",
+                preset=preset,
+                app_settings=settings,
+                cap=None,
+                cap_prov=None,
+                hz=540.0,
+                vrr=True,
+                vsync=vsync,
+                vsync_prov=vprov,
+                scene=None,
+                no_profile=True,
+                tech="",
+                tech_stack=stack,
+            )
+            for cid, preset, settings, vsync, vprov in specs
+        ]
+
+    def test_auto_mode_multi_preset_groups_under_one_app_with_preset_subgroups(self) -> None:
+        cases = self._death_stranding_2_cases()
+        tree = build_outliner_tree(cases, mode="auto")
+
+        self.assertEqual(tree["max_group_depth"], 2)
+        self.assertEqual(len(tree["roots"]), 1)
+        root = tree["roots"][0]
+        self.assertEqual(root["level_type"], "app_cap")
+        self.assertEqual(root["label"], "Death Stranding 2 · Uncapped · 540Hz VRR ON")
+        self.assertNotIn("(Max Settings)", root["label"])
+        self.assertEqual(root["case_ids"], [176, 177, 178, 179, 180, 181])
+
+        # Root shared_constants hoists DLSS-FG X6 + Reflex; root card_pills show Preset + V-Sync
+        root_const_texts = [p["text"] for p in root["shared_constants"] if p["category"] == "pipeline"]
+        self.assertEqual(root_const_texts, ["DLSS-FG X6", "Reflex"])
+        self.assertEqual([p["text"] for p in root["card_pills"][176]], ["Max Settings", "V-Sync OFF"])
+        self.assertEqual(
+            [p["text"] for p in root["card_pills"][181]],
+            ["Very High", "V-Sync Mailbox (Driver)"],
+        )
+
+        # Two preset sub-groups under Death Stranding 2
+        self.assertEqual(len(root["children"]), 2)
+        p_max, p_vh = root["children"]
+        self.assertEqual(p_max["level_type"], "preset")
+        self.assertEqual(p_max["label"], "Max Settings")
+        self.assertEqual(p_max["case_ids"], [176, 177, 178])
+        self.assertEqual(p_max["breadcrumb"], ["Death Stranding 2 · Uncapped · 540Hz VRR ON", "Max Settings"])
+        self.assertIn("Ambient Occlusion: Ray Tracing", p_max["tooltip"])
+
+        self.assertEqual(p_vh["level_type"], "preset")
+        self.assertEqual(p_vh["label"], "Very High")
+        self.assertEqual(p_vh["case_ids"], [179, 180, 181])
+        self.assertIn("Ambient Occlusion: Very High", p_vh["tooltip"])
+
+        # Inside Max Settings sub-group: V-Sync varies, DLSS-FG X6 & Reflex hoisted off child cards
+        self.assertEqual([p["text"] for p in p_max["card_pills"][176]], ["V-Sync OFF"])
+        self.assertEqual([p["text"] for p in p_max["card_pills"][177]], ["V-Sync Triple (Driver)"])
+        self.assertEqual([p["text"] for p in p_max["card_pills"][178]], ["V-Sync Mailbox (Driver)"])
+        self.assertEqual(
+            [p["text"] for p in p_max["shared_constants"] if p["category"] == "pipeline"],
+            ["DLSS-FG X6", "Reflex"],
+        )
+
+    def test_auto_mode_single_preset_collapses_and_keeps_inline_app_header(self) -> None:
+        cases = [
+            _make_case(
+                1,
+                application_id=10,
+                app_title="Star Citizen",
+                preset="Ultra",
+                cap=158,
+                cap_prov="DRIVER",
+                hz=165.0,
+                vrr=True,
+                vsync="OFF",
+                tech="",
+                tech_stack=[],
+            ),
+            _make_case(
+                2,
+                application_id=10,
+                app_title="Star Citizen",
+                preset="Ultra",
+                cap=158,
+                cap_prov="DRIVER",
+                hz=165.0,
+                vrr=True,
+                vsync="OFF",
+                tech="DLSS-SR Quality",
+            ),
+        ]
+        tree = build_outliner_tree(cases, mode="auto")
+        self.assertEqual(tree["max_group_depth"], 1)
+        self.assertEqual(len(tree["roots"]), 1)
+        root = tree["roots"][0]
+        self.assertEqual(root["label"], "Star Citizen (Ultra) · Cap 158 (DRIVER) · 165Hz VRR ON")
+        self.assertEqual(root["children"], [])
+        self.assertEqual(root["inline_preset"], "Ultra")
+        # Preset is already inline on the app_cap header, so cards never repeat "Ultra"
+        self.assertNotIn("Ultra", [p["text"] for p in root["card_pills"][2]])
+
+    def test_auto_mode_two_presets_singleton_split_guard_places_preset_pills_on_cards(self) -> None:
+        stack = self._dlss_fg_reflex_stack(6)
+        cases = [
+            _make_case(
+                201,
+                application_id=42,
+                app_title="Death Stranding 2",
+                preset="Max Settings",
+                app_settings={"ambient_occlusion": "Ray Tracing"},
+                cap=None,
+                cap_prov=None,
+                hz=540.0,
+                vrr=True,
+                vsync="OFF",
+                scene=None,
+                no_profile=True,
+                tech="",
+                tech_stack=stack,
+            ),
+            _make_case(
+                202,
+                application_id=42,
+                app_title="Death Stranding 2",
+                preset="Very High",
+                app_settings={"ambient_occlusion": "Very High"},
+                cap=None,
+                cap_prov=None,
+                hz=540.0,
+                vrr=True,
+                vsync="OFF",
+                scene=None,
+                no_profile=True,
+                tech="",
+                tech_stack=stack,
+            ),
+        ]
+        tree = build_outliner_tree(cases, mode="auto")
+        self.assertEqual(tree["max_group_depth"], 1)
+        root = tree["roots"][0]
+        self.assertEqual(root["children"], [])
+        self.assertEqual(root["label"], "Death Stranding 2 · Uncapped · 540Hz VRR ON")
+        self.assertEqual([p["text"] for p in root["card_pills"][201]], ["Max Settings"])
+        self.assertEqual([p["category"] for p in root["card_pills"][201]], ["preset"])
+        self.assertEqual([p["text"] for p in root["card_pills"][202]], ["Very High"])
+        self.assertEqual(
+            [p["text"] for p in root["shared_constants"] if p["category"] == "pipeline"],
+            ["DLSS-FG X6", "Reflex"],
+        )
+
+    def test_custom_mode_sync_then_preset_reordering(self) -> None:
+        cases = self._death_stranding_2_cases()
+        tree = build_outliner_tree(
+            cases,
+            mode="custom",
+            custom_levels=["app_cap", "sync", "preset"],
+            smart_collapse=True,
+        )
+        self.assertEqual(tree["max_group_depth"], 3)
+        root = tree["roots"][0]
+        self.assertEqual(root["level_type"], "app_cap")
+        sync_nodes = root["children"]
+        self.assertEqual([n["level_type"] for n in sync_nodes], ["sync", "sync", "sync"])
+        self.assertEqual(
+            [n["label"] for n in sync_nodes],
+            ["V-Sync OFF", "V-Sync Triple (Driver)", "V-Sync Mailbox (Driver)"],
+        )
+        for s_node in sync_nodes:
+            self.assertEqual([ch["level_type"] for ch in s_node["children"]], ["preset", "preset"])
+            self.assertEqual([ch["label"] for ch in s_node["children"]], ["Max Settings", "Very High"])
+
+    def test_compute_sibling_pill_plan_vsync_hoists_constant_pipeline(self) -> None:
+        cases = self._death_stranding_2_cases()[:3]  # 3 Max Settings cases varying on V-Sync
+        plan = compute_sibling_pill_plan(cases, hoisted_dimensions=frozenset({"app_cap", "preset"}))
+        self.assertEqual([p["text"] for p in plan["case_pills"][176]], ["V-Sync OFF"])
+        self.assertEqual([p["text"] for p in plan["case_pills"][177]], ["V-Sync Triple (Driver)"])
+        self.assertEqual([p["text"] for p in plan["case_pills"][178]], ["V-Sync Mailbox (Driver)"])
+        for cid in (176, 177, 178):
+            self.assertEqual([p["category"] for p in plan["case_pills"][cid]], ["sync"])
+            texts = [p["text"] for p in plan["case_pills"][cid]]
+            self.assertNotIn("DLSS-FG X6", texts)
+            self.assertNotIn("Reflex", texts)
+            self.assertNotIn("Ambient Occlusion: Ray Tracing", texts)
+
+        const_texts = [p["text"] for p in plan["shared_constants"]]
+        self.assertIn("DLSS-FG X6", const_texts)
+        self.assertIn("Reflex", const_texts)
+
+    def test_compute_sibling_pill_plan_partial_pipeline_variance_splits_by_slot(self) -> None:
+        c1 = _make_case(
+            301,
+            app_title="Cyberpunk 2077",
+            preset="Ultra",
+            vsync="OFF",
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=self._dlss_fg_reflex_stack(2),
+        )
+        c2 = _make_case(
+            302,
+            app_title="Cyberpunk 2077",
+            preset="Ultra",
+            vsync="OFF",
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=self._dlss_fg_reflex_stack(4),
+        )
+        plan = compute_sibling_pill_plan([c1, c2], hoisted_dimensions=frozenset({"app_cap", "preset"}))
+        self.assertEqual([p["text"] for p in plan["case_pills"][301]], ["DLSS-FG X2"])
+        self.assertEqual([p["text"] for p in plan["case_pills"][302]], ["DLSS-FG X4"])
+        pipe_consts = [p["text"] for p in plan["shared_constants"] if p["category"] == "pipeline"]
+        self.assertEqual(pipe_consts, ["Reflex"])
+
+    def test_compute_sibling_pill_plan_single_case_retains_factual_pills(self) -> None:
+        lone = _make_case(
+            401,
+            app_title="Death Stranding 2",
+            preset="Max Settings",
+            vsync="MAILBOX",
+            vsync_prov="DRIVER",
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=self._dlss_fg_reflex_stack(6),
+        )
+        plan = compute_sibling_pill_plan([lone], hoisted_dimensions=frozenset({"app_cap", "preset"}))
+        texts = [p["text"] for p in plan["case_pills"][401]]
+        self.assertEqual(texts, ["DLSS-FG X6", "Reflex", "V-Sync Mailbox (Driver)"])
+        self.assertEqual(plan["shared_constants"], [])
+
+    def test_compute_sibling_pill_plan_app_settings_diff_within_same_preset_only(self) -> None:
+        stack = self._dlss_fg_reflex_stack(6)
+        c1 = _make_case(
+            501,
+            app_title="Death Stranding 2",
+            preset="Max Settings",
+            app_settings={"ambient_occlusion": "Ray Tracing", "shadows": "Max"},
+            vsync="OFF",
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=stack,
+        )
+        c2 = _make_case(
+            502,
+            app_title="Death Stranding 2",
+            preset="Max Settings",
+            app_settings={"ambient_occlusion": "Ray Tracing", "shadows": "Max"},
+            setting_overrides={"ambient_occlusion": "High"},
+            vsync="OFF",
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=stack,
+        )
+        plan = compute_sibling_pill_plan([c1, c2], hoisted_dimensions=frozenset({"app_cap", "preset"}))
+        self.assertEqual([p["text"] for p in plan["case_pills"][501]], ["Ambient Occlusion: Ray Tracing"])
+        self.assertEqual([p["text"] for p in plan["case_pills"][502]], ["Ambient Occlusion: High"])
+        self.assertEqual([p["category"] for p in plan["case_pills"][501]], ["app_settings"])
+        # Constant setting (shadows: Max) is not emitted on cards
+        self.assertNotIn("Shadows: Max", [p["text"] for p in plan["case_pills"][501]])
+
+    def test_baseline_resolution_unaffected_by_constant_pill_hoisting(self) -> None:
+        # 1) All 3 V-Sync siblings have non-empty pipeline (hoisted to shared_constants) -> no auto baseline
+        vsync_cases = self._death_stranding_2_cases()[:3]
+        plan = compute_sibling_pill_plan(vsync_cases, hoisted_dimensions=frozenset({"app_cap", "preset"}))
+        self.assertEqual(
+            [p["text"] for p in plan["shared_constants"] if p["category"] == "pipeline"],
+            ["DLSS-FG X6", "Reflex"],
+        )
+        res_none = resolve_group_baseline(vsync_cases)
+        self.assertIsNone(res_none["baseline_case_id"])
+        self.assertEqual(res_none["source"], "none")
+        self.assertEqual(res_none["reason"], "no_empty_pipeline")
+
+        # 2) Explicit baseline on #176 resolves cleanly even when pipeline is hoisted
+        vsync_cases[0]["is_baseline"] = True
+        res_exp = resolve_group_baseline(vsync_cases)
+        self.assertEqual(res_exp["baseline_case_id"], 176)
+        self.assertEqual(res_exp["source"], "explicit")
+
+        # 3) Sole empty-pipeline case still auto-resolves as baseline and emits no synthetic "Baseline" pill
+        base_case = _make_case(
+            601,
+            app_title="Cyberpunk 2077",
+            preset="Ultra",
+            vsync="OFF",
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=[],
+        )
+        fg_case = _make_case(
+            602,
+            app_title="Cyberpunk 2077",
+            preset="Ultra",
+            vsync="OFF",
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=self._dlss_fg_reflex_stack(2),
+        )
+        res_auto = resolve_group_baseline([base_case, fg_case])
+        self.assertEqual(res_auto["baseline_case_id"], 601)
+        self.assertEqual(res_auto["source"], "auto")
+        plan_auto = compute_sibling_pill_plan([base_case, fg_case], hoisted_dimensions=frozenset({"app_cap", "preset"}))
+        self.assertEqual(plan_auto["case_pills"][601], [])
+        self.assertEqual([p["text"] for p in plan_auto["case_pills"][602]], ["DLSS-FG X2", "Reflex"])
 
 
 if __name__ == "__main__":

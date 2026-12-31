@@ -10,6 +10,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
@@ -20,8 +21,6 @@ from typing import Any, Callable
 
 from analysis.invariants import (
     evaluate_run_present_mode,
-    fg_factor_label,
-    fg_stages_for_case,
 )
 from capture._native_binary import (
     CREATE_NO_WINDOW as _CREATE_NO_WINDOW,
@@ -34,9 +33,11 @@ from ui.colors import (
     OVERLAY_SOURCE_COLORS,
     OVERLAY_STAT_COLORS,
     OVERLAY_STATUS_STYLES,
+    OVERLAY_TAG_TONES_DARK,
     OVERLAY_WARNING_BANNER_STYLE,
-    build_case_pill_specs,
+    css_color_to_hex,
 )
+from ui.workbench_helpers import build_case_identity_display
 
 OVERLAY_CORNER_OPTIONS: dict[str, str] = {
     "tl": "Top-Left",
@@ -274,62 +275,88 @@ def resolve_overlay_visibility(
     return True
 
 
-def _case_fg_short(tc: dict[str, Any]) -> str:
-    fg_stages = fg_stages_for_case(tc)
-    if fg_stages:
-        bits = []
-        for s in fg_stages:
-            name = str(s.get("technology_name") or "").strip()
-            factor = fg_factor_label(s.get("mode"), s.get("multiplier"), s.get("target_fps"))
-            bits.append(f"{name} {factor}".strip())
-        return " + ".join(bits)
-    if tc.get("fg_technology"):
-        factor = fg_factor_label(tc.get("fg_mode"), tc.get("fg_multiplier"), tc.get("fg_target_fps"))
-        return f"{tc['fg_technology']} {factor}".strip()
-    return "Baseline"
-
-
-def build_overlay_case_title(tc: dict[str, Any] | None) -> str:
-    """Build crisp Workbench-style header title for the armed case (or Back Porch standby)."""
+def build_overlay_case_title(
+    tc: Mapping[str, Any] | None,
+    *,
+    sibling_cases: Sequence[Mapping[str, Any]] | None = None,
+    identity: Mapping[str, Any] | None = None,
+) -> str:
+    """Build crisp Workbench-parity header title for the armed case (or Back Porch standby)."""
     if not tc:
         return "Back Porch — Standby"
+    ident = (
+        identity
+        if isinstance(identity, Mapping) and str(identity.get("full_title") or "").strip()
+        else build_case_identity_display(tc, sibling_cases, include_preset_in_title=True, dark_mode=True)
+    )
+    title = str(ident.get("full_title") or "").strip()
+    if title:
+        return title
     cid = tc.get("id")
-    app = str(tc.get("app_title") or tc.get("tested_app") or "").strip()
-    fg = _case_fg_short(tc)
-    prefix = f"#{int(cid)} " if cid is not None else ""
-    if app and fg:
-        return f"{prefix}{app} — {fg}"
-    return f"{prefix}{app or fg or 'Armed Case'}"
+    return f"#{int(cid)} Armed Case" if cid is not None else "Armed Case"
 
 
 def build_overlay_case_pills(
-    tc: dict[str, Any] | None,
+    tc: Mapping[str, Any] | None,
     *,
+    sibling_cases: Sequence[Mapping[str, Any]] | None = None,
     run_count: int | None = None,
     target_runs: int | None = None,
-) -> list[dict[str, str]]:
-    """Build overlay pill payloads directly from the shared Workbench pill builder."""
+    identity: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build ordered overlay pill payloads directly from the unified ``build_case_identity_display`` model."""
     if not tc:
         return []
-    specs = build_case_pill_specs(
-        tc,
-        invariants=None,
-        dark_mode=True,
-        show_scene_tag=True,
-        include_run_counter=True,
-        run_count=run_count,
-        target_runs=target_runs,
+    ident = (
+        identity
+        if isinstance(identity, Mapping) and isinstance(identity.get("pills"), list)
+        else build_case_identity_display(tc, sibling_cases, include_preset_in_title=True, dark_mode=True)
     )
-    return [
-        {
-            "text": str(sp["text"]),
-            "bg": str(sp["bg"]),
-            "border": str(sp["border"]),
-            "fg": str(sp["fg"]),
-        }
-        for sp in specs
-        if str(sp.get("text") or "").strip()
-    ]
+    out: list[dict[str, Any]] = []
+    for sp in ident.get("pills") or ():
+        if not isinstance(sp, Mapping):
+            continue
+        txt = str(sp.get("text") or "").strip()
+        if not txt:
+            continue
+        tone = str(sp.get("tone") or "ll-tag-neutral")
+        fallback_tone = OVERLAY_TAG_TONES_DARK.get(tone, OVERLAY_TAG_TONES_DARK["ll-tag-neutral"])
+        out.append(
+            {
+                "text": txt,
+                "bg": str(sp.get("bg") or css_color_to_hex(fallback_tone["bg"])),
+                "border": str(sp.get("border") or css_color_to_hex(fallback_tone["border"])),
+                "fg": str(sp.get("fg") or css_color_to_hex(fallback_tone["fg"])),
+                "category": str(sp.get("category") or "pipeline"),
+                "tone": tone,
+                "is_varying": bool(sp.get("is_varying")),
+            }
+        )
+
+    rc = run_count if run_count is not None else tc.get("run_count")
+    tr = target_runs if target_runs is not None else tc.get("target_runs_per_case")
+    if rc is not None:
+        rc_i = max(0, int(rc))
+        tr_i = max(0, int(tr)) if tr not in (None, "") else 0
+        if tr_i > 0:
+            tone_k = "ll-badge-ok" if rc_i >= tr_i else "ll-tag-neutral"
+            run_txt = f"Run {rc_i}/{tr_i}"
+        else:
+            tone_k = "ll-tag-neutral"
+            run_txt = f"{rc_i} runs"
+        t_pal = OVERLAY_TAG_TONES_DARK[tone_k]
+        out.append(
+            {
+                "text": run_txt,
+                "bg": css_color_to_hex(t_pal["bg"]),
+                "border": css_color_to_hex(t_pal["border"]),
+                "fg": css_color_to_hex(t_pal["fg"]),
+                "category": "run_counter",
+                "tone": tone_k,
+                "is_varying": False,
+            }
+        )
+    return out
 
 
 def build_overlay_sources(
@@ -586,7 +613,9 @@ def build_overlay_state_payload(
     *,
     status: str,
     visible: bool,
-    armed_tc: dict[str, Any] | None = None,
+    armed_tc: Mapping[str, Any] | None = None,
+    sibling_cases: Sequence[Mapping[str, Any]] | None = None,
+    identity: Mapping[str, Any] | None = None,
     run_count: int | None = None,
     target_runs: int | None = None,
     sources: list[dict[str, str]] | None = None,
@@ -604,18 +633,37 @@ def build_overlay_state_payload(
 
     warn_obj = dict(warning) if (isinstance(warning, dict) and str(warning.get("text") or "").strip()) else None
 
+    eff_identity: Mapping[str, Any] | None = None
+    if armed_tc is not None:
+        eff_identity = (
+            identity
+            if isinstance(identity, Mapping) and str(identity.get("full_title") or "").strip()
+            else build_case_identity_display(
+                armed_tc,
+                sibling_cases,
+                include_preset_in_title=True,
+                dark_mode=True,
+            )
+        )
+
     return {
         "type": "state",
         "visible": bool(visible),
         "header": {
-            "title": build_overlay_case_title(armed_tc),
+            "title": build_overlay_case_title(armed_tc, sibling_cases=sibling_cases, identity=eff_identity),
             "status": st_key,
             "status_bg": st_style["bg"],
             "status_border": st_style["border"],
             "status_fg": st_style["fg"],
             "status_dot": st_style["dot"],
         },
-        "pills": build_overlay_case_pills(armed_tc, run_count=run_count, target_runs=target_runs),
+        "pills": build_overlay_case_pills(
+            armed_tc,
+            sibling_cases=sibling_cases,
+            run_count=run_count,
+            target_runs=target_runs,
+            identity=eff_identity,
+        ),
         "sources": list(sources or []),
         "progress": prog_obj,
         "warning": warn_obj,

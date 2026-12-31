@@ -222,7 +222,7 @@ class CaptureSettings:
     overlay_toggle_hotkey: str = ""
     overlay_hidden: bool = False
     outliner_group_mode: str = "auto"  # 'auto' | 'custom'
-    outliner_custom_levels: list[str] = field(default_factory=lambda: ["hw_config", "app_cap", "scene", "hw_profile"])
+    outliner_custom_levels: list[str] = field(default_factory=lambda: ["hw_config", "app_cap", "preset", "scene", "hw_profile"])
     outliner_smart_collapse: bool = True
     laft_preset: str = "balanced"  # 'latency_first' | 'balanced' | 'smoothness_first'
     author_id: str = ""
@@ -281,7 +281,7 @@ class CaptureSettings:
         self.overlay_hidden = bool(self.overlay_hidden)
         raw_gm = str(self.outliner_group_mode or "auto").strip().lower()
         self.outliner_group_mode = raw_gm if raw_gm in ("auto", "custom") else "auto"
-        valid_dims = ("hw_config", "app_cap", "scene", "hw_profile", "tech")
+        valid_dims = ("hw_config", "app_cap", "preset", "sync", "scene", "hw_profile", "tech")
         raw_cl = self.outliner_custom_levels if isinstance(self.outliner_custom_levels, list) else []
         clean_cl = [str(x).strip().lower() for x in raw_cl if str(x).strip().lower() in valid_dims]
         self.outliner_custom_levels = list(dict.fromkeys(clean_cl)) or ["app_cap"]
@@ -649,6 +649,7 @@ class CaptureManager:
         )
         self._overlay_cache_lock = threading.Lock()
         self._overlay_brief_cache: tuple[int | None, dict[str, Any] | None] = (None, None)
+        self._overlay_siblings_cache: tuple[int | None, list[dict[str, Any]]] = (None, [])
         self._overlay_saved_case_id: int | None = None
         self._overlay_saved_pm_summary: dict[str, Any] | None = None
         self._overlay_saved_pm_mode_counts: dict[str, int] | None = None
@@ -1303,6 +1304,7 @@ class CaptureManager:
                 setup_cue = None
         with self._overlay_cache_lock:
             self._overlay_brief_cache = (None, None)
+            self._overlay_siblings_cache = (None, [])
             self._overlay_setup_cue = setup_cue
             self._overlay_tuning_cue = None
             if norm_id != self._overlay_saved_case_id:
@@ -1333,6 +1335,7 @@ class CaptureManager:
                 del self._latest_run_by_case[cid]
         with self._overlay_cache_lock:
             self._overlay_brief_cache = (None, None)
+            self._overlay_siblings_cache = (None, [])
         self.sync_overlay_state(refresh_case=True)
 
     def is_watching(self) -> bool:
@@ -1628,21 +1631,40 @@ class CaptureManager:
         if cfg.enabled:
             self.sync_overlay_state(refresh_case=True)
 
-    def _get_overlay_case_brief(self, case_id: int | None, *, force_refresh: bool = False) -> dict[str, Any] | None:
+    def _get_overlay_case_and_siblings(
+        self,
+        case_id: int | None,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         if case_id is None:
             with self._overlay_cache_lock:
                 self._overlay_brief_cache = (None, None)
-            return None
+                self._overlay_siblings_cache = (None, [])
+            return None, []
         with self._overlay_cache_lock:
             cached_cid, cached_brief = self._overlay_brief_cache
-            if not force_refresh and cached_cid == case_id and cached_brief is not None:
-                return cached_brief
+            sib_cid, cached_sibs = self._overlay_siblings_cache
+            if not force_refresh and cached_cid == case_id and cached_brief is not None and sib_cid == case_id:
+                return cached_brief, cached_sibs
+        brief: dict[str, Any] | None = None
+        sibs: list[dict[str, Any]] = []
         try:
-            brief = services.get_test_case_brief(int(case_id))
+            brief, sibs = services.get_test_case_brief_with_siblings(int(case_id))
         except Exception:
-            brief = None
+            try:
+                brief = services.get_test_case_brief(int(case_id))
+                sibs = [brief] if brief is not None else []
+            except Exception:
+                brief = None
+                sibs = []
         with self._overlay_cache_lock:
             self._overlay_brief_cache = (case_id, brief)
+            self._overlay_siblings_cache = (case_id, sibs)
+        return brief, sibs
+
+    def _get_overlay_case_brief(self, case_id: int | None, *, force_refresh: bool = False) -> dict[str, Any] | None:
+        brief, _sibs = self._get_overlay_case_and_siblings(case_id, force_refresh=force_refresh)
         return brief
 
     def _record_saved_run_for_overlay(
@@ -1689,6 +1711,7 @@ class CaptureManager:
 
         with self._overlay_cache_lock:
             self._overlay_brief_cache = (None, None)
+            self._overlay_siblings_cache = (None, [])
             if self._overlay_saved_case_id != int(case_id):
                 self._overlay_saved_pm_summary = None
                 self._overlay_saved_pm_mode_counts = None
@@ -1919,7 +1942,7 @@ class CaptureManager:
             return
         try:
             armed_cid = self.armed_case_id
-            armed_tc = self._get_overlay_case_brief(armed_cid, force_refresh=refresh_case)
+            armed_tc, sibling_tcs = self._get_overlay_case_and_siblings(armed_cid, force_refresh=refresh_case)
             o_snap = self.osltt.snapshot()
             b_snap = self.bridge.snapshot()
             st_snap = self.standalone_bridge_snapshot()
@@ -2079,6 +2102,7 @@ class CaptureManager:
                 status=status,
                 visible=True,
                 armed_tc=armed_tc,
+                sibling_cases=sibling_tcs,
                 run_count=armed_tc.get("run_count") if armed_tc else None,
                 target_runs=armed_tc.get("target_runs_per_case") if armed_tc else None,
                 sources=sources,

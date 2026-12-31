@@ -10,10 +10,13 @@ from typing import Any, Callable, Literal
 
 from analysis.case_matrix import EXCLUDED_FROM_PUBLISH_STATUSES
 from analysis.invariants import (
+    VSYNC_LABELS as _VSYNC_LABELS,
+    VSYNC_PROVIDER_LABELS as _PROVIDER_LABELS,
     denoiser_stages_for_case,
     fg_factor_label,
     fg_stages_for_case,
     format_upscaling_stage_label,
+    format_vsync_label,
     lat_stages_for_case,
     reconstruction_stages_for_case,
     stimulus_label,
@@ -109,20 +112,6 @@ _DISAMBIGUATION_PRIORITY: tuple[str, ...] = (
     "display",
     "input_method",
 )
-
-_VSYNC_LABELS: dict[str, str] = {
-    "OFF": "V-Sync OFF",
-    "DOUBLE_BUFFER": "V-Sync Double",
-    "TRIPLE_BUFFER": "V-Sync Triple",
-    "MAILBOX": "V-Sync Mailbox",
-}
-
-_PROVIDER_LABELS: dict[str, str] = {
-    "APP": "In-Game",
-    "DRIVER": "Driver",
-    "RTSS": "RTSS",
-    "SPECIALK": "SpecialK",
-}
 
 
 @dataclass(frozen=True)
@@ -402,10 +391,7 @@ def extract_case_factor_value(case: dict[str, Any], factor_key: str) -> str:
         if vrr_raw is not None:
             parts.append("VRR ON" if bool(int(vrr_raw)) else "VRR OFF")
         if vs_raw:
-            vs_lbl = _VSYNC_LABELS.get(vs_raw, f"V-Sync {vs_raw}")
-            prov = str(case.get("tested_v_sync_provider") or "").strip().upper()
-            if vs_raw != "OFF" and prov:
-                vs_lbl = f"{vs_lbl} ({_PROVIDER_LABELS.get(prov, prov)})"
+            vs_lbl = format_vsync_label(vs_raw, case.get("tested_v_sync_provider"))
             parts.append(vs_lbl)
         return " + ".join(parts) if parts else "None"
 

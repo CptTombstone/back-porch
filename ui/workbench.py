@@ -18,6 +18,7 @@ from analysis.invariants import (
     analyze_case_invariants,
     denoiser_stages_for_case,
     format_upscaling_stage_label,
+    format_vsync_label,
     upscaling_stages_for_case,
 )
 from analysis.settings import (
@@ -127,6 +128,7 @@ from ui.helpers import (
     latency_source_pill,
     matches_author_filter,
     render_matching_sources_banner,
+    render_pill_list,
     render_pipeline_tech_tags,
     safe_notify,
     segmented_toggle,
@@ -149,11 +151,13 @@ from ui.workbench_helpers import (
     OUTLINER_GROUP_DIMENSIONS,
     WARNING_REGISTRY,
     WARNING_TIERS,
+    build_case_identity_display,
     build_case_kpi_cards,
     build_consistency_layout_state,
     build_outliner_tree,
     build_pairwise_matrix,
     compute_outliner_min_width,
+    compute_sibling_pill_plan,
     compute_varying_hw_profile_pills,
     count_project_active_warnings,
     extract_case_group_metric,
@@ -1502,12 +1506,29 @@ def _case_matches_filters(
     q = search_q.strip().lower()
     if not q:
         return True
+    vsync_lbl = format_vsync_label(tc.get("tested_v_sync_condition"), tc.get("tested_v_sync_provider"))
+    vrr_raw = tc.get("tested_vrr_condition")
+    vrr_lbl = "" if vrr_raw is None else ("VRR ON" if bool(vrr_raw) else "VRR OFF")
+    eff_settings = tc.get("effective_settings") if isinstance(tc.get("effective_settings"), Mapping) else {}
+    aid_s = tc.get("application_id")
+    app_def_map = (setting_defs_by_app or {}).get(int(aid_s), {}) if aid_s not in (None, "") else {}
+    eff_setting_tokens = [
+        format_setting_token(sk, sv, setting_def=app_def_map.get(sk))
+        for sk, sv in eff_settings.items()
+    ]
     parts = [
         f"#{tc['id']}",
         str(tc.get("tested_app") or ""),
+        str(tc.get("app_title") or ""),
+        str(tc.get("app_preset_name") or tc.get("preset_name") or ""),
         str(tc.get("app_version_label") or tc.get("app_version") or ""),
         str(tc.get("scene_name") or ""),
         str(tc.get("scene_load_profile") or ""),
+        vsync_lbl,
+        vrr_lbl,
+        str(tc.get("tested_v_sync_condition") or ""),
+        str(tc.get("tested_v_sync_provider") or ""),
+        str(tc.get("gpu_driver_version") or ""),
         str(tc.get("system_cpu") or ""),
         str(tc.get("system_gpu") or ""),
         str(tc.get("os_type") or ""),
@@ -1520,6 +1541,7 @@ def _case_matches_filters(
         format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider")),
         str(tc.get("display_model") or ""),
         str(tc.get("status") or ""),
+        " ".join(tok for tok in eff_setting_tokens if tok),
         " ".join(sorted(fv["app_version"] | fv["upscaling"] | fv["settings"] | fv["version"] | fv["mode"] | fv["qt"])),
         " ".join(rs.get("title", "") for rs in (tc.get("run_summaries") or [])),
         " ".join(str(rs.get("note") or "") for rs in (tc.get("run_summaries") or [])),
@@ -2040,7 +2062,10 @@ def render_workbench(
         "suppressed_warnings": set(init_suppressed_warnings),
         "group_invariants": {},
         "node_hoisted": {},
+        "node_effective_hoisted": {},
         "node_varying_hw_pills": {},
+        "node_card_pills": {},
+        "node_shared_constants": {},
         "node_baseline": {},
         "node_case_ids": {},
         "last_max_depth": 1,
@@ -2200,6 +2225,7 @@ def render_workbench(
             custom_levels=wb.get("custom_levels"),
             smart_collapse=bool(wb.get("smart_collapse", True)),
             ref_data=wb_data["ref_data"],
+            dark_mode=dark_mode,
         )
         if setting_defs:
             for node in tree["nodes_by_id"].values():
@@ -2317,6 +2343,8 @@ def render_workbench(
 
     def on_case_saved(payload: dict[str, Any]) -> None:
         ui_state["last_template"] = dict(payload)
+        if capture_mgr.armed_case_id is not None:
+            capture_mgr.sync_overlay_state(refresh_case=True)
         on_data_changed()
 
     def select_level1(group_key: str) -> None:
@@ -2902,7 +2930,7 @@ def render_workbench(
                         )
                         is_auto = g_cfg["mode"] == "auto"
                         custom_chain = " › ".join(OUTLINER_DIMENSION_LABELS[lv] for lv in g_cfg["custom_levels"])
-                        auto_tip = "Auto hierarchy: HW Config › App · Cap › Scene › HW Profile (auto-collapses single-value tiers)"
+                        auto_tip = "Auto hierarchy: HW Config › App · Cap › App Preset › Scene › HW Profile (auto-collapses single-value tiers)"
                         custom_tip = (
                             f"Custom hierarchy: {custom_chain}"
                             + (" (smart collapse ON)" if g_cfg["smart_collapse"] else " (smart collapse OFF)")
@@ -3077,7 +3105,7 @@ def render_workbench(
 
                     search_in = ui.input(
                         value=wb["search"],
-                        placeholder="Filter cases, tech, QT, runs...",
+                        placeholder="Filter cases, preset, sync, tech...",
                         on_change=on_search_change,
                     ).props("dense outlined clearable").classes("flex-1 min-w-0 text-xs")
 
@@ -3590,6 +3618,9 @@ def render_workbench(
                     wb_data["last_max_depth"] = max_depth_now
                     wb_data["group_invariants"] = {}
                     wb_data["node_hoisted"] = {}
+                    wb_data["node_effective_hoisted"] = {}
+                    wb_data["node_card_pills"] = {}
+                    wb_data["node_shared_constants"] = {}
                     if (
                         wb_data.get("last_synced_depth") is not None
                         and wb_data["last_synced_depth"] != max_depth_now
@@ -3623,6 +3654,8 @@ def render_workbench(
                                 cur_inv = wb_data["group_invariants"].get(gk)
                                 cur_hoisted = wb_data["node_hoisted"].get(gk) or frozenset()
                                 cur_varying_hw = (wb_data["node_varying_hw_pills"].get(gk) or {}).get(cid)
+                                cur_card_pills_map = wb_data["node_card_pills"].get(gk)
+                                cur_card_pills = cur_card_pills_map.get(cid) if isinstance(cur_card_pills_map, Mapping) else None
                                 cur_base_res = wb_data["node_baseline"].get(gk) or {}
                                 cur_sib_ids = wb_data["node_case_ids"].get(gk) or (cid,)
                                 is_explicit_base = bool(tc.get("is_baseline"))
@@ -3672,13 +3705,16 @@ def render_workbench(
                                             ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
                                             _render_baseline_badge(is_explicit_base, is_auto_base)
                                             with ui.element("div").classes("flex-1 min-w-0 overflow-hidden"):
-                                                render_pipeline_tech_tags(
-                                                    tc,
-                                                    invariants=cur_inv,
-                                                    dark_mode=dark_mode,
-                                                    hoisted_dimensions=cur_hoisted,
-                                                    varying_hw_profile_pills=cur_varying_hw,
-                                                )
+                                                if cur_card_pills is not None:
+                                                    render_pill_list(cur_card_pills)
+                                                else:
+                                                    render_pipeline_tech_tags(
+                                                        tc,
+                                                        invariants=cur_inv,
+                                                        dark_mode=dark_mode,
+                                                        hoisted_dimensions=cur_hoisted,
+                                                        varying_hw_profile_pills=cur_varying_hw,
+                                                    )
                                             wb_local_aid = str(wb_data["ref_data"].get("local_author_id") or "")
                                             tc_aid = str(tc.get("author_id") or "")
                                             tc_aname = str(tc.get("author_name") or "").strip()
@@ -3926,13 +3962,35 @@ def render_workbench(
                             grp_inv = analyze_case_invariants(
                                 g_all_cases, wb_data["ref_data"], group_by="app-cap-tech"
                             )
+                            eff_hoisted = node.get("effective_hoisted_dimensions") or node["hoisted_dimensions"]
+                            node_pill_plan = compute_sibling_pill_plan(
+                                g_all_cases,
+                                hoisted_dimensions=eff_hoisted,
+                                invariants=grp_inv,
+                                setting_defs=wb_data["ref_data"].get("application_setting_defs"),
+                                ref_data=wb_data["ref_data"],
+                                dark_mode=dark_mode,
+                            )
                             wb_data["group_invariants"][g_key] = grp_inv
                             wb_data["node_hoisted"][g_key] = node["hoisted_dimensions"]
+                            wb_data["node_effective_hoisted"][g_key] = eff_hoisted
                             wb_data["node_varying_hw_pills"][g_key] = node.get("varying_hw_profile_pills") or {}
+                            wb_data["node_card_pills"][g_key] = node_pill_plan["case_pills"]
+                            wb_data["node_shared_constants"][g_key] = node_pill_plan["shared_constants"]
                             wb_data["node_baseline"][g_key] = node.get("baseline_resolution") or {}
                             wb_data["node_case_ids"][g_key] = tuple(int(c["id"]) for c in g_all_cases)
 
+                            pipe_const_pills = [
+                                sc for sc in node_pill_plan["shared_constants"]
+                                if sc.get("category") == "pipeline"
+                            ]
+                            is_leaf_group = not bool(node["children"])
+
                             grp_tip_parts = [str(node.get("tooltip") or g_label)]
+                            if pipe_const_pills:
+                                grp_tip_parts.append(
+                                    "Shared pipeline: " + " · ".join(str(sc["text"]) for sc in pipe_const_pills)
+                                )
                             if grp_inv["summary_items"]:
                                 grp_tip_parts.append(" · ".join(it["label"] for it in grp_inv["summary_items"]))
                             if grp_inv["common_stimulus"] and grp_inv["common_stimulus_code"] != "CLICK":
@@ -3949,6 +4007,7 @@ def render_workbench(
                                     gd: int = g_depth,
                                     glt: str = g_ltype,
                                     gpills: tuple[dict[str, Any], ...] = tuple(node.get("pills") or ()),
+                                    gpipe_consts: tuple[dict[str, Any], ...] = tuple(pipe_const_pills) if is_leaf_group else (),
                                     gc_ids: tuple[int, ...] = tuple(int(c["id"]) for c in g_all_cases),
                                 ) -> None:
                                     @ui.refreshable
@@ -3962,6 +4021,18 @@ def render_workbench(
                                         def _fresh_grp_cases(ids: tuple[int, ...] = gc_ids) -> list[dict[str, Any]]:
                                             return [wb_data["cases_by_id"][i] for i in ids if i in wb_data["cases_by_id"]]
 
+                                        def _render_hoisted_pipe_chips() -> None:
+                                            if not gpipe_consts:
+                                                return
+                                            with ui.row().classes("items-center gap-1 pl-5 flex-wrap min-w-0").tooltip(
+                                                "Constant across all sibling cases: "
+                                                + " · ".join(str(sc["text"]) for sc in gpipe_consts)
+                                            ):
+                                                for sc in gpipe_consts[:3]:
+                                                    ui.label(str(sc["text"])).classes("ll-ol-const-chip truncate")
+                                                if len(gpipe_consts) > 3:
+                                                    ui.label(f"+{len(gpipe_consts) - 3}").classes("ll-ol-const-chip")
+
                                         if gd == 0:
                                             g_cls = "ll-ol-group ll-ol-group--selected" if g_selected else "ll-ol-group"
                                             hdr_el = ui.element("div").classes(g_cls).on(
@@ -3970,18 +4041,24 @@ def render_workbench(
                                             if gcol:
                                                 hdr_el.props(f'data-collapsed-node-id={json.dumps(gk)}')
                                             with hdr_el:
-                                                with ui.row().classes("items-center gap-1 min-w-0 flex-1 flex-nowrap"):
-                                                    with ui.element("span").classes("ll-chevron-btn").on(
-                                                        "click.stop", lambda _e, fn=_toggle_grp: fn()
-                                                    ):
-                                                        ui.icon("chevron_right" if gcol else "expand_more", size="16px")
-                                                    if glt == "hw_config":
-                                                        ui.icon("computer", size="14px").classes("ll-text-muted shrink-0")
-                                                    elif glt == "scene":
-                                                        ui.icon("place", size="14px").classes("ll-text-accent shrink-0")
-                                                    elif glt == "hw_profile":
-                                                        ui.icon("memory", size="14px").classes("ll-text-muted shrink-0")
-                                                    ui.label(gl).classes("truncate text-[0.72rem] font-semibold").tooltip(gtip)
+                                                with ui.column().classes("gap-0.5 min-w-0 flex-1 overflow-hidden"):
+                                                    with ui.row().classes("items-center gap-1 min-w-0 w-full flex-nowrap"):
+                                                        with ui.element("span").classes("ll-chevron-btn").on(
+                                                            "click.stop", lambda _e, fn=_toggle_grp: fn()
+                                                        ):
+                                                            ui.icon("chevron_right" if gcol else "expand_more", size="16px")
+                                                        if glt == "hw_config":
+                                                            ui.icon("computer", size="14px").classes("ll-text-muted shrink-0")
+                                                        elif glt == "preset":
+                                                            ui.icon("tune", size="14px").classes("ll-text-accent shrink-0")
+                                                        elif glt == "sync":
+                                                            ui.icon("sync", size="14px").classes("ll-text-accent shrink-0")
+                                                        elif glt == "scene":
+                                                            ui.icon("place", size="14px").classes("ll-text-accent shrink-0")
+                                                        elif glt == "hw_profile":
+                                                            ui.icon("memory", size="14px").classes("ll-text-muted shrink-0")
+                                                        ui.label(gl).classes("truncate text-[0.72rem] font-semibold").tooltip(gtip)
+                                                    _render_hoisted_pipe_chips()
                                                 with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap").on(
                                                     "click.stop", lambda: None
                                                 ):
@@ -4021,30 +4098,38 @@ def render_workbench(
                                             if gcol:
                                                 hdr_el.props(f'data-collapsed-node-id={json.dumps(gk)}')
                                             with hdr_el:
-                                                with ui.row().classes("items-center gap-1 min-w-0 flex-1 flex-nowrap overflow-hidden"):
-                                                    with ui.element("span").classes("ll-chevron-btn").on(
-                                                        "click.stop", lambda _e, fn=_toggle_grp: fn()
-                                                    ):
-                                                        ui.icon("chevron_right" if gcol else "expand_more", size="15px")
-                                                    if glt == "scene":
-                                                        ui.icon("place", size="13px").classes("ll-text-accent shrink-0")
-                                                        ui.label(gl).classes("truncate text-[0.72rem] font-semibold").tooltip(gtip)
-                                                    elif glt == "hw_profile":
-                                                        with ui.row().classes("items-center gap-1 min-w-0 flex-nowrap overflow-hidden").tooltip(gtip):
-                                                            ui.icon("memory", size="13px").classes("ll-text-muted shrink-0")
-                                                            if gpills:
-                                                                for p_it in gpills:
-                                                                    ui.label(str(p_it.get("text") or "")).classes(
-                                                                        "ll-tag ll-tag-neutral text-[0.66rem] truncate"
-                                                                    )
-                                                            else:
+                                                with ui.column().classes("gap-0.5 min-w-0 flex-1 overflow-hidden"):
+                                                    with ui.row().classes("items-center gap-1 min-w-0 w-full flex-nowrap overflow-hidden"):
+                                                        with ui.element("span").classes("ll-chevron-btn").on(
+                                                            "click.stop", lambda _e, fn=_toggle_grp: fn()
+                                                        ):
+                                                            ui.icon("chevron_right" if gcol else "expand_more", size="15px")
+                                                        if glt == "preset":
+                                                            ui.icon("tune", size="13px").classes("ll-text-accent shrink-0")
+                                                            ui.label(gl).classes("truncate text-[0.72rem] font-semibold").tooltip(gtip)
+                                                        elif glt == "sync":
+                                                            ui.icon("sync", size="13px").classes("ll-text-accent shrink-0")
+                                                            ui.label(gl).classes("truncate text-[0.72rem] font-semibold").tooltip(gtip)
+                                                        elif glt == "scene":
+                                                            ui.icon("place", size="13px").classes("ll-text-accent shrink-0")
+                                                            ui.label(gl).classes("truncate text-[0.72rem] font-semibold").tooltip(gtip)
+                                                        elif glt == "hw_profile":
+                                                            with ui.row().classes("items-center gap-1 min-w-0 flex-nowrap overflow-hidden").tooltip(gtip):
+                                                                ui.icon("memory", size="13px").classes("ll-text-muted shrink-0")
+                                                                if gpills:
+                                                                    for p_it in gpills:
+                                                                        ui.label(str(p_it.get("text") or "")).classes(
+                                                                            "ll-tag ll-tag-neutral text-[0.66rem] truncate"
+                                                                        )
+                                                                else:
+                                                                    ui.label(gl).classes("truncate text-[0.72rem] font-semibold")
+                                                        elif glt == "hw_config":
+                                                            with ui.row().classes("items-center gap-1 min-w-0 flex-nowrap overflow-hidden").tooltip(gtip):
+                                                                ui.icon("computer", size="13px").classes("ll-text-muted shrink-0")
                                                                 ui.label(gl).classes("truncate text-[0.72rem] font-semibold")
-                                                    elif glt == "hw_config":
-                                                        with ui.row().classes("items-center gap-1 min-w-0 flex-nowrap overflow-hidden").tooltip(gtip):
-                                                            ui.icon("computer", size="13px").classes("ll-text-muted shrink-0")
-                                                            ui.label(gl).classes("truncate text-[0.72rem] font-semibold")
-                                                    else:
-                                                        ui.label(gl).classes("truncate text-[0.72rem] font-semibold").tooltip(gtip)
+                                                        else:
+                                                            ui.label(gl).classes("truncate text-[0.72rem] font-semibold").tooltip(gtip)
+                                                    _render_hoisted_pipe_chips()
                                                 ui.label(str(gcnt)).classes("ll-badge ll-badge-neutral ll-num shrink-0")
 
                                     _grp_hdr()
@@ -5049,6 +5134,24 @@ def render_workbench(
                 wb_data["ref_data"],
                 group_by="app-cap-tech",
             )
+            eff_hoisted_dims = (
+                grp_node.get("effective_hoisted_dimensions", hoisted_dims)
+                if grp_node
+                else hoisted_dims
+            )
+            grp_pill_plan = compute_sibling_pill_plan(
+                visible_cases,
+                hoisted_dimensions=eff_hoisted_dims,
+                invariants=grp_invariants,
+                setting_defs=wb_data["ref_data"].get("application_setting_defs"),
+                ref_data=wb_data["ref_data"],
+                dark_mode=dark_mode,
+            )
+            grp_card_pills_by_id: dict[int, list[dict[str, Any]]] = grp_pill_plan["case_pills"]
+            grp_shared_const_pills: list[dict[str, Any]] = grp_pill_plan["shared_constants"]
+            grp_shared_pipe_pills = [
+                sc for sc in grp_shared_const_pills if sc.get("category") == "pipeline"
+            ]
             common_set = grp_invariants["project_common_set"]
             shared_meta = grp_invariants["group_header"]
             total_samples = sum(int(c["stats"]["count"] or 0) for c in measured)
@@ -5105,6 +5208,16 @@ def render_workbench(
                             ui.label(" · ".join(sub_bits)).classes(
                                 "text-[0.72rem] ll-text-muted break-words min-w-0"
                             )
+                            if "preset" in hoisted_dims and grp_cases_for_meta:
+                                h_preset = str(
+                                    grp_cases_for_meta[0].get("app_preset_name")
+                                    or grp_cases_for_meta[0].get("preset_name")
+                                    or ""
+                                ).strip()
+                                if h_preset:
+                                    ui.label(h_preset).classes("ll-tag ll-tag-preset shrink-0").tooltip(
+                                        f"Shared App Preset: {h_preset}"
+                                    )
                             if "scene" in hoisted_dims and grp_cases_for_meta:
                                 h_scene = str(grp_cases_for_meta[0].get("scene_name") or "").strip()
                                 if h_scene:
@@ -5117,6 +5230,14 @@ def render_workbench(
                                     ui.label(h_prof).classes("ll-tag ll-tag-neutral ll-tag-mono shrink-0").tooltip(
                                         f"Shared Hardware Profile: {h_prof}"
                                     )
+                            for sc_pipe in grp_shared_pipe_pills:
+                                p_cls = str(sc_pipe.get("css_class") or "ll-tag ll-tag-neutral") + " shrink-0"
+                                p_lbl = ui.label(str(sc_pipe["text"])).classes(p_cls)
+                                if sc_pipe.get("css_style"):
+                                    p_lbl.style(str(sc_pipe["css_style"]))
+                                p_lbl.tooltip(
+                                    str(sc_pipe.get("tooltip") or f"Shared Pipeline: {sc_pipe['text']}")
+                                )
                             for s_item in grp_invariants["summary_items"]:
                                 s_clrs = resolve_tech_pill_colors(
                                     s_item["tech_name"],
@@ -5257,13 +5378,15 @@ def render_workbench(
             colors_by_id: dict[int, str] = {}
             for c in rev:
                 cid_r = int(c["id"])
+                c_pills = grp_card_pills_by_id.get(cid_r)
                 short_lbl = format_case_short_label(
                     c,
                     varying_hw_pills=grp_varying_hw.get(cid_r),
-                    include_app=("tested_app" not in common_set),
+                    card_pills=c_pills,
+                    include_app=("tested_app" not in common_set and "app_cap" not in hoisted_dims),
                 )
                 extra_tag = ""
-                if not is_empty_pipeline_case(c):
+                if not c_pills and not is_empty_pipeline_case(c):
                     if c.get("fg_app_version") and str(c["fg_app_version"]) not in short_lbl:
                         extra_tag = f" ({c['fg_app_version']})"
                     elif (
@@ -5378,10 +5501,20 @@ def render_workbench(
                                 ui.label("·").classes("opacity-60")
                                 ui.label("Click ⚓ on any row to set baseline").classes("opacity-85")
 
+                    all_table_pill_cats = {
+                        str(p.get("category") or "")
+                        for c in measured
+                        for p in (grp_card_pills_by_id.get(int(c["id"])) or ())
+                    }
+                    factor_col_title = (
+                        "Tech Stack"
+                        if (not all_table_pill_cats or all_table_pill_cats <= {"pipeline"})
+                        else "Varying Factors"
+                    )
                     with ui.element("div").classes("ll-col-scroll"):
                         with ui.row().classes("w-full ll-table-head px-2.5 py-1.5 items-center flex-nowrap gap-2 sticky top-0 z-10"):
                             ui.label("Case").classes("w-16 shrink-0")
-                            ui.label("Tech Stack").classes("flex-1 min-w-0")
+                            ui.label(factor_col_title).classes("flex-1 min-w-0")
                             ui.label("Runs").classes("w-11 text-right shrink-0")
                             ui.label(str(grp_spec["primary_col"])).classes("w-20 text-right shrink-0")
                             ui.label("Δ Base").classes(("w-28" if is_laft_group else "w-20") + " text-right shrink-0")
@@ -5489,12 +5622,17 @@ def render_workbench(
                                     ui.label(f"#{cid}").classes("ll-num ll-text-muted")
 
                                 with ui.row().classes("flex-1 min-w-0 items-center gap-1.5 flex-wrap"):
-                                    rendered_pills = render_pipeline_tech_tags(
-                                        c,
-                                        invariants=grp_invariants,
-                                        dark_mode=dark_mode,
-                                        hoisted_dimensions=hoisted_dims,
-                                        varying_hw_profile_pills=grp_varying_hw.get(cid),
+                                    row_pills = grp_card_pills_by_id.get(cid)
+                                    rendered_pills = (
+                                        render_pill_list(row_pills)
+                                        if row_pills is not None
+                                        else render_pipeline_tech_tags(
+                                            c,
+                                            invariants=grp_invariants,
+                                            dark_mode=dark_mode,
+                                            hoisted_dimensions=hoisted_dims,
+                                            varying_hw_profile_pills=grp_varying_hw.get(cid),
+                                        )
                                     )
                                     if not rendered_pills:
                                         ui.label("—").classes("ll-text-subtle")
@@ -5565,6 +5703,15 @@ def render_workbench(
                                 if shared_meta["core_constants"]
                                 else "Varying hardware/display configurations."
                             ).classes("text-xs ll-text-muted leading-snug break-words")
+                            if grp_shared_pipe_pills:
+                                with ui.row().classes("w-full gap-1 flex-wrap pt-0.5"):
+                                    for sc_p in grp_shared_pipe_pills:
+                                        sc_cls = str(sc_p.get("css_class") or "ll-tag ll-tag-neutral")
+                                        sc_lbl = ui.label(str(sc_p["text"])).classes(sc_cls)
+                                        if sc_p.get("css_style"):
+                                            sc_lbl.style(str(sc_p["css_style"]))
+                                        if sc_p.get("tooltip"):
+                                            sc_lbl.tooltip(str(sc_p["tooltip"]))
                             if shared_meta["app_settings"]:
                                 with ui.column().classes("w-full gap-1 pt-1"):
                                     ui.label("Application Settings").classes("ll-facet-label")
@@ -5784,6 +5931,14 @@ def render_workbench(
                 _notify_case_mutated({cid}, structural=False)
 
             # Band 1: Full-Width Case Identity Header (zero right-side competition)
+            l2_identity = build_case_identity_display(
+                tc,
+                wb_data["cases"],
+                include_preset_in_title=True,
+                setting_defs=wb_data["ref_data"].get("application_setting_defs"),
+                ref_data=wb_data["ref_data"],
+                dark_mode=dark_mode,
+            )
             with ui.element("div").classes("ll-case-identity-band"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
                     with ui.row().classes("items-center gap-2 min-w-0 flex-1 flex-wrap"):
@@ -5794,33 +5949,10 @@ def render_workbench(
                         ).props("flat dense round size=sm").classes("ll-btn-ghost shrink-0").tooltip(
                             "Back to Group"
                         )
-                        l2_pipe_title = "" if is_empty_pipeline_case(tc) else format_case_short_label(tc)
-                        l2_title_txt = (
-                            f"#{cid} {tc['tested_app']} — {l2_pipe_title}"
-                            if l2_pipe_title
-                            else f"#{cid} {tc['tested_app']}"
-                        )
-                        ui.label(l2_title_txt).classes(
+                        ui.label(l2_identity["full_title"]).classes(
                             "text-[0.9rem] font-semibold ll-text min-w-0"
                         )
                         _render_baseline_badge(bool(tc.get("is_baseline")), False)
-                        sc_name_l2 = str(tc.get("scene_name") or "").strip()
-                        if sc_name_l2:
-                            sc_lp_l2 = str(tc.get("scene_load_profile") or "").strip()
-                            sc_notes_l2 = str(tc.get("scene_route_notes") or "").strip()
-                            sc_badge_txt = f"{sc_name_l2} ({sc_lp_l2})" if sc_lp_l2 else sc_name_l2
-                            sc_tip_l2 = (
-                                f"Scene: {sc_badge_txt}\nRoute / Save Notes:\n{sc_notes_l2}"
-                                if sc_notes_l2
-                                else f"Benchmark Scene: {sc_badge_txt}"
-                            )
-                            with ui.row().classes(
-                                "ll-badge ll-badge-info items-center gap-1 shrink-0"
-                            ).tooltip(sc_tip_l2):
-                                ui.icon("place", size="12px")
-                                ui.label(sc_badge_txt).classes("text-[0.72rem] font-medium")
-                                if sc_notes_l2:
-                                    ui.icon("info_outline", size="12px").classes("opacity-80")
 
                         @ui.refreshable
                         def l2_header_pattern() -> None:
@@ -5898,13 +6030,11 @@ def render_workbench(
                                         ui.icon("edit", size="14px").classes("ll-text-muted")
                                         ui.label("Edit Test Case")
 
-                # Full-width Hardware | Pipeline Metadata Pill Row
+                # Full-width Self-Contained Factor Pill Row (Varying First, Constants Retained)
                 with ui.element("div").classes("w-full mt-1.5"):
-                    render_pipeline_tech_tags(
-                        tc,
-                        dark_mode=dark_mode,
-                        show_scene_tag=False,
-                        split_groups=True,
+                    render_pill_list(
+                        l2_identity["pills"],
+                        emphasize_varying=True,
                     )
 
             if is_armed:
@@ -8138,7 +8268,18 @@ def render_workbench(
                                     ui.label("Metric outlier")
 
                         l3_note_prev = format_run_note_preview(r.get("note"))
-                        l3_case_sub = format_case_short_label(tc)
+                        l3_identity = build_case_identity_display(
+                            tc,
+                            wb_data["cases"],
+                            include_preset_in_title=True,
+                            setting_defs=wb_data["ref_data"].get("application_setting_defs"),
+                            ref_data=wb_data["ref_data"],
+                            dark_mode=dark_mode,
+                        )
+                        l3_sub_bits = [
+                            p for p in (l3_identity.get("preset"), l3_identity.get("distinguisher")) if p
+                        ]
+                        l3_case_sub = " · ".join(l3_sub_bits) or format_case_short_label(tc)
                         with ui.row().classes("items-center gap-1.5 text-[0.72rem] ll-num ll-text-muted flex-wrap"):
                             ui.label(
                                 f"Case #{cid} ({l3_case_sub}) · Geomean"

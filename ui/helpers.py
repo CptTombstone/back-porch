@@ -574,6 +574,66 @@ def latency_source_pill(source_info: dict[str, Any] | None) -> None:
         )
 
 
+def render_pill_list(
+    pills: Sequence[Mapping[str, Any]] | None,
+    *,
+    split_groups: bool = False,
+    emphasize_varying: bool = False,
+) -> bool:
+    """Render a precomputed list of pill descriptors (from ``build_case_identity_display``,
+    ``compute_sibling_pill_plan``, or ``build_case_pill_specs``).
+
+    Returns ``True`` if at least one pill was rendered, ``False`` when cleanly empty.
+    """
+    pill_list = [p for p in (pills or ()) if isinstance(p, Mapping) and str(p.get("text") or "").strip()]
+    if not pill_list:
+        return False
+
+    has_any_varying = emphasize_varying and any(bool(p.get("is_varying")) for p in pill_list)
+    has_any_constant = emphasize_varying and any(not bool(p.get("is_varying")) for p in pill_list)
+
+    def _emit_pill(pill: Mapping[str, Any]) -> None:
+        cls = str(pill.get("css_class") or "").strip()
+        if not cls:
+            tone = str(pill.get("tone") or "ll-tag-neutral").strip()
+            cls = f"ll-tag {tone}" if tone and tone != "vendor" else "ll-tag"
+        if has_any_varying:
+            cls += " ll-tag-varying" if bool(pill.get("is_varying")) else " ll-tag-constant"
+        lbl = ui.label(str(pill["text"])).classes(cls)
+        if pill.get("css_style"):
+            lbl.style(str(pill["css_style"]))
+        if pill.get("tooltip"):
+            lbl.tooltip(str(pill["tooltip"]))
+
+    row_cls = (
+        "w-full min-w-0 gap-1.5 flex-wrap items-center"
+        if (split_groups or (has_any_varying and has_any_constant))
+        else "w-full min-w-0 gap-1 flex-wrap items-center"
+    )
+    with ui.row().classes(row_cls):
+        if has_any_varying and has_any_constant:
+            var_pills = [p for p in pill_list if bool(p.get("is_varying"))]
+            const_pills = [p for p in pill_list if not bool(p.get("is_varying"))]
+            for pill in var_pills:
+                _emit_pill(pill)
+            ui.element("span").classes("ll-pill-sep")
+            for pill in const_pills:
+                _emit_pill(pill)
+        elif split_groups:
+            hw_pills = [p for p in pill_list if p.get("group") == "hardware" or p.get("category") in ("hw_profile", "hw_config")]
+            other_pills = [p for p in pill_list if p not in hw_pills]
+            for pill in hw_pills:
+                _emit_pill(pill)
+            if hw_pills and other_pills:
+                ui.element("span").classes("ll-pill-sep")
+            for pill in other_pills:
+                _emit_pill(pill)
+        else:
+            for pill in pill_list:
+                _emit_pill(pill)
+    return True
+
+
 def render_pipeline_tech_tags(
     tc: dict[str, Any],
     *,
@@ -597,31 +657,7 @@ def render_pipeline_tech_tags(
         varying_hw_profile_pills=varying_hw_profile_pills,
         include_run_counter=False,
     )
-    if not pills:
-        return False
-
-    def _emit_pill(pill: dict[str, Any]) -> None:
-        lbl = ui.label(pill["text"]).classes(pill["css_class"])
-        if pill.get("css_style"):
-            lbl.style(pill["css_style"])
-        if pill.get("tooltip"):
-            lbl.tooltip(pill["tooltip"])
-
-    row_cls = "w-full min-w-0 gap-1.5 flex-wrap items-center" if split_groups else "w-full min-w-0 gap-1 flex-wrap items-center"
-    with ui.row().classes(row_cls):
-        if split_groups:
-            hw_pills = [p for p in pills if p.get("group") == "hardware"]
-            pipe_pills = [p for p in pills if p.get("group") != "hardware"]
-            for pill in hw_pills:
-                _emit_pill(pill)
-            if hw_pills and pipe_pills:
-                ui.element("span").classes("ll-pill-sep")
-            for pill in pipe_pills:
-                _emit_pill(pill)
-        else:
-            for pill in pills:
-                _emit_pill(pill)
-    return True
+    return render_pill_list(pills, split_groups=split_groups)
 
 
 async def read_upload_bytes(e: Any) -> tuple[bytes, str]:

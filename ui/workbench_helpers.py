@@ -12,6 +12,17 @@ import html as _html
 import math
 from typing import Any
 
+from analysis.invariants import (
+    denoiser_stages_for_case,
+    fg_factor_label,
+    fg_stages_or_fallback,
+    format_upscaling_stage_label,
+    format_vsync_label,
+    lat_stages_for_case,
+    stimulus_label,
+    tech_role_for_stage,
+    upscaling_stages_for_case,
+)
 from analysis.laft import (
     DEFAULT_LAFT_PRESET,
     LAFT_METRIC_META,
@@ -35,6 +46,20 @@ from analysis.sc_telemetry import (
     SC_SFPS_LOW_WARN_THRESHOLD,
     leaf_location,
     short_shard_id,
+)
+from analysis.settings import (
+    diff_case_settings,
+    format_setting_token,
+    parse_json_dict,
+    resolve_effective_settings,
+)
+from ui.colors import (
+    OVERLAY_TAG_TONES_DARK,
+    _stage_pill_colors_for_group,
+    css_color_to_hex,
+    format_stage_pill_spec,
+    pill_style_css,
+    resolve_tech_pill_colors,
 )
 
 
@@ -2026,14 +2051,20 @@ def format_run_note_preview(note: str | None) -> dict[str, Any]:
 OUTLINER_GROUP_DIMENSIONS: tuple[str, ...] = (
     "hw_config",
     "app_cap",
+    "preset",
+    "sync",
     "scene",
     "hw_profile",
     "tech",
 )
 
+SUPPORTED_DIMENSIONS: tuple[str, ...] = OUTLINER_GROUP_DIMENSIONS
+
 OUTLINER_DIMENSION_LABELS: dict[str, str] = {
     "hw_config": "HW Config",
     "app_cap": "App · Cap",
+    "preset": "App Preset",
+    "sync": "Sync (V-Sync / VRR)",
     "scene": "Scene",
     "hw_profile": "HW Profile",
     "tech": "Tech",
@@ -2042,6 +2073,7 @@ OUTLINER_DIMENSION_LABELS: dict[str, str] = {
 DEFAULT_AUTO_LEVELS: tuple[str, ...] = (
     "hw_config",
     "app_cap",
+    "preset",
     "scene",
     "hw_profile",
 )
@@ -2168,8 +2200,50 @@ def _extract_case_hw_config(
     return key, short_lbl, tooltip
 
 
-def _extract_case_app_cap(tc: Mapping[str, Any]) -> tuple[str, str, str]:
-    app = str(tc.get("tested_app") or tc.get("app_title") or tc.get("application") or "Unknown App").strip()
+def _extract_case_preset_name(tc: Mapping[str, Any]) -> str:
+    return str(tc.get("app_preset_name") or tc.get("preset_name") or "").strip()
+
+
+def _extract_case_base_app(tc: Mapping[str, Any]) -> tuple[str, str]:
+    """Return ``(app_identity_key, base_app_name)`` strictly excluding preset."""
+    app_title = str(tc.get("app_title") or "").strip()
+    preset = _extract_case_preset_name(tc)
+    tested_app = str(tc.get("tested_app") or tc.get("application") or "").strip()
+    if app_title:
+        base_name = app_title
+    elif tested_app:
+        if preset and tested_app.endswith(f" ({preset})"):
+            base_name = tested_app[: -(len(preset) + 3)].strip() or tested_app
+        else:
+            base_name = tested_app
+    else:
+        base_name = "Unknown App"
+
+    app_id = tc.get("application_id")
+    if app_id not in (None, ""):
+        try:
+            id_key = f"id:{int(app_id)}"
+        except (TypeError, ValueError):
+            id_key = base_name.lower()
+    else:
+        id_key = base_name.lower()
+    return id_key, base_name
+
+
+def _format_app_cap_label(
+    base_app: str,
+    cap_str: str,
+    disp_tail: str,
+    *,
+    inline_preset: str | None = None,
+) -> str:
+    app_part = f"{base_app} ({inline_preset})" if inline_preset else base_app
+    return " · ".join(p for p in (app_part, cap_str, disp_tail) if p)
+
+
+def _extract_case_app_cap(tc: Mapping[str, Any]) -> tuple[str, str, str, dict[str, str]]:
+    """Extract decoupled ``app_cap`` grouping key (excluding preset and V-Sync) and label parts."""
+    app_id_key, base_app = _extract_case_base_app(tc)
     cap_str = _format_cap_pure(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
     raw_hz = tc.get("tested_refresh_rate_hz")
     hz_str = ""
@@ -2182,9 +2256,68 @@ def _extract_case_app_cap(tc: Mapping[str, Any]) -> tuple[str, str, str]:
     vrr_str = "" if vrr_raw is None else ("VRR ON" if bool(vrr_raw) else "VRR OFF")
 
     disp_tail = " ".join(p for p in (hz_str, vrr_str) if p).strip()
-    label = " · ".join(p for p in (app, cap_str, disp_tail) if p)
-    key = f"{app.lower()}|{cap_str.lower()}|{hz_str.lower()}|{vrr_str.lower()}"
-    return key, label, label
+    label = _format_app_cap_label(base_app, cap_str, disp_tail)
+    key = f"{app_id_key}|{cap_str.lower()}|{hz_str.lower()}|{vrr_str.lower()}"
+    parts = {
+        "base_app": base_app,
+        "cap_str": cap_str,
+        "hz_str": hz_str,
+        "vrr_str": vrr_str,
+        "disp_tail": disp_tail,
+    }
+    return key, label, label, parts
+
+
+def _extract_case_preset(tc: Mapping[str, Any]) -> tuple[str, str, str]:
+    p_name = _extract_case_preset_name(tc)
+    if not p_name:
+        return "__no_preset__", "Default / No Preset", "No application preset assigned"
+    return p_name.lower(), p_name, p_name
+
+
+def _extract_case_sync(
+    tc: Mapping[str, Any],
+    *,
+    include_vrr: bool = False,
+) -> tuple[str, str, str]:
+    vs_lbl = format_vsync_label(tc.get("tested_v_sync_condition"), tc.get("tested_v_sync_provider"))
+    vrr_raw = tc.get("tested_vrr_condition")
+    vrr_lbl = "" if vrr_raw is None else ("VRR ON" if bool(vrr_raw) else "VRR OFF")
+
+    bits: list[str] = []
+    if vs_lbl:
+        bits.append(vs_lbl)
+    if include_vrr and vrr_lbl:
+        bits.append(vrr_lbl)
+    if not bits:
+        return "__unspecified_sync__", "Sync Unspecified", "No V-Sync/VRR condition set"
+    lbl = " · ".join(bits)
+    tip = " · ".join(p for p in (vs_lbl, vrr_lbl) if p) or lbl
+    return lbl.lower(), lbl, tip
+
+
+def _case_effective_settings_dict(tc: Mapping[str, Any]) -> dict[str, Any]:
+    pre = tc.get("effective_settings")
+    if isinstance(pre, Mapping):
+        return dict(pre)
+    base_src = tc.get("app_settings_json")
+    if base_src is None:
+        base_src = tc.get("preset_settings_json")
+    if base_src is None:
+        base_src = tc.get("preset_settings")
+    if base_src is None:
+        base_src = tc.get("app_settings")
+    ov_src = tc.get("setting_overrides_json")
+    if ov_src is None:
+        ov_src = tc.get("setting_overrides")
+    return resolve_effective_settings(base_src, ov_src)
+
+
+def _case_setting_overrides_dict(tc: Mapping[str, Any]) -> dict[str, Any]:
+    ov_src = tc.get("setting_overrides_json")
+    if ov_src is None:
+        ov_src = tc.get("setting_overrides")
+    return parse_json_dict(ov_src)
 
 
 def _extract_case_scene(tc: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -2377,14 +2510,25 @@ def format_case_short_label(
     tc: Mapping[str, Any],
     *,
     varying_hw_pills: Sequence[Mapping[str, Any]] | None = None,
+    card_pills: Sequence[Mapping[str, Any]] | None = None,
     include_app: bool = False,
 ) -> str:
     """Format a clean human-readable label for a test case without synthesizing ``Baseline``."""
     parts: list[str] = []
     if include_app:
-        app_txt = str(tc.get("tested_app") or tc.get("app_title") or "").strip()
-        if app_txt:
-            parts.append(app_txt)
+        _app_k, base_app = _extract_case_base_app(tc)
+        if base_app and base_app != "Unknown App":
+            parts.append(base_app)
+
+    if card_pills is not None:
+        pill_texts = [
+            str(p.get("text") or "").strip()
+            for p in card_pills
+            if str(p.get("text") or "").strip()
+        ]
+        if pill_texts:
+            parts.extend(pill_texts)
+            return " · ".join(parts)
 
     if not is_empty_pipeline_case(tc):
         _k, tech_lbl, _tip = _extract_case_tech(tc)
@@ -2405,27 +2549,1133 @@ def format_case_short_label(
     return " · ".join(parts)
 
 
+_HW_PROFILE_TONES: dict[str, str] = {
+    "motherboard": "ll-tag-neutral",
+    "ram": "ll-tag-qt1",
+    "cpu": "ll-tag-qt2",
+    "gpu": "ll-tag-qt0",
+    "default": "ll-tag-neutral",
+}
+
+
+def _make_pill(
+    text: str,
+    category: str,
+    tone: str,
+    *,
+    css_class: str | None = None,
+    css_style: str | None = None,
+    tooltip: str | None = None,
+    slot: str | None = None,
+    bg: str | None = None,
+    border: str | None = None,
+    fg: str | None = None,
+) -> dict[str, Any]:
+    if bg is None or border is None or fg is None:
+        tone_palette = OVERLAY_TAG_TONES_DARK.get(tone, OVERLAY_TAG_TONES_DARK["ll-tag-neutral"])
+        bg = bg or css_color_to_hex(tone_palette["bg"])
+        border = border or css_color_to_hex(tone_palette["border"])
+        fg = fg or css_color_to_hex(tone_palette["fg"])
+    out: dict[str, Any] = {
+        "text": text,
+        "category": category,
+        "tone": tone,
+        "css_class": css_class or (f"ll-tag {tone}" if tone else "ll-tag"),
+        "css_style": css_style,
+        "tooltip": tooltip,
+        "bg": bg,
+        "border": border,
+        "fg": fg,
+    }
+    if slot:
+        out["slot"] = slot
+    return out
+
+
+def _extract_case_pipeline_slot_pills(
+    tc: Mapping[str, Any],
+    *,
+    invariants: Mapping[str, Any] | None = None,
+    dark_mode: bool = True,
+) -> dict[str, list[dict[str, Any]]]:
+    """Extract per-slot pipeline pills (``upscaling``, ``denoiser``, ``frame_gen``, ``latency``)."""
+    tc_dict = dict(tc)
+    inv_dict = dict(invariants) if isinstance(invariants, Mapping) else None
+
+    ups_pills: list[dict[str, Any]] = []
+    for st in upscaling_stages_for_case(tc_dict):
+        role = tech_role_for_stage(st)
+        clrs = _stage_pill_colors_for_group(st, role, inv_dict, dark_mode=dark_mode)
+        pill_txt = format_upscaling_stage_label(st, invariants=inv_dict)
+        full_tip = format_upscaling_stage_label(st, invariants=None)
+        if pill_txt:
+            ups_pills.append(
+                _make_pill(
+                    pill_txt,
+                    "pipeline",
+                    "vendor",
+                    css_class="ll-tag",
+                    css_style=pill_style_css(clrs),
+                    tooltip=full_tip or None,
+                    slot="upscaling",
+                    bg=css_color_to_hex(clrs["bg"]),
+                    border=css_color_to_hex(clrs["border"]),
+                    fg=css_color_to_hex(clrs["text"]),
+                )
+            )
+
+    den_pills: list[dict[str, Any]] = []
+    for st in denoiser_stages_for_case(tc_dict):
+        clrs = _stage_pill_colors_for_group(st, "denoiser", inv_dict, dark_mode=dark_mode)
+        pill_txt = format_upscaling_stage_label(st, invariants=inv_dict)
+        full_tip = format_upscaling_stage_label(st, invariants=None)
+        if pill_txt:
+            den_pills.append(
+                _make_pill(
+                    pill_txt,
+                    "pipeline",
+                    "vendor",
+                    css_class="ll-tag",
+                    css_style=pill_style_css(clrs),
+                    tooltip=full_tip or None,
+                    slot="denoiser",
+                    bg=css_color_to_hex(clrs["bg"]),
+                    border=css_color_to_hex(clrs["border"]),
+                    fg=css_color_to_hex(clrs["text"]),
+                )
+            )
+
+    fg_pills: list[dict[str, Any]] = []
+    for st in fg_stages_or_fallback(tc_dict):
+        role = tech_role_for_stage(st)
+        clrs = _stage_pill_colors_for_group(st, role, inv_dict, dark_mode=dark_mode)
+        pill_txt, tip_txt, extra_tags = format_stage_pill_spec(st, invariants=inv_dict)
+        if pill_txt:
+            fg_pills.append(
+                _make_pill(
+                    pill_txt,
+                    "pipeline",
+                    "vendor",
+                    css_class="ll-tag",
+                    css_style=pill_style_css(clrs),
+                    tooltip=tip_txt or None,
+                    slot="frame_gen",
+                    bg=css_color_to_hex(clrs["bg"]),
+                    border=css_color_to_hex(clrs["border"]),
+                    fg=css_color_to_hex(clrs["text"]),
+                )
+            )
+        for tag_txt, tone_cls in extra_tags:
+            fg_pills.append(
+                _make_pill(
+                    tag_txt,
+                    "pipeline",
+                    tone_cls,
+                    css_class=f"ll-tag ll-tag-mono {tone_cls}",
+                    slot="frame_gen",
+                )
+            )
+
+    lat_pills: list[dict[str, Any]] = []
+    lat_stages = lat_stages_for_case(tc_dict)
+    if lat_stages:
+        for st in lat_stages:
+            clrs = _stage_pill_colors_for_group(st, "latency", inv_dict, dark_mode=dark_mode)
+            pill_txt, tip_txt, extra_tags = format_stage_pill_spec(st, invariants=inv_dict)
+            if pill_txt:
+                lat_pills.append(
+                    _make_pill(
+                        pill_txt,
+                        "pipeline",
+                        "vendor",
+                        css_class="ll-tag",
+                        css_style=pill_style_css(clrs),
+                        tooltip=tip_txt or None,
+                        slot="latency",
+                        bg=css_color_to_hex(clrs["bg"]),
+                        border=css_color_to_hex(clrs["border"]),
+                        fg=css_color_to_hex(clrs["text"]),
+                    )
+                )
+            for tag_txt, tone_cls in extra_tags:
+                lat_pills.append(
+                    _make_pill(
+                        tag_txt,
+                        "pipeline",
+                        tone_cls,
+                        css_class=f"ll-tag ll-tag-mono {tone_cls}",
+                        slot="latency",
+                    )
+                )
+    elif tc_dict.get("tested_latency_reduction_tech"):
+        for part in str(tc_dict["tested_latency_reduction_tech"]).split(" + "):
+            tok = part.strip()
+            if tok and tok.upper() not in ("NONE", "OFF"):
+                clrs = resolve_tech_pill_colors(tok, "latency", dark_mode=dark_mode)
+                lat_pills.append(
+                    _make_pill(
+                        tok,
+                        "pipeline",
+                        "vendor",
+                        css_class="ll-tag",
+                        css_style=pill_style_css(clrs),
+                        slot="latency",
+                        bg=css_color_to_hex(clrs["bg"]),
+                        border=css_color_to_hex(clrs["border"]),
+                        fg=css_color_to_hex(clrs["text"]),
+                    )
+                )
+
+    # Shorthand fallback for lightweight test fixtures specifying tech_label / tested_frame_generation_tech
+    if not (ups_pills or den_pills or fg_pills or lat_pills):
+        for fb_k in ("tested_frame_generation_tech", "tech_label"):
+            val = str(tc_dict.get(fb_k) or "").strip()
+            if val and val.upper() not in ("NONE", "OFF", "BASELINE", "PURE BASELINE", "NO PIPELINE TECH"):
+                clrs = resolve_tech_pill_colors(val, "fg", dark_mode=dark_mode)
+                fg_pills.append(
+                    _make_pill(
+                        val,
+                        "pipeline",
+                        "vendor",
+                        css_class="ll-tag",
+                        css_style=pill_style_css(clrs),
+                        slot="frame_gen",
+                        bg=css_color_to_hex(clrs["bg"]),
+                        border=css_color_to_hex(clrs["border"]),
+                        fg=css_color_to_hex(clrs["text"]),
+                    )
+                )
+                break
+
+    return {
+        "upscaling": ups_pills,
+        "denoiser": den_pills,
+        "frame_gen": fg_pills,
+        "latency": lat_pills,
+    }
+
+
+def compute_sibling_pill_plan(
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    hoisted_dimensions: frozenset[str] | set[str] = frozenset(),
+    invariants: Mapping[str, Any] | None = None,
+    setting_defs: Sequence[Mapping[str, Any]] | None = None,
+    ref_data: Mapping[str, Any] | None = None,
+    dark_mode: bool = True,
+) -> dict[str, Any]:
+    """Generalized sibling-variance pill & constant-hoisting planner across all experimental factors.
+
+    Pure, deterministic, and NiceGUI-free. Diffs sibling cases across:
+      - ``preset`` (App Preset)
+      - ``scene`` (Application Scene)
+      - ``pipeline`` (per-slot: ``upscaling``, ``denoiser``, ``frame_gen``, ``latency``, plus varying ``app_version`` / ``input_stimulus``)
+      - ``sync`` (``vsync``, ``vrr``, ``fps_cap``, ``display_refresh``)
+      - ``app_settings`` (differing effective settings within the same preset or when preset is absent/identical)
+      - ``hw_profile`` (4-domain Data Vault diff + varying ``gpu_driver_version``)
+      - ``hw_config`` (rig identity)
+
+    Returns ``{"case_pills": {case_id: [...]}, "shared_constants": [...]}`` where every pill entry
+    includes ``{"text": str, "category": str, "tone": str, ...}``.
+    """
+    case_list = [c for c in (cases or ()) if isinstance(c, Mapping) and c.get("id") is not None]
+    hoisted = frozenset(str(d).strip().lower() for d in (hoisted_dimensions or ()) if str(d).strip())
+    if not case_list:
+        return {"case_pills": {}, "shared_constants": []}
+
+    cids = [int(c["id"]) for c in case_list]
+    case_pills: dict[int, list[dict[str, Any]]] = {cid: [] for cid in cids}
+    shared_constants: list[dict[str, Any]] = []
+    n_cases = len(case_list)
+
+    eff_setting_defs = setting_defs
+    if eff_setting_defs is None and isinstance(ref_data, Mapping):
+        eff_setting_defs = ref_data.get("application_setting_defs")
+
+    # Normalize effective settings onto lightweight copies for diff_case_settings
+    settings_inputs: list[dict[str, Any]] = []
+    for tc in case_list:
+        eff_s = _case_effective_settings_dict(tc)
+        settings_inputs.append(
+            {
+                "id": int(tc["id"]),
+                "application_id": tc.get("application_id"),
+                "effective_settings": eff_s,
+            }
+        )
+    settings_diff = diff_case_settings(settings_inputs, setting_defs=eff_setting_defs)
+
+    # Pre-extract per-case atomic slot values
+    presets_by_cid: dict[int, str] = {}
+    scenes_by_cid: dict[int, str] = {}
+    scene_tips_by_cid: dict[int, str | None] = {}
+    pipe_slots_by_cid: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    app_vers_by_cid: dict[int, str] = {}
+    stim_by_cid: dict[int, tuple[str, str]] = {}
+    vsync_by_cid: dict[int, str] = {}
+    vrr_by_cid: dict[int, str] = {}
+    cap_by_cid: dict[int, str] = {}
+    disp_ref_by_cid: dict[int, str] = {}
+    drv_by_cid: dict[int, str] = {}
+    hw_cfg_by_cid: dict[int, tuple[str, str, str]] = {}
+
+    for tc in case_list:
+        cid = int(tc["id"])
+        presets_by_cid[cid] = _extract_case_preset_name(tc)
+
+        sc_name = str(tc.get("scene_name") or "").strip()
+        scenes_by_cid[cid] = sc_name
+        sc_lp = str(tc.get("scene_load_profile") or "").strip()
+        sc_notes = str(tc.get("scene_route_notes") or "").strip()
+        sc_tip = " · ".join(p for p in (sc_name, sc_lp) if p)
+        if sc_notes:
+            sc_tip = f"{sc_tip}\n{sc_notes}"
+        scene_tips_by_cid[cid] = sc_tip if (sc_lp or sc_notes) else None
+
+        pipe_slots_by_cid[cid] = _extract_case_pipeline_slot_pills(
+            tc,
+            invariants=invariants,
+            dark_mode=dark_mode,
+        )
+
+        av = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
+        app_vers_by_cid[cid] = f"v{av}" if av else ""
+
+        stim_code = str(tc.get("input_stimulus") or "CLICK").strip().upper()
+        stim_lbl = stimulus_label(stim_code, tc.get("input_action")) if stim_code != "CLICK" else ""
+        stim_by_cid[cid] = (stim_code, stim_lbl)
+
+        vsync_by_cid[cid] = format_vsync_label(
+            tc.get("tested_v_sync_condition"),
+            tc.get("tested_v_sync_provider"),
+        )
+        vrr_raw = tc.get("tested_vrr_condition")
+        vrr_by_cid[cid] = "" if vrr_raw is None else ("VRR ON" if bool(vrr_raw) else "VRR OFF")
+        cap_by_cid[cid] = (
+            _format_cap_pure(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+            if "tested_framerate_cap" in tc
+            else ""
+        )
+        raw_hz = tc.get("tested_refresh_rate_hz")
+        hz_txt = ""
+        if raw_hz not in (None, ""):
+            try:
+                hz_txt = f"{float(raw_hz):g}Hz"
+            except (TypeError, ValueError):
+                hz_txt = str(raw_hz).strip()
+        disp_m = str(tc.get("display_model") or "").strip()
+        disp_ref_by_cid[cid] = " · ".join(p for p in (disp_m, hz_txt) if p)
+
+        drv_raw = str(tc.get("gpu_driver_version") or "").strip()
+        drv_by_cid[cid] = (drv_raw if drv_raw.lower().startswith("drv ") else f"Drv {drv_raw}") if drv_raw else ""
+
+        hw_cfg_by_cid[cid] = _extract_case_hw_config(tc, ref_data)
+
+    # ------------------------------------------------------------------
+    # Single-case group (len == 1): emit non-hoisted factual pills (never blank)
+    # ------------------------------------------------------------------
+    if n_cases == 1:
+        tc = case_list[0]
+        cid = cids[0]
+        out = case_pills[cid]
+
+        # 1. preset
+        if "preset" not in hoisted and presets_by_cid[cid]:
+            out.append(_make_pill(presets_by_cid[cid], "preset", "ll-tag-preset", slot="preset"))
+
+        # 2. scene
+        if "scene" not in hoisted and scenes_by_cid[cid]:
+            out.append(
+                _make_pill(
+                    scenes_by_cid[cid],
+                    "scene",
+                    "ll-badge-info",
+                    tooltip=scene_tips_by_cid[cid],
+                    slot="scene",
+                )
+            )
+
+        # 3. pipeline
+        if "tech" not in hoisted:
+            if app_vers_by_cid[cid] and invariants is not None and invariants.get("app_version_varies"):
+                out.append(
+                    _make_pill(
+                        app_vers_by_cid[cid],
+                        "pipeline",
+                        "ll-tag-neutral",
+                        css_class="ll-tag ll-tag-neutral ll-num",
+                        slot="app_version",
+                    )
+                )
+            for sname in ("upscaling", "denoiser", "frame_gen", "latency"):
+                out.extend(pipe_slots_by_cid[cid][sname])
+            if stim_by_cid[cid][1]:
+                out.append(_make_pill(stim_by_cid[cid][1], "pipeline", "ll-tag-stim", slot="input_stimulus"))
+
+        # 4. sync (non-default V-Sync on lone cards; VRR/Cap/Refresh only when app_cap isn't hoisted)
+        if "sync" not in hoisted:
+            vs_txt = vsync_by_cid[cid]
+            vs_cond_up = str(tc.get("tested_v_sync_condition") or "").strip().upper()
+            if vs_txt and vs_cond_up != "OFF":
+                out.append(_make_pill(vs_txt, "sync", "ll-tag-sync", slot="vsync"))
+            if "app_cap" not in hoisted:
+                if vrr_by_cid[cid]:
+                    out.append(_make_pill(vrr_by_cid[cid], "sync", "ll-tag-sync", slot="vrr"))
+                if cap_by_cid[cid] and cap_by_cid[cid] != "Uncapped":
+                    out.append(_make_pill(cap_by_cid[cid], "sync", "ll-tag-sync", slot="fps_cap"))
+
+        # 5. app_settings (explicit sparse overrides only for a single case)
+        ov_dict = _case_setting_overrides_dict(tc)
+        defs_by_key = settings_diff["defs_by_key"]
+        for sk, sv in sorted(ov_dict.items()):
+            tok = format_setting_token(sk, sv, setting_def=defs_by_key.get(sk))
+            if tok:
+                out.append(_make_pill(tok, "app_settings", "ll-tag-setting", slot=f"setting:{sk}"))
+
+        # 6. hw_profile
+        if "hw_profile" not in hoisted:
+            doms = _extract_case_hw_profile_domains(tc)
+            populated = [d for d in _HW_PROFILE_DOMAIN_ORDER if doms.get(d)]
+            for dom in populated:
+                pref = _HW_PROFILE_DOMAIN_PREFIX[dom]
+                p_txt = f"{pref}: {doms[dom]}" if len(populated) > 1 else doms[dom]
+                tone = _HW_PROFILE_TONES.get(dom, "ll-tag-neutral")
+                out.append(
+                    _make_pill(
+                        p_txt,
+                        "hw_profile",
+                        tone,
+                        css_class=f"ll-tag ll-tag-mono {tone}",
+                        slot=f"hw_profile:{dom}",
+                    )
+                )
+            if drv_by_cid[cid]:
+                out.append(
+                    _make_pill(
+                        drv_by_cid[cid],
+                        "hw_profile",
+                        "ll-tag-neutral",
+                        css_class="ll-tag ll-tag-mono ll-tag-neutral",
+                        slot="gpu_driver",
+                    )
+                )
+
+        return {"case_pills": case_pills, "shared_constants": shared_constants}
+
+    # ------------------------------------------------------------------
+    # Multi-case group (len >= 2): classify every non-hoisted slot as varying vs. constant
+    # Strict pill order: preset -> scene -> pipeline -> sync -> app_settings -> hw_profile -> hw_config
+    # ------------------------------------------------------------------
+
+    # 1. PRESET
+    if "preset" not in hoisted:
+        distinct_presets = {presets_by_cid[cid].lower() for cid in cids}
+        if len(distinct_presets) >= 2:
+            for cid in cids:
+                p_val = presets_by_cid[cid]
+                if p_val:
+                    case_pills[cid].append(_make_pill(p_val, "preset", "ll-tag-preset", slot="preset"))
+        elif len(distinct_presets) == 1:
+            only_p = presets_by_cid[cids[0]]
+            if only_p:
+                shared_constants.append(_make_pill(only_p, "preset", "ll-tag-preset", slot="preset"))
+
+    # 2. SCENE
+    if "scene" not in hoisted:
+        distinct_scenes = {scenes_by_cid[cid].lower() for cid in cids}
+        if len(distinct_scenes) >= 2:
+            for cid in cids:
+                sc_val = scenes_by_cid[cid]
+                if sc_val:
+                    case_pills[cid].append(
+                        _make_pill(
+                            sc_val,
+                            "scene",
+                            "ll-badge-info",
+                            tooltip=scene_tips_by_cid[cid],
+                            slot="scene",
+                        )
+                    )
+        elif len(distinct_scenes) == 1:
+            only_sc = scenes_by_cid[cids[0]]
+            if only_sc:
+                shared_constants.append(
+                    _make_pill(
+                        only_sc,
+                        "scene",
+                        "ll-badge-info",
+                        tooltip=scene_tips_by_cid[cids[0]],
+                        slot="scene",
+                    )
+                )
+
+    # 3. PIPELINE (diffed per slot: upscaling, denoiser, frame_gen, latency, plus app_version & stimulus)
+    if "tech" not in hoisted:
+        distinct_av = {app_vers_by_cid[cid].lower() for cid in cids}
+        if len(distinct_av) >= 2:
+            for cid in cids:
+                if app_vers_by_cid[cid]:
+                    case_pills[cid].append(
+                        _make_pill(
+                            app_vers_by_cid[cid],
+                            "pipeline",
+                            "ll-tag-neutral",
+                            css_class="ll-tag ll-tag-neutral ll-num",
+                            slot="app_version",
+                        )
+                    )
+
+        for sname in ("upscaling", "denoiser", "frame_gen", "latency"):
+            sigs: dict[int, tuple[str, ...]] = {
+                cid: tuple(p["text"].strip().lower() for p in pipe_slots_by_cid[cid][sname])
+                for cid in cids
+            }
+            distinct_sigs = set(sigs.values())
+            if len(distinct_sigs) >= 2:
+                for cid in cids:
+                    if pipe_slots_by_cid[cid][sname]:
+                        case_pills[cid].extend(pipe_slots_by_cid[cid][sname])
+            elif len(distinct_sigs) == 1:
+                only_sig = next(iter(distinct_sigs))
+                if only_sig:
+                    shared_constants.extend(pipe_slots_by_cid[cids[0]][sname])
+
+        distinct_stim = {stim_by_cid[cid][1].lower() for cid in cids}
+        if len(distinct_stim) >= 2:
+            for cid in cids:
+                if stim_by_cid[cid][1]:
+                    case_pills[cid].append(
+                        _make_pill(stim_by_cid[cid][1], "pipeline", "ll-tag-stim", slot="input_stimulus")
+                    )
+
+    # 4. SYNC (V-Sync, VRR, FPS Cap, Display/Refresh)
+    if "sync" not in hoisted:
+        distinct_vs = {vsync_by_cid[cid].lower() for cid in cids}
+        if len(distinct_vs) >= 2:
+            for cid in cids:
+                if vsync_by_cid[cid]:
+                    case_pills[cid].append(_make_pill(vsync_by_cid[cid], "sync", "ll-tag-sync", slot="vsync"))
+        elif len(distinct_vs) == 1:
+            only_vs = vsync_by_cid[cids[0]]
+            if only_vs:
+                shared_constants.append(_make_pill(only_vs, "sync", "ll-tag-sync", slot="vsync"))
+
+    if "app_cap" not in hoisted and "sync" not in hoisted:
+        distinct_vrr = {vrr_by_cid[cid].lower() for cid in cids}
+        if len(distinct_vrr) >= 2:
+            for cid in cids:
+                if vrr_by_cid[cid]:
+                    case_pills[cid].append(_make_pill(vrr_by_cid[cid], "sync", "ll-tag-sync", slot="vrr"))
+        elif len(distinct_vrr) == 1 and vrr_by_cid[cids[0]]:
+            shared_constants.append(_make_pill(vrr_by_cid[cids[0]], "sync", "ll-tag-sync", slot="vrr"))
+
+    if "app_cap" not in hoisted:
+        distinct_cap = {cap_by_cid[cid].lower() for cid in cids}
+        if len(distinct_cap) >= 2:
+            for cid in cids:
+                if cap_by_cid[cid]:
+                    case_pills[cid].append(_make_pill(cap_by_cid[cid], "sync", "ll-tag-sync", slot="fps_cap"))
+        elif len(distinct_cap) == 1 and cap_by_cid[cids[0]]:
+            shared_constants.append(_make_pill(cap_by_cid[cids[0]], "sync", "ll-tag-sync", slot="fps_cap"))
+
+        distinct_disp = {disp_ref_by_cid[cid].lower() for cid in cids}
+        if len(distinct_disp) >= 2:
+            for cid in cids:
+                if disp_ref_by_cid[cid]:
+                    case_pills[cid].append(
+                        _make_pill(disp_ref_by_cid[cid], "sync", "ll-tag-sync", slot="display_refresh")
+                    )
+
+    # 5. APP_SETTINGS (only emit keys varying within the same preset, when preset is absent/identical, or explicit overrides)
+    varying_setting_keys: list[str] = list(settings_diff["varying_keys"])
+    if varying_setting_keys:
+        distinct_preset_buckets: dict[str, list[int]] = {}
+        for cid in cids:
+            distinct_preset_buckets.setdefault(presets_by_cid[cid].lower(), []).append(cid)
+
+        eff_by_cid = settings_diff["effective_by_case"]
+        overrides_by_cid = {int(tc["id"]): _case_setting_overrides_dict(tc) for tc in case_list}
+        single_or_absent_preset = len(distinct_preset_buckets) <= 1
+
+        allowed_setting_keys: set[str] = set()
+        if single_or_absent_preset:
+            allowed_setting_keys = set(varying_setting_keys)
+        else:
+            for sk in varying_setting_keys:
+                varies_within_preset = False
+                for p_cids in distinct_preset_buckets.values():
+                    if len(p_cids) < 2:
+                        continue
+                    vals_in_p = {
+                        str(eff_by_cid.get(cid, {}).get(sk, "__MISSING__")).strip().lower()
+                        for cid in p_cids
+                    }
+                    if len(vals_in_p) >= 2:
+                        varies_within_preset = True
+                        break
+                has_explicit_override = any(sk in overrides_by_cid.get(cid, {}) for cid in cids)
+                if varies_within_preset or has_explicit_override:
+                    allowed_setting_keys.add(sk)
+
+        if allowed_setting_keys:
+            per_case_diff = settings_diff["per_case_diff"]
+            for cid in cids:
+                for entry in per_case_diff.get(cid) or ():
+                    sk = str(entry.get("key") or "")
+                    tok = str(entry.get("token") or "").strip()
+                    if sk in allowed_setting_keys and tok:
+                        case_pills[cid].append(
+                            _make_pill(tok, "app_settings", "ll-tag-setting", slot=f"setting:{sk}")
+                        )
+
+    # 6. HW_PROFILE (4-domain Data Vault diff + varying GPU driver)
+    if "hw_profile" not in hoisted:
+        varying_hw = compute_varying_hw_profile_pills(case_list)
+        if varying_hw:
+            for cid in cids:
+                for vp in varying_hw.get(cid) or ():
+                    p_txt = str(vp.get("text") or "").strip()
+                    if not p_txt:
+                        continue
+                    p_dom = str(vp.get("domain") or "default").strip().lower()
+                    tone = _HW_PROFILE_TONES.get(p_dom, "ll-tag-neutral")
+                    case_pills[cid].append(
+                        _make_pill(
+                            p_txt,
+                            "hw_profile",
+                            tone,
+                            css_class=f"ll-tag ll-tag-mono {tone}",
+                            tooltip=str(vp.get("tooltip") or "").strip() or None,
+                            slot=f"hw_profile:{p_dom}",
+                        )
+                    )
+        else:
+            # All cases share identical hw_profile; record non-empty domains in shared_constants
+            first_doms = _extract_case_hw_profile_domains(case_list[0])
+            for dom in _HW_PROFILE_DOMAIN_ORDER:
+                if first_doms.get(dom):
+                    pref = _HW_PROFILE_DOMAIN_PREFIX[dom]
+                    tone = _HW_PROFILE_TONES.get(dom, "ll-tag-neutral")
+                    shared_constants.append(
+                        _make_pill(
+                            f"{pref}: {first_doms[dom]}",
+                            "hw_profile",
+                            tone,
+                            css_class=f"ll-tag ll-tag-mono {tone}",
+                            slot=f"hw_profile:{dom}",
+                        )
+                    )
+
+        distinct_drv = {drv_by_cid[cid].lower() for cid in cids}
+        if len(distinct_drv) >= 2:
+            for cid in cids:
+                if drv_by_cid[cid]:
+                    case_pills[cid].append(
+                        _make_pill(
+                            drv_by_cid[cid],
+                            "hw_profile",
+                            "ll-tag-neutral",
+                            css_class="ll-tag ll-tag-mono ll-tag-neutral",
+                            slot="gpu_driver",
+                        )
+                    )
+        elif len(distinct_drv) == 1 and drv_by_cid[cids[0]]:
+            shared_constants.append(
+                _make_pill(
+                    drv_by_cid[cids[0]],
+                    "hw_profile",
+                    "ll-tag-neutral",
+                    css_class="ll-tag ll-tag-mono ll-tag-neutral",
+                    slot="gpu_driver",
+                )
+            )
+
+    # 7. HW_CONFIG
+    if "hw_config" not in hoisted:
+        distinct_hw_keys = {hw_cfg_by_cid[cid][0] for cid in cids}
+        if len(distinct_hw_keys) >= 2:
+            for cid in cids:
+                h_key, h_lbl, h_tip = hw_cfg_by_cid[cid]
+                if h_lbl and h_key != "__default_hw__":
+                    case_pills[cid].append(
+                        _make_pill(
+                            h_lbl,
+                            "hw_config",
+                            "ll-tag-neutral",
+                            tooltip=h_tip if h_tip != h_lbl else None,
+                            slot="hw_config",
+                        )
+                    )
+
+    return {
+        "case_pills": case_pills,
+        "shared_constants": shared_constants,
+    }
+
+
 def _extract_case_tech(tc: Mapping[str, Any]) -> tuple[str, str, str]:
     explicit = str(tc.get("tech_label") or "").strip()
     if explicit and explicit.lower() not in ("baseline", "pure baseline", "no pipeline tech"):
         return explicit.lower(), explicit, explicit
-    stack = tc.get("tech_stack")
-    if isinstance(stack, Sequence) and not isinstance(stack, (str, bytes)):
-        names: list[str] = []
-        for st in stack:
-            if not isinstance(st, Mapping):
-                continue
+    tc_dict = dict(tc)
+    names: list[str] = []
+    for st in upscaling_stages_for_case(tc_dict):
+        u_lbl = format_upscaling_stage_label(st)
+        if u_lbl:
+            names.append(u_lbl)
+    for st in denoiser_stages_for_case(tc_dict):
+        d_lbl = format_upscaling_stage_label(st)
+        if d_lbl:
+            names.append(d_lbl)
+    for st in fg_stages_or_fallback(tc_dict):
+        nm = str(st.get("display_name") or st.get("short_name") or st.get("technology_name") or "").strip()
+        if nm:
+            fac = fg_factor_label(st.get("mode"), st.get("multiplier"), st.get("target_fps"))
+            names.append(f"{nm} {fac}".strip() if fac else nm)
+    lat_stages = lat_stages_for_case(tc_dict)
+    if lat_stages:
+        for st in lat_stages:
             nm = str(st.get("display_name") or st.get("short_name") or st.get("technology_name") or "").strip()
-            mode = str(st.get("mode") or "").strip()
             if nm:
-                names.append(f"{nm} {mode}".strip() if mode and mode.upper() not in ("ON", "ENABLED") else nm)
-        if names:
-            lbl = " + ".join(names)
-            return lbl.lower(), lbl, lbl
+                fac = fg_factor_label(st.get("mode"), st.get("multiplier"), st.get("target_fps"))
+                names.append(f"{nm} {fac}".strip() if fac else nm)
+    elif tc_dict.get("tested_latency_reduction_tech"):
+        for part in str(tc_dict["tested_latency_reduction_tech"]).split(" + "):
+            tok = part.strip()
+            if tok and tok.upper() not in ("NONE", "OFF"):
+                names.append(tok)
+    if names:
+        lbl = " + ".join(names)
+        return lbl.lower(), lbl, lbl
     fg = str(tc.get("tested_frame_generation_tech") or "").strip()
     if fg and fg.upper() not in ("NONE", "OFF", "BASELINE", "PURE BASELINE"):
         return fg.lower(), fg, fg
     return "__empty_pipeline__", "No Pipeline Tech", "No pipeline technologies active"
+
+
+_IDENTITY_CATEGORY_ORDER: dict[str, int] = {
+    "scene": 0,
+    "sync": 1,
+    "pipeline": 2,
+    "app_settings": 3,
+    "hw_profile": 4,
+    "version": 5,
+    "hw_config": 6,
+}
+
+
+def _concise_pipeline_distinguisher_tokens(tc: Mapping[str, Any]) -> list[str]:
+    """Return concise canonical pipeline stage tokens (never raw enum names like ``DLSS-FG FIXED``)."""
+    tc_dict = dict(tc)
+    fg_tokens: list[str] = []
+    for st in fg_stages_or_fallback(tc_dict):
+        nm = str(st.get("technology_name") or "").strip()
+        if not nm:
+            continue
+        fac = fg_factor_label(st.get("mode"), st.get("multiplier"), st.get("target_fps"))
+        fg_tokens.append(f"{nm} {fac}".strip())
+    if fg_tokens:
+        return fg_tokens
+
+    other_tokens: list[str] = []
+    for st in upscaling_stages_for_case(tc_dict):
+        u_lbl = format_upscaling_stage_label(st)
+        if u_lbl:
+            other_tokens.append(u_lbl)
+    for st in denoiser_stages_for_case(tc_dict):
+        d_lbl = format_upscaling_stage_label(st)
+        if d_lbl:
+            other_tokens.append(d_lbl)
+    lat_stages = lat_stages_for_case(tc_dict)
+    if lat_stages:
+        for st in lat_stages:
+            nm = str(st.get("technology_name") or "").strip()
+            if nm:
+                fac = fg_factor_label(st.get("mode"), st.get("multiplier"), st.get("target_fps"))
+                other_tokens.append(f"{nm} {fac}".strip())
+    elif tc_dict.get("tested_latency_reduction_tech"):
+        for part in str(tc_dict["tested_latency_reduction_tech"]).split(" + "):
+            tok = part.strip()
+            if tok and tok.upper() not in ("NONE", "OFF"):
+                other_tokens.append(tok)
+    if other_tokens:
+        return other_tokens
+
+    for fb_k in ("tested_frame_generation_tech", "tech_label"):
+        val = str(tc_dict.get(fb_k) or "").strip()
+        if val and val.upper() not in ("NONE", "OFF", "BASELINE", "PURE BASELINE", "NO PIPELINE TECH"):
+            return [val]
+    return []
+
+
+def _concise_pipeline_slot_token(tc: Mapping[str, Any], slot: str) -> str:
+    """Return a concise title-friendly token for a single varying pipeline slot (stripping long version strings)."""
+    tc_dict = dict(tc)
+    if slot == "frame_gen":
+        bits = []
+        for st in fg_stages_or_fallback(tc_dict):
+            nm = str(st.get("technology_name") or "").strip()
+            if nm:
+                fac = fg_factor_label(st.get("mode"), st.get("multiplier"), st.get("target_fps"))
+                bits.append(f"{nm} {fac}".strip())
+        if bits:
+            return " + ".join(bits)
+    elif slot == "upscaling":
+        bits = [format_upscaling_stage_label(st) for st in upscaling_stages_for_case(tc_dict)]
+        bits = [b for b in bits if b]
+        if bits:
+            return " + ".join(bits)
+    elif slot == "denoiser":
+        bits = [format_upscaling_stage_label(st) for st in denoiser_stages_for_case(tc_dict)]
+        bits = [b for b in bits if b]
+        if bits:
+            return " + ".join(bits)
+    elif slot == "latency":
+        lat_stages = lat_stages_for_case(tc_dict)
+        if lat_stages:
+            bits = []
+            for st in lat_stages:
+                nm = str(st.get("technology_name") or "").strip()
+                if nm:
+                    fac = fg_factor_label(st.get("mode"), st.get("multiplier"), st.get("target_fps"))
+                    bits.append(f"{nm} {fac}".strip())
+            if bits:
+                return " + ".join(bits)
+        elif tc_dict.get("tested_latency_reduction_tech"):
+            return str(tc_dict["tested_latency_reduction_tech"]).strip()
+    return ""
+
+
+def build_case_identity_display(
+    case: Mapping[str, Any],
+    sibling_cases: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    include_preset_in_title: bool = True,
+    setting_defs: Sequence[Mapping[str, Any]] | None = None,
+    ref_data: Mapping[str, Any] | None = None,
+    dark_mode: bool = True,
+) -> dict[str, Any]:
+    """Build the unified, self-contained Case Identity Display model shared by
+    the Workbench Case Identity Header and the Live Capture Overlay.
+
+    Pure, deterministic, and NiceGUI-free. Reuses ``compute_sibling_pill_plan()``
+    against same-app siblings so the title's ``— <distinguisher>`` suffix and the
+    front of the pill strip always reflect the true experimental variable(s),
+    while retaining all constant factual pills for self-contained screenshots/HUDs.
+    """
+    if not isinstance(case, Mapping):
+        return {
+            "base_title": "",
+            "preset": None,
+            "distinguisher": "",
+            "full_title": "",
+            "pills": [],
+            "varying_categories": [],
+        }
+
+    cid_raw = case.get("id")
+    cid = int(cid_raw) if cid_raw not in (None, "") else 0
+    app_id_key, base_app = _extract_case_base_app(case)
+    preset = _extract_case_preset_name(case) or None
+
+    id_prefix = f"#{cid} " if cid_raw not in (None, "") else ""
+    preset_suffix = f" ({preset})" if (include_preset_in_title and preset) else ""
+    base_title = f"{id_prefix}{base_app}{preset_suffix}".strip()
+
+    eff_setting_defs = setting_defs
+    if eff_setting_defs is None and isinstance(ref_data, Mapping):
+        eff_setting_defs = ref_data.get("application_setting_defs")
+
+    # Scope siblings to the same base application, ensuring `case` itself is included once
+    scoped_siblings: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+    has_self = False
+    for sc in (sibling_cases or ()):
+        if not isinstance(sc, Mapping):
+            continue
+        if _extract_case_base_app(sc)[0] != app_id_key:
+            continue
+        sc_id_raw = sc.get("id")
+        if sc_id_raw not in (None, ""):
+            sc_id = int(sc_id_raw)
+            if sc_id in seen_ids:
+                continue
+            seen_ids.add(sc_id)
+            if sc_id == cid and cid_raw not in (None, ""):
+                scoped_siblings.append(case)
+                has_self = True
+                continue
+        scoped_siblings.append(sc)
+    if not has_self:
+        scoped_siblings.insert(0, case)
+
+    # Compute sibling variance plan (preset is hoisted into base_title)
+    varying_slot_keys: set[str] = set()
+    varying_plan_pills: list[dict[str, Any]] = []
+    any_sibling_varies = False
+    if len(scoped_siblings) >= 2 and cid_raw not in (None, ""):
+        plan = compute_sibling_pill_plan(
+            scoped_siblings,
+            hoisted_dimensions=frozenset({"preset"}),
+            setting_defs=eff_setting_defs,
+            ref_data=ref_data,
+            dark_mode=dark_mode,
+        )
+        varying_plan_pills = list(plan["case_pills"].get(cid) or ())
+        for vp in varying_plan_pills:
+            sl = str(vp.get("slot") or "").strip()
+            if sl:
+                varying_slot_keys.add(sl)
+        any_sibling_varies = any(bool(plist) for plist in plan["case_pills"].values())
+
+    # ------------------------------------------------------------------
+    # Build Distinguisher Suffix (after `—`)
+    # ------------------------------------------------------------------
+    distinguisher_tokens: list[str] = []
+    if varying_plan_pills:
+        seen_slots: set[str] = set()
+        # Prioritize canonical order: scene -> sync -> pipeline -> app_settings -> hw_profile -> version -> hw_config
+        ordered_varying = sorted(
+            enumerate(varying_plan_pills),
+            key=lambda pair: (
+                _IDENTITY_CATEGORY_ORDER.get(
+                    "version" if pair[1].get("slot") == "app_version" else str(pair[1].get("category") or ""),
+                    99,
+                ),
+                pair[0],
+            ),
+        )
+        for _idx, vp in ordered_varying:
+            sl = str(vp.get("slot") or "")
+            if sl in ("upscaling", "denoiser", "frame_gen", "latency"):
+                if sl in seen_slots:
+                    continue
+                seen_slots.add(sl)
+                concise = _concise_pipeline_slot_token(case, sl) or str(vp.get("text") or "").strip()
+                if concise and concise not in distinguisher_tokens:
+                    distinguisher_tokens.append(concise)
+            else:
+                txt = str(vp.get("text") or "").strip()
+                if txt and txt not in distinguisher_tokens:
+                    distinguisher_tokens.append(txt)
+            if len(distinguisher_tokens) >= 3:
+                break
+    elif not any_sibling_varies:
+        # Single-case group (or all siblings completely identical): fall back cleanly
+        pipe_toks = _concise_pipeline_distinguisher_tokens(case)
+        if pipe_toks:
+            distinguisher_tokens.append(" + ".join(pipe_toks))
+        else:
+            vs_fb = format_vsync_label(case.get("tested_v_sync_condition"), case.get("tested_v_sync_provider"))
+            if vs_fb:
+                distinguisher_tokens.append(vs_fb)
+            else:
+                cp_sum = str(case.get("component_profiles_summary") or "").strip()
+                sc_fb = str(case.get("scene_name") or "").strip()
+                if cp_sum:
+                    distinguisher_tokens.append(cp_sum)
+                elif sc_fb:
+                    distinguisher_tokens.append(sc_fb)
+
+    distinguisher = " · ".join(t for t in distinguisher_tokens if t)
+    full_title = f"{base_title} — {distinguisher}" if distinguisher else base_title
+
+    # ------------------------------------------------------------------
+    # Build Complete, Self-Contained Pill List (Varying First, Constants Retained)
+    # ------------------------------------------------------------------
+    raw_pills: list[dict[str, Any]] = []
+    seen_pill_texts: set[str] = set()
+
+    def _push_pill(pill: dict[str, Any], *, is_varying: bool) -> None:
+        txt = str(pill.get("text") or "").strip()
+        if not txt:
+            return
+        dedup_k = f"{pill.get('category', '')}|{txt.lower()}"
+        if dedup_k in seen_pill_texts:
+            return
+        seen_pill_texts.add(dedup_k)
+        p_copy = dict(pill)
+        p_copy["is_varying"] = bool(is_varying)
+        raw_pills.append(p_copy)
+
+    # 1. Scene
+    sc_name = str(case.get("scene_name") or "").strip()
+    if sc_name:
+        sc_lp = str(case.get("scene_load_profile") or "").strip()
+        sc_notes = str(case.get("scene_route_notes") or "").strip()
+        sc_tip = " · ".join(p for p in (sc_name, sc_lp) if p)
+        if sc_notes:
+            sc_tip = f"{sc_tip}\nRoute / Save Notes:\n{sc_notes}"
+        _push_pill(
+            _make_pill(
+                sc_name,
+                "scene",
+                "ll-badge-info",
+                tooltip=sc_tip if (sc_lp or sc_notes) else f"Scene: {sc_name}",
+                slot="scene",
+            ),
+            is_varying=("scene" in varying_slot_keys),
+        )
+
+    # 2. Sync (always include canonical V-Sync when configured; include Cap/VRR/Display when varying or capped)
+    vs_lbl = format_vsync_label(case.get("tested_v_sync_condition"), case.get("tested_v_sync_provider"))
+    if vs_lbl:
+        _push_pill(
+            _make_pill(vs_lbl, "sync", "ll-tag-sync", slot="vsync"),
+            is_varying=("vsync" in varying_slot_keys),
+        )
+
+    vrr_raw = case.get("tested_vrr_condition")
+    if vrr_raw is not None:
+        vrr_lbl = "VRR ON" if bool(vrr_raw) else "VRR OFF"
+        if "vrr" in varying_slot_keys:
+            _push_pill(
+                _make_pill(vrr_lbl, "sync", "ll-tag-sync", slot="vrr"),
+                is_varying=True,
+            )
+
+    cap_raw = case.get("tested_framerate_cap")
+    if "tested_framerate_cap" in case:
+        cap_lbl = _format_cap_pure(cap_raw, case.get("tested_framerate_cap_provider"))
+        if "fps_cap" in varying_slot_keys or (cap_lbl and cap_lbl != "Uncapped"):
+            _push_pill(
+                _make_pill(cap_lbl, "sync", "ll-tag-sync", slot="fps_cap"),
+                is_varying=("fps_cap" in varying_slot_keys),
+            )
+
+    if "display_refresh" in varying_slot_keys:
+        for vp in varying_plan_pills:
+            if vp.get("slot") == "display_refresh":
+                _push_pill(vp, is_varying=True)
+
+    # 3. Differing app_settings (from sibling variance plan when >=2 siblings, or sparse overrides when single)
+    if len(scoped_siblings) >= 2:
+        for vp in varying_plan_pills:
+            if vp.get("category") == "app_settings":
+                _push_pill(vp, is_varying=True)
+    else:
+        ov_dict = _case_setting_overrides_dict(case)
+        if ov_dict:
+            defs_map: dict[str, dict[str, Any]] = {}
+            for sd in (eff_setting_defs or ()):
+                sk = str(sd.get("setting_key") or "").strip()
+                if sk and sk not in defs_map:
+                    defs_map[sk] = dict(sd)
+            for sk, sv in sorted(ov_dict.items()):
+                tok = format_setting_token(sk, sv, setting_def=defs_map.get(sk))
+                if tok:
+                    _push_pill(
+                        _make_pill(tok, "app_settings", "ll-tag-setting", slot=f"setting:{sk}"),
+                        is_varying=False,
+                    )
+
+    # 4. Pipeline (full detailed versioned pills, per-slot is_varying)
+    pipe_slots = _extract_case_pipeline_slot_pills(case, invariants=None, dark_mode=dark_mode)
+    for sname in ("upscaling", "denoiser", "frame_gen", "latency"):
+        slot_is_var = sname in varying_slot_keys
+        for p_item in pipe_slots[sname]:
+            _push_pill(p_item, is_varying=slot_is_var)
+
+    stim_code = str(case.get("input_stimulus") or "CLICK").strip().upper()
+    if stim_code != "CLICK":
+        stim_lbl = stimulus_label(stim_code, case.get("input_action"))
+        if stim_lbl:
+            _push_pill(
+                _make_pill(stim_lbl, "pipeline", "ll-tag-stim", slot="input_stimulus"),
+                is_varying=("input_stimulus" in varying_slot_keys),
+            )
+
+    # 5. Hardware Profile (all populated Data Vault domains + pinned GPU driver, per-domain is_varying)
+    doms = _extract_case_hw_profile_domains(case)
+    populated_doms = [d for d in _HW_PROFILE_DOMAIN_ORDER if doms.get(d)]
+    comp_profs = case.get("component_profiles") if isinstance(case.get("component_profiles"), Mapping) else {}
+    interactions = case.get("profile_interactions") if isinstance(case.get("profile_interactions"), list) else []
+    for dom in populated_doms:
+        pref = _HW_PROFILE_DOMAIN_PREFIX[dom]
+        val = doms[dom]
+        p_txt = f"{pref}: {val}"
+        tone = _HW_PROFILE_TONES.get(dom, "ll-tag-neutral")
+        p_obj = comp_profs.get(dom) if isinstance(comp_profs.get(dom), Mapping) else {}
+        sat_d = p_obj.get("satellite") if isinstance(p_obj.get("satellite"), Mapping) else {}
+        tip_bits: list[str] = [p_txt]
+        if dom == "ram" and sat_d.get("primary_timings"):
+            tip_bits.append(f"Timings: {sat_d['primary_timings']}")
+        if dom == "motherboard" and sat_d.get("bclk_mhz"):
+            tip_bits.append(f"BCLK: {sat_d['bclk_mhz']} MHz ({sat_d.get('bclk_mode') or 'unspecified'})")
+        if interactions and dom in ("motherboard", "ram"):
+            tip_bits.extend(str(ix) for ix in interactions)
+        _push_pill(
+            _make_pill(
+                p_txt,
+                "hw_profile",
+                tone,
+                css_class=f"ll-tag ll-tag-mono {tone}",
+                tooltip="\n".join(tip_bits) if len(tip_bits) > 1 else None,
+                slot=f"hw_profile:{dom}",
+            ),
+            is_varying=(f"hw_profile:{dom}" in varying_slot_keys),
+        )
+
+    drv_raw = str(case.get("gpu_driver_version") or "").strip()
+    if drv_raw:
+        drv_txt = drv_raw if drv_raw.lower().startswith("drv ") else f"Drv {drv_raw}"
+        _push_pill(
+            _make_pill(
+                drv_txt,
+                "hw_profile",
+                "ll-tag-neutral",
+                css_class="ll-tag ll-tag-mono ll-tag-neutral",
+                slot="gpu_driver",
+            ),
+            is_varying=("gpu_driver" in varying_slot_keys),
+        )
+
+    # 6. App Version
+    app_ver = str(case.get("app_version_label") or case.get("app_version") or "").strip()
+    if app_ver:
+        _push_pill(
+            _make_pill(
+                f"v{app_ver}",
+                "version",
+                "ll-tag-neutral",
+                css_class="ll-tag ll-tag-neutral ll-num",
+                slot="app_version",
+            ),
+            is_varying=("app_version" in varying_slot_keys),
+        )
+
+    # 7. HW Config (only if varying across same-app siblings)
+    if "hw_config" in varying_slot_keys:
+        for vp in varying_plan_pills:
+            if vp.get("slot") == "hw_config":
+                _push_pill(vp, is_varying=True)
+
+    # Sort: varying first (canonical category order), then constant factual pills (canonical category order)
+    indexed = list(enumerate(raw_pills))
+    indexed.sort(
+        key=lambda pair: (
+            0 if pair[1]["is_varying"] else 1,
+            _IDENTITY_CATEGORY_ORDER.get(str(pair[1].get("category") or ""), 99),
+            pair[0],
+        )
+    )
+    ordered_pills: list[dict[str, Any]] = []
+    varying_categories: list[str] = []
+    for prio, (_orig_i, pill) in enumerate(indexed):
+        pill["priority"] = prio
+        ordered_pills.append(pill)
+        cat = str(pill.get("category") or "")
+        if pill["is_varying"] and cat and cat not in varying_categories:
+            varying_categories.append(cat)
+
+    return {
+        "base_title": base_title,
+        "preset": preset,
+        "distinguisher": distinguisher,
+        "full_title": full_title,
+        "pills": ordered_pills,
+        "varying_categories": varying_categories,
+    }
 
 
 def _format_hw_profile_sibling_labels(
@@ -2488,6 +3738,7 @@ def build_outliner_tree(
     custom_levels: Sequence[str] | None = None,
     smart_collapse: bool = True,
     ref_data: Mapping[str, Any] | None = None,
+    dark_mode: bool = True,
 ) -> dict[str, Any]:
     """Recursively partition cases into a multi-level Outliner hierarchy with Smart Variance Collapse.
 
@@ -2495,9 +3746,15 @@ def build_outliner_tree(
       ``{"roots": [...], "max_group_depth": int, "nodes_by_id": {...}, "config": {...}}``.
     """
     cfg = normalize_outliner_grouping(mode, custom_levels, smart_collapse)
+    norm_mode: str = str(cfg["mode"])
     active_levels: list[str] = list(cfg["active_levels"])
     eff_collapse: bool = bool(cfg["smart_collapse"])
     case_list = [c for c in (cases or ()) if isinstance(c, Mapping)]
+    setting_defs = (
+        ref_data.get("application_setting_defs")
+        if isinstance(ref_data, Mapping)
+        else None
+    )
 
     nodes_by_id: dict[str, dict[str, Any]] = {}
 
@@ -2512,18 +3769,35 @@ def build_outliner_tree(
     def _partition_by_level(
         branch_cases: list[Mapping[str, Any]],
         level_type: str,
+        tail_levels: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         buckets: dict[str, dict[str, Any]] = {}
         order: list[str] = []
         hw_prof_doms_by_key: dict[str, dict[str, str]] = {}
 
+        sync_vrr_varies = False
+        if level_type == "sync":
+            vrr_vals = {
+                bool(c.get("tested_vrr_condition"))
+                for c in branch_cases
+                if c.get("tested_vrr_condition") is not None
+            }
+            sync_vrr_varies = len(vrr_vals) >= 2
+
         for tc in branch_cases:
+            app_parts: dict[str, str] | None = None
             if level_type == "hw_config":
                 bkey, blbl, btip = _extract_case_hw_config(tc, ref_data)
                 pills = [{"domain": "hw_config", "text": blbl}]
             elif level_type == "app_cap":
-                bkey, blbl, btip = _extract_case_app_cap(tc)
+                bkey, blbl, btip, app_parts = _extract_case_app_cap(tc)
                 pills = []
+            elif level_type == "preset":
+                bkey, blbl, btip = _extract_case_preset(tc)
+                pills = [{"domain": "preset", "text": blbl}]
+            elif level_type == "sync":
+                bkey, blbl, btip = _extract_case_sync(tc, include_vrr=sync_vrr_varies)
+                pills = [{"domain": "sync", "text": blbl}]
             elif level_type == "scene":
                 bkey, blbl, btip = _extract_case_scene(tc)
                 pills = [{"domain": "scene", "text": blbl}]
@@ -2544,9 +3818,77 @@ def build_outliner_tree(
                     "pills": pills,
                     "cases": [],
                 }
+                if app_parts is not None:
+                    buckets[bkey]["app_parts"] = app_parts
             buckets[bkey]["cases"].append(tc)
 
-        if level_type == "hw_profile":
+        if level_type == "app_cap":
+            # Smart Inline Preset Rollup: if all cases inside an app_cap bucket share 1 single
+            # preset (and preset won't be forced as an explicit uncollapsed sub-group), append it inline.
+            preset_forced_child = (not eff_collapse) and ("preset" in tail_levels)
+            for bk in order:
+                b_obj = buckets[bk]
+                b_cases = b_obj["cases"]
+                p_names = [_extract_case_preset_name(c) for c in b_cases]
+                non_empty_p = {p for p in p_names if p}
+                all_have_same_preset = bool(non_empty_p) and len(non_empty_p) == 1 and all(p_names)
+                if all_have_same_preset and not preset_forced_child:
+                    only_p = next(iter(non_empty_p))
+                    ap = b_obj.get("app_parts") or {}
+                    lbl_inline = _format_app_cap_label(
+                        str(ap.get("base_app") or b_obj["label"]),
+                        str(ap.get("cap_str") or ""),
+                        str(ap.get("disp_tail") or ""),
+                        inline_preset=only_p,
+                    )
+                    b_obj["label"] = lbl_inline
+                    b_obj["tooltip"] = lbl_inline
+                    b_obj["inline_preset"] = only_p
+                else:
+                    b_obj["inline_preset"] = None
+        elif level_type == "preset":
+            # Enrich preset sub-group tooltips with differing app_settings across sibling presets
+            s_inputs = [
+                {
+                    "id": int(c["id"]) if c.get("id") not in (None, "") else idx,
+                    "application_id": c.get("application_id"),
+                    "effective_settings": _case_effective_settings_dict(c),
+                }
+                for idx, c in enumerate(branch_cases)
+            ]
+            s_diff = diff_case_settings(s_inputs, setting_defs=setting_defs)
+            per_case_diff = s_diff["per_case_diff"]
+            id_lookup = {
+                id(c): (int(c["id"]) if c.get("id") not in (None, "") else idx)
+                for idx, c in enumerate(branch_cases)
+            }
+            for bk in order:
+                b_obj = buckets[bk]
+                b_cases = b_obj["cases"]
+                tok_sets: list[list[str]] = []
+                for c in b_cases:
+                    cid_l = id_lookup[id(c)]
+                    tok_sets.append(
+                        [
+                            str(e.get("token") or "").strip()
+                            for e in (per_case_diff.get(cid_l) or ())
+                            if str(e.get("token") or "").strip()
+                        ]
+                    )
+                if tok_sets:
+                    # Prefer tokens shared by all cases in this preset; else union preserving order
+                    common_toks = [t for t in tok_sets[0] if all(t in ts for ts in tok_sets[1:])]
+                    if not common_toks:
+                        seen_t: set[str] = set()
+                        for ts in tok_sets:
+                            for t in ts:
+                                if t not in seen_t:
+                                    seen_t.add(t)
+                                    common_toks.append(t)
+                    if common_toks:
+                        b_obj["diff_settings"] = common_toks
+                        b_obj["tooltip"] = f"{b_obj['label']}\n" + " · ".join(common_toks)
+        elif level_type == "hw_profile":
             diffed = _format_hw_profile_sibling_labels(hw_prof_doms_by_key)
             for bk in order:
                 d_info = diffed[bk]
@@ -2575,16 +3917,18 @@ def build_outliner_tree(
         ancestor_path: tuple[tuple[str, str], ...],
         ancestor_breadcrumb: tuple[str, ...],
         ancestor_hoisted: frozenset[str],
+        ancestor_inline_hoisted: frozenset[str],
         parent_id: str | None,
     ) -> list[dict[str, Any]]:
         if not branch_cases or not remaining_levels:
             return []
 
         for idx, level_type in enumerate(remaining_levels):
-            buckets = _partition_by_level(branch_cases, level_type)
             tail_levels = remaining_levels[idx + 1 :]
+            buckets = _partition_by_level(branch_cases, level_type, tail_levels)
             is_singleton_split = (
-                depth >= 1
+                norm_mode == "auto"
+                and depth >= 1
                 and len(buckets) >= 2
                 and max((len(b["cases"]) for b in buckets), default=0) == 1
             )
@@ -2608,6 +3952,10 @@ def build_outliner_tree(
                 node_id = "/".join(f"{lt}:{bk}" for lt, bk in node_path)
                 breadcrumb = list(ancestor_breadcrumb) + [b_lbl]
                 hoisted = ancestor_hoisted | frozenset((level_type,))
+                inline_preset = b.get("inline_preset")
+                inline_hoisted = ancestor_inline_hoisted | (
+                    frozenset(("preset",)) if inline_preset else frozenset()
+                )
 
                 children = _build_branch(
                     b_cases,
@@ -2616,6 +3964,7 @@ def build_outliner_tree(
                     node_path,
                     tuple(breadcrumb),
                     hoisted,
+                    inline_hoisted,
                     node_id,
                 )
 
@@ -2632,6 +3981,13 @@ def build_outliner_tree(
                     compute_varying_hw_profile_pills(direct_cases)
                     if (direct_cases and "hw_profile" not in hoisted)
                     else {}
+                )
+                pill_plan = compute_sibling_pill_plan(
+                    b_cases,
+                    hoisted_dimensions=hoisted | inline_hoisted,
+                    setting_defs=setting_defs,
+                    ref_data=ref_data,
+                    dark_mode=dark_mode,
                 )
                 baseline_res = resolve_group_baseline(b_cases)
 
@@ -2651,13 +4007,19 @@ def build_outliner_tree(
                     "case_ids": desc_ids,
                     "all_cases": list(b_cases),
                     "hoisted_dimensions": hoisted,
+                    "effective_hoisted_dimensions": hoisted | inline_hoisted,
+                    "inline_preset": inline_preset,
                     "varying_hw_profile_pills": varying_hw_pills,
+                    "card_pills": pill_plan["case_pills"],
+                    "shared_constants": pill_plan["shared_constants"],
                     "baseline_resolution": baseline_res,
                     "children": children,
                     "cases": direct_cases,
                 }
                 if "varying_domains" in b:
                     node["varying_domains"] = list(b["varying_domains"])
+                if "diff_settings" in b:
+                    node["diff_settings"] = list(b["diff_settings"])
                 nodes_by_id[node_id] = node
                 nodes.append(node)
             return nodes
@@ -2670,6 +4032,7 @@ def build_outliner_tree(
         0,
         (),
         (),
+        frozenset(),
         frozenset(),
         None,
     )

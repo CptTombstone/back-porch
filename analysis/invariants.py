@@ -33,6 +33,32 @@ _STIMULUS_LABELS: dict[str, str] = {
     "AUDIO": "Audio",
 }
 
+VSYNC_LABELS: dict[str, str] = {
+    "OFF": "V-Sync OFF",
+    "DOUBLE_BUFFER": "V-Sync Double",
+    "TRIPLE_BUFFER": "V-Sync Triple",
+    "MAILBOX": "V-Sync Mailbox",
+}
+
+VSYNC_PROVIDER_LABELS: dict[str, str] = {
+    "APP": "In-Game",
+    "DRIVER": "Driver",
+    "RTSS": "RTSS",
+    "SPECIALK": "SpecialK",
+}
+
+
+def format_vsync_label(condition: Any, provider: Any = None) -> str:
+    """Canonical human-readable V-Sync label shared by Queue/Protocol and Workbench."""
+    vs_raw = str(condition or "").strip().upper()
+    if not vs_raw:
+        return ""
+    vs_lbl = VSYNC_LABELS.get(vs_raw, f"V-Sync {vs_raw}")
+    prov = str(provider or "").strip().upper()
+    if vs_raw != "OFF" and prov:
+        vs_lbl = f"{vs_lbl} ({VSYNC_PROVIDER_LABELS.get(prov, prov)})"
+    return vs_lbl
+
 _SETTING_ACRONYMS: dict[str, str] = {
     **_SHARED_SETTING_ACRONYMS,
     "dof": "DOF",
@@ -719,6 +745,20 @@ def analyze_case_invariants(
         v = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
         return v or None
 
+    def _app_preset(tc: dict[str, Any]) -> str | None:
+        v = str(tc.get("app_preset_name") or tc.get("preset_name") or "").strip()
+        return v or None
+
+    def _base_app(tc: dict[str, Any]) -> str | None:
+        title = str(tc.get("app_title") or "").strip()
+        if title:
+            return title
+        tested = str(tc.get("tested_app") or "").strip()
+        preset = _app_preset(tc)
+        if tested and preset and tested.endswith(f" ({preset})"):
+            return tested[: -(len(preset) + 3)].strip() or tested
+        return tested or None
+
     def _scene_name(tc: dict[str, Any]) -> str | None:
         v = str(tc.get("scene_name") or "").strip()
         return v or None
@@ -768,6 +808,10 @@ def analyze_case_invariants(
     app_ver_vals = [_app_ver(tc) for tc in cases]
     common_app_version = app_ver_vals[0] if (all(app_ver_vals) and len(set(app_ver_vals)) == 1) else None
     app_version_varies = len(set(app_ver_vals)) > 1
+
+    preset_vals = [_app_preset(tc) for tc in cases]
+    common_preset = preset_vals[0] if (all(preset_vals) and len(set(preset_vals)) == 1) else None
+    preset_varies = len({v or "" for v in preset_vals}) > 1
 
     scene_vals = [_scene_name(tc) for tc in cases]
     common_scene = scene_vals[0] if (all(scene_vals) and len(set(scene_vals)) == 1) else None
@@ -1053,6 +1097,7 @@ def analyze_case_invariants(
         fg_pills.extend(ex_pills)
 
     # Workbench Level 1 non-redundant header & diagnostics metadata
+    base_app_val = _shared(_base_app)
     app_val = _shared(lambda tc: str(tc.get("tested_app") or "").strip() or None)
     disp_model = _shared(lambda tc: str(tc.get("display_model") or "").strip() or None)
     disp_res = _shared(
@@ -1114,8 +1159,13 @@ def analyze_case_invariants(
         header_bits.append(f"Driver: {common_gpu_driver}")
 
     core_constants: list[str] = []
-    if app_val:
+    if base_app_val and common_preset:
+        core_constants.append(f"App: {base_app_val}")
+        core_constants.append(f"Preset: {common_preset}")
+    elif app_val:
         core_constants.append(f"App: {app_val}")
+    elif base_app_val:
+        core_constants.append(f"App: {base_app_val}")
     if common_app_version:
         core_constants.append(f"Version: v{common_app_version}")
     if common_scene:
@@ -1169,6 +1219,8 @@ def analyze_case_invariants(
         "varying_component_domains": sorted(varying_component_domains),
         "common_app_version": common_app_version,
         "app_version_varies": app_version_varies,
+        "common_preset": common_preset,
+        "preset_varies": preset_varies,
         "common_scene": common_scene,
         "scene_varies": scene_varies,
         "common_upscaling": common_upscaling,
