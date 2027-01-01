@@ -23,6 +23,7 @@ from typing import Any
 
 from analysis.invariants import classify_present_mode
 from analysis.metrics import compute_metric_from_frametimes
+from analysis.pso import classify_live_pso_window, format_live_pso_banner_text
 
 # ---------------------------------------------------------------------------
 # Orthogonal Overlay Control Constants & Settings Migration
@@ -480,17 +481,19 @@ def compute_target_y_max(
     display_med_ms: float | None,
     present_med_ms: float | None,
     *,
+    display_p95_ms: float | None = None,
+    present_p95_ms: float | None = None,
     min_y_max_ms: float = 4.0,
     fg_split_ratio: float = 1.15,
     fg_present_headroom: float = 1.35,
 ) -> float:
-    """Resolve the steady-state linear Y-axis ceiling strictly from rolling medians.
+    """Resolve the steady-state linear Y-axis ceiling from rolling medians + P95 envelope.
 
-    - Steady non-FG gameplay: `2.0 * display_med_ms` so the steady-state trace sits at exact 50%
-      vertical height and the top edge acts as an intuitive 2x frame-drop threshold.
-    - Frame Gen split (`present_med_ms > display_med_ms * fg_split_ratio`): ensures steady-state
-      blue Present bars fit cleanly with `fg_present_headroom * present_med_ms` headroom while
-      outlier hitches still clip cleanly.
+    - Steady native locked gameplay (`P95 ≈ median`): `2.0 * display_med_ms` keeps the trace
+      at exact 50% vertical height.
+    - Frame Gen / MFG sawtooth pacing: `max(2.0 * display_med, 1.35 * display_p95, 1.35 * present_p95)`
+      gives multimodal FG X3–X6 base frames clean headroom so the top edge never turns into a
+      solid clip bar while true outliers still clip visibly.
     - Outlier hitches (raw bucket maxes) are NEVER used as inputs here.
     """
     d_med = (
@@ -501,6 +504,16 @@ def compute_target_y_max(
     p_med = (
         float(present_med_ms)
         if (present_med_ms is not None and math.isfinite(float(present_med_ms)) and float(present_med_ms) > 0.0)
+        else None
+    )
+    d_p95 = (
+        float(display_p95_ms)
+        if (display_p95_ms is not None and math.isfinite(float(display_p95_ms)) and float(display_p95_ms) > 0.0)
+        else None
+    )
+    p_p95 = (
+        float(present_p95_ms)
+        if (present_p95_ms is not None and math.isfinite(float(present_p95_ms)) and float(present_p95_ms) > 0.0)
         else None
     )
 
@@ -514,6 +527,12 @@ def compute_target_y_max(
         target = 2.0 * p_med
     else:
         target = DEFAULT_Y_MAX_FALLBACK_MS
+
+    headroom = float(fg_present_headroom)
+    if d_p95 is not None:
+        target = max(target, headroom * d_p95)
+    if p_p95 is not None:
+        target = max(target, headroom * p_p95)
 
     return max(float(target), float(min_y_max_ms))
 
@@ -683,11 +702,13 @@ class LiveFrametimeRingBuffer:
         self.bucket_count = max(16, int(bucket_count))
         self.bucket_s = self.window_s / float(self.bucket_count)
         self.summary_window_s = max(0.25, float(summary_window_s))
+        self.p95_window_s = max(self.summary_window_s, min(self.window_s, 3.0))
         self.emit_interval_s = max(0.05, float(emit_interval_s))
         self._clock = clock or time.monotonic
 
         self._buckets: list[_TimeBucket] = [_TimeBucket() for _ in range(self.bucket_count)]
         self._head_bucket_idx: int | None = None
+        self._rollback_streak: int = 0
         self._tracked_pid: int | None = None
         self._tracked_exe: str = ""
         self._last_emit_ts: float = -1e9
@@ -695,6 +716,8 @@ class LiveFrametimeRingBuffer:
 
         # Rolling 1-second raw sample tuples: (ts_s, present_ms, display_ms, pc_lat_ms, present_mode)
         self._recent: deque[tuple[float, float | None, float | None, float | None, str | None]] = deque()
+        # Rolling steady-state P95 sample tuples (~3 s window): (ts_s, present_ms, display_ms)
+        self._p95_recent: deque[tuple[float, float | None, float | None]] = deque()
 
     @property
     def tracked_pid(self) -> int | None:
@@ -708,7 +731,9 @@ class LiveFrametimeRingBuffer:
         for b in self._buckets:
             b.clear(-1)
         self._head_bucket_idx = None
+        self._rollback_streak = 0
         self._recent.clear()
+        self._p95_recent.clear()
         self._y_scale.reset()
         self._tracked_pid = int(pid) if (pid is not None and int(pid) > 0) else None
         self._tracked_exe = Path(str(exe_name or "").strip()).name
@@ -734,6 +759,9 @@ class LiveFrametimeRingBuffer:
         cutoff = now_s - self.summary_window_s
         while self._recent and self._recent[0][0] < cutoff:
             self._recent.popleft()
+        p95_cutoff = now_s - self.p95_window_s
+        while self._p95_recent and self._p95_recent[0][0] < p95_cutoff:
+            self._p95_recent.popleft()
 
     def push_frame(
         self,
@@ -773,8 +801,17 @@ class LiveFrametimeRingBuffer:
 
         b_idx = int(math.floor(t / self.bucket_s))
         if self._head_bucket_idx is not None and b_idx < (self._head_bucket_idx - self.bucket_count + 1):
-            # Sample older than rolling window -> ignore
-            return
+            # A single frame older than the rolling window may be an out-of-order ETW packet;
+            # 2+ consecutive frames behind the entire window indicate a PresentMon QPC epoch reset
+            # (e.g. after swapchain teardown / re-tracking the same PID). Reset timeline cleanly.
+            self._rollback_streak += 1
+            if self._rollback_streak < 2:
+                return
+            keep_pid = self._tracked_pid
+            keep_exe = self._tracked_exe
+            self.reset(pid=keep_pid, exe_name=keep_exe)
+        else:
+            self._rollback_streak = 0
 
         self._advance_head_to(b_idx)
         slot = self._buckets[b_idx % self.bucket_count]
@@ -786,6 +823,10 @@ class LiveFrametimeRingBuffer:
         # Guard against unbounded memory at extreme FPS (>2000 FPS)
         while len(self._recent) > 4000:
             self._recent.popleft()
+        if p_val is not None or d_val is not None:
+            self._p95_recent.append((t, p_val, d_val))
+            while len(self._p95_recent) > 4000:
+                self._p95_recent.popleft()
         self._prune_recent(t)
 
     def should_emit(self, *, now: float | None = None) -> bool:
@@ -824,6 +865,19 @@ class LiveFrametimeRingBuffer:
         pres_ft_avg = (sum(pres_vals) / float(len(pres_vals))) if pres_vals else None
         pres_ft_med = float(statistics.median(pres_vals)) if pres_vals else None
 
+        # Steady-state P95 across the ~3 s rolling window (require >= 20 frames so a single startup spike never becomes P95)
+        def _pct95(seq: list[float]) -> float | None:
+            if len(seq) < 20:
+                return None
+            ordered_s = sorted(seq)
+            p_idx = min(len(ordered_s) - 1, max(0, int(math.ceil(0.95 * len(ordered_s))) - 1))
+            return float(ordered_s[p_idx])
+
+        p95_disp_vals = [dv for _t, _pv, dv in self._p95_recent if dv is not None] or disp_vals
+        p95_pres_vals = [pv for _t, pv, _dv in self._p95_recent if pv is not None] or pres_vals
+        disp_ft_p95 = _pct95(p95_disp_vals)
+        pres_ft_p95 = _pct95(p95_pres_vals)
+
         p99_source = disp_vals if disp_vals else pres_vals
         p99_ft: float | None = None
         if p99_source:
@@ -841,17 +895,35 @@ class LiveFrametimeRingBuffer:
             rel_diff = abs(disp_fps - pres_fps) / max(pres_fps, disp_fps, 1.0)
             fg_split = rel_diff >= 0.15
 
-        # Rolling visible-window (6.0 s) shader PSO compile totals (auto-clears when scrolled off)
-        pso_total = 0
-        pso_ms_total = 0.0
+        # Rolling visible-window (6.0 s) 3-tier shader PSO classification (auto-clears when scrolled off)
+        ordered_buckets: list[dict[str, Any]] = []
         if self._head_bucket_idx is not None:
             min_idx = self._head_bucket_idx - self.bucket_count + 1
-            for b in self._buckets:
-                if b.bucket_idx >= min_idx and b.bucket_idx <= self._head_bucket_idx:
-                    if b.pso_count > 0:
-                        pso_total += b.pso_count
-                    if b.pso_ms > 0.0:
-                        pso_ms_total += b.pso_ms
+            for idx in range(min_idx, self._head_bucket_idx + 1):
+                b = self._buckets[idx % self.bucket_count]
+                if b.bucket_idx == idx:
+                    ordered_buckets.append(
+                        {
+                            "display_max": b.display_max,
+                            "present_max": b.present_max,
+                            "pso_count": b.pso_count,
+                            "pso_ms": b.pso_ms,
+                        }
+                    )
+                else:
+                    ordered_buckets.append(
+                        {"display_max": 0.0, "present_max": 0.0, "pso_count": 0, "pso_ms": 0.0}
+                    )
+
+        pso_cls = classify_live_pso_window(
+            ordered_buckets,
+            display_med_ms=disp_ft_med,
+            present_med_ms=pres_ft_med,
+            display_p95_ms=disp_ft_p95,
+            present_p95_ms=pres_ft_p95,
+            window_duration_s=self.window_s,
+        )
+        pso_banner_txt = format_live_pso_banner_text(pso_cls)
 
         return {
             "pid": self._tracked_pid,
@@ -861,16 +933,25 @@ class LiveFrametimeRingBuffer:
             "present_fps": pres_fps,
             "display_ft_avg": disp_ft_avg,
             "display_ft_med": disp_ft_med,
+            "display_ft_p95": disp_ft_p95,
             "present_ft_avg": pres_ft_avg,
             "present_ft_med": pres_ft_med,
+            "present_ft_p95": pres_ft_p95,
             "p99_ft": p99_ft,
             "pc_latency_ms": pc_lat_ms,
             "present_mode": dom_pm,
             "present_mode_short": pm_cls["short_label"],
             "present_mode_status": pm_cls["status"],
             "frame_gen_split": fg_split,
-            "pso_compile_count": pso_total,
-            "pso_compile_ms": round(pso_ms_total, 2),
+            "pso_compile_count": pso_cls["raw_pso_count"],
+            "pso_compile_ms": pso_cls["raw_pso_ms"],
+            "pso_severity": pso_cls["severity"],
+            "pso_banner_text": pso_banner_txt,
+            "pso_stall_count": pso_cls["stall_count"],
+            "pso_stall_buckets": pso_cls["stall_bucket_indices"],
+            "pso_warmup_count": pso_cls["warmup_count"],
+            "pso_warmup_ms": pso_cls["warmup_ms"],
+            "pso_worst_ft_ms": pso_cls["worst_stall_ft_ms"],
         }
 
     def snapshot_graph_payload(
@@ -911,13 +992,25 @@ class LiveFrametimeRingBuffer:
         if frozen and self._y_scale.value is not None:
             y_max_ms = float(self._y_scale.value)
         else:
-            target_y_max = compute_target_y_max(summ.get("display_ft_med"), summ.get("present_ft_med"))
+            target_y_max = compute_target_y_max(
+                summ.get("display_ft_med"),
+                summ.get("present_ft_med"),
+                display_p95_ms=summ.get("display_ft_p95"),
+                present_p95_ms=summ.get("present_ft_p95"),
+            )
             scale_ts = float(now_s) if now_s is not None else float(self._clock())
             y_max_ms = self._y_scale.update(target_y_max, now_s=scale_ts)
 
         y_max_rounded = round(y_max_ms, 2)
         y_mid_rounded = round(y_max_ms * 0.5, 2)
         clipped_peak_ms, clipped_peak_source = compute_visible_clipped_peak(d_max, p_max, y_max_ms)
+        stall_buckets = [int(i) for i in (summ.get("pso_stall_buckets") or ()) if 0 <= int(i) < n]
+        clipped_peak_is_pso = False
+        if stall_buckets and clipped_peak_ms is not None:
+            for b_i in stall_buckets:
+                if d_max[b_i] > y_max_ms or p_max[b_i] > y_max_ms:
+                    clipped_peak_is_pso = True
+                    break
 
         return {
             "enabled": True,
@@ -930,6 +1023,8 @@ class LiveFrametimeRingBuffer:
             "y_mid_ms": y_mid_rounded,
             "clipped_peak_ms": clipped_peak_ms,
             "clipped_peak_source": clipped_peak_source,
+            "clipped_peak_is_pso": clipped_peak_is_pso,
+            "pso_stall_buckets": stall_buckets,
             "p_min": p_min,
             "p_max": p_max,
             "d_min": d_min,
@@ -1025,6 +1120,31 @@ class _PresentMonSDKClient:
         self._tracked_pid: int | None = None
         self._blob_buf: Any = None
         self._max_batch = 256
+        self._last_consume_status: int = _PM_STATUS_SUCCESS
+
+    @property
+    def last_consume_status(self) -> int:
+        return self._last_consume_status
+
+    def retrack_current_pid(self) -> bool:
+        """Explicitly cycle pmStopTrackingProcess -> pmStartTrackingProcess for the active PID."""
+        if not self.is_open or self._tracked_pid is None:
+            return False
+        pid_i = int(self._tracked_pid)
+        try:
+            self._dll.pmStopTrackingProcess(self._session, pid_i)
+        except Exception:
+            pass
+        self._tracked_pid = None
+        try:
+            st = int(self._dll.pmStartTrackingProcess(self._session, pid_i))
+            if st == _PM_STATUS_SUCCESS:
+                self._tracked_pid = pid_i
+                self._last_consume_status = _PM_STATUS_SUCCESS
+                return True
+        except Exception:
+            return False
+        return False
 
     def set_etw_flush_period_ms(self, flush_ms: int) -> None:
         clamped = max(10, min(100, int(flush_ms)))
@@ -1201,6 +1321,7 @@ class _PresentMonSDKClient:
         stride = self._blob_size
 
         # Drain up to 4 batches (1024 frames) per tick to stay bounded at 500+ FPS
+        self._last_consume_status = _PM_STATUS_SUCCESS
         for _ in range(4):
             num_frames = ctypes.c_uint32(self._max_batch)
             st = int(
@@ -1211,6 +1332,7 @@ class _PresentMonSDKClient:
                     ctypes.byref(num_frames),
                 )
             )
+            self._last_consume_status = st
             if st != _PM_STATUS_SUCCESS:
                 break
             count = int(num_frames.value)
@@ -1268,6 +1390,128 @@ class _PresentMonSDKClient:
         self._session = None
         self._blob_buf = None
         self._offsets = {}
+
+
+class _SwapchainSelector:
+    """Recency-windowed primary swapchain selector with hysteresis for runtime swapchain recreation.
+
+    Handles both:
+    - Multi-swapchain apps (ignoring low-Hz secondary/UI swapchains while the 3D swapchain is active)
+    - Runtime swapchain teardown/recreation (e.g., toggling DLSS/FSR Frame Generation on/off)
+      where the old proxy swapchain stops emitting and a brand-new swapchain takes over on the same PID.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_s: float = 1.0,
+        stale_timeout_s: float = 0.5,
+        evict_timeout_s: float = 2.0,
+        dominance_ratio: float = 1.5,
+        min_challenger_frames: int = 12,
+        challenger_hold_s: float = 0.5,
+    ) -> None:
+        self._window_s = max(0.25, float(window_s))
+        self._stale_timeout_s = max(0.1, float(stale_timeout_s))
+        self._evict_timeout_s = max(self._window_s, float(evict_timeout_s))
+        self._dominance_ratio = max(1.05, float(dominance_ratio))
+        self._min_challenger_frames = max(1, int(min_challenger_frames))
+        self._challenger_hold_s = max(0.0, float(challenger_hold_s))
+
+        self._pid: int | None = None
+        self._active_sc: int | None = None
+        self._timestamps: dict[int, deque[float]] = {}
+        self._last_seen: dict[int, float] = {}
+        self._challenger_sc: int | None = None
+        self._challenger_since: float | None = None
+
+    @property
+    def active_swapchain(self) -> int | None:
+        return self._active_sc
+
+    def clear(self, pid: int | None = None) -> None:
+        self._pid = pid
+        self._active_sc = None
+        self._timestamps.clear()
+        self._last_seen.clear()
+        self._challenger_sc = None
+        self._challenger_since = None
+
+    def observe(self, pid: int, swapchains: Iterable[int | None], *, now: float) -> int | None:
+        """Record observed swapchain addresses at `now` and return the primary swapchain (or None if single/none)."""
+        if self._pid != pid:
+            self.clear(pid=pid)
+
+        for raw_sc in swapchains:
+            if not raw_sc:
+                continue
+            sc = int(raw_sc)
+            dq = self._timestamps.get(sc)
+            if dq is None:
+                dq = deque()
+                self._timestamps[sc] = dq
+            dq.append(now)
+            if len(dq) > 512:
+                dq.popleft()
+            self._last_seen[sc] = now
+
+        # Prune expired timestamps & evict dead swapchains
+        win_cutoff = now - self._window_s
+        evict_cutoff = now - self._evict_timeout_s
+        for sc in list(self._timestamps.keys()):
+            dq = self._timestamps[sc]
+            while dq and dq[0] < win_cutoff:
+                dq.popleft()
+            if not dq and self._last_seen.get(sc, -1e9) < evict_cutoff:
+                self._timestamps.pop(sc, None)
+                self._last_seen.pop(sc, None)
+                if self._active_sc == sc:
+                    self._active_sc = None
+                if self._challenger_sc == sc:
+                    self._challenger_sc = None
+                    self._challenger_since = None
+
+        live_counts = {sc: len(dq) for sc, dq in self._timestamps.items() if len(dq) > 0}
+        if not live_counts:
+            return self._active_sc
+
+        best_sc, best_cnt = max(live_counts.items(), key=lambda kv: (kv[1], self._last_seen.get(kv[0], -1e9)))
+
+        if self._active_sc is None or self._active_sc not in self._last_seen:
+            self._active_sc = best_sc
+            self._challenger_sc = None
+            self._challenger_since = None
+        elif best_sc != self._active_sc:
+            active_cnt = live_counts.get(self._active_sc, 0)
+            active_age = now - self._last_seen.get(self._active_sc, -1e9)
+            best_age = now - self._last_seen.get(best_sc, -1e9)
+            if active_age >= self._stale_timeout_s and best_age < self._stale_timeout_s:
+                # Previous primary swapchain went silent for >= stale_timeout_s (e.g., destroyed on DLSS-G toggle)
+                self._active_sc = best_sc
+                self._challenger_sc = None
+                self._challenger_since = None
+            elif (
+                best_cnt >= self._min_challenger_frames
+                and best_cnt >= active_cnt * self._dominance_ratio
+            ):
+                if self._challenger_sc != best_sc:
+                    self._challenger_sc = best_sc
+                    self._challenger_since = now
+                elif self._challenger_since is not None and (now - self._challenger_since) >= self._challenger_hold_s:
+                    self._active_sc = best_sc
+                    self._challenger_sc = None
+                    self._challenger_since = None
+            else:
+                self._challenger_sc = None
+                self._challenger_since = None
+        else:
+            self._challenger_sc = None
+            self._challenger_since = None
+
+        return self._active_sc if len(live_counts) > 1 or self._active_sc in live_counts else None
+
+
+_WATCHDOG_BACKOFF_S: tuple[float, ...] = (2.5, 6.0, 15.0)
 
 
 class PassivePresentMonLiveStream:
@@ -1406,8 +1650,12 @@ class PassivePresentMonLiveStream:
         cur_fg_exe: str = ""
         prev_focused_3d = False
         prev_active_pid: int | None = None
-        sc_counts_pid: int | None = None
-        sc_counts: Counter[int] = Counter()
+        sc_selector = _SwapchainSelector()
+        wd_pid: int | None = None
+        wd_had_frames = False
+        wd_last_rx = 0.0
+        wd_attempts = 0
+        wd_next_at = 0.0
 
         try:
             while not self._stop_ev.is_set():
@@ -1431,7 +1679,15 @@ class PassivePresentMonLiveStream:
                 # Determine which PID (if any) warrants PresentMon tracking
                 with self._lock:
                     fg_allowed = cur_fg_pid is not None and not self.tracker.is_denylisted(cur_fg_pid, cur_fg_exe)
+                    paused_push_now = self._paused_push
                 target_track_pid = cur_fg_pid if fg_allowed else (fg_state.active_pid if fg_state.is_3d_app_focused else None)
+
+                if target_track_pid != wd_pid:
+                    wd_pid = target_track_pid
+                    wd_had_frames = False
+                    wd_last_rx = now
+                    wd_attempts = 0
+                    wd_next_at = now + _WATCHDOG_BACKOFF_S[0]
 
                 # 2. Lazily open PresentMon SDK session only when needed (retry every 5 s if service offline)
                 if target_track_pid is not None:
@@ -1460,21 +1716,29 @@ class PassivePresentMonLiveStream:
                             if sdk.tracked_pid != target_track_pid:
                                 sdk.set_tracked_pid(target_track_pid)
                             frames = sdk.consume_frames()
-                            if frames:
+                            consume_st = getattr(sdk, "last_consume_status", _PM_STATUS_SUCCESS)
+                            if consume_st != _PM_STATUS_SUCCESS:
+                                # Non-success SDK status -> close & reopen session on next retry window
+                                try:
+                                    sdk.close()
+                                except Exception:
+                                    pass
+                                sdk = None
+                                sc_selector.clear(pid=target_track_pid)
+                                last_open_attempt = now - 4.0  # retry quickly (~1 s)
+                            elif frames:
+                                wd_had_frames = True
+                                wd_last_rx = now
+                                wd_attempts = 0
+                                wd_next_at = now + _WATCHDOG_BACKOFF_S[0]
+
                                 exe_lbl = cur_fg_exe if target_track_pid == cur_fg_pid else fg_state.active_exe
-                                if sc_counts_pid != target_track_pid:
-                                    sc_counts_pid = target_track_pid
-                                    sc_counts.clear()
-                                # Track dominant swapchain per PID so secondary low-Hz/UI swapchains never pollute the graph
-                                for fr in frames:
-                                    if len(fr) >= 6 and fr[5]:
-                                        sc_counts[int(fr[5])] += 1
-                                if sum(sc_counts.values()) > 2000:
-                                    for k in list(sc_counts):
-                                        sc_counts[k] //= 2
-                                        if sc_counts[k] <= 0:
-                                            del sc_counts[k]
-                                primary_sc = sc_counts.most_common(1)[0][0] if len(sc_counts) > 1 else None
+                                # Recency-based dominant swapchain selection with hysteresis (handles DLSS-G teardown cleanly)
+                                primary_sc = sc_selector.observe(
+                                    target_track_pid,
+                                    (fr[5] if len(fr) >= 6 else None for fr in frames),
+                                    now=now,
+                                )
 
                                 # Compute fallback cumulative timestamps only if PresentMon QPC ts_s is unavailable
                                 t_end = self._clock()
@@ -1512,6 +1776,28 @@ class PassivePresentMonLiveStream:
                                         exe_name=exe_lbl,
                                     )
                                     self._last_fg_state = fg_state
+                            elif (
+                                wd_had_frames
+                                and (not paused_push_now)
+                                and target_track_pid == cur_fg_pid
+                                and wd_attempts < len(_WATCHDOG_BACKOFF_S)
+                                and now >= wd_next_at
+                            ):
+                                # Bounded exponential-backoff recovery when an active 3D PID stops delivering frames
+                                # (e.g. Intel PresentMon swapchain-teardown desync after toggling DLSS/FSR Frame Gen)
+                                sc_selector.clear(pid=target_track_pid)
+                                if wd_attempts == 0 and hasattr(sdk, "retrack_current_pid"):
+                                    sdk.retrack_current_pid()
+                                else:
+                                    try:
+                                        sdk.close()
+                                    except Exception:
+                                        pass
+                                    sdk = None
+                                    last_open_attempt = -1e9
+                                wd_attempts += 1
+                                if wd_attempts < len(_WATCHDOG_BACKOFF_S):
+                                    wd_next_at = now + _WATCHDOG_BACKOFF_S[wd_attempts]
                     except Exception:
                         # Strictly fail-soft: never let a transient SDK error kill the live stream thread
                         if sdk is not None:

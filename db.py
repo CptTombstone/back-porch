@@ -44,10 +44,13 @@ from identity import (
 from series_store import (
     CFX_FRAME_SERIES_DTYPE_HINTS,
     PM_FRAME_SERIES_DTYPE_HINTS,
+    PM_PSO_SERIES_DTYPE_HINTS,
     get_cfx_frame_count,
     get_compressed_storage_summary,
     get_hwinfo_storage_stats,
     get_pm_frame_count,
+    load_pm_pso_series,
+    load_pm_pso_series_bulk,
     make_frame_sample_id,
     read_cfx_frame_series,
     read_cfx_frame_series_bulk,
@@ -57,6 +60,8 @@ from series_store import (
     read_pm_frame_series,
     read_pm_frame_series_bulk,
     read_pm_frame_series_columns_meta,
+    read_pm_pso_summaries,
+    save_pm_pso_series,
     split_frame_sample_id,
     update_cfx_frame_exclusions,
     update_pm_frame_exclusions,
@@ -3838,6 +3843,17 @@ CREATE TABLE IF NOT EXISTS sat_pm_frame_series (
 );
 """
 
+_SAT_PM_PSO_SERIES_DDL = """
+CREATE TABLE IF NOT EXISTS sat_pm_pso_series (
+    capture_id     INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    event_count    INTEGER NOT NULL,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    columns_json   TEXT NOT NULL,
+    summary_json   TEXT,
+    payload        BLOB NOT NULL
+);
+"""
+
 _SAT_CFX_FRAME_SERIES_DDL = """
 CREATE TABLE IF NOT EXISTS sat_cfx_frame_series (
     capture_id     INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
@@ -3952,6 +3968,14 @@ def ensure_compressed_frame_series_schema(conn: sqlite3.Connection) -> bool:
         if "valid_count" not in cfx_cols:
             conn.execute("ALTER TABLE sat_cfx_frame_series ADD COLUMN valid_count INTEGER NOT NULL DEFAULT 0;")
             conn.execute("UPDATE sat_cfx_frame_series SET valid_count = frame_count WHERE valid_count = 0;")
+            changed = True
+    if "sat_pm_pso_series" not in tables:
+        conn.execute(_SAT_PM_PSO_SERIES_DDL)
+        changed = True
+    else:
+        pso_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sat_pm_pso_series);")}
+        if "summary_json" not in pso_cols:
+            conn.execute("ALTER TABLE sat_pm_pso_series ADD COLUMN summary_json TEXT;")
             changed = True
     return changed
 

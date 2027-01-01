@@ -96,6 +96,7 @@ PIPELINE_OVERLAY_COLORS: dict[str, str] = {
     "sc.render_thread": "#C084FC", # Orchid / Purple
     "sc.gpu": "#2DD4BF",           # Teal
     "hwinfo.flag": "#EF4444",      # Red highlight for throttle flags
+    "pso.stall": "#F59E0B",        # High-contrast Amber for PSO stall chart markers
 }
 
 # Distinct color-blind-friendly palette for opt-in HWiNFO hardware telemetry strip series
@@ -627,6 +628,18 @@ OVERLAY_WARNING_BANNER_STYLE: dict[str, str] = {
     "bg":     "#362812EB",  # Dark Workbench warn_bg @ ~92% alpha
     "border": "#F5A62380",  # --ll-warning-border
     "fg":     "#FCD34D",    # warn_text
+}
+
+OVERLAY_INFO_BANNER_STYLE: dict[str, str] = {
+    "bg":     "#12263BEB",  # Calm translucent blue info fill @ ~92% alpha
+    "border": "#3B82F6CC",  # Crisp sky/blue border
+    "fg":     "#93C5FD",    # Light-blue readable text
+}
+
+OVERLAY_STALL_BANNER_STYLE: dict[str, str] = {
+    "bg":     "#3B1814EB",  # High-contrast amber-red alert fill @ ~92% alpha
+    "border": "#EF4444CC",  # Crisp red-amber border
+    "fg":     "#FCA5A5",    # High-contrast alert text
 }
 
 

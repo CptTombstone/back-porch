@@ -60,6 +60,7 @@ from hwinfo_watchlist import (
     summarize_hwinfo_limits,
 )
 from pipeline_analysis import BottleneckResult
+from analysis.pso import format_saved_pso_badge
 from pipeline_overlays import (
     HWINFO_OVERLAY_GROUP,
     MAX_STRIP_UNITS,
@@ -81,6 +82,7 @@ from ui.matrix_planner import open_matrix_planner_dialog
 from ui.colors import (
     INK_ON_DARK,
     INK_ON_WARN,
+    PIPELINE_OVERLAY_COLORS,
     bar_color_for_case,
     pill_style_css,
     pin_current_palette,
@@ -326,6 +328,7 @@ def _ensure_overlay_prefs(ui_state: dict[str, Any]) -> dict[str, Any]:
         "pipeline_overlay_prefs",
         {
             "selected_ids": [],
+            "show_pso_stalls": True,
             "fps_window_ms": 1000,
             "show_raw_fps": False,
             "overlay_smooth_ms": 500,
@@ -336,6 +339,7 @@ def _ensure_overlay_prefs(ui_state: dict[str, Any]) -> dict[str, Any]:
         },
     )
     prefs.setdefault("selected_ids", [])
+    prefs.setdefault("show_pso_stalls", True)
     prefs.setdefault("fps_window_ms", 1000)
     prefs.setdefault("show_raw_fps", False)
     prefs.setdefault("overlay_smooth_ms", 500)
@@ -791,6 +795,7 @@ def _render_overlays_menu_button(
     is_fps_view: bool,
     on_changed: Callable[[], None],
     sync_status_ref: dict[str, Any] | None = None,
+    pso_stall_count: int = 0,
 ) -> None:
     """Compact `Overlays ▾` toolbar popover shared by Workbench L2 and L3."""
     avail_ids = {ch.id for ch in available_channels}
@@ -799,7 +804,8 @@ def _render_overlays_menu_button(
         available_channels, raw_sel_ids, max_units=MAX_STRIP_UNITS
     )
     sel_set = set(sel_ids)
-    active_cnt = sum(1 for cid in sel_ids if cid in avail_ids)
+    pso_markers_active = (not is_fps_view) and int(pso_stall_count or 0) > 0 and bool(prefs.get("show_pso_stalls", True))
+    active_cnt = sum(1 for cid in sel_ids if cid in avail_ids) + (1 if pso_markers_active else 0)
 
     pm_channels = [ch for ch in available_channels if ch.group == "PresentMon Pipeline"]
     strip_channels = [ch for ch in available_channels if ch.render_target == "strip"]
@@ -873,6 +879,26 @@ def _render_overlays_menu_button(
                 ui.label("No per-frame PM pipeline columns in this capture.").classes(
                     "text-[0.6875rem] ll-text-subtle"
                 )
+
+            if (not is_fps_view) and int(pso_stall_count or 0) > 0:
+                ui.separator().classes("my-1")
+                ui.label("Frame Stall Markers").classes("ll-section-label")
+
+                def _toggle_pso_stalls(e: Any) -> None:
+                    val = bool(e.value)
+                    if bool(prefs.get("show_pso_stalls", True)) != val:
+                        prefs["show_pso_stalls"] = val
+                        on_changed()
+
+                with ui.row().classes("w-full items-center gap-1.5 flex-nowrap"):
+                    ui.element("span").classes("ll-dot shrink-0").style(
+                        f"background-color: {PIPELINE_OVERLAY_COLORS.get('pso.stall', '#F59E0B')};"
+                    )
+                    ui.checkbox(
+                        f"PSO Stalls ({int(pso_stall_count)})",
+                        value=bool(prefs.get("show_pso_stalls", True)),
+                        on_change=_toggle_pso_stalls,
+                    ).props("dense").classes("text-xs ll-text")
 
             for grp_name, grp_channels in extra_groups.items():
                 ui.separator().classes("my-1")
@@ -1883,6 +1909,11 @@ def _telemetry_cells_from_run(
             cells.append(("Anim Error", f"{fmt(anim_err, 3)} ms", ""))
         if pres_mode:
             cells.append(("Present Mode", str(pres_mode), "ll-text-accent"))
+        raw_pso_cnt = _ft_val("pso_compile_count")
+        raw_pso_ms = _ft_val("total_pso_compile_ms")
+        if raw_pso_cnt is not None and int(raw_pso_cnt) > 0:
+            ms_s = f" ({float(raw_pso_ms):.1f} ms)" if (raw_pso_ms is not None and float(raw_pso_ms) > 0.0) else ""
+            cells.append(("PSO Compiles", f"{int(raw_pso_cnt):,}{ms_s}", "ll-text-subtle"))
 
     return cells
 
@@ -3902,6 +3933,22 @@ def render_workbench(
                                                     sw_tip_esc = _html.escape("\n".join(sw_tip_bits), quote=True)
                                                     right_bits.append(
                                                         f'<span class="material-icons ll-text-warning shrink-0" style="font-size:13px;line-height:1;" title="{sw_tip_esc}">warning_amber</span>'
+                                                    )
+                                                r_pso_s = rs.get("pso_summary")
+                                                r_pso_is_stall = (
+                                                    isinstance(r_pso_s, dict)
+                                                    and str(r_pso_s.get("severity") or "") == "stall"
+                                                )
+                                                if r_pso_is_stall and "pso_stalls" not in sup_w:
+                                                    pso_b = format_saved_pso_badge(r_pso_s)
+                                                    pso_sc = int(r_pso_s.get("stall_count") or 0)
+                                                    pso_tip = _html.escape(
+                                                        str((pso_b or {}).get("tooltip") or f"{pso_sc} PSO stall(s)"),
+                                                        quote=True,
+                                                    )
+                                                    right_bits.append(
+                                                        f'<span class="inline-flex items-center gap-0.5 ll-num font-semibold ll-text-warning" title="{pso_tip}">'
+                                                        f'<span class="material-icons" style="font-size:12px;line-height:1;">bolt</span>{pso_sc}</span>'
                                                     )
                                                 if show_anom:
                                                     o_cls = "ll-text-danger" if hard_cnt > 0 else "ll-text-warning"
@@ -7343,6 +7390,24 @@ def render_workbench(
                                                         "tone": "neutral",
                                                         "tooltip": "\n".join(str(x) for x in (r_mis_l2.get("reasons") or ())),
                                                     })
+                                                r_pso_l2 = r.get("pso_analysis")
+                                                r_pso_badge_l2 = format_saved_pso_badge(r_pso_l2) if isinstance(r_pso_l2, dict) else None
+                                                if r_pso_badge_l2 is not None:
+                                                    if r_pso_badge_l2["severity"] == "stall":
+                                                        if "pso_stalls" not in sup_w_l2:
+                                                            varying_badges.append({
+                                                                "key": "pso_stalls",
+                                                                "label": r_pso_badge_l2["label"],
+                                                                "tone": "warn",
+                                                                "tooltip": r_pso_badge_l2["tooltip"],
+                                                            })
+                                                    elif r_pso_badge_l2["severity"] == "warmup":
+                                                        varying_badges.append({
+                                                            "key": "pso_warmup",
+                                                            "label": r_pso_badge_l2["label"],
+                                                            "tone": "info",
+                                                            "tooltip": r_pso_badge_l2["tooltip"],
+                                                        })
                                                 if cur_spec.is_latency and not in_agg:
                                                     varying_badges.append({
                                                         "key": "sw_only",
@@ -8252,8 +8317,24 @@ def render_workbench(
                                 ):
                                     ui.icon("warning_amber", size="12px")
                                     ui.label("Shared Launch")
+                            l3_pso_badge = format_saved_pso_badge(r.get("pso_analysis")) if isinstance(r.get("pso_analysis"), dict) else None
+                            if l3_pso_badge is not None:
+                                if l3_pso_badge["severity"] == "stall" and "pso_stalls" not in sup_w_l3:
+                                    with ui.row().classes("ll-badge ll-badge-warn ll-num items-center gap-1").tooltip(
+                                        l3_pso_badge["tooltip"]
+                                    ):
+                                        ui.icon("bolt", size="12px")
+                                        ui.label(l3_pso_badge["label"])
+                                elif l3_pso_badge["severity"] == "warmup":
+                                    with ui.row().classes("ll-badge ll-badge-info ll-num items-center gap-1").tooltip(
+                                        l3_pso_badge["tooltip"]
+                                    ):
+                                        ui.icon("info", size="12px")
+                                        ui.label(l3_pso_badge["label"])
                             if "sensor_anomalies" not in sup_w_l3:
                                 for flag in diag.get("flags", []):
+                                    if "pso stall" in flag.lower():
+                                        continue
                                     is_hard_flag = "hard anomal" in flag.lower()
                                     b_cls = "ll-badge ll-badge-danger" if is_hard_flag else "ll-badge ll-badge-warn"
                                     with ui.row().classes(f"{b_cls} items-center gap-1"):
@@ -8355,12 +8436,18 @@ def render_workbench(
                             if run_display_metric in ("framerate", "frametime"):
                                 l3_avail_overlays = discover_available_overlays(l3_cap_ids)
                                 l3_y_scale_hook: dict[str, Callable[[], None] | None] = {"apply": None}
+                                l3_pso_stalls_list = (
+                                    list((r.get("pso_analysis") or {}).get("stall_details") or ())
+                                    if isinstance(r.get("pso_analysis"), dict)
+                                    else []
+                                )
                                 _render_overlays_menu_button(
                                     l3_overlay_prefs,
                                     l3_avail_overlays,
                                     is_fps_view=(run_display_metric == "framerate"),
                                     on_changed=_refresh_detail_safe,
                                     sync_status_ref=l3_sync_status_ref,
+                                    pso_stall_count=len(l3_pso_stalls_list),
                                 )
                                 _render_y_axis_menu_button(
                                     l3_overlay_prefs,
@@ -8550,6 +8637,14 @@ def render_workbench(
                         pres_el_l3 = r.get("present_frametime_elapsed_s") if has_both_l3 else None
                         pres_st_l3 = r.get("present_framerate_stats") if has_both_l3 else None
                         if run_display_metric == "frametime":
+                            l3_pso_markers = (
+                                list((r.get("pso_analysis") or {}).get("stall_details") or ())
+                                if (
+                                    isinstance(r.get("pso_analysis"), dict)
+                                    and bool(cur_l3_ov.get("show_pso_stalls", True))
+                                )
+                                else None
+                            )
                             return build_run_frametime_option(
                                 r_fps_samples,
                                 r_fps_stats,
@@ -8563,6 +8658,7 @@ def render_workbench(
                                 overlay_traces=l3_primary_specs,
                                 strip_traces=l3_strip_specs,
                                 y_scale=ys_l3,
+                                pso_stall_markers=l3_pso_markers,
                             )
                         return build_run_framerate_scatter_option(
                             r_fps_samples,

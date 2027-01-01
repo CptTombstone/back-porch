@@ -2182,6 +2182,10 @@ def _axis_tooltip_js(
         "    const y = Array.isArray(it.value) ? it.value[1] : it.value;"
         "    if (y == null || !isFinite(Number(y))) continue;"
         "    seen[sName] = true;"
+        "    if (it.data && typeof it.data === 'object' && it.data.psoDetail) {"
+        "      html += '<br/>' + (it.marker || '') + ' <b>' + it.data.psoDetail + '</b>';"
+        "      continue;"
+        "    }"
         "    const meta = sMeta[sName];"
         "    if (meta && meta.isFlag) {"
         "      const flagTxt = Number(y) >= 0.5 ? 'Yes' : 'No';"
@@ -3998,6 +4002,7 @@ def build_run_frametime_option(
     overlay_traces: list[dict[str, Any]] | None = None,
     strip_traces: list[dict[str, Any]] | None = None,
     y_scale: dict[str, Any] | None = None,
+    pso_stall_markers: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build an ECharts single-run unfiltered Frametime (ms) chart for Workbench Level 3.
 
@@ -4131,6 +4136,64 @@ def build_run_frametime_option(
     for ov_s in ov_series:
         series_list.append(ov_s)
         legend_names.append(str(ov_s["name"]))
+
+    if pso_stall_markers:
+        pso_clr = PIPELINE_OVERLAY_COLORS.get("pso.stall", pal["warning"])
+        pso_pts: list[dict[str, Any]] = []
+        pso_vlines: list[dict[str, Any]] = []
+        for mk in pso_stall_markers:
+            x_el = mk.get("elapsed_s")
+            if x_el is None:
+                x_el = mk.get("time_s", 0.0)
+            y_ft = mk.get("worst_ft_ms") or mk.get("display_ft_ms") or mk.get("present_ft_ms")
+            if x_el is None or y_ft is None:
+                continue
+            x_f = round(float(x_el), 3)
+            y_f = round(float(y_ft), 2)
+            fidx = int(mk.get("frame_idx") or 0)
+            pcnt = int(mk.get("pso_count") or 0)
+            pms = float(mk.get("pso_ms") or 0.0)
+            noun = "shader" if pcnt == 1 else "shaders"
+            disp_v = mk.get("display_ft_ms")
+            ft_part = f"Display FT {float(disp_v):.1f} ms" if disp_v is not None else f"FT {y_f:.1f} ms"
+            detail_str = f"Frame #{fidx} · {ft_part} · PSO: {pcnt:,} {noun} ({pms:.1f} ms)"
+            pso_pts.append(
+                {
+                    "value": [x_f, min(y_f, float(y_max))],
+                    "psoDetail": detail_str,
+                }
+            )
+            pso_vlines.append(
+                {
+                    "xAxis": x_f,
+                    "lineStyle": {"color": pso_clr, "type": "dashed", "width": 1.2, "opacity": 0.72},
+                }
+            )
+        if pso_pts:
+            series_list.append(
+                {
+                    "name": "PSO Stalls",
+                    "type": "scatter",
+                    "data": pso_pts,
+                    "symbol": "diamond",
+                    "symbolSize": 10,
+                    "clip": True,
+                    "z": 24,
+                    "itemStyle": {
+                        "color": pso_clr,
+                        "borderColor": pal["danger"],
+                        "borderWidth": 1.4,
+                    },
+                    "markLine": {
+                        "silent": True,
+                        "symbol": "none",
+                        "label": {"show": False},
+                        "z": 18,
+                        "data": pso_vlines,
+                    },
+                }
+            )
+            legend_names.append("PSO Stalls")
 
     has_legend = len(legend_names) > 1
     y_title = "Frametime (ms)" if has_dual else f"{source_label} Frametime (ms)"

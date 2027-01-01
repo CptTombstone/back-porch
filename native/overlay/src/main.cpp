@@ -131,6 +131,18 @@ struct Palette {
     static D2D1_COLOR_F GraphClipPresentBg()   { return FromHex(0xF59E0B, 0.20f); }
     static D2D1_COLOR_F GraphClipPresentBd()   { return FromHex(0xF59E0B, 0.60f); }
     static D2D1_COLOR_F GraphClipPresentText() { return FromHex(0xFCD34D, 1.00f); }
+    // Clipped PSO stall pip & graph badge tokens (distinct amber-gold vs red display clip)
+    static D2D1_COLOR_F GraphClipPso()         { return FromHex(0xFB923C, 1.00f); }
+    static D2D1_COLOR_F GraphClipPsoBg()       { return FromHex(0xF59E0B, 0.24f); }
+    static D2D1_COLOR_F GraphClipPsoBd()       { return FromHex(0xFB923C, 0.85f); }
+    static D2D1_COLOR_F GraphClipPsoText()     { return FromHex(0xFEF3C7, 1.00f); }
+    // 3-tier PSO / info / stall banner tokens (matching ui/colors.py)
+    static D2D1_COLOR_F InfoBg()         { return FromHex(0x12263B, 0.92f); }
+    static D2D1_COLOR_F InfoBorder()     { return FromHex(0x60A5FA, 0.82f); }
+    static D2D1_COLOR_F InfoText()       { return FromHex(0xDBEAFE, 1.00f); }
+    static D2D1_COLOR_F StallBg()        { return FromHex(0x3B1814, 0.92f); }
+    static D2D1_COLOR_F StallBorder()    { return FromHex(0xEF4444, 0.80f); }
+    static D2D1_COLOR_F StallText()      { return FromHex(0xFCA5A5, 1.00f); }
 };
 
 enum class Corner {
@@ -194,6 +206,8 @@ struct StatSpec {
 
 struct WarningSpec {
     std::wstring text;
+    std::wstring severity = L"warn"; // "warn" | "warmup" | "stall"
+    std::wstring icon = L"!";        // "!" | "i"
     D2D1_COLOR_F bg = Palette::FromHex(0x362812, 0.92f);
     D2D1_COLOR_F border = Palette::FromHex(0xF5A623, 0.50f);
     D2D1_COLOR_F fg = Palette::ArmedText();
@@ -209,6 +223,8 @@ struct GraphSpec {
     float yMidMs = 0.0f;
     float clippedPeakMs = 0.0f;
     std::wstring clippedPeakSource; // L"display" | L"present" | empty
+    bool clippedPeakIsPso = false;
+    std::vector<int> psoStallBuckets;
     std::vector<float> pMin;
     std::vector<float> pMax;
     std::vector<float> dMin;
@@ -229,6 +245,13 @@ struct HudPayload {
     std::optional<WarningSpec> warning;
     std::vector<StatSpec> stats;
     GraphSpec graph;
+
+    // Inline zero-height-shift live PSO telemetry
+    std::wstring psoSeverity = L"none"; // "none" | "warmup" | "stall"
+    int psoWarmupCount = 0;
+    float psoWarmupMs = 0.0f;
+    int psoStallCount = 0;
+    float psoWorstFtMs = 0.0f;
 };
 
 struct PendingIpcUpdate {
@@ -805,13 +828,42 @@ HudPayload ParseStateJson(const json& j) {
         }
     }
 
+    auto applySeverityStyle = [](WarningSpec& w, const std::string& sevLow) {
+        if (sevLow == "warmup" || sevLow == "info") {
+            w.severity = L"warmup";
+            w.icon = L"i";
+            w.bg = Palette::InfoBg();
+            w.border = Palette::InfoBorder();
+            w.fg = Palette::InfoText();
+        } else if (sevLow == "stall") {
+            w.severity = L"stall";
+            w.icon = L"!";
+            w.bg = Palette::StallBg();
+            w.border = Palette::StallBorder();
+            w.fg = Palette::StallText();
+        } else {
+            w.severity = L"warn";
+            w.icon = L"!";
+        }
+    };
+
     if (j.contains("warning") && j["warning"].is_object()) {
         const auto& wj = j["warning"];
-        if (wj.contains("text") && wj["text"].is_string()) {
+        const std::string sevLow = (wj.contains("severity") && wj["severity"].is_string())
+            ? LowerAscii(TrimAscii(wj["severity"].get<std::string>()))
+            : std::string{};
+        if (sevLow != "none" && wj.contains("text") && wj["text"].is_string()) {
             const std::string wtxt = TrimAscii(wj["text"].get<std::string>());
             if (!wtxt.empty()) {
                 WarningSpec w{};
+                if (!sevLow.empty()) {
+                    applySeverityStyle(w, sevLow);
+                }
                 w.text = Utf8ToWide(wtxt);
+                if (wj.contains("icon") && wj["icon"].is_string()) {
+                    const std::string ic = TrimAscii(wj["icon"].get<std::string>());
+                    if (!ic.empty()) w.icon = Utf8ToWide(ic);
+                }
                 if (wj.contains("bg") && wj["bg"].is_string()) {
                     w.bg = ParseColor(wj["bg"].get<std::string>(), w.bg);
                 }
@@ -824,6 +876,28 @@ HudPayload ParseStateJson(const json& j) {
                 p.warning = std::move(w);
             }
         }
+    }
+
+    // Parse compact inline live PSO telemetry (never expands HUD height)
+    if (j.contains("pso_severity") && j["pso_severity"].is_string()) {
+        const std::string psoSev = LowerAscii(TrimAscii(j["pso_severity"].get<std::string>()));
+        if (psoSev == "warmup" || psoSev == "stall" || psoSev == "none") {
+            p.psoSeverity = Utf8ToWide(psoSev);
+        }
+    }
+    if (j.contains("pso_warmup_count") && j["pso_warmup_count"].is_number()) {
+        p.psoWarmupCount = std::max(0, j["pso_warmup_count"].get<int>());
+    }
+    if (j.contains("pso_warmup_ms") && j["pso_warmup_ms"].is_number()) {
+        const float wms = j["pso_warmup_ms"].get<float>();
+        if (std::isfinite(wms) && wms > 0.0f) p.psoWarmupMs = wms;
+    }
+    if (j.contains("pso_stall_count") && j["pso_stall_count"].is_number()) {
+        p.psoStallCount = std::max(0, j["pso_stall_count"].get<int>());
+    }
+    if (j.contains("pso_worst_ft_ms") && j["pso_worst_ft_ms"].is_number()) {
+        const float wf = j["pso_worst_ft_ms"].get<float>();
+        if (std::isfinite(wf) && wf > 0.0f) p.psoWorstFtMs = wf;
     }
 
     if (j.contains("stats") && j["stats"].is_array()) {
@@ -881,6 +955,18 @@ HudPayload ParseStateJson(const json& j) {
         }
         if (g.contains("clipped_peak_source") && g["clipped_peak_source"].is_string()) {
             p.graph.clippedPeakSource = Utf8ToWide(LowerAscii(g["clipped_peak_source"].get<std::string>()));
+        }
+        if (g.contains("clipped_peak_is_pso") && g["clipped_peak_is_pso"].is_boolean()) {
+            p.graph.clippedPeakIsPso = g["clipped_peak_is_pso"].get<bool>();
+        }
+        if (g.contains("pso_stall_buckets") && g["pso_stall_buckets"].is_array()) {
+            p.graph.psoStallBuckets.reserve(g["pso_stall_buckets"].size());
+            for (const auto& item : g["pso_stall_buckets"]) {
+                if (item.is_number_integer()) {
+                    const int idx = item.get<int>();
+                    if (idx >= 0) p.graph.psoStallBuckets.push_back(idx);
+                }
+            }
         }
         ReadFloatArray(g, "p_min", p.graph.pMin);
         ReadFloatArray(g, "p_max", p.graph.pMax);
@@ -1681,26 +1767,49 @@ private:
         const float plotH = std::max(1.0f, plotB - plotT);
 
         // Optional right-aligned transient clipped-peak badge in graph header strip
+        // Also surfaces `▲ XX.X ms · PSO` when a PSO stall occurred in the visible 6 s window
         float headerRightLimit = x + w - 4.0f;
-        if (g.clippedPeakMs > yMax && !g.clippedPeakSource.empty()) {
+        const bool isPsoBadge = g.clippedPeakIsPso ||
+                                (m_payload.psoSeverity == L"stall" && m_payload.psoWorstFtMs > 0.0f);
+        const bool hasClipPeak = (g.clippedPeakMs > yMax && !g.clippedPeakSource.empty());
+        const float badgeMs = hasClipPeak
+            ? g.clippedPeakMs
+            : (isPsoBadge ? m_payload.psoWorstFtMs : 0.0f);
+
+        if (badgeMs > 0.0f) {
             const bool isDisp = (g.clippedPeakSource == L"display");
-            const std::wstring peakTxt = FormatClippedPeakLabel(g.clippedPeakMs);
+            std::wstring peakTxt = FormatClippedPeakLabel(badgeMs);
+            if (isPsoBadge) {
+                peakTxt += L" \u00b7 PSO";
+            }
             const float txtW = std::ceil(MeasureTextWidth(peakTxt, m_fmtGraphBadge.Get()));
-            const float pillW = std::min(96.0f, txtW + 10.0f);
+            const float pillW = std::min(144.0f, txtW + 10.0f);
             const float pillH = 12.5f;
             const float pillX = (x + w - 4.0f) - pillW;
             const float pillY = y + 2.0f;
+            const D2D1_COLOR_F pillBg = isPsoBadge
+                ? Palette::GraphClipPsoBg()
+                : (isDisp ? Palette::GraphClipDisplayBg() : Palette::GraphClipPresentBg());
+            const D2D1_COLOR_F pillBd = isPsoBadge
+                ? Palette::GraphClipPsoBd()
+                : (isDisp ? Palette::GraphClipDisplayBd() : Palette::GraphClipPresentBd());
+            const D2D1_COLOR_F pillFg = isPsoBadge
+                ? Palette::GraphClipPsoText()
+                : (isDisp ? Palette::GraphClipDisplayText() : Palette::GraphClipPresentText());
+            const D2D1_COLOR_F pillDot = isPsoBadge
+                ? Palette::GraphClipPso()
+                : (isDisp ? Palette::GraphClipDisplay() : Palette::GraphClipPresent());
             DrawPill(
                 pillX,
                 pillY,
                 pillW,
                 pillH,
                 peakTxt,
-                isDisp ? Palette::GraphClipDisplayBg() : Palette::GraphClipPresentBg(),
-                isDisp ? Palette::GraphClipDisplayBd() : Palette::GraphClipPresentBd(),
-                isDisp ? Palette::GraphClipDisplayText() : Palette::GraphClipPresentText(),
+                pillBg,
+                pillBd,
+                pillFg,
                 false,
-                isDisp ? Palette::GraphClipDisplay() : Palette::GraphClipPresent(),
+                pillDot,
                 m_fmtGraphBadge.Get(),
                 4.5f);
             headerRightLimit = pillX - 5.0f;
@@ -1844,17 +1953,27 @@ private:
         drawSeries(g.dMin, g.dMax, Palette::GraphDisplay(), 1.30f, 1.50f);
 
         // Pass 3 (top border): Per-column clipped spike cap pips (never overflow above plotT)
+        std::vector<uint8_t> isPsoBucket(nBuckets, 0);
+        for (int idx : g.psoStallBuckets) {
+            if (idx >= 0 && static_cast<size_t>(idx) < nBuckets) {
+                isPsoBucket[static_cast<size_t>(idx)] = 1;
+            }
+        }
         const float pipHalfW = std::max(1.4f, stepX * 0.65f);
         for (size_t i = 0; i < nBuckets; ++i) {
             const bool dispClip = (i < g.dMax.size() && g.dMax[i] > yMax);
             const bool presClip = (i < g.pMax.size() && g.pMax[i] > yMax);
             if (!dispClip && !presClip) continue;
+            const bool psoClip = (isPsoBucket[i] != 0);
             const float cx = plotL + (static_cast<float>(i) + 0.5f) * stepX;
             const float pipL = std::max(plotL, cx - pipHalfW);
             const float pipR = std::min(plotR, cx + pipHalfW);
-            m_brush->SetColor(dispClip ? Palette::GraphClipDisplay() : Palette::GraphClipPresent());
+            m_brush->SetColor(
+                psoClip
+                    ? Palette::GraphClipPso()
+                    : (dispClip ? Palette::GraphClipDisplay() : Palette::GraphClipPresent()));
             m_d2dContext->FillRectangle(
-                D2D1::RectF(pipL, plotT, pipR, plotT + 2.5f),
+                D2D1::RectF(pipL, plotT, pipR, plotT + (psoClip ? 3.0f : 2.5f)),
                 m_brush.Get());
         }
 
@@ -2038,6 +2157,57 @@ private:
                         m_brush.Get());
                 }
             }
+
+            // Compact right-aligned inline blue PSO WARMUP info pill (zero vertical height shift)
+            if (m_payload.psoSeverity == L"warmup" && m_payload.psoWarmupCount > 0 && !plan.sources.empty()) {
+                wchar_t wBuf[64]{};
+                if (m_payload.psoWarmupMs >= 10.0f) {
+                    std::swprintf(wBuf, std::size(wBuf), L"PSO WARMUP \u00b7 %d (%.0fms)",
+                                  m_payload.psoWarmupCount, std::round(m_payload.psoWarmupMs));
+                } else if (m_payload.psoWarmupMs > 0.0f) {
+                    std::swprintf(wBuf, std::size(wBuf), L"PSO WARMUP \u00b7 %d (%.1fms)",
+                                  m_payload.psoWarmupCount, m_payload.psoWarmupMs);
+                } else {
+                    std::swprintf(wBuf, std::size(wBuf), L"PSO WARMUP \u00b7 %d",
+                                  m_payload.psoWarmupCount);
+                }
+                const std::wstring warmTxt(wBuf);
+                const float txtW = std::ceil(MeasureTextWidth(warmTxt, m_fmtGraphBadge.Get()));
+                const float pillH = 15.0f;
+                const float pillW = std::min(168.0f, 15.0f + txtW + 6.0f);
+                const float pillX = kInnerRight - pillW;
+                const float pillY = plan.sources.front().y + 0.5f;
+
+                const D2D1_ROUNDED_RECT wpRect = D2D1::RoundedRect(
+                    D2D1::RectF(pillX + 0.5f, pillY + 0.5f, pillX + pillW - 0.5f, pillY + pillH - 0.5f),
+                    3.0f,
+                    3.0f);
+                m_brush->SetColor(Palette::InfoBg());
+                m_d2dContext->FillRoundedRectangle(wpRect, m_brush.Get());
+                m_brush->SetColor(Palette::InfoBorder());
+                m_d2dContext->DrawRoundedRectangle(wpRect, m_brush.Get(), 1.0f);
+
+                const float icx = pillX + 8.0f;
+                const float icy = pillY + pillH * 0.5f;
+                m_brush->SetColor(Palette::InfoBorder());
+                m_d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(icx, icy), 4.4f, 4.4f), m_brush.Get());
+                m_brush->SetColor(Palette::FromHex(0x101828, 1.0f));
+                m_d2dContext->DrawTextW(
+                    L"i",
+                    1,
+                    m_fmtGraphBadge.Get(),
+                    D2D1::RectF(icx - 4.0f, pillY, icx + 4.0f, pillY + pillH),
+                    m_brush.Get());
+
+                m_brush->SetColor(Palette::InfoText());
+                m_d2dContext->DrawTextW(
+                    warmTxt.c_str(),
+                    static_cast<UINT32>(warmTxt.size()),
+                    m_fmtGraphBadge.Get(),
+                    D2D1::RectF(pillX + 15.0f, pillY, pillX + pillW - 4.0f, pillY + pillH),
+                    m_brush.Get(),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         }
 
         // --- 4. Progress Bar Section ---
@@ -2114,16 +2284,17 @@ private:
             m_brush->SetColor(warn.border);
             m_d2dContext->DrawRoundedRectangle(warnRect, m_brush.Get(), 1.0f);
 
-            // Crisp vector '!' badge on the left (scales cleanly with DPI & scale, no emoji dependency)
+            // Crisp vector '!' (warn/stall) or 'i' (warmup/info) badge on the left
             const float badgeCx = kCardPadXDip + 13.0f;
             const float badgeCy = plan.warningY + kWarnH * 0.5f;
             m_brush->SetColor(warn.fg);
             m_d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(badgeCx, badgeCy), 6.2f, 6.2f), m_brush.Get());
 
+            const std::wstring glyph = warn.icon.empty() ? std::wstring(L"!") : warn.icon;
             m_brush->SetColor(Palette::FromHex(0x1A1A1C, 1.0f));
             m_d2dContext->DrawTextW(
-                L"!",
-                1,
+                glyph.c_str(),
+                static_cast<UINT32>(glyph.size()),
                 m_fmtWarnIcon.Get(),
                 D2D1::RectF(badgeCx - 6.0f, plan.warningY, badgeCx + 6.0f, plan.warningY + kWarnH),
                 m_brush.Get());
@@ -2219,6 +2390,10 @@ private:
         if (wasCloaked != cloak || !renderIfDirty) {
             const BOOL val = cloak ? TRUE : FALSE;
             DwmSetWindowAttribute(m_hwnd, DWMWA_CLOAK, &val, sizeof(val));
+        }
+        if (wasCloaked && !cloak) {
+            ReassertTopmost();
+            SetTimer(m_hwnd, kTimerZOrderReassertId, kZOrderReassertDelayMs, nullptr);
         }
     }
 

@@ -2318,13 +2318,8 @@ class CaptureManager:
             elif status == "LIVE":
                 stats = build_overlay_live_stats(live_summary, hwinfo_gpu=hw_gpu)
 
-            # Surface live PresentMon shader PSO compile warning (during LIVE, ARMED, or Keep-Live capture)
-            if warning_banner is None and status in ("LIVE", "ARMED", "CAPTURING") and live_summary.get("pso_compile_count"):
-                warning_banner = build_pso_warning_banner(
-                    live_summary.get("pso_compile_count"),
-                    live_summary.get("pso_compile_ms"),
-                    live=True,
-                )
+            # Live PSO indicators are rendered inline (status-row blue PSO WARMUP pill + graph ▲ · PSO badge)
+            # via `pso_live` & `graph` payload fields without expanding HUD height with a full-width warning row.
 
             if is_capturing:
                 with self._overlay_cache_lock:
@@ -2366,6 +2361,7 @@ class CaptureManager:
                 stats=stats,
                 warning=warning_banner,
                 graph=graph_payload,
+                pso_live=live_summary if status in ("LIVE", "ARMED", "CAPTURING") else None,
             )
             self.overlay.send_state(
                 payload,

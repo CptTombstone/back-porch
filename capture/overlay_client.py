@@ -22,6 +22,11 @@ from typing import Any, Callable
 from analysis.invariants import (
     evaluate_run_present_mode,
 )
+from analysis.pso import (
+    classify_legacy_pso_summary,
+    format_live_pso_banner_text,
+    format_saved_pso_badge,
+)
 from capture._native_binary import (
     CREATE_NO_WINDOW as _CREATE_NO_WINDOW,
     compare_binary_version,
@@ -45,7 +50,9 @@ from capture.overlay_live import (
 from db import BASE_DIR
 from ui.colors import (
     OVERLAY_GRAPH_COLORS,
+    OVERLAY_INFO_BANNER_STYLE,
     OVERLAY_SOURCE_COLORS,
+    OVERLAY_STALL_BANNER_STYLE,
     OVERLAY_STAT_COLORS,
     OVERLAY_STATUS_STYLES,
     OVERLAY_TAG_TONES_DARK,
@@ -522,38 +529,65 @@ def build_mpo_warning_banner(
 
 
 def build_pso_warning_banner(
-    pso_count: int | None,
+    pso_count: int | None = None,
     pso_ms: float | None = None,
     *,
     live: bool = False,
+    pso_result: Mapping[str, Any] | None = None,
 ) -> dict[str, str] | None:
-    """Return a styled amber warning banner dict when PresentMon reports shader PSO compilations."""
-    try:
-        cnt = int(pso_count or 0)
-    except (TypeError, ValueError):
-        cnt = 0
-    if cnt <= 0:
-        return None
-    ms_val: float | None = None
-    if pso_ms is not None:
-        try:
-            cand = float(pso_ms)
-            if cand > 0.0:
-                ms_val = cand
-        except (TypeError, ValueError):
-            ms_val = None
+    """Return a 3-tier styled overlay banner dict (`none` -> None, `warmup` -> blue info, `stall` -> amber/red)."""
+    if isinstance(pso_result, Mapping):
+        sev = str(
+            pso_result.get("pso_severity")
+            or pso_result.get("severity")
+            or "none"
+        ).strip().lower()
+        if sev not in ("warmup", "stall"):
+            return None
+        if live:
+            txt = str(pso_result.get("pso_banner_text") or "").strip()
+            if not txt:
+                norm_res = {
+                    "severity": sev,
+                    "stall_count": pso_result.get("pso_stall_count", pso_result.get("stall_count")),
+                    "worst_stall_ft_ms": pso_result.get("pso_worst_ft_ms", pso_result.get("worst_stall_ft_ms")),
+                    "warmup_count": pso_result.get("pso_warmup_count", pso_result.get("warmup_count")),
+                    "warmup_ms": pso_result.get("pso_warmup_ms", pso_result.get("warmup_ms")),
+                }
+                txt = format_live_pso_banner_text(norm_res)
+        else:
+            badge = format_saved_pso_badge(pso_result)
+            txt = str(badge["label"]) if badge else ""
+        if not txt:
+            return None
+        style = OVERLAY_STALL_BANNER_STYLE if sev == "stall" else OVERLAY_INFO_BANNER_STYLE
+        return {
+            "text": txt,
+            "severity": sev,
+            "icon": "!" if sev == "stall" else "i",
+            "bg": style["bg"],
+            "border": style["border"],
+            "fg": style["fg"],
+        }
 
+    # Legacy scalar fallback when no classified dict was supplied
+    legacy_cls = classify_legacy_pso_summary(pso_count, pso_ms)
+    if legacy_cls["severity"] == "none":
+        return None
     if live:
-        noun = "shader" if cnt == 1 else "shaders"
-        ms_part = f" ({ms_val:.1f} ms)" if ms_val is not None else ""
-        txt = f"PSO COMPILING \u00b7 {cnt:,} {noun}{ms_part}"
+        txt = format_live_pso_banner_text(legacy_cls)
     else:
-        txt = f"PSO COMPILE \u00b7 {cnt:,} shader PSO compile(s) during capture"
+        badge = format_saved_pso_badge(legacy_cls)
+        txt = str(badge["label"]) if badge else ""
+    if not txt:
+        return None
     return {
         "text": txt,
-        "bg": OVERLAY_WARNING_BANNER_STYLE["bg"],
-        "border": OVERLAY_WARNING_BANNER_STYLE["border"],
-        "fg": OVERLAY_WARNING_BANNER_STYLE["fg"],
+        "severity": "warmup",
+        "icon": "i",
+        "bg": OVERLAY_INFO_BANNER_STYLE["bg"],
+        "border": OVERLAY_INFO_BANNER_STYLE["border"],
+        "fg": OVERLAY_INFO_BANNER_STYLE["fg"],
     }
 
 
@@ -609,19 +643,33 @@ def build_overlay_stats_and_warning_from_run(
     )
     warning_banner = build_mpo_warning_banner(raw_pm_mode, eff_counts)
     pm_ft = rs.get("pm_frametime") if isinstance(rs.get("pm_frametime"), dict) else {}
-    raw_pso_cnt = ft.get("pso_compile_count")
-    if raw_pso_cnt is None:
-        raw_pso_cnt = pm_ft.get("pso_compile_count")
-    if raw_pso_cnt is None:
-        raw_pso_cnt = rs.get("pso_compile_count")
-    pso_banner = build_pso_warning_banner(raw_pso_cnt, live=False)
+    pso_cls = rs.get("pso_analysis") if isinstance(rs.get("pso_analysis"), Mapping) else (
+        rs.get("pso_summary") if isinstance(rs.get("pso_summary"), Mapping) else None
+    )
+    if pso_cls is None:
+        raw_pso_cnt = ft.get("pso_compile_count")
+        if raw_pso_cnt is None:
+            raw_pso_cnt = pm_ft.get("pso_compile_count")
+        if raw_pso_cnt is None:
+            raw_pso_cnt = rs.get("pso_compile_count")
+        raw_pso_ms = ft.get("total_pso_compile_ms")
+        if raw_pso_ms is None:
+            raw_pso_ms = pm_ft.get("total_pso_compile_ms")
+        if raw_pso_ms is None:
+            raw_pso_ms = rs.get("total_pso_compile_ms")
+        pso_cls = classify_legacy_pso_summary(
+            raw_pso_cnt,
+            raw_pso_ms,
+            ft.get("duration_s") or pm_ft.get("duration_s"),
+        )
+    pso_banner = build_pso_warning_banner(pso_result=pso_cls, live=False)
     if pso_banner is not None:
         if warning_banner is None:
             warning_banner = pso_banner
         else:
             warning_banner = {
                 **warning_banner,
-                "text": f"{warning_banner['text']} \u00b7 {int(raw_pso_cnt):,} PSO compiles",
+                "text": f"{warning_banner['text']} \u00b7 {pso_banner['text']}",
             }
 
     # OSLTT summary fields
@@ -793,6 +841,7 @@ def build_overlay_state_payload(
     stats: list[dict[str, str]] | None = None,
     warning: dict[str, str] | None = None,
     graph: dict[str, Any] | None = None,
+    pso_live: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the canonical newline-delimited JSON `state` message for `backporch-overlay.exe`."""
     st_key = str(status or "IDLE").strip().upper()
@@ -849,6 +898,19 @@ def build_overlay_state_payload(
     }
     if graph_obj is not None:
         out["graph"] = graph_obj
+    if isinstance(pso_live, Mapping):
+        sev = str(pso_live.get("pso_severity") or pso_live.get("severity") or "none").strip().lower()
+        if sev not in ("none", "warmup", "stall"):
+            sev = "none"
+        out["pso_severity"] = sev
+        banner_txt = str(pso_live.get("pso_banner_text") or "").strip() if sev != "none" else ""
+        if banner_txt:
+            out["pso_banner_text"] = banner_txt
+        out["pso_stall_count"] = int(pso_live.get("pso_stall_count") or 0)
+        out["pso_warmup_count"] = int(pso_live.get("pso_warmup_count") or 0)
+        out["pso_warmup_ms"] = float(pso_live.get("pso_warmup_ms") or 0.0)
+        if pso_live.get("pso_worst_ft_ms") is not None:
+            out["pso_worst_ft_ms"] = float(pso_live["pso_worst_ft_ms"])
     return out
 
 

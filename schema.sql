@@ -586,6 +586,16 @@ CREATE TABLE IF NOT EXISTS sat_pm_frame_series (
     payload        BLOB NOT NULL
 );
 
+-- Sparse compressed per-frame PresentMon PSO compilation events (1 row per capture with PSO > 0)
+CREATE TABLE IF NOT EXISTS sat_pm_pso_series (
+    capture_id     INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,
+    event_count    INTEGER NOT NULL,
+    format_version INTEGER NOT NULL DEFAULT 1,
+    columns_json   TEXT NOT NULL,
+    summary_json   TEXT,
+    payload        BLOB NOT NULL
+);
+
 -- 4C. CapFrameX Satellites (Hardware Telemetry + Frame Time + Per-Frame PC Latency)
 CREATE TABLE IF NOT EXISTS sat_cfx_hw_telemetry (
     capture_id                INTEGER PRIMARY KEY REFERENCES hub_capture(id) ON DELETE CASCADE,

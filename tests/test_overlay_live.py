@@ -1220,19 +1220,42 @@ class TestOverlayPsoCompileWarnings:
         s1 = buf.summary(now_s=ts_s)
         assert s1["pso_compile_count"] == 42
         assert s1["pso_compile_ms"] == pytest.approx(18.4, abs=0.01)
+        # 42 events in 18.4 ms (0.44 ms/event) on a smooth 6.1 ms frame is micro-churn -> silent
+        assert s1["pso_severity"] == "none"
+        assert build_pso_warning_banner(pso_result=s1, live=True) is None
 
-        live_banner = build_pso_warning_banner(s1["pso_compile_count"], s1["pso_compile_ms"], live=True)
+        # Push a couple steady 6.1 ms baseline frames so steady-state median is 6.1 ms,
+        # then a real frame-correlated PSO stall (42.0 ms hitch with 8.5 ms compile) -> Tier 2 stall banner
+        buf.push_frame(pid=4242, exe_name="DS2.exe", ts_s=ts_s + 0.01, present_ms=6.1, display_ms=6.1, present_mode=pm_str)
+        buf.push_frame(pid=4242, exe_name="DS2.exe", ts_s=ts_s + 0.02, present_ms=6.1, display_ms=6.1, present_mode=pm_str)
+        buf.push_frame(
+            pid=4242,
+            exe_name="DS2.exe",
+            ts_s=ts_s + 0.05,
+            present_ms=6.1,
+            display_ms=42.0,
+            present_mode=pm_str,
+            pso_compile_count=2,
+            pso_compile_ms=8.5,
+        )
+        s_stall = buf.summary(now_s=ts_s + 0.05)
+        assert s_stall["pso_severity"] == "stall"
+        live_banner = build_pso_warning_banner(pso_result=s_stall, live=True)
         assert live_banner is not None
-        assert live_banner["text"] == "PSO COMPILING · 42 shaders (18.4 ms)"
+        assert live_banner["severity"] == "stall"
+        assert live_banner["icon"] == "!"
+        assert "PSO STALL" in live_banner["text"]
+        assert "42.0 ms" in live_banner["text"]
 
         # Advance > 6.0 s with clean frames -> PSO count scrolls off & banner clears!
-        buf.push_frame(pid=4242, exe_name="DS2.exe", ts_s=ts_s + 6.5, present_ms=6.1, display_ms=6.1)
-        s2 = buf.summary(now_s=ts_s + 6.5)
+        buf.push_frame(pid=4242, exe_name="DS2.exe", ts_s=ts_s + 6.6, present_ms=6.1, display_ms=6.1)
+        s2 = buf.summary(now_s=ts_s + 6.6)
         assert s2["pso_compile_count"] == 0
-        assert build_pso_warning_banner(s2["pso_compile_count"], s2["pso_compile_ms"], live=True) is None
+        assert s2["pso_severity"] == "none"
+        assert build_pso_warning_banner(pso_result=s2, live=True) is None
 
     def test_saved_run_pso_warning_standalone_and_combined_with_mpo(self) -> None:
-        # Clean MPO + 2,076 PSO compiles -> amber PSO banner
+        # Clean MPO + legacy 2,076 PSO compiles (no compile ms) -> blue PSO Warmup info banner
         run_pso = {
             "framerate_stats": {"geomean_ft_ms": 6.10, "p99_ft_ms": 11.40},
             "frame_time": {
@@ -1242,7 +1265,21 @@ class TestOverlayPsoCompileWarnings:
         }
         _stats, warn = build_overlay_stats_and_warning_from_run(run_pso)
         assert warn is not None
-        assert "2,076 shader PSO compile(s) during capture" in warn["text"]
+        assert warn["severity"] == "warmup"
+        assert warn["icon"] == "i"
+        assert "PSO Warmup · 2,076 shaders" in warn["text"]
+
+        # Clean MPO + micro-churn legacy summary (21,711 events in 4,000 ms = 0.18 ms/event) -> suppressed
+        run_churn = {
+            "framerate_stats": {"geomean_ft_ms": 6.10, "p99_ft_ms": 11.40},
+            "frame_time": {
+                "present_mode": "Hardware Composed: Independent Flip",
+                "pso_compile_count": 21711,
+                "total_pso_compile_ms": 4000.0,
+            },
+        }
+        _stats_c, warn_c = build_overlay_stats_and_warning_from_run(run_churn)
+        assert warn_c is None
 
         # Composed: Flip + 2,076 PSO compiles -> combined warning preserves both
         run_both = {
@@ -1255,7 +1292,152 @@ class TestOverlayPsoCompileWarnings:
         _stats2, warn2 = build_overlay_stats_and_warning_from_run(run_both)
         assert warn2 is not None
         assert "MPO FALLBACK" in warn2["text"]
-        assert "2,076 PSO compiles" in warn2["text"]
+        assert "PSO Warmup · 2,076 shaders" in warn2["text"]
+
+
+class TestSwapchainSwitchRollbackAndWatchdog:
+    def test_swapchain_selector_switches_promptly_on_dlss_fg_teardown_and_resists_ui_chatter(self) -> None:
+        from capture.overlay_live import _SwapchainSelector
+
+        sel = _SwapchainSelector(window_s=1.0, stale_timeout_s=0.5)
+        sc_fg = 0xAAA1
+        sc_ui = 0xBBB2
+        sc_native = 0xCCC3
+
+        # 1. DLSS-G swapchain runs hot for 5 s with occasional low-Hz UI swapchain frames
+        t = 10.0
+        for step in range(200):
+            t = 10.0 + step * 0.025
+            batch = [sc_fg, sc_fg, sc_fg, sc_fg]
+            if step % 4 == 0:
+                batch.append(sc_ui)
+            prim = sel.observe(4242, batch, now=t)
+            assert prim == sc_fg
+
+        # 2. Brief 0.2 s hitch where only sc_ui emits -> must NOT flip to sc_ui (< 0.5 s stale timeout)
+        prim_hitch = sel.observe(4242, [sc_ui], now=t + 0.20)
+        assert prim_hitch == sc_fg
+
+        # 3. User turns DLSS FG OFF -> sc_fg is destroyed; sc_native begins presenting on same PID
+        t_off = t + 0.25
+        for step in range(30):
+            now_t = t_off + step * 0.025
+            prim = sel.observe(4242, [sc_native, sc_native], now=now_t)
+        # Well within 0.75 s (vs 15-30 s under old cumulative counter), selector locks cleanly onto sc_native
+        assert sel.active_swapchain == sc_native
+        assert prim == sc_native
+
+    def test_ring_buffer_ignores_single_late_frame_but_recovers_on_qpc_timestamp_rollback(self) -> None:
+        buf = LiveFrametimeRingBuffer(window_s=6.0, bucket_count=240)
+        # Simulate 5 minutes of gameplay on PID 4242 (head around 300.0 s)
+        for i in range(20):
+            buf.push_frame(pid=4242, exe_name="DS2.exe", ts_s=299.5 + i * 0.025, present_ms=6.1, display_ms=6.1)
+        head_before = buf._head_bucket_idx
+        assert head_before is not None and head_before > 10000
+
+        # A single rogue out-of-order frame behind the 6 s window must NOT wipe the ring buffer
+        buf.push_frame(pid=4242, exe_name="DS2.exe", ts_s=1.0, present_ms=10.0, display_ms=10.0)
+        assert buf._head_bucket_idx == head_before
+
+        # 2nd consecutive frame from a reset PresentMon QPC epoch (same PID) triggers clean recovery
+        buf.push_frame(pid=4242, exe_name="DS2.exe", ts_s=0.02, present_ms=11.5, display_ms=11.5)
+        buf.push_frame(pid=4242, exe_name="DS2.exe", ts_s=0.04, present_ms=11.5, display_ms=11.5)
+        summ = buf.summary(now_s=0.05)
+        assert summ["sample_count"] == 2
+        assert summ["display_ft_med"] == pytest.approx(11.5, abs=0.01)
+
+    def test_passive_stream_watchdog_retracks_and_reopens_with_bounded_backoff(self, tmp_path: Path) -> None:
+        import time
+
+        dll_stub = tmp_path / "PresentMonAPI2Loader.dll"
+        dll_stub.write_bytes(b"stub")
+
+        now_ref = [100.0]
+        events_log: list[str] = []
+        mode = ["active"]  # active -> silent -> recovered
+
+        class _FakeSdk:
+            def __init__(self, _path: Path) -> None:
+                self._open = False
+                self._pid: int | None = None
+                self.last_consume_status = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            @property
+            def tracked_pid(self) -> int | None:
+                return self._pid
+
+            def open(self) -> bool:
+                self._open = True
+                events_log.append(f"open@{now_ref[0]:.1f}")
+                return True
+
+            def set_tracked_pid(self, pid: int | None) -> bool:
+                self._pid = pid
+                events_log.append(f"track:{pid}@{now_ref[0]:.1f}")
+                return True
+
+            def retrack_current_pid(self) -> bool:
+                events_log.append(f"retrack:{self._pid}@{now_ref[0]:.1f}")
+                return True
+
+            def consume_frames(self) -> list[tuple[Any, ...]]:
+                if mode[0] == "active":
+                    return [(now_ref[0], 6.1, 6.1, 14.0, "Hardware Composed: Independent Flip", 0xAAA1, 0, 0.0)] * 4
+                if mode[0] == "recovered":
+                    return [(0.05, 11.0, 11.0, 18.0, "Hardware Composed: Independent Flip", 0xCCC3, 0, 0.0)] * 4
+                return []
+
+            def close(self) -> None:
+                self._open = False
+                events_log.append(f"close@{now_ref[0]:.1f}")
+
+        stream = PassivePresentMonLiveStream(
+            dll_path_resolver=lambda: dll_stub,
+            foreground_query=lambda: (4242, "DS2.exe"),
+            sdk_factory=_FakeSdk,
+            clock=lambda: now_ref[0],
+            poll_interval_s=0.008,
+            fg_poll_interval_s=0.05,
+        )
+        stream.start()
+        try:
+            # Wait briefly for initial active frames
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and stream.ring.summary()["sample_count"] < 4:
+                time.sleep(0.01)
+            assert stream.ring.summary()["sample_count"] >= 4
+
+            # Simulate PresentMon stalling after DLSS-G swapchain teardown
+            mode[0] = "silent"
+            now_ref[0] = 102.6  # > 2.5 s -> triggers attempt 0 (lightweight retrack)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not any(e.startswith("retrack:4242") for e in events_log):
+                time.sleep(0.01)
+            assert any(e.startswith("retrack:4242") for e in events_log)
+
+            # Still silent after +6.0 s -> triggers attempt 1 (session close + reopen)
+            now_ref[0] = 109.0
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and sum(1 for e in events_log if e.startswith("open@")) < 2:
+                time.sleep(0.01)
+            assert sum(1 for e in events_log if e.startswith("open@")) >= 2
+
+            # Frames resume on new swapchain with rolled-back QPC timestamp -> ring recovers cleanly!
+            mode[0] = "recovered"
+            now_ref[0] = 109.2
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                s_rec = stream.ring.summary()
+                if s_rec.get("display_ft_med") is not None and abs(float(s_rec["display_ft_med"]) - 11.0) < 0.1:
+                    break
+                time.sleep(0.01)
+            assert stream.ring.summary()["display_ft_med"] == pytest.approx(11.0, abs=0.1)
+        finally:
+            stream.stop()
 
 
 

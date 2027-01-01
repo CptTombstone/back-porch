@@ -4,8 +4,10 @@ from collections import Counter
 import csv
 import hashlib
 import io
+import math
 from typing import Any
 
+from analysis.pso import classify_capture_pso_series, compact_pso_summary
 from parsers._common import (
     aggregate_animation_error_ms,
     decode_text_bytes,
@@ -89,8 +91,14 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
     sync_counts: Counter[int] = Counter()
     tear_counts: Counter[int] = Counter()
 
-    total_frames = gen_frames = frame_type_seen = pso_count_total = 0
-    pso_ms_total = 0.0
+    total_frames = gen_frames = frame_type_seen = 0
+    has_pso_count_col = "psocompilecount" in col
+    has_pso_time_col = "mspsocompiletime" in col
+    pso_count_total: int | None = 0 if has_pso_count_col else None
+    pso_ms_total: float | None = 0.0 if (has_pso_count_col and has_pso_time_col) else None
+    pso_events: list[dict[str, Any]] | None = [] if has_pso_count_col else None
+    row_disp_by_fidx: list[float] = []
+    row_pres_by_fidx: list[float] = []
     t_min: float | None = None
     t_max: float | None = None
     latency_samples: list[dict[str, Any]] = []
@@ -145,10 +153,32 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
             if gl is not None:
                 gpu_lat.append(gl)
 
-            if (v := parse_int(_get(row, "psocompilecount"))) is not None and v > 0:
-                pso_count_total += v
-            if (v := parse_finite_float(_get(row, "mspsocompiletime"), positive_only=True)) is not None:
-                pso_ms_total += v
+            if has_pso_count_col:
+                row_disp_by_fidx.append(float(row_vals["disp_change"]) if "disp_change" in row_vals else math.nan)
+                row_pres_by_fidx.append(float(row_vals["presents"]) if "presents" in row_vals else math.nan)
+                pso_cnt_row = parse_int(_get(row, "psocompilecount"))
+                pso_ms_row = (
+                    parse_finite_float(_get(row, "mspsocompiletime"), non_negative=True)
+                    if has_pso_time_col
+                    else None
+                )
+                if pso_cnt_row is not None and pso_cnt_row > 0:
+                    assert pso_count_total is not None
+                    assert pso_events is not None
+                    pso_count_total += pso_cnt_row
+                    ev_ms = float(pso_ms_row) if (pso_ms_row is not None and pso_ms_row > 0.0) else 0.0
+                    if pso_ms_total is not None and ev_ms > 0.0:
+                        pso_ms_total += ev_ms
+                    pso_events.append(
+                        {
+                            "frame_idx": frame_idx,
+                            "time_s": float(ts) if ts is not None else 0.0,
+                            "pso_count": int(pso_cnt_row),
+                            "pso_ms": ev_ms,
+                        }
+                    )
+                elif pso_ms_total is not None and pso_ms_row is not None and pso_ms_row > 0.0:
+                    pso_ms_total += float(pso_ms_row)
 
             click_lat = parse_finite_float(_get(row, "msclicktophotonlatency"), positive_only=True)
             all_input_lat = parse_finite_float(_get(row, "msallinputtophotonlatency"), positive_only=True)
@@ -206,13 +236,27 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
         "avg_cpu_temp_c": safe_mean(buckets["cpu_temp"]),
     }
 
+    duration_s = (t_max - t_min) if (t_min is not None and t_max is not None) else None
+    pso_summary: dict[str, Any] | None = None
+    if pso_events:
+        pso_cls = classify_capture_pso_series(
+            row_disp_by_fidx,
+            row_pres_by_fidx,
+            pso_events,
+            capture_duration_s=duration_s,
+            raw_total_count=pso_count_total,
+            raw_total_ms=pso_ms_total,
+            time_origin_s=t_min,
+        )
+        pso_summary = compact_pso_summary(pso_cls)
+
     frametime = {
         "app_exe": _mode(app_counts),
         "present_runtime": _mode(runtime_counts),
         "present_mode": _mode(mode_counts),
         "sync_interval": _mode(sync_counts),
         "allows_tearing": _mode(tear_counts),
-        "duration_s": (t_max - t_min) if (t_min is not None and t_max is not None) else None,
+        "duration_s": duration_s,
         "total_frames": total_frames,
         "generated_frame_pct": (gen_frames / frame_type_seen * 100.0) if frame_type_seen > 0 else None,
         "avg_ms_between_presents": avg_pres,
@@ -244,6 +288,8 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
             "display_ms": buckets["disp_change"],
         },
         "latency_samples": latency_samples,
+        "pso_events": pso_events,
+        "pso_summary": pso_summary,
     }
 
 
