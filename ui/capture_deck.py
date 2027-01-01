@@ -8,13 +8,19 @@ from nicegui import run, ui
 
 from capture.hotkey import js_code_to_hotkey, parse_hotkey
 from capture.overlay_client import (
+    DEFAULT_GRAPH_REFRESH_HZ,
+    MAX_GRAPH_REFRESH_HZ,
+    MIN_GRAPH_REFRESH_HZ,
+    OVERLAY_CAPTURE_BEHAVIOR_OPTIONS,
     OVERLAY_CORNER_OPTIONS,
     OVERLAY_SCALE_OPTIONS,
     OVERLAY_VISIBILITY_OPTIONS,
     check_overlay_availability,
+    clamp_overlay_graph_hz,
     clamp_overlay_scale,
     format_monitor_option_label,
     list_overlay_monitors,
+    normalize_overlay_capture_behavior,
     normalize_overlay_corner,
     normalize_overlay_visibility_mode,
 )
@@ -767,18 +773,29 @@ def open_watcher_settings_dialog(
                 ov_st_now = manager.overlay_status()
                 ov_ver = ov_avail.get("installed_version")
                 ov_ver_suffix = f" ({ov_ver})" if ov_ver else ""
+                def _resolve_ov_badge(st_obj: Any) -> tuple[str, str]:
+                    if not ov_avail["available"] or ov_avail.get("version_status") == "outdated":
+                        return str(ov_avail["reason"]), "ll-badge-warn"
+                    if not st_obj.enabled:
+                        return f"Off{ov_ver_suffix}", "ll-badge-neutral"
+                    if st_obj.hud_mode == "live":
+                        app_sfx = f" · {st_obj.active_app}" if st_obj.active_app else ""
+                        return f"Live{app_sfx}{ov_ver_suffix}", "ll-badge-ok"
+                    if st_obj.hud_mode == "hidden":
+                        return f"Standby (Auto-Hidden){ov_ver_suffix}", "ll-badge-info"
+                    if st_obj.hud_mode == "capturing":
+                        return f"Cloaked{ov_ver_suffix}", "ll-badge-info"
+                    if st_obj.hud_mode == "capturing_frozen":
+                        return f"Frozen{ov_ver_suffix}", "ll-badge-warn"
+                    if st_obj.running and st_obj.visible:
+                        return f"Active{ov_ver_suffix}", "ll-badge-ok"
+                    if st_obj.running and st_obj.cloaked:
+                        return f"Cloaked{ov_ver_suffix}", "ll-badge-info"
+                    return str(ov_avail["reason"]), "ll-badge-neutral"
+
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     ui.label("Native Overlay (DirectComposition)").classes("ll-section-label")
-                    if not ov_avail["available"]:
-                        ov_badge_txt, ov_badge_cls = str(ov_avail["reason"]), "ll-badge-warn"
-                    elif ov_avail.get("version_status") == "outdated":
-                        ov_badge_txt, ov_badge_cls = str(ov_avail["reason"]), "ll-badge-warn"
-                    elif ov_st_now.running and ov_st_now.visible:
-                        ov_badge_txt, ov_badge_cls = f"Active{ov_ver_suffix}", "ll-badge-ok"
-                    elif ov_st_now.running and ov_st_now.cloaked:
-                        ov_badge_txt, ov_badge_cls = f"Cloaked{ov_ver_suffix}", "ll-badge-info"
-                    else:
-                        ov_badge_txt, ov_badge_cls = str(ov_avail["reason"]), "ll-badge-neutral"
+                    ov_badge_txt, ov_badge_cls = _resolve_ov_badge(ov_st_now)
                     ov_status_badge = ui.label(ov_badge_txt).classes(f"ll-badge {ov_badge_cls} text-[0.66rem]")
 
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
@@ -787,29 +804,31 @@ def open_watcher_settings_dialog(
                         value=bool(getattr(s, "overlay_enabled", False)),
                     ).props("dense").classes("text-xs ll-text")
 
-                    def _do_toggle_ov_vis() -> None:
-                        if not manager.settings.overlay_enabled:
-                            ui.notify("Save with Native Overlay enabled first to test Show/Hide.", type="info")
-                            return
-                        now_vis = manager.toggle_overlay_visibility()
+                    ov_power_btn = ui.button(
+                        "Stop" if getattr(s, "overlay_enabled", False) else "Start",
+                        icon="power_settings_new",
+                        color=None,
+                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5 shrink-0").tooltip(
+                        "Start or stop the native overlay module & passive PresentMon feed (same as global hotkey)"
+                    )
+
+                    def _sync_ov_dlg_controls() -> None:
+                        st_live = manager.overlay_status()
+                        if not ov_enabled_chk.is_deleted:
+                            ov_enabled_chk.set_value(bool(manager.settings.overlay_enabled))
+                        if not ov_power_btn.is_deleted:
+                            ov_power_btn.set_text("Stop" if manager.settings.overlay_enabled else "Start")
                         if not ov_status_badge.is_deleted:
-                            if ov_avail.get("version_status") != "outdated":
-                                ov_status_badge.set_text(
-                                    f"Active{ov_ver_suffix}" if now_vis else f"Cloaked{ov_ver_suffix}"
-                                )
-                                ov_status_badge.classes(
-                                    replace=f"ll-badge {'ll-badge-ok' if now_vis else 'll-badge-info'} text-[0.66rem]"
-                                )
+                            b_txt, b_cls = _resolve_ov_badge(st_live)
+                            ov_status_badge.set_text(b_txt)
+                            ov_status_badge.classes(replace=f"ll-badge {b_cls} text-[0.66rem]")
+
+                    def _do_toggle_ov_module() -> None:
+                        manager.toggle_overlay_module()
+                        _sync_ov_dlg_controls()
                         on_saved()
 
-                    ui.button(
-                        "Show / Hide",
-                        icon="visibility",
-                        color=None,
-                        on_click=_do_toggle_ov_vis,
-                    ).props("dense no-caps").classes("ll-btn-secondary text-xs px-2.5 shrink-0").tooltip(
-                        "Quickly cloak or uncloak the active overlay via DWMWA_CLOAK"
-                    )
+                    ov_power_btn.on_click(_do_toggle_ov_module)
 
                 ov_monitors = list_overlay_monitors()
                 ov_mon_opts = {int(m["index"]): format_monitor_option_label(m) for m in ov_monitors}
@@ -822,7 +841,7 @@ def open_watcher_settings_dialog(
                 if cur_scale not in ov_scale_opts:
                     ov_scale_opts[cur_scale] = f"{cur_scale:g}x"
 
-                with ui.grid(columns=2).classes("w-full gap-2.5"):
+                with ui.grid(columns=3).classes("w-full gap-2.5"):
                     ov_mon_sel = ui.select(
                         ov_mon_opts,
                         value=cur_mon,
@@ -838,23 +857,48 @@ def open_watcher_settings_dialog(
                         value=cur_scale,
                         label="UI Scale",
                     ).props("dense outlined options-dense")
+
+                with ui.grid(columns=2).classes("w-full gap-2.5"):
                     ov_vis_sel = ui.select(
                         OVERLAY_VISIBILITY_OPTIONS,
-                        value=normalize_overlay_visibility_mode(getattr(s, "overlay_visibility_mode", "always")),
+                        value=normalize_overlay_visibility_mode(getattr(s, "overlay_visibility_mode", "auto")),
                         label="Visibility Mode",
                     ).props("dense outlined options-dense")
+                    ov_cap_sel = ui.select(
+                        OVERLAY_CAPTURE_BEHAVIOR_OPTIONS,
+                        value=normalize_overlay_capture_behavior(getattr(s, "overlay_capture_behavior", "auto_cloak")),
+                        label="During Capture",
+                    ).props("dense outlined options-dense")
+
+                cur_graph_hz = clamp_overlay_graph_hz(getattr(s, "overlay_graph_hz", DEFAULT_GRAPH_REFRESH_HZ))
+                with ui.column().classes("w-full gap-1"):
+                    with ui.row().classes("w-full items-center justify-between gap-2"):
+                        ui.label("Graph Update Rate").classes("text-xs ll-text")
+                        ov_hz_val_lbl = ui.label(f"{cur_graph_hz} Hz").classes(
+                            "ll-badge ll-badge-info ll-num text-[0.6875rem]"
+                        )
+                    ov_hz_slider = ui.slider(
+                        min=MIN_GRAPH_REFRESH_HZ,
+                        max=MAX_GRAPH_REFRESH_HZ,
+                        step=1,
+                        value=cur_graph_hz,
+                        on_change=lambda e: ov_hz_val_lbl.set_text(f"{clamp_overlay_graph_hz(e.value)} Hz"),
+                    ).props("dense color=primary").classes("w-full")
+                    with ui.row().classes("w-full items-center justify-between text-[0.65rem] ll-text-subtle ll-num"):
+                        ui.label(f"{MIN_GRAPH_REFRESH_HZ} Hz (lowest overhead)")
+                        ui.label(f"{MAX_GRAPH_REFRESH_HZ} Hz (smoothest scroll)")
 
                 ov_hk_in = _render_hotkey_recorder(
                     manager,
-                    label="Optional Show/Hide Global Hotkey (blank = disabled)",
+                    label="Global Overlay On/Off Hotkey (blank = disabled)",
                     initial_value=str(getattr(s, "overlay_toggle_hotkey", "") or ""),
                     pause_reason="hotkey_record_overlay",
                     placeholder_empty="None (disabled)",
-                    manual_placeholder="e.g. Shift+O or Ctrl+Shift+O",
+                    manual_placeholder="e.g. Ctrl+Shift+O",
                 )
                 ui.label(
-                    "Auto-Cloak hides the HUD via DWMWA_CLOAK the instant capture begins (safe for OSLTT photodiode placement) "
-                    "and reveals SAVED summary stats when the run completes."
+                    "Auto hides the HUD via DWMWA_CLOAK on the desktop and reveals it for focused 3D apps or armed cases. "
+                    "Hotkey starts/stops the overlay module without changing settings."
                 ).classes("text-[0.6875rem] ll-text-subtle")
 
         def _cleanup_recorders() -> None:
@@ -936,6 +980,8 @@ def open_watcher_settings_dialog(
                 overlay_corner=normalize_overlay_corner(ov_corner_sel.value),
                 overlay_scale=clamp_overlay_scale(ov_scale_sel.value),
                 overlay_visibility_mode=normalize_overlay_visibility_mode(ov_vis_sel.value),
+                overlay_capture_behavior=normalize_overlay_capture_behavior(ov_cap_sel.value),
+                overlay_graph_hz=clamp_overlay_graph_hz(ov_hz_slider.value),
                 overlay_toggle_hotkey=ov_hk_val,
             )
             ui.notify("Capture & bridge settings saved", type="positive")
@@ -1281,9 +1327,13 @@ def create_capture_drawer(
             s.overlay_corner,
             s.overlay_scale,
             s.overlay_visibility_mode,
+            s.overlay_capture_behavior,
+            s.overlay_graph_hz,
             ov_st.running,
             ov_st.visible,
             ov_st.cloaked,
+            ov_st.hud_mode,
+            ov_st.active_app,
             health_sig,
         )
 
@@ -2234,10 +2284,6 @@ def create_capture_drawer(
                 manager.patch_settings(overlay_enabled=bool(e.value))
                 _refresh_all_capture(force_body=True)
 
-            def _quick_toggle_overlay_vis() -> None:
-                manager.toggle_overlay_visibility()
-                _refresh_all_capture(force_body=True)
-
             with ui.column().classes("w-full pt-2.5 ll-divider-t gap-1.5"):
                 with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap"):
                     ui.checkbox(
@@ -2260,6 +2306,22 @@ def create_capture_drawer(
                             ui.label("Off").classes("ll-badge ll-badge-neutral text-[0.625rem]").tooltip(
                                 ov_st.reason
                             )
+                        elif ov_st.hud_mode == "live":
+                            ui.label("Live").classes("ll-badge ll-badge-ok text-[0.625rem]").tooltip(
+                                f"Live monitor active ({ov_st.active_app or '3D App'})"
+                            )
+                        elif ov_st.hud_mode == "hidden":
+                            ui.label("Auto-Hidden").classes("ll-badge ll-badge-info text-[0.625rem]").tooltip(
+                                "Auto-cloaked on desktop; reveals automatically for 3D apps or armed cases"
+                            )
+                        elif ov_st.hud_mode == "capturing":
+                            ui.label("Cloaked").classes("ll-badge ll-badge-info text-[0.625rem]").tooltip(
+                                "Auto-cloaked during capture"
+                            )
+                        elif ov_st.hud_mode == "capturing_frozen":
+                            ui.label("Frozen").classes("ll-badge ll-badge-warn text-[0.625rem]").tooltip(
+                                "Graph frozen during capture (zero redraws)"
+                            )
                         elif ov_st.running and ov_st.visible:
                             ui.label("Active").classes("ll-badge ll-badge-ok text-[0.625rem]").tooltip(
                                 ov_st.reason
@@ -2273,25 +2335,25 @@ def create_capture_drawer(
                                 ov_st.reason
                             )
 
-                        if s.overlay_enabled and ov_st.available:
-                            ui.button(
-                                "Hide" if ov_st.visible else "Show",
-                                color=None,
-                                on_click=_quick_toggle_overlay_vis,
-                            ).props("flat dense no-caps").classes("ll-btn-ghost text-[0.66rem] px-1.5")
-
                         ui.button(
                             icon="tune",
                             on_click=lambda: open_watcher_settings_dialog(
                                 manager, lambda: (_refresh_all_capture(force_body=True), on_workspace_refresh())
                             ),
                         ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip(
-                            "Configure Overlay Monitor, Corner, Scale, Auto-Cloak & Hotkey"
+                            "Configure Overlay Monitor, Corner, Scale, Visibility, Capture Behavior & Hotkey"
                         )
                 if s.overlay_enabled:
-                    mode_short = "Auto-Cloak" if s.overlay_visibility_mode == "auto_cloak_capture" else "Always On"
+                    vis_short = "Auto" if s.overlay_visibility_mode == "auto" else "Always On"
+                    cap_short = {
+                        "auto_cloak": "Auto-Cloak",
+                        "freeze_graph": "Freeze",
+                        "keep_live": "Keep Live",
+                    }.get(s.overlay_capture_behavior, "Auto-Cloak")
+                    app_part = f" · {ov_st.active_app}" if ov_st.active_app else ""
                     ui.label(
-                        f"Display #{s.overlay_monitor_index} · {s.overlay_corner.upper()} · {s.overlay_scale:g}x · {mode_short}"
+                        f"Display #{s.overlay_monitor_index} · {s.overlay_corner.upper()} · {s.overlay_scale:g}x · "
+                        f"{clamp_overlay_graph_hz(s.overlay_graph_hz)} Hz · {vis_short} · {cap_short}{app_part}"
                     ).classes("text-[0.66rem] ll-num ll-text-subtle pl-6")
 
             # 5. Recent Ingest Log (scoped refreshable so log updates don't rebuild drawer inputs)

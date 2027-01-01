@@ -69,7 +69,7 @@ TIER2_TABLES: tuple[str, ...] = (
     "peripheral",
 )
 
-# All 14 capture-keyed satellite tables; `sat_osltt_latency` omits auto-increment `id` on copy.
+# All 15 capture-keyed satellite tables; `sat_osltt_latency` omits auto-increment `id` on copy.
 SATELLITE_TABLES: tuple[str, ...] = (
     "sat_osltt_meta",
     "sat_osltt_latency",
@@ -77,6 +77,7 @@ SATELLITE_TABLES: tuple[str, ...] = (
     "sat_pm_hw_telemetry",
     "sat_pm_frametime",
     "sat_pm_frame_series",
+    "sat_pm_pso_series",
     "sat_cfx_hw_telemetry",
     "sat_cfx_frametime",
     "sat_cfx_frame_series",

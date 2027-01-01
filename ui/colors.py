@@ -96,6 +96,7 @@ PIPELINE_OVERLAY_COLORS: dict[str, str] = {
     "sc.render_thread": "#C084FC", # Orchid / Purple
     "sc.gpu": "#2DD4BF",           # Teal
     "hwinfo.flag": "#EF4444",      # Red highlight for throttle flags
+    "pso.stall": "#F59E0B",        # High-contrast Amber for PSO stall chart markers
 }
 
 # Distinct color-blind-friendly palette for opt-in HWiNFO hardware telemetry strip series
@@ -587,10 +588,23 @@ OVERLAY_TAG_TONES_DARK: dict[str, dict[str, str]] = {
 
 OVERLAY_STATUS_STYLES: dict[str, dict[str, str]] = {
     "IDLE":      {"bg": "#2D2D30EB", "border": "#45454AF2", "fg": "#A0A0A8", "dot": "#76767F"},
+    "LIVE":      {"bg": "#20C99724", "border": "#20C99770", "fg": "#5EEAD4", "dot": "#69F0AE"},
     "ARMED":     {"bg": "#F5A62326", "border": "#F5A6237A", "fg": "#FCD34D", "dot": "#FFD54F"},
     "CAPTURING": {"bg": "#EF535029", "border": "#EF535080", "fg": "#FF8A80", "dot": "#EF5350"},
     "COOLDOWN":  {"bg": "#29B6F624", "border": "#29B6F670", "fg": "#7DD3FC", "dot": "#29B6F6"},
     "SAVED":     {"bg": "#20C99724", "border": "#20C99770", "fg": "#5EEAD4", "dot": "#69F0AE"},
+}
+
+OVERLAY_GRAPH_COLORS: dict[str, str] = {
+    "present":      "#2E86DE",  # Back Porch blue (Present Frametime — drawn behind)
+    "display":      "#FFFFFF",  # Crisp white (Display Frametime — drawn in front)
+    "bg":           "#141417F0",
+    "border":       "#323238",
+    "grid":         "#6E6E7873",
+    "axis_text":    "#8E8E98",
+    "frozen_fg":    "#FCD34D",
+    "clip_display": "#EF4444",  # Bright red-orange clip pip & badge (real display hitch)
+    "clip_present": "#F59E0B",  # Warm amber clip pip & badge (present-only spike)
 }
 
 OVERLAY_SOURCE_COLORS: dict[str, str] = {
@@ -614,6 +628,18 @@ OVERLAY_WARNING_BANNER_STYLE: dict[str, str] = {
     "bg":     "#362812EB",  # Dark Workbench warn_bg @ ~92% alpha
     "border": "#F5A62380",  # --ll-warning-border
     "fg":     "#FCD34D",    # warn_text
+}
+
+OVERLAY_INFO_BANNER_STYLE: dict[str, str] = {
+    "bg":     "#12263BEB",  # Calm translucent blue info fill @ ~92% alpha
+    "border": "#3B82F6CC",  # Crisp sky/blue border
+    "fg":     "#93C5FD",    # Light-blue readable text
+}
+
+OVERLAY_STALL_BANNER_STYLE: dict[str, str] = {
+    "bg":     "#3B1814EB",  # High-contrast amber-red alert fill @ ~92% alpha
+    "border": "#EF4444CC",  # Crisp red-amber border
+    "fg":     "#FCA5A5",    # High-contrast alert text
 }
 
 

@@ -146,14 +146,18 @@ from db import (
     iter_id_chunks,
     list_component_profiles as _list_component_profiles_conn,
     load_or_create_local_author,
+    load_pm_pso_series,
+    load_pm_pso_series_bulk,
     make_frame_sample_id,
     populate_provenance_fields,
     read_cfx_frame_series_bulk,
     read_hwinfo_summaries,
     read_pm_frame_series_bulk,
+    read_pm_pso_summaries,
     reassign_run_to_case as _reassign_run_to_case_conn,
     reset_suppressed_warnings as _reset_suppressed_warnings_conn,
     save_local_author,
+    save_pm_pso_series,
     schema_has_author_provenance,
     set_test_case_profiles as _set_test_case_profiles_conn,
     set_warning_suppressed as _set_warning_suppressed_conn,
@@ -174,6 +178,11 @@ from db import (
     write_pm_latency_rows,
 )
 from hwinfo_watchlist import aggregate_hwinfo_summaries
+from analysis.pso import (
+    classify_capture_pso_series,
+    classify_legacy_pso_summary,
+    detect_frametime_spikes,
+)
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv, parse_osltt_raw_csv
 from parsers.presentmon import parse_presentmon_csv
@@ -1376,6 +1385,8 @@ def _load_hw_and_ft_for_runs(
                 "generated_frame_pct": p_ft.get("generated_frame_pct"),
                 "avg_abs_animation_error_ms": p_ft.get("avg_abs_animation_error_ms"),
                 "pso_compile_count": p_ft.get("pso_compile_count"),
+                "total_pso_compile_ms": p_ft.get("total_pso_compile_ms"),
+                "duration_s": p_ft.get("duration_s"),
                 "legacy_avg_pc_latency_ms": None,
             }
         elif c_ft is not None:
@@ -1401,6 +1412,8 @@ def _load_hw_and_ft_for_runs(
                 "generated_frame_pct": c_ft.get("generated_frame_pct"),
                 "avg_abs_animation_error_ms": c_ft.get("avg_abs_animation_error_ms"),
                 "pso_compile_count": None,
+                "total_pso_compile_ms": None,
+                "duration_s": None,
                 "legacy_avg_pc_latency_ms": c_ft.get("avg_pc_latency_ms"),
             }
 
@@ -4026,6 +4039,14 @@ def list_test_cases_with_stats(
         hw_by_run, hw_src_by_run, ft_by_run, _pm_ft_by_run = _load_hw_and_ft_for_runs(conn, all_run_ids)
         sc_meta_by_run = _load_sc_meta_for_runs(conn, all_run_ids)
         env_by_run = _load_run_environments_for_runs(conn, all_run_ids)
+        pso_cap_ids_proj = [
+            int(p_ft["capture_id"])
+            for p_ft in _pm_ft_by_run.values()
+            if p_ft.get("capture_id") is not None and int(p_ft.get("pso_compile_count") or 0) > 0
+        ]
+        pso_summaries_by_cap = (
+            read_pm_pso_summaries(conn, pso_cap_ids_proj) if pso_cap_ids_proj else {}
+        )
         hw_snap_hashes = {
             str(rm.get("hw_snapshot_hash") or "").strip()
             for c_runs in runs_meta_by_case.values()
@@ -4232,6 +4253,21 @@ def list_test_cases_with_stats(
             r_gpu_w = float(r_gpu_w) if (r_gpu_w is not None and float(r_gpu_w) > 0) else None
             r_fps_per_w = (r_avg_fps / r_gpu_w) if (r_avg_fps is not None and r_gpu_w is not None) else None
             r_mj_frame = (r_gpu_w * r_eff_ft) if (r_gpu_w is not None and r_eff_ft is not None) else None
+            r_pm_ft_d = _pm_ft_by_run.get(rid) or {}
+            r_pso_cnt = r_pm_ft_d.get("pso_compile_count")
+            r_pso_ms = r_pm_ft_d.get("total_pso_compile_ms")
+            r_pso_summary: dict[str, Any] | None = None
+            if r_pso_cnt is not None and int(r_pso_cnt) > 0:
+                p_cid = r_pm_ft_d.get("capture_id")
+                cached_pso = pso_summaries_by_cap.get(int(p_cid)) if p_cid is not None else None
+                if cached_pso is not None:
+                    r_pso_summary = dict(cached_pso)
+                else:
+                    r_pso_summary = classify_legacy_pso_summary(
+                        r_pso_cnt,
+                        r_pso_ms,
+                        r_pm_ft_d.get("duration_s"),
+                    )
             run_summaries.append(
                 {
                     "id": rid,
@@ -4258,6 +4294,9 @@ def list_test_cases_with_stats(
                     "hard_outlier_count": hard_cnt,
                     "soft_tail_count": soft_cnt,
                     "outlier_count": out_cnt,
+                    "pso_compile_count": r_pso_cnt,
+                    "total_pso_compile_ms": r_pso_ms,
+                    "pso_summary": r_pso_summary,
                     "pattern": pat.to_dict(),
                     "game_pid": rm.get("game_pid"),
                     "author_id": rm.get("author_id"),
@@ -5822,6 +5861,28 @@ def list_test_runs(
         )
         sc_meta_by_run = _load_sc_meta_for_runs(conn, run_ids)
         run_env_by_run = _load_run_environments_for_runs(conn, run_ids)
+        pso_cap_ids_runs = [
+            int(p_ft["capture_id"])
+            for p_ft in pm_ft_by_run.values()
+            if p_ft.get("capture_id") is not None and int(p_ft.get("pso_compile_count") or 0) > 0
+        ]
+        pso_events_by_cap = (
+            load_pm_pso_series_bulk(conn, pso_cap_ids_runs) if pso_cap_ids_runs else {}
+        )
+        pso_pm_series_by_cap = (
+            read_pm_frame_series_bulk(
+                conn,
+                list(pso_events_by_cap.keys()),
+                columns=(
+                    "frame_idx",
+                    "time_in_seconds",
+                    "ms_between_display_change",
+                    "ms_between_presents",
+                ),
+            )
+            if pso_events_by_cap
+            else {}
+        )
         hw_snap_hashes = [
             str(rr["hw_snapshot_hash"]).strip()
             for rr in run_rows
@@ -5987,6 +6048,65 @@ def list_test_runs(
             cumulative_seconds(p_arr) if (p_arr is not None and p_arr.size > 0) else None
         )
         run["present_framerate_stats"] = dual_ft.get("present_stats")
+
+        # Dynamic P95-anchored Display Frametime spike detection (Frame-Gen-proof; zero re-import needed)
+        ft_spike_src = (
+            d_arr
+            if (d_arr is not None and d_arr.size >= 10)
+            else (raw_ft_arr if (raw_ft_arr is not None and raw_ft_arr.size >= 10) else None)
+        )
+        run_ft_spikes = detect_frametime_spikes(ft_spike_src) if ft_spike_src is not None else None
+        run["frametime_spikes"] = run_ft_spikes
+        if (not is_hw) and run.get("has_presentmon") and run_ft_spikes is not None:
+            sp_cnt = int(run_ft_spikes.get("spike_count") or 0)
+            sp_thresh = run_ft_spikes.get("threshold_ms")
+            sp_med = run_ft_spikes.get("med_ms")
+            sp_p95 = run_ft_spikes.get("p95_ms")
+            sp_max = run_ft_spikes.get("max_spike_ms")
+            if sp_cnt > 0 and sp_thresh is not None and sp_med is not None and sp_p95 is not None:
+                run_pat = PatternResult(
+                    code="spikes",
+                    label="Spikes / Stutter",
+                    severity="warn",
+                    short_metric=f"{sp_cnt} spike{'s' if sp_cnt != 1 else ''}",
+                    tooltip=(
+                        f"Display FT Spikes: {sp_cnt} frame{'s' if sp_cnt != 1 else ''} "
+                        f"\u2265 {float(sp_thresh):.1f} ms (P95-anchored threshold; "
+                        f"med {float(sp_med):.1f} ms, P95 {float(sp_p95):.1f} ms"
+                        + (f", peak {float(sp_max):.1f} ms" if sp_max is not None else "")
+                        + ")."
+                    ),
+                    details={
+                        "spike_count": sp_cnt,
+                        "spike_indices": list(run_ft_spikes.get("spike_indices") or ()),
+                        "threshold_ms": float(sp_thresh),
+                        "med_ms": float(sp_med),
+                        "p95_ms": float(sp_p95),
+                        "max_spike_ms": float(sp_max) if sp_max is not None else None,
+                    },
+                )
+                run["pattern"] = run_pat.to_dict()
+            elif sp_cnt == 0 and run_pat.code == "spikes":
+                run_pat = PatternResult(
+                    code="stable",
+                    label="Stable",
+                    severity="ok",
+                    short_metric="",
+                    tooltip=(
+                        f"Stable Display Frametime (P95-anchored threshold {float(sp_thresh):.1f} ms; "
+                        f"med {float(sp_med):.1f} ms, P95 {float(sp_p95):.1f} ms, 0 spikes)."
+                        if (sp_thresh is not None and sp_med is not None and sp_p95 is not None)
+                        else "Stable Display Frametime (0 spikes above P95-anchored threshold)."
+                    ),
+                    details={
+                        "spike_count": 0,
+                        "threshold_ms": float(sp_thresh) if sp_thresh is not None else None,
+                        "med_ms": float(sp_med) if sp_med is not None else None,
+                        "p95_ms": float(sp_p95) if sp_p95 is not None else None,
+                    },
+                )
+                run["pattern"] = run_pat.to_dict()
+
         run["sc_telemetry"] = sc_meta_by_run.get(rid)
         run["run_environment"] = run_env_by_run.get(rid)
         hw_h = str(run.get("hw_snapshot_hash") or "").strip()
@@ -6010,6 +6130,50 @@ def list_test_runs(
             main_thread_ms=r_sc_d.get("sc_main_thread_ms_avg"),
             fps_cap=tc_dict.get("tested_framerate_cap") if tc_dict else None,
         )
+        run_pso_analysis: dict[str, Any] | None = None
+        if r_pm_d and r_pm_d.get("pso_compile_count") is not None and int(r_pm_d.get("pso_compile_count") or 0) > 0:
+            p_cid_r = int(r_pm_d["capture_id"]) if r_pm_d.get("capture_id") is not None else None
+            ev_list = pso_events_by_cap.get(p_cid_r) if p_cid_r is not None else None
+            if ev_list:
+                pm_cols = pso_pm_series_by_cap.get(p_cid_r) if p_cid_r is not None else None
+                t_origin: float | None = None
+                if pm_cols and "ms_between_display_change" in pm_cols:
+                    pm_t = pm_cols.get("time_in_seconds")
+                    if pm_t is not None and pm_t.size > 0:
+                        fin_t = pm_t[np.isfinite(pm_t)]
+                        if fin_t.size > 0:
+                            t_origin = float(np.min(fin_t))
+                    run_pso_analysis = classify_capture_pso_series(
+                        pm_cols.get("ms_between_display_change"),
+                        pm_cols.get("ms_between_presents"),
+                        ev_list,
+                        capture_duration_s=r_pm_d.get("duration_s"),
+                        raw_total_count=r_pm_d.get("pso_compile_count"),
+                        raw_total_ms=r_pm_d.get("total_pso_compile_ms"),
+                        frame_indices=pm_cols.get("frame_idx"),
+                        time_origin_s=t_origin,
+                    )
+                else:
+                    if pm_cols and pm_cols.get("time_in_seconds") is not None and pm_cols["time_in_seconds"].size > 0:
+                        fin_t = pm_cols["time_in_seconds"][np.isfinite(pm_cols["time_in_seconds"])]
+                        if fin_t.size > 0:
+                            t_origin = float(np.min(fin_t))
+                    run_pso_analysis = classify_capture_pso_series(
+                        d_arr,
+                        p_arr,
+                        ev_list,
+                        capture_duration_s=r_pm_d.get("duration_s"),
+                        raw_total_count=r_pm_d.get("pso_compile_count"),
+                        raw_total_ms=r_pm_d.get("total_pso_compile_ms"),
+                        time_origin_s=t_origin,
+                    )
+            else:
+                run_pso_analysis = classify_legacy_pso_summary(
+                    r_pm_d.get("pso_compile_count"),
+                    r_pm_d.get("total_pso_compile_ms"),
+                    r_pm_d.get("duration_s"),
+                )
+        run["pso_analysis"] = run_pso_analysis
         run["_is_hw_primary"] = is_hw
         run["is_anomaly"] = False
         runs.append(run)
@@ -6040,6 +6204,7 @@ def list_test_runs(
             is_hardware=run_is_hw,
             pooled_fences=use_pooled if agg_run_count >= 2 else None,
             pooled_run_count=agg_run_count if in_agg else 1,
+            pso_analysis=run.get("pso_analysis"),
         )
         run["pooled_anomalies"] = classify_run_pooled_anomalies(
             run["measurements"],
@@ -7558,6 +7723,13 @@ def import_presentmon_bytes(
             _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
             if parsed["latency_samples"]:
                 write_pm_latency_rows(conn, capture_id, parsed["latency_samples"])
+            if parsed.get("pso_events"):
+                save_pm_pso_series(
+                    conn,
+                    capture_id,
+                    parsed["pso_events"],
+                    summary=parsed.get("pso_summary"),
+                )
 
         if sc_telemetry is not None:
             _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)

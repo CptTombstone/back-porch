@@ -111,6 +111,38 @@ struct Palette {
     static D2D1_COLOR_F NvidiaText()     { return FromHex(0xA3E635, 1.00f); }
 
     static D2D1_COLOR_F E2EHighlight()   { return FromHex(0x34D399, 1.00f); }
+
+    // Dual-line min/max frametime graph tokens (matching Back Porch Workbench Frametime chart)
+    static D2D1_COLOR_F GraphBg()        { return FromHex(0x141417, 0.94f); }
+    static D2D1_COLOR_F GraphBorder()    { return FromHex(0x323238, 0.95f); }
+    static D2D1_COLOR_F GraphGrid()      { return FromHex(0x6E6E78, 0.42f); }
+    static D2D1_COLOR_F GraphPresent()   { return FromHex(0x2E86DE, 0.92f); } // Present FT (behind)
+    static D2D1_COLOR_F GraphDisplay()   { return FromHex(0xFFFFFF, 0.98f); } // Display FT (front)
+    static D2D1_COLOR_F GraphAxisText()  { return FromHex(0x8E8E98, 1.00f); }
+    static D2D1_COLOR_F GraphFrozenScrim(){ return FromHex(0x141417, 0.38f); }
+    static D2D1_COLOR_F GraphFrozenBg()  { return FromHex(0x2D2615, 0.92f); }
+    static D2D1_COLOR_F GraphFrozenBd()  { return FromHex(0xF5A623, 0.58f); }
+    // Clipped spike indicators (display hitch = red-orange, present-only = warm amber)
+    static D2D1_COLOR_F GraphClipDisplay()     { return FromHex(0xEF4444, 1.00f); }
+    static D2D1_COLOR_F GraphClipDisplayBg()   { return FromHex(0xEF4444, 0.22f); }
+    static D2D1_COLOR_F GraphClipDisplayBd()   { return FromHex(0xEF4444, 0.62f); }
+    static D2D1_COLOR_F GraphClipDisplayText() { return FromHex(0xFCA5A5, 1.00f); }
+    static D2D1_COLOR_F GraphClipPresent()     { return FromHex(0xF59E0B, 1.00f); }
+    static D2D1_COLOR_F GraphClipPresentBg()   { return FromHex(0xF59E0B, 0.20f); }
+    static D2D1_COLOR_F GraphClipPresentBd()   { return FromHex(0xF59E0B, 0.60f); }
+    static D2D1_COLOR_F GraphClipPresentText() { return FromHex(0xFCD34D, 1.00f); }
+    // Clipped PSO stall pip & graph badge tokens (distinct amber-gold vs red display clip)
+    static D2D1_COLOR_F GraphClipPso()         { return FromHex(0xFB923C, 1.00f); }
+    static D2D1_COLOR_F GraphClipPsoBg()       { return FromHex(0xF59E0B, 0.24f); }
+    static D2D1_COLOR_F GraphClipPsoBd()       { return FromHex(0xFB923C, 0.85f); }
+    static D2D1_COLOR_F GraphClipPsoText()     { return FromHex(0xFEF3C7, 1.00f); }
+    // 3-tier PSO / info / stall banner tokens (matching ui/colors.py)
+    static D2D1_COLOR_F InfoBg()         { return FromHex(0x12263B, 0.92f); }
+    static D2D1_COLOR_F InfoBorder()     { return FromHex(0x60A5FA, 0.82f); }
+    static D2D1_COLOR_F InfoText()       { return FromHex(0xDBEAFE, 1.00f); }
+    static D2D1_COLOR_F StallBg()        { return FromHex(0x3B1814, 0.92f); }
+    static D2D1_COLOR_F StallBorder()    { return FromHex(0xEF4444, 0.80f); }
+    static D2D1_COLOR_F StallText()      { return FromHex(0xFCA5A5, 1.00f); }
 };
 
 enum class Corner {
@@ -126,6 +158,7 @@ struct Config {
     float scale = 1.0f;
     bool demoMode = false;
     bool demoWarning = false;
+    bool demoLive = false;
     double tickHz = 0.0;
     double cloakToggleSec = 0.0;
     bool noLayered = false;
@@ -173,9 +206,29 @@ struct StatSpec {
 
 struct WarningSpec {
     std::wstring text;
+    std::wstring severity = L"warn"; // "warn" | "warmup" | "stall"
+    std::wstring icon = L"!";        // "!" | "i"
     D2D1_COLOR_F bg = Palette::FromHex(0x362812, 0.92f);
     D2D1_COLOR_F border = Palette::FromHex(0xF5A623, 0.50f);
     D2D1_COLOR_F fg = Palette::ArmedText();
+};
+
+struct GraphSpec {
+    bool enabled = false;
+    bool frozen = false;
+    float windowSec = 6.0f;
+    float refMs = 0.0f;
+    std::wstring refLabel;
+    float yMaxMs = 0.0f;
+    float yMidMs = 0.0f;
+    float clippedPeakMs = 0.0f;
+    std::wstring clippedPeakSource; // L"display" | L"present" | empty
+    bool clippedPeakIsPso = false;
+    std::vector<int> psoStallBuckets;
+    std::vector<float> pMin;
+    std::vector<float> pMax;
+    std::vector<float> dMin;
+    std::vector<float> dMax;
 };
 
 struct HudPayload {
@@ -191,6 +244,14 @@ struct HudPayload {
     ProgressSpec progress;
     std::optional<WarningSpec> warning;
     std::vector<StatSpec> stats;
+    GraphSpec graph;
+
+    // Inline zero-height-shift live PSO telemetry
+    std::wstring psoSeverity = L"none"; // "none" | "warmup" | "stall"
+    int psoWarmupCount = 0;
+    float psoWarmupMs = 0.0f;
+    int psoStallCount = 0;
+    float psoWorstFtMs = 0.0f;
 };
 
 struct PendingIpcUpdate {
@@ -494,6 +555,10 @@ bool ParseArgs(int argc, wchar_t** argv, Config& cfg) {
         } else if (arg == L"--demo-warning") {
             cfg.demoMode = true;
             cfg.demoWarning = true;
+        } else if (arg == L"--demo-live") {
+            cfg.demoMode = true;
+            cfg.demoLive = true;
+            if (!tickExplicit) cfg.tickHz = 8.0;
         } else if (arg == L"--no-layered") {
             cfg.noLayered = true;
         } else if (arg == L"--monitor") {
@@ -597,6 +662,73 @@ HudPayload MakeDemoPayload(int shots, bool capturing, double gmMs, double p99Ms,
     return p;
 }
 
+HudPayload MakeDemoLivePayload(int tick) {
+    HudPayload p{};
+    p.title = L"hl2.exe";
+    p.status = L"LIVE";
+    p.statusBg = Palette::PositiveBg();
+    p.statusBorder = Palette::PositiveBorder();
+    p.statusFg = Palette::PositiveText();
+    p.statusDot = Palette::DotOk();
+    p.sources = {
+        {L"PM Bridge", L"Ready", Palette::DotOk()},
+        {L"HWiNFO", L"Ready", Palette::DotOk()},
+    };
+    p.stats = {
+        {L"DISPLAY", L"388 \u00b7 2.6ms", Palette::GraphDisplay()},
+        {L"PRESENT", L"392 \u00b7 2.5ms", Palette::FromHex(0x7CC4FA)},
+        {L"PC LAT", L"8.4 ms", Palette::FromHex(0x38BDF8)},
+        {L"MODE", L"HW Indep. Flip", Palette::PositiveText()},
+    };
+    p.graph.enabled = true;
+    p.graph.frozen = false;
+    p.graph.windowSec = 6.0f;
+    p.graph.refMs = 2.55f;
+    p.graph.refLabel = L"med 2.6 ms";
+    p.graph.yMaxMs = 5.10f;
+    p.graph.yMidMs = 2.55f;
+    constexpr size_t kN = 240;
+    p.graph.pMin.resize(kN);
+    p.graph.pMax.resize(kN);
+    p.graph.dMin.resize(kN);
+    p.graph.dMax.resize(kN);
+    float peakClip = 0.0f;
+    for (size_t i = 0; i < kN; ++i) {
+        const size_t idx = i + static_cast<size_t>(tick * 3);
+        const float wave = 2.5f + 0.25f * std::sin(static_cast<float>(idx) * 0.14f);
+        p.graph.pMin[i] = wave - 0.1f;
+        p.graph.pMax[i] = wave + 0.18f;
+        p.graph.dMin[i] = wave - 0.08f;
+        p.graph.dMax[i] = wave + 0.15f;
+        if (idx % 95 == 40) {
+            p.graph.pMax[i] = 19.4f;
+            p.graph.dMax[i] = 22.1f;
+            peakClip = std::max(peakClip, 22.1f);
+        }
+    }
+    if (peakClip > p.graph.yMaxMs) {
+        p.graph.clippedPeakMs = peakClip;
+        p.graph.clippedPeakSource = L"display";
+    }
+    return p;
+}
+
+void ReadFloatArray(const json& obj, const char* key, std::vector<float>& out) {
+    out.clear();
+    if (!obj.contains(key) || !obj[key].is_array()) return;
+    const auto& arr = obj[key];
+    out.reserve(std::min<size_t>(arr.size(), 512));
+    for (const auto& el : arr) {
+        if (el.is_number()) {
+            const float v = el.get<float>();
+            out.push_back((std::isfinite(v) && v > 0.0f) ? v : 0.0f);
+        } else {
+            out.push_back(0.0f);
+        }
+        if (out.size() >= 512) break;
+    }
+}
+
 HudPayload ParseStateJson(const json& j) {
     HudPayload p{};
 
@@ -696,13 +828,42 @@ HudPayload ParseStateJson(const json& j) {
         }
     }
 
+    auto applySeverityStyle = [](WarningSpec& w, const std::string& sevLow) {
+        if (sevLow == "warmup" || sevLow == "info") {
+            w.severity = L"warmup";
+            w.icon = L"i";
+            w.bg = Palette::InfoBg();
+            w.border = Palette::InfoBorder();
+            w.fg = Palette::InfoText();
+        } else if (sevLow == "stall") {
+            w.severity = L"stall";
+            w.icon = L"!";
+            w.bg = Palette::StallBg();
+            w.border = Palette::StallBorder();
+            w.fg = Palette::StallText();
+        } else {
+            w.severity = L"warn";
+            w.icon = L"!";
+        }
+    };
+
     if (j.contains("warning") && j["warning"].is_object()) {
         const auto& wj = j["warning"];
-        if (wj.contains("text") && wj["text"].is_string()) {
+        const std::string sevLow = (wj.contains("severity") && wj["severity"].is_string())
+            ? LowerAscii(TrimAscii(wj["severity"].get<std::string>()))
+            : std::string{};
+        if (sevLow != "none" && wj.contains("text") && wj["text"].is_string()) {
             const std::string wtxt = TrimAscii(wj["text"].get<std::string>());
             if (!wtxt.empty()) {
                 WarningSpec w{};
+                if (!sevLow.empty()) {
+                    applySeverityStyle(w, sevLow);
+                }
                 w.text = Utf8ToWide(wtxt);
+                if (wj.contains("icon") && wj["icon"].is_string()) {
+                    const std::string ic = TrimAscii(wj["icon"].get<std::string>());
+                    if (!ic.empty()) w.icon = Utf8ToWide(ic);
+                }
                 if (wj.contains("bg") && wj["bg"].is_string()) {
                     w.bg = ParseColor(wj["bg"].get<std::string>(), w.bg);
                 }
@@ -715,6 +876,28 @@ HudPayload ParseStateJson(const json& j) {
                 p.warning = std::move(w);
             }
         }
+    }
+
+    // Parse compact inline live PSO telemetry (never expands HUD height)
+    if (j.contains("pso_severity") && j["pso_severity"].is_string()) {
+        const std::string psoSev = LowerAscii(TrimAscii(j["pso_severity"].get<std::string>()));
+        if (psoSev == "warmup" || psoSev == "stall" || psoSev == "none") {
+            p.psoSeverity = Utf8ToWide(psoSev);
+        }
+    }
+    if (j.contains("pso_warmup_count") && j["pso_warmup_count"].is_number()) {
+        p.psoWarmupCount = std::max(0, j["pso_warmup_count"].get<int>());
+    }
+    if (j.contains("pso_warmup_ms") && j["pso_warmup_ms"].is_number()) {
+        const float wms = j["pso_warmup_ms"].get<float>();
+        if (std::isfinite(wms) && wms > 0.0f) p.psoWarmupMs = wms;
+    }
+    if (j.contains("pso_stall_count") && j["pso_stall_count"].is_number()) {
+        p.psoStallCount = std::max(0, j["pso_stall_count"].get<int>());
+    }
+    if (j.contains("pso_worst_ft_ms") && j["pso_worst_ft_ms"].is_number()) {
+        const float wf = j["pso_worst_ft_ms"].get<float>();
+        if (std::isfinite(wf) && wf > 0.0f) p.psoWorstFtMs = wf;
     }
 
     if (j.contains("stats") && j["stats"].is_array()) {
@@ -739,6 +922,58 @@ HudPayload ParseStateJson(const json& j) {
         }
     }
 
+    if (j.contains("graph") && j["graph"].is_object()) {
+        const auto& g = j["graph"];
+        p.graph.enabled = g.contains("enabled") && g["enabled"].is_boolean()
+            ? g["enabled"].get<bool>()
+            : true;
+        if (g.contains("frozen") && g["frozen"].is_boolean()) {
+            p.graph.frozen = g["frozen"].get<bool>();
+        }
+        if (g.contains("window_s") && g["window_s"].is_number()) {
+            const float w = g["window_s"].get<float>();
+            if (std::isfinite(w) && w > 0.0f) p.graph.windowSec = w;
+        }
+        if (g.contains("ref_ms") && g["ref_ms"].is_number()) {
+            const float r = g["ref_ms"].get<float>();
+            if (std::isfinite(r) && r > 0.0f) p.graph.refMs = r;
+        }
+        if (g.contains("ref_label") && g["ref_label"].is_string()) {
+            p.graph.refLabel = Utf8ToWide(g["ref_label"].get<std::string>());
+        }
+        if (g.contains("y_max_ms") && g["y_max_ms"].is_number()) {
+            const float ym = g["y_max_ms"].get<float>();
+            if (std::isfinite(ym) && ym > 0.0f) p.graph.yMaxMs = ym;
+        }
+        if (g.contains("y_mid_ms") && g["y_mid_ms"].is_number()) {
+            const float ymid = g["y_mid_ms"].get<float>();
+            if (std::isfinite(ymid) && ymid > 0.0f) p.graph.yMidMs = ymid;
+        }
+        if (g.contains("clipped_peak_ms") && g["clipped_peak_ms"].is_number()) {
+            const float cp = g["clipped_peak_ms"].get<float>();
+            if (std::isfinite(cp) && cp > 0.0f) p.graph.clippedPeakMs = cp;
+        }
+        if (g.contains("clipped_peak_source") && g["clipped_peak_source"].is_string()) {
+            p.graph.clippedPeakSource = Utf8ToWide(LowerAscii(g["clipped_peak_source"].get<std::string>()));
+        }
+        if (g.contains("clipped_peak_is_pso") && g["clipped_peak_is_pso"].is_boolean()) {
+            p.graph.clippedPeakIsPso = g["clipped_peak_is_pso"].get<bool>();
+        }
+        if (g.contains("pso_stall_buckets") && g["pso_stall_buckets"].is_array()) {
+            p.graph.psoStallBuckets.reserve(g["pso_stall_buckets"].size());
+            for (const auto& item : g["pso_stall_buckets"]) {
+                if (item.is_number_integer()) {
+                    const int idx = item.get<int>();
+                    if (idx >= 0) p.graph.psoStallBuckets.push_back(idx);
+                }
+            }
+        }
+        ReadFloatArray(g, "p_min", p.graph.pMin);
+        ReadFloatArray(g, "p_max", p.graph.pMax);
+        ReadFloatArray(g, "d_min", p.graph.dMin);
+        ReadFloatArray(g, "d_max", p.graph.dMax);
+    }
+
     return p;
 }
 
@@ -747,13 +982,17 @@ public:
     explicit OverlayApp(const Config& config)
         : m_config(config), m_monitorIndex(config.monitorIndex), m_corner(config.corner), m_scale(config.scale) {
         if (m_config.demoMode) {
-            m_payload = MakeDemoPayload(
-                m_demoShots,
-                m_config.tickHz > 0.0,
-                10.75,
-                17.82,
-                24.1,
-                m_config.demoWarning);
+            if (m_config.demoLive) {
+                m_payload = MakeDemoLivePayload(0);
+            } else {
+                m_payload = MakeDemoPayload(
+                    m_demoShots,
+                    m_config.tickHz > 0.0,
+                    10.75,
+                    17.82,
+                    24.1,
+                    m_config.demoWarning);
+            }
             m_cloaked = false;
         } else {
             m_payload.title = L"Back Porch";
@@ -880,6 +1119,9 @@ private:
         bool hasStats = false;
         float statsDividerY = -1.0f;
         float statsY = 0.0f;
+        bool hasGraph = false;
+        float graphY = 0.0f;
+        float graphH = 120.0f;
     };
 
     bool SelectMonitor(int requestedIndex) {
@@ -1044,10 +1286,29 @@ private:
             !makeFormat(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 9.5f, DWRITE_TEXT_ALIGNMENT_CENTER, m_fmtWarnIcon) ||
             !makeFormat(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.0f, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtWarnText) ||
             !makeFormat(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 8.6f, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtStatLabel) ||
-            !makeFormat(L"Consolas", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.4f, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtStatValue)) {
+            !makeFormat(L"Consolas", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.4f, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtStatValue) ||
+            !makeFormat(L"Consolas", DWRITE_FONT_WEIGHT_SEMI_BOLD, 8.4f, DWRITE_TEXT_ALIGNMENT_TRAILING, m_fmtGraphAxis) ||
+            !makeFormat(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 8.2f, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtGraphLegend) ||
+            !makeFormat(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 9.0f, DWRITE_TEXT_ALIGNMENT_CENTER, m_fmtGraphBadge)) {
             std::fwprintf(stderr, L"Error: failed to create DirectWrite text formats.\n");
             return false;
         }
+
+        // Reusable dashed stroke style for subtle frametime reference line
+        const float dashes[] = {3.0f, 3.0f};
+        D2D1_STROKE_STYLE_PROPERTIES strokeProps = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_FLAT,
+            D2D1_CAP_STYLE_FLAT,
+            D2D1_CAP_STYLE_FLAT,
+            D2D1_LINE_JOIN_MITER,
+            10.0f,
+            D2D1_DASH_STYLE_CUSTOM,
+            0.0f);
+        m_d2dFactory->CreateStrokeStyle(
+            &strokeProps,
+            dashes,
+            static_cast<UINT32>(std::size(dashes)),
+            m_dashedStroke.ReleaseAndGetAddressOf());
 
         // Ellipsis trimming for title, warning text, and stat values
         DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
@@ -1441,8 +1702,302 @@ private:
             curY += 32.0f;
         }
 
+        // 7. Dual-line min/max frametime graph inset (collapses cleanly when disabled)
+        if (m_payload.graph.enabled) {
+            plan.hasGraph = true;
+            curY += 8.0f;
+            plan.graphY = curY;
+            plan.graphH = 120.0f;
+            curY += plan.graphH;
+        }
+
         plan.baseHeight = curY + kCardPadBottomDip;
         return plan;
+    }
+
+    static std::wstring FormatAxisMs(float ms) {
+        wchar_t buf[24]{};
+        if (ms < 20.0f) {
+            std::swprintf(buf, std::size(buf), L"%.1f ms", ms);
+        } else {
+            std::swprintf(buf, std::size(buf), L"%.0f ms", std::round(ms));
+        }
+        return std::wstring(buf);
+    }
+
+    static std::wstring FormatClippedPeakLabel(float ms) {
+        wchar_t buf[32]{};
+        if (ms >= 100.0f) {
+            std::swprintf(buf, std::size(buf), L"\u25B2 %.0f ms", std::round(ms));
+        } else {
+            std::swprintf(buf, std::size(buf), L"\u25B2 %.1f ms", ms);
+        }
+        return std::wstring(buf);
+    }
+
+    float ResolveGraphYMax(const GraphSpec& g) const {
+        if (g.yMaxMs > 0.0f && std::isfinite(g.yMaxMs)) {
+            return std::max(4.0f, g.yMaxMs);
+        }
+        if (g.refMs > 0.0f && std::isfinite(g.refMs)) {
+            return std::max(4.0f, 2.0f * g.refMs);
+        }
+        return 16.67f;
+    }
+
+    void DrawFrametimeGraph(float x, float y, float w, float h, const GraphSpec& g) {
+        const float yMax = ResolveGraphYMax(g);
+        const float yMid = (g.yMidMs > 0.0f && std::isfinite(g.yMidMs)) ? g.yMidMs : (yMax * 0.5f);
+
+        const D2D1_ROUNDED_RECT boxRect = D2D1::RoundedRect(
+            D2D1::RectF(x + 0.5f, y + 0.5f, x + w - 0.5f, y + h - 0.5f),
+            4.0f,
+            4.0f);
+        m_brush->SetColor(Palette::GraphBg());
+        m_d2dContext->FillRoundedRectangle(boxRect, m_brush.Get());
+        m_brush->SetColor(Palette::GraphBorder());
+        m_d2dContext->DrawRoundedRectangle(boxRect, m_brush.Get(), 1.0f);
+
+        constexpr float kAxisRightW = 42.0f;
+        const float plotL = x + 5.0f;
+        const float plotR = x + w - kAxisRightW;
+        const float plotT = y + 16.0f;
+        const float plotB = y + h - 5.0f;
+        const float plotW = std::max(1.0f, plotR - plotL);
+        const float plotH = std::max(1.0f, plotB - plotT);
+
+        // Optional right-aligned transient clipped-peak badge in graph header strip
+        // Also surfaces `▲ XX.X ms · PSO` when a PSO stall occurred in the visible 6 s window
+        float headerRightLimit = x + w - 4.0f;
+        const bool isPsoBadge = g.clippedPeakIsPso ||
+                                (m_payload.psoSeverity == L"stall" && m_payload.psoWorstFtMs > 0.0f);
+        const bool hasClipPeak = (g.clippedPeakMs > yMax && !g.clippedPeakSource.empty());
+        const float badgeMs = hasClipPeak
+            ? g.clippedPeakMs
+            : (isPsoBadge ? m_payload.psoWorstFtMs : 0.0f);
+
+        if (badgeMs > 0.0f) {
+            const bool isDisp = (g.clippedPeakSource == L"display");
+            std::wstring peakTxt = FormatClippedPeakLabel(badgeMs);
+            if (isPsoBadge) {
+                peakTxt += L" \u00b7 PSO";
+            }
+            const float txtW = std::ceil(MeasureTextWidth(peakTxt, m_fmtGraphBadge.Get()));
+            const float pillW = std::min(144.0f, txtW + 10.0f);
+            const float pillH = 12.5f;
+            const float pillX = (x + w - 4.0f) - pillW;
+            const float pillY = y + 2.0f;
+            const D2D1_COLOR_F pillBg = isPsoBadge
+                ? Palette::GraphClipPsoBg()
+                : (isDisp ? Palette::GraphClipDisplayBg() : Palette::GraphClipPresentBg());
+            const D2D1_COLOR_F pillBd = isPsoBadge
+                ? Palette::GraphClipPsoBd()
+                : (isDisp ? Palette::GraphClipDisplayBd() : Palette::GraphClipPresentBd());
+            const D2D1_COLOR_F pillFg = isPsoBadge
+                ? Palette::GraphClipPsoText()
+                : (isDisp ? Palette::GraphClipDisplayText() : Palette::GraphClipPresentText());
+            const D2D1_COLOR_F pillDot = isPsoBadge
+                ? Palette::GraphClipPso()
+                : (isDisp ? Palette::GraphClipDisplay() : Palette::GraphClipPresent());
+            DrawPill(
+                pillX,
+                pillY,
+                pillW,
+                pillH,
+                peakTxt,
+                pillBg,
+                pillBd,
+                pillFg,
+                false,
+                pillDot,
+                m_fmtGraphBadge.Get(),
+                4.5f);
+            headerRightLimit = pillX - 5.0f;
+        }
+
+        // Top-left compact legend: Present (blue) + Display (white) + optional ref median
+        float lx = plotL;
+        m_brush->SetColor(Palette::GraphPresent());
+        m_d2dContext->FillRectangle(D2D1::RectF(lx, y + 6.0f, lx + 6.0f, y + 10.0f), m_brush.Get());
+        lx += 8.0f;
+        m_brush->SetColor(Palette::TextMuted());
+        m_d2dContext->DrawTextW(
+            L"Present", 7, m_fmtGraphLegend.Get(),
+            D2D1::RectF(lx, y + 2.0f, lx + 40.0f, y + 14.0f), m_brush.Get());
+        lx += 40.0f;
+
+        m_brush->SetColor(Palette::GraphDisplay());
+        m_d2dContext->FillRectangle(D2D1::RectF(lx, y + 6.0f, lx + 6.0f, y + 10.0f), m_brush.Get());
+        lx += 8.0f;
+        m_brush->SetColor(Palette::TextMuted());
+        m_d2dContext->DrawTextW(
+            L"Display", 7, m_fmtGraphLegend.Get(),
+            D2D1::RectF(lx, y + 2.0f, lx + 42.0f, y + 14.0f), m_brush.Get());
+        lx += 44.0f;
+
+        if (!g.refLabel.empty() && lx + 12.0f < headerRightLimit) {
+            m_brush->SetColor(Palette::TextSubtle());
+            m_d2dContext->DrawTextW(
+                g.refLabel.c_str(),
+                static_cast<UINT32>(g.refLabel.size()),
+                m_fmtGraphLegend.Get(),
+                D2D1::RectF(lx, y + 2.0f, headerRightLimit, y + 14.0f),
+                m_brush.Get(),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+
+        // Right-side compact Y-axis ticks (ceiling, 50% center median, floor)
+        const std::wstring topLbl = FormatAxisMs(yMax);
+        const std::wstring midLbl = FormatAxisMs(yMid);
+        const float centerY = plotT + plotH * 0.5f;
+        m_brush->SetColor(Palette::GraphAxisText());
+        m_d2dContext->DrawTextW(
+            topLbl.c_str(), static_cast<UINT32>(topLbl.size()), m_fmtGraphAxis.Get(),
+            D2D1::RectF(plotR + 2.0f, plotT - 5.0f, x + w - 4.0f, plotT + 7.0f), m_brush.Get());
+        m_d2dContext->DrawTextW(
+            midLbl.c_str(), static_cast<UINT32>(midLbl.size()), m_fmtGraphAxis.Get(),
+            D2D1::RectF(plotR + 2.0f, centerY - 6.0f, x + w - 4.0f, centerY + 6.0f), m_brush.Get());
+        m_d2dContext->DrawTextW(
+            L"0", 1, m_fmtGraphAxis.Get(),
+            D2D1::RectF(plotR + 2.0f, plotB - 9.0f, x + w - 4.0f, plotB + 3.0f), m_brush.Get());
+
+        auto mapY = [&](float ms) -> float {
+            const float norm = std::clamp(ms / yMax, 0.0f, 1.0f);
+            return plotB - norm * plotH;
+        };
+
+        m_d2dContext->PushAxisAlignedClip(
+            D2D1::RectF(plotL, plotT, plotR, plotB),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        // Faint 25% & 75% guides + crisp 50% center median guide
+        m_brush->SetColor(WithAlpha(Palette::GraphGrid(), 0.14f));
+        for (float frac : {0.25f, 0.75f}) {
+            const float gy = std::floor(plotT + plotH * frac) + 0.5f;
+            m_d2dContext->DrawLine(
+                D2D1::Point2F(plotL, gy),
+                D2D1::Point2F(plotR, gy),
+                m_brush.Get(),
+                0.75f,
+                m_dashedStroke.Get());
+        }
+        m_brush->SetColor(WithAlpha(Palette::GraphGrid(), 0.42f));
+        const float midY = std::floor(centerY) + 0.5f;
+        m_d2dContext->DrawLine(
+            D2D1::Point2F(plotL, midY),
+            D2D1::Point2F(plotR, midY),
+            m_brush.Get(),
+            1.0f,
+            m_dashedStroke.Get());
+
+        // Optional secondary median guide when Frame Gen shifts Display median off the 50% center line
+        if (g.refMs > 0.0f && g.refMs < yMax) {
+            const float refY = std::floor(mapY(g.refMs)) + 0.5f;
+            if (std::fabs(refY - midY) > 3.0f) {
+                m_brush->SetColor(WithAlpha(Palette::GraphGrid(), 0.28f));
+                m_d2dContext->DrawLine(
+                    D2D1::Point2F(plotL, refY),
+                    D2D1::Point2F(plotR, refY),
+                    m_brush.Get(),
+                    0.85f,
+                    m_dashedStroke.Get());
+            }
+        }
+
+        const size_t nBuckets = std::max({g.pMax.size(), g.dMax.size(), static_cast<size_t>(1)});
+        const float stepX = plotW / static_cast<float>(nBuckets);
+
+        auto drawSeries = [&](const std::vector<float>& mins, const std::vector<float>& maxs,
+                              D2D1_COLOR_F color, float lineW, float spanW) {
+            const size_t n = maxs.size();
+            if (n == 0) return;
+            m_brush->SetColor(color);
+            bool hasPrev = false;
+            float prevX = 0.0f;
+            float prevY = 0.0f;
+            size_t prevIdx = 0;
+
+            for (size_t i = 0; i < n; ++i) {
+                const float hi = maxs[i];
+                if (hi <= 0.0f) continue;
+                const float lo = (i < mins.size() && mins[i] > 0.0f) ? mins[i] : hi;
+                const float cx = plotL + (static_cast<float>(i) + 0.5f) * stepX;
+                const float yHi = mapY(hi);
+                const float yLo = mapY(lo);
+                const float yMidPt = 0.5f * (yHi + yLo);
+
+                if (hasPrev && (i - prevIdx) <= 4) {
+                    m_d2dContext->DrawLine(
+                        D2D1::Point2F(prevX, prevY),
+                        D2D1::Point2F(cx, yMidPt),
+                        m_brush.Get(),
+                        lineW);
+                }
+                if (std::fabs(yLo - yHi) >= 0.75f) {
+                    m_d2dContext->DrawLine(
+                        D2D1::Point2F(cx, yHi),
+                        D2D1::Point2F(cx, yLo),
+                        m_brush.Get(),
+                        spanW);
+                }
+                prevX = cx;
+                prevY = yMidPt;
+                prevIdx = i;
+                hasPrev = true;
+            }
+        };
+
+        // Pass 1 (behind): Present Frametime in Back Porch blue (#2E86DE)
+        drawSeries(g.pMin, g.pMax, Palette::GraphPresent(), 1.15f, 1.35f);
+        // Pass 2 (in front): Display Frametime in crisp white (#FFFFFF)
+        drawSeries(g.dMin, g.dMax, Palette::GraphDisplay(), 1.30f, 1.50f);
+
+        // Pass 3 (top border): Per-column clipped spike cap pips (never overflow above plotT)
+        std::vector<uint8_t> isPsoBucket(nBuckets, 0);
+        for (int idx : g.psoStallBuckets) {
+            if (idx >= 0 && static_cast<size_t>(idx) < nBuckets) {
+                isPsoBucket[static_cast<size_t>(idx)] = 1;
+            }
+        }
+        const float pipHalfW = std::max(1.4f, stepX * 0.65f);
+        for (size_t i = 0; i < nBuckets; ++i) {
+            const bool dispClip = (i < g.dMax.size() && g.dMax[i] > yMax);
+            const bool presClip = (i < g.pMax.size() && g.pMax[i] > yMax);
+            if (!dispClip && !presClip) continue;
+            const bool psoClip = (isPsoBucket[i] != 0);
+            const float cx = plotL + (static_cast<float>(i) + 0.5f) * stepX;
+            const float pipL = std::max(plotL, cx - pipHalfW);
+            const float pipR = std::min(plotR, cx + pipHalfW);
+            m_brush->SetColor(
+                psoClip
+                    ? Palette::GraphClipPso()
+                    : (dispClip ? Palette::GraphClipDisplay() : Palette::GraphClipPresent()));
+            m_d2dContext->FillRectangle(
+                D2D1::RectF(pipL, plotT, pipR, plotT + (psoClip ? 3.0f : 2.5f)),
+                m_brush.Get());
+        }
+
+        m_d2dContext->PopAxisAlignedClip();
+
+        // Subtle GRAPH PAUSED badge when frozen under `During Capture == "freeze_graph"`
+        if (g.frozen) {
+            m_brush->SetColor(Palette::GraphFrozenScrim());
+            m_d2dContext->FillRoundedRectangle(boxRect, m_brush.Get());
+            const float bw = 96.0f;
+            const float bh = 18.0f;
+            const float bx = plotL + (plotW - bw) * 0.5f;
+            const float by = plotT + (plotH - bh) * 0.5f;
+            DrawPill(
+                bx, by, bw, bh,
+                L"GRAPH PAUSED",
+                Palette::GraphFrozenBg(),
+                Palette::GraphFrozenBd(),
+                Palette::ArmedText(),
+                false,
+                Palette::ArmedText(),
+                m_fmtGraphBadge.Get(),
+                6.0f);
+        }
     }
 
     void DrawPill(float x, float y, float w, float h, const std::wstring& label,
@@ -1602,6 +2157,57 @@ private:
                         m_brush.Get());
                 }
             }
+
+            // Compact right-aligned inline blue PSO WARMUP info pill (zero vertical height shift)
+            if (m_payload.psoSeverity == L"warmup" && m_payload.psoWarmupCount > 0 && !plan.sources.empty()) {
+                wchar_t wBuf[64]{};
+                if (m_payload.psoWarmupMs >= 10.0f) {
+                    std::swprintf(wBuf, std::size(wBuf), L"PSO WARMUP \u00b7 %d (%.0fms)",
+                                  m_payload.psoWarmupCount, std::round(m_payload.psoWarmupMs));
+                } else if (m_payload.psoWarmupMs > 0.0f) {
+                    std::swprintf(wBuf, std::size(wBuf), L"PSO WARMUP \u00b7 %d (%.1fms)",
+                                  m_payload.psoWarmupCount, m_payload.psoWarmupMs);
+                } else {
+                    std::swprintf(wBuf, std::size(wBuf), L"PSO WARMUP \u00b7 %d",
+                                  m_payload.psoWarmupCount);
+                }
+                const std::wstring warmTxt(wBuf);
+                const float txtW = std::ceil(MeasureTextWidth(warmTxt, m_fmtGraphBadge.Get()));
+                const float pillH = 15.0f;
+                const float pillW = std::min(168.0f, 15.0f + txtW + 6.0f);
+                const float pillX = kInnerRight - pillW;
+                const float pillY = plan.sources.front().y + 0.5f;
+
+                const D2D1_ROUNDED_RECT wpRect = D2D1::RoundedRect(
+                    D2D1::RectF(pillX + 0.5f, pillY + 0.5f, pillX + pillW - 0.5f, pillY + pillH - 0.5f),
+                    3.0f,
+                    3.0f);
+                m_brush->SetColor(Palette::InfoBg());
+                m_d2dContext->FillRoundedRectangle(wpRect, m_brush.Get());
+                m_brush->SetColor(Palette::InfoBorder());
+                m_d2dContext->DrawRoundedRectangle(wpRect, m_brush.Get(), 1.0f);
+
+                const float icx = pillX + 8.0f;
+                const float icy = pillY + pillH * 0.5f;
+                m_brush->SetColor(Palette::InfoBorder());
+                m_d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(icx, icy), 4.4f, 4.4f), m_brush.Get());
+                m_brush->SetColor(Palette::FromHex(0x101828, 1.0f));
+                m_d2dContext->DrawTextW(
+                    L"i",
+                    1,
+                    m_fmtGraphBadge.Get(),
+                    D2D1::RectF(icx - 4.0f, pillY, icx + 4.0f, pillY + pillH),
+                    m_brush.Get());
+
+                m_brush->SetColor(Palette::InfoText());
+                m_d2dContext->DrawTextW(
+                    warmTxt.c_str(),
+                    static_cast<UINT32>(warmTxt.size()),
+                    m_fmtGraphBadge.Get(),
+                    D2D1::RectF(pillX + 15.0f, pillY, pillX + pillW - 4.0f, pillY + pillH),
+                    m_brush.Get(),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         }
 
         // --- 4. Progress Bar Section ---
@@ -1678,16 +2284,17 @@ private:
             m_brush->SetColor(warn.border);
             m_d2dContext->DrawRoundedRectangle(warnRect, m_brush.Get(), 1.0f);
 
-            // Crisp vector '!' badge on the left (scales cleanly with DPI & scale, no emoji dependency)
+            // Crisp vector '!' (warn/stall) or 'i' (warmup/info) badge on the left
             const float badgeCx = kCardPadXDip + 13.0f;
             const float badgeCy = plan.warningY + kWarnH * 0.5f;
             m_brush->SetColor(warn.fg);
             m_d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(badgeCx, badgeCy), 6.2f, 6.2f), m_brush.Get());
 
+            const std::wstring glyph = warn.icon.empty() ? std::wstring(L"!") : warn.icon;
             m_brush->SetColor(Palette::FromHex(0x1A1A1C, 1.0f));
             m_d2dContext->DrawTextW(
-                L"!",
-                1,
+                glyph.c_str(),
+                static_cast<UINT32>(glyph.size()),
                 m_fmtWarnIcon.Get(),
                 D2D1::RectF(badgeCx - 6.0f, plan.warningY, badgeCx + 6.0f, plan.warningY + kWarnH),
                 m_brush.Get());
@@ -1748,6 +2355,11 @@ private:
             }
         }
 
+        // --- 7. Dual-Line Min/Max Frametime Graph ---
+        if (plan.hasGraph) {
+            DrawFrametimeGraph(kCardPadXDip, plan.graphY, kInnerW, plan.graphH, m_payload.graph);
+        }
+
         HRESULT hr = m_d2dContext->EndDraw();
         if (hr == D2DERR_RECREATE_TARGET) {
             HandleDeviceLost(hr);
@@ -1778,6 +2390,10 @@ private:
         if (wasCloaked != cloak || !renderIfDirty) {
             const BOOL val = cloak ? TRUE : FALSE;
             DwmSetWindowAttribute(m_hwnd, DWMWA_CLOAK, &val, sizeof(val));
+        }
+        if (wasCloaked && !cloak) {
+            ReassertTopmost();
+            SetTimer(m_hwnd, kTimerZOrderReassertId, kZOrderReassertDelayMs, nullptr);
         }
     }
 
@@ -1813,6 +2429,27 @@ private:
         }
 
         if (batch.hasState) {
+            // Preserve last plotted samples & scale metadata if a frozen state omits bucket arrays
+            if (batch.state.graph.enabled && batch.state.graph.frozen &&
+                batch.state.graph.dMax.empty() && batch.state.graph.pMax.empty() &&
+                m_payload.graph.enabled) {
+                batch.state.graph.pMin = m_payload.graph.pMin;
+                batch.state.graph.pMax = m_payload.graph.pMax;
+                batch.state.graph.dMin = m_payload.graph.dMin;
+                batch.state.graph.dMax = m_payload.graph.dMax;
+                if (batch.state.graph.refMs <= 0.0f) {
+                    batch.state.graph.refMs = m_payload.graph.refMs;
+                    batch.state.graph.refLabel = m_payload.graph.refLabel;
+                }
+                if (batch.state.graph.yMaxMs <= 0.0f) {
+                    batch.state.graph.yMaxMs = m_payload.graph.yMaxMs;
+                    batch.state.graph.yMidMs = m_payload.graph.yMidMs;
+                }
+                if (batch.state.graph.clippedPeakMs <= 0.0f) {
+                    batch.state.graph.clippedPeakMs = m_payload.graph.clippedPeakMs;
+                    batch.state.graph.clippedPeakSource = m_payload.graph.clippedPeakSource;
+                }
+            }
             m_payload = std::move(batch.state);
             needRender = true;
         }
@@ -1836,15 +2473,20 @@ private:
     }
 
     void OnDemoTick() {
-        m_demoShots = (m_demoShots % 50) + 1;
-        const double phase = static_cast<double>(m_demoShots) * 0.35;
-        m_payload = MakeDemoPayload(
-            m_demoShots,
-            true,
-            10.75 + 0.14 * std::sin(phase),
-            17.82 + 0.38 * std::cos(phase * 0.7),
-            24.1 + 0.4 * std::sin(phase * 0.5),
-            m_config.demoWarning);
+        if (m_config.demoLive) {
+            ++m_demoLiveTick;
+            m_payload = MakeDemoLivePayload(m_demoLiveTick);
+        } else {
+            m_demoShots = (m_demoShots % 50) + 1;
+            const double phase = static_cast<double>(m_demoShots) * 0.35;
+            m_payload = MakeDemoPayload(
+                m_demoShots,
+                true,
+                10.75 + 0.14 * std::sin(phase),
+                17.82 + 0.38 * std::cos(phase * 0.7),
+                24.1 + 0.4 * std::sin(phase * 0.5),
+                m_config.demoWarning);
+        }
         m_dirty = true;
         if (!m_cloaked) {
             UpdateGeometryAndRender(/*forceRender=*/false);
@@ -2009,6 +2651,7 @@ private:
     Config m_config;
     HudPayload m_payload;
     int m_demoShots = 18;
+    int m_demoLiveTick = 0;
 
     HINSTANCE m_hInstance = nullptr;
     HWND m_hwnd = nullptr;
@@ -2044,6 +2687,10 @@ private:
     ComPtr<IDWriteTextFormat> m_fmtWarnText;
     ComPtr<IDWriteTextFormat> m_fmtStatLabel;
     ComPtr<IDWriteTextFormat> m_fmtStatValue;
+    ComPtr<IDWriteTextFormat> m_fmtGraphAxis;
+    ComPtr<IDWriteTextFormat> m_fmtGraphLegend;
+    ComPtr<IDWriteTextFormat> m_fmtGraphBadge;
+    ComPtr<ID2D1StrokeStyle> m_dashedStroke;
 
     // Device-dependent D3D11 / DXGI / DirectComposition / D2D resources
     ComPtr<ID3D11Device> m_d3dDevice;

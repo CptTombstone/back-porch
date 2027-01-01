@@ -354,13 +354,13 @@ class TestOverlayPayloadAndPills:
 
 class TestOverlayClientLifecycleAndVisibility:
     def test_visibility_state_machine_and_manual_override(self) -> None:
-        # always mode
+        # always_on + keep_live (and legacy "always")
         assert resolve_overlay_visibility(enabled=True, visibility_mode="always", is_capturing=False, manual_hidden=False) is True
         assert resolve_overlay_visibility(enabled=True, visibility_mode="always", is_capturing=True, manual_hidden=False) is True
         assert resolve_overlay_visibility(enabled=True, visibility_mode="always", is_capturing=False, manual_hidden=True) is False
         assert resolve_overlay_visibility(enabled=False, visibility_mode="always", is_capturing=False, manual_hidden=False) is False
 
-        # auto_cloak_capture mode
+        # legacy auto_cloak_capture -> always_on + auto_cloak
         assert resolve_overlay_visibility(enabled=True, visibility_mode="auto_cloak_capture", is_capturing=False, manual_hidden=False) is True
         assert resolve_overlay_visibility(enabled=True, visibility_mode="auto_cloak_capture", is_capturing=True, manual_hidden=False) is False
         assert resolve_overlay_visibility(enabled=True, visibility_mode="auto_cloak_capture", is_capturing=False, manual_hidden=True) is False
@@ -461,11 +461,12 @@ class TestOverlayClientLifecycleAndVisibility:
         assert loaded.overlay_monitor_index == 1
         assert loaded.overlay_corner == "br"
         assert loaded.overlay_scale == 1.75
-        assert loaded.overlay_visibility_mode == "auto_cloak_capture"
+        assert loaded.overlay_visibility_mode == "always_on"
+        assert loaded.overlay_capture_behavior == "auto_cloak"
         assert loaded.overlay_toggle_hotkey == "Ctrl+Shift+O"
         assert loaded.overlay_hidden is True
 
-    def test_overlay_hidden_persists_across_toggle_and_restart(self, tmp_path: Path) -> None:
+    def test_overlay_master_toggle_persists_across_restart(self, tmp_path: Path) -> None:
         from capture.watcher import CaptureManager
         from identity import read_settings_file
 
@@ -476,8 +477,9 @@ class TestOverlayClientLifecycleAndVisibility:
             overlay_monitor_index=0,
             overlay_corner="tl",
             overlay_scale=1.15,
-            overlay_visibility_mode="always",
-            overlay_hidden=False,
+            overlay_visibility_mode="always_on",
+            overlay_capture_behavior="auto_cloak",
+            overlay_toggle_hotkey="Ctrl+Shift+O",
         ).save(sp)
 
         spawned_1: list[_FakeProc] = []
@@ -488,6 +490,7 @@ class TestOverlayClientLifecycleAndVisibility:
         mgr_1 = CaptureManager(
             settings_path=sp,
             overlay_client=client_1,
+            start_overlay_live_stream=False,
             start_health_monitor=False,
         )
         try:
@@ -495,15 +498,15 @@ class TestOverlayClientLifecycleAndVisibility:
             first_cfg_1 = json.loads(spawned_1[0].stdin.lines[0])
             assert first_cfg_1["visible"] is True
 
-            # Hide overlay via toggle -> cloaks and persists overlay_hidden=True
-            assert mgr_1.toggle_overlay_visibility() is False
-            assert mgr_1.settings.overlay_hidden is True
-            assert read_settings_file(sp)["overlay_hidden"] is True
-            assert json.loads(spawned_1[0].stdin.lines[-1])["visible"] is False
+            # Toggle off via master module toggle -> stops process & persists overlay_enabled=False
+            assert mgr_1.toggle_overlay_module() is False
+            assert mgr_1.settings.overlay_enabled is False
+            assert read_settings_file(sp)["overlay_enabled"] is False
+            assert json.loads(spawned_1[0].stdin.lines[-1]) == {"type": "quit"}
         finally:
             mgr_1.shutdown()
 
-        # Restart with a fresh CaptureManager + NativeOverlayClient: starts already cloaked (zero flash)
+        # Restart with a fresh CaptureManager + NativeOverlayClient: stays OFF (0 processes spawned)
         spawned_2: list[_FakeProc] = []
         client_2 = NativeOverlayClient(
             repo_root=repo,
@@ -512,20 +515,19 @@ class TestOverlayClientLifecycleAndVisibility:
         mgr_2 = CaptureManager(
             settings_path=sp,
             overlay_client=client_2,
+            start_overlay_live_stream=False,
             start_health_monitor=False,
         )
         try:
-            assert mgr_2.settings.overlay_hidden is True
-            assert client_2.is_manual_hidden() is True
-            assert len(spawned_2) == 1
-            first_cfg_2 = json.loads(spawned_2[0].stdin.lines[0])
-            assert first_cfg_2["visible"] is False
+            assert mgr_2.settings.overlay_enabled is False
+            assert len(spawned_2) == 0
 
-            # Un-hide via hotkey handler -> restores visibility and persists overlay_hidden=False
+            # Toggle back ON via host hotkey handler -> launches process with preserved settings
             assert mgr_2.handle_overlay_toggle_hotkey() is True
-            assert mgr_2.settings.overlay_hidden is False
-            assert read_settings_file(sp)["overlay_hidden"] is False
-            assert json.loads(spawned_2[0].stdin.lines[-1])["visible"] is True
+            assert mgr_2.settings.overlay_enabled is True
+            assert read_settings_file(sp)["overlay_enabled"] is True
+            assert len(spawned_2) == 1
+            assert json.loads(spawned_2[0].stdin.lines[0])["visible"] is True
         finally:
             mgr_2.shutdown()
 
@@ -657,6 +659,63 @@ class TestOverlayBinaryIntegration:
             proc.stdin.write(json.dumps(warn_payload) + "\n")
             proc.stdin.flush()
             time.sleep(0.25)
+            assert proc.poll() is None
+
+            # Send a LIVE state with dual-line min/max frametime graph + frozen graph transition
+            live_payload = build_overlay_state_payload(
+                status="LIVE",
+                visible=True,
+                title_override="hl2.exe",
+                stats=[
+                    {"label": "DISPLAY", "value": "388 · 2.6ms"},
+                    {"label": "PRESENT", "value": "392 · 2.5ms"},
+                    {"label": "PC LAT", "value": "8.4 ms"},
+                    {"label": "MODE", "value": "HW Indep. Flip"},
+                ],
+                graph={
+                    "enabled": True,
+                    "frozen": False,
+                    "window_s": 6.0,
+                    "buckets": 240,
+                    "ref_ms": 6.1,
+                    "ref_label": "med 6.1 ms",
+                    "y_max_ms": 12.2,
+                    "y_mid_ms": 6.1,
+                    "clipped_peak_ms": 48.2,
+                    "clipped_peak_source": "display",
+                    "p_min": [6.0] * 240,
+                    "p_max": [6.2 if i != 120 else 22.4 for i in range(240)],
+                    "d_min": [6.0] * 240,
+                    "d_max": [6.2 if i != 120 else 48.2 for i in range(240)],
+                },
+            )
+            for sc in (1.0, 1.15, 1.5):
+                proc.stdin.write(
+                    json.dumps({"type": "config", "monitor": 0, "corner": "tl", "scale": sc, "visible": True}) + "\n"
+                )
+                proc.stdin.write(json.dumps(live_payload) + "\n")
+                proc.stdin.flush()
+                time.sleep(0.12)
+                assert proc.poll() is None
+
+            # Verify present-only clip (amber) and clean unclipped states render without error
+            pres_clip_payload = dict(live_payload)
+            pres_clip_payload["graph"] = {
+                **live_payload["graph"],
+                "clipped_peak_ms": 20.4,
+                "clipped_peak_source": "present",
+                "d_max": [6.2] * 240,
+            }
+            proc.stdin.write(json.dumps(pres_clip_payload) + "\n")
+            proc.stdin.flush()
+            time.sleep(0.12)
+            assert proc.poll() is None
+
+            frozen_payload = dict(live_payload)
+            frozen_payload["graph"] = {"enabled": True, "frozen": True}
+            proc.stdin.write(json.dumps(frozen_payload) + "\n")
+            proc.stdin.flush()
+            time.sleep(0.2)
             assert proc.poll() is None
 
             proc.stdin.write(json.dumps({"type": "quit"}) + "\n")

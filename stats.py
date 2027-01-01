@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import math
 from typing import Any
 
 import numpy as np
 from scipy.stats import gmean, kruskal, mannwhitneyu, spearmanr, t as student_t
 
+from analysis.pso import classify_legacy_pso_summary, format_saved_pso_badge
 from analysis.metrics import (
     DEFAULT_CI_TARGET_LATENCY_MS,
     DEFAULT_CI_TARGET_MODE,
@@ -477,6 +478,7 @@ def analyze_run_shots(
     is_hardware: bool = True,
     pooled_fences: dict[str, Any] | None = None,
     pooled_run_count: int = 1,
+    pso_analysis: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run capture-level diagnostics over latency samples (OSLTT or PresentMon) and frame-time telemetry."""
     raw_shot_numbers = [_sample_idx(m) for m in measurements] if is_hardware else []
@@ -496,14 +498,24 @@ def analyze_run_shots(
         elif any(raw_shot_numbers[i] <= raw_shot_numbers[i - 1] for i in range(1, len(raw_shot_numbers))):
             flags.append("Non-monotonic shot numbering")
 
-    # PresentMon composition & shader stutter checks (even if sample count is small)
+    # PresentMon composition & 3-tier shader stutter checks (even if sample count is small)
+    resolved_pso: dict[str, Any] | None = dict(pso_analysis) if isinstance(pso_analysis, Mapping) else None
     if frame_time:
         pmode = str(frame_time.get("present_mode") or "")
         if pmode and "composed" in pmode.lower() and "independent" not in pmode.lower() and "hardware" not in pmode.lower():
             flags.append(f"DWM Composition active ({pmode})")
-        pso_cnt = frame_time.get("pso_compile_count")
-        if pso_cnt and int(pso_cnt) > 0:
-            flags.append(f"{int(pso_cnt)} shader PSO compile(s) during capture")
+        if resolved_pso is None:
+            pso_cnt = frame_time.get("pso_compile_count")
+            if pso_cnt is not None and int(pso_cnt) > 0:
+                resolved_pso = classify_legacy_pso_summary(
+                    pso_cnt,
+                    frame_time.get("total_pso_compile_ms"),
+                    frame_time.get("duration_s"),
+                )
+    if resolved_pso is not None and str(resolved_pso.get("severity") or "") == "stall":
+        pso_badge = format_saved_pso_badge(resolved_pso)
+        if pso_badge and pso_badge.get("label"):
+            flags.append(str(pso_badge["label"]))
 
     pooled_lo = (
         float(pooled_fences["lower_fence"])

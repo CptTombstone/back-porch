@@ -674,33 +674,58 @@ def main_page() -> None:
                                 ui.element("span").classes("ll-dot").style(f"background-color: {hw_dot};")
                                 ui.label(hw_txt).classes("ll-num whitespace-nowrap ll-text-muted")
 
-                    if s.overlay_enabled:
+                    ov_st = capture_mgr.overlay_status()
+                    if s.overlay_enabled or ov_st.available:
                         ui.element("span").classes("ll-status-sep")
-                        ov_st = capture_mgr.overlay_status()
-                        if not ov_st.available:
+                        if not s.overlay_enabled:
+                            ov_dot = "var(--ll-text-subtle)"
+                            ov_txt = "Overlay: Off"
+                        elif not ov_st.available:
                             ov_dot = "var(--ll-warning)"
                             ov_txt = "Overlay: Missing"
+                        elif ov_st.hud_mode == "live":
+                            ov_dot = "var(--ll-positive)"
+                            ov_txt = f"Overlay: Live ({ov_st.active_app})" if ov_st.active_app else "Overlay: Live"
+                        elif ov_st.hud_mode == "hidden":
+                            ov_dot = "var(--ll-info)"
+                            ov_txt = "Overlay: Standby (Auto-Hidden)"
+                        elif ov_st.hud_mode == "capturing":
+                            ov_dot = "var(--ll-info)"
+                            ov_txt = "Overlay: Cloaked"
+                        elif ov_st.hud_mode == "capturing_frozen":
+                            ov_dot = "var(--ll-warning)"
+                            ov_txt = "Overlay: Frozen"
+                        elif ov_st.hud_mode == "capturing_live":
+                            ov_dot = "var(--ll-positive)"
+                            ov_txt = "Overlay: Capturing"
+                        elif ov_st.hud_mode == "armed":
+                            ov_dot = "var(--ll-warning)"
+                            ov_txt = "Overlay: Armed"
+                        elif ov_st.hud_mode == "standby":
+                            ov_dot = "var(--ll-positive)"
+                            ov_txt = "Overlay: Standby"
                         elif ov_st.running and ov_st.visible:
                             ov_dot = "var(--ll-positive)"
-                            ov_txt = "Overlay: On"
+                            ov_txt = "Overlay: Active"
                         elif ov_st.running and ov_st.cloaked:
                             ov_dot = "var(--ll-info)"
                             ov_txt = "Overlay: Cloaked"
                         else:
                             ov_dot = "var(--ll-text-subtle)"
-                            ov_txt = "Overlay: Stopped"
+                            ov_txt = "Overlay: Off"
 
                         def _click_overlay_status() -> None:
                             if not ov_st.available:
                                 toggle_capture_drawer()
                                 return
-                            capture_mgr.toggle_overlay_visibility()
-                            _safe_status_bar()
+                            capture_mgr.toggle_overlay_module()
+                            capture_ui.refresh_deck()
 
+                        hk_hint = f" ({s.overlay_toggle_hotkey})" if s.overlay_toggle_hotkey else ""
                         with ui.button(on_click=_click_overlay_status).props("flat dense no-caps").classes(
                             "ll-status-btn"
                         ).tooltip(
-                            "Native DirectComposition Overlay — click to toggle Show / Hide"
+                            f"Native DirectComposition Overlay — click to Start / Stop module{hk_hint}"
                             if ov_st.available
                             else ov_st.reason
                         ):

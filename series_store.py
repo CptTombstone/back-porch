@@ -35,6 +35,13 @@ PM_FRAME_SERIES_DTYPE_HINTS: dict[str, str] = {
     "is_excluded": "<i1",
 }
 
+PM_PSO_SERIES_DTYPE_HINTS: dict[str, str] = {
+    "frame_idx": "<u4",
+    "time_s": "<f8",
+    "pso_count": "<u4",
+    "pso_ms": "<f8",
+}
+
 _PM_PIPELINE_STAGE_COLS: tuple[str, ...] = (
     "ms_between_presents",
     "ms_between_display_change",
@@ -392,6 +399,210 @@ def get_pm_frame_count(
 ) -> int:
     """Return total PresentMon frame count using SQL metadata only (never touches payload BLOB)."""
     return _get_frame_count(conn, "sat_pm_frame_series", capture_ids, valid_only=valid_only)
+
+
+# ---------------------------------------------------------------------------
+# Sparse PresentMon PSO Compilation Series (`sat_pm_pso_series`)
+# ---------------------------------------------------------------------------
+
+
+def _has_pm_pso_table(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = 'sat_pm_pso_series';"
+        ).fetchone()
+        is not None
+    )
+
+
+def save_pm_pso_series(
+    conn: sqlite3.Connection,
+    capture_id: int,
+    pso_rows: Sequence[Mapping[str, Any]],
+    *,
+    summary: Mapping[str, Any] | None = None,
+    level: int = 6,
+) -> bool:
+    """Persist sparse non-zero per-frame PSO compilation events into `sat_pm_pso_series`.
+
+    Filters strictly to rows with `pso_count > 0`. Deletes any stale row and returns
+    `False` when no non-zero events exist (zero rows stored on clean/DX9 runs).
+    """
+    if not _has_pm_pso_table(conn):
+        return False
+
+    fidxs: list[int] = []
+    times: list[float] = []
+    counts: list[int] = []
+    ms_vals: list[float] = []
+
+    for row in pso_rows or ():
+        raw_cnt = row.get("pso_count", row.get("pso_compile_count"))
+        try:
+            cnt = int(raw_cnt or 0)
+        except (TypeError, ValueError):
+            cnt = 0
+        if cnt <= 0:
+            continue
+        try:
+            fidx = max(0, int(row.get("frame_idx", 0)))
+        except (TypeError, ValueError):
+            fidx = 0
+        raw_t = row.get("time_s", row.get("time_in_seconds"))
+        try:
+            t_val = float(raw_t) if raw_t is not None else 0.0
+            if not np.isfinite(t_val):
+                t_val = 0.0
+        except (TypeError, ValueError):
+            t_val = 0.0
+        raw_ms = row.get("pso_ms", row.get("pso_compile_ms"))
+        try:
+            ms_val = float(raw_ms) if raw_ms is not None else 0.0
+            if not np.isfinite(ms_val) or ms_val < 0.0:
+                ms_val = 0.0
+        except (TypeError, ValueError):
+            ms_val = 0.0
+
+        fidxs.append(fidx)
+        times.append(t_val)
+        counts.append(cnt)
+        ms_vals.append(ms_val)
+
+    if not fidxs:
+        conn.execute("DELETE FROM sat_pm_pso_series WHERE capture_id = ?;", (int(capture_id),))
+        return False
+
+    cols = {
+        "frame_idx": np.asarray(fidxs, dtype="<u4"),
+        "time_s": np.asarray(times, dtype="<f8"),
+        "pso_count": np.asarray(counts, dtype="<u4"),
+        "pso_ms": np.asarray(ms_vals, dtype="<f8"),
+    }
+    event_count, columns_json, payload = encode_series(
+        cols,
+        dtype_hints=PM_PSO_SERIES_DTYPE_HINTS,
+        level=level,
+    )
+    summary_txt = json.dumps(dict(summary), separators=(",", ":")) if isinstance(summary, Mapping) else None
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO sat_pm_pso_series (
+            capture_id, event_count, format_version, columns_json, summary_json, payload
+        ) VALUES (?, ?, ?, ?, ?, ?);
+        """,
+        (
+            int(capture_id),
+            int(event_count),
+            int(FORMAT_VERSION),
+            columns_json,
+            summary_txt,
+            sqlite3.Binary(payload),
+        ),
+    )
+    return True
+
+
+def _unpack_pm_pso_arrays(arrays: Mapping[str, np.ndarray]) -> list[dict[str, Any]]:
+    fidxs = arrays.get("frame_idx")
+    times = arrays.get("time_s")
+    counts = arrays.get("pso_count")
+    ms_vals = arrays.get("pso_ms")
+    if fidxs is None or counts is None:
+        return []
+    n = int(fidxs.shape[0])
+    out: list[dict[str, Any]] = []
+    for i in range(n):
+        out.append(
+            {
+                "frame_idx": int(fidxs[i]),
+                "time_s": float(times[i]) if times is not None and i < times.shape[0] else 0.0,
+                "pso_count": int(counts[i]),
+                "pso_ms": float(ms_vals[i]) if ms_vals is not None and i < ms_vals.shape[0] else 0.0,
+            }
+        )
+    return out
+
+
+def load_pm_pso_series(
+    conn: sqlite3.Connection,
+    capture_id: int,
+) -> list[dict[str, Any]] | None:
+    """Decode one capture's sparse PSO event list, or return None if no row exists."""
+    if not _has_pm_pso_table(conn):
+        return None
+    row = conn.execute(
+        """
+        SELECT event_count, columns_json, payload
+        FROM sat_pm_pso_series
+        WHERE capture_id = ?;
+        """,
+        (int(capture_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    arrays = decode_series(str(row[1]), row[2], int(row[0]))
+    return _unpack_pm_pso_arrays(arrays)
+
+
+def load_pm_pso_series_bulk(
+    conn: sqlite3.Connection,
+    capture_ids: Sequence[int],
+) -> dict[int, list[dict[str, Any]]]:
+    """Decode sparse PSO event lists for multiple captures in chunked batches."""
+    uniq = sorted({int(c) for c in capture_ids if c is not None})
+    if not uniq or not _has_pm_pso_table(conn):
+        return {}
+    out: dict[int, list[dict[str, Any]]] = {}
+    cur = conn.cursor()
+    cur.row_factory = None
+    for i in range(0, len(uniq), 500):
+        chunk = uniq[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+        for cap_id, event_count, columns_json, payload in cur.execute(
+            f"""
+            SELECT capture_id, event_count, columns_json, payload
+            FROM sat_pm_pso_series
+            WHERE capture_id IN ({ph})
+            ORDER BY capture_id ASC;
+            """,
+            chunk,
+        ):
+            arrays = decode_series(str(columns_json), payload, int(event_count))
+            out[int(cap_id)] = _unpack_pm_pso_arrays(arrays)
+    return out
+
+
+def read_pm_pso_summaries(
+    conn: sqlite3.Connection,
+    capture_ids: Sequence[int],
+) -> dict[int, dict[str, Any]]:
+    """Read precomputed `summary_json` from `sat_pm_pso_series` without touching payload BLOBs."""
+    uniq = sorted({int(c) for c in capture_ids if c is not None})
+    if not uniq or not _has_pm_pso_table(conn):
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    cur = conn.cursor()
+    cur.row_factory = None
+    for i in range(0, len(uniq), 500):
+        chunk = uniq[i : i + 500]
+        ph = ", ".join("?" for _ in chunk)
+        for cap_id, summary_json in cur.execute(
+            f"""
+            SELECT capture_id, summary_json
+            FROM sat_pm_pso_series
+            WHERE capture_id IN ({ph});
+            """,
+            chunk,
+        ):
+            if not summary_json:
+                continue
+            try:
+                parsed = json.loads(str(summary_json))
+                if isinstance(parsed, dict):
+                    out[int(cap_id)] = parsed
+            except Exception:
+                continue
+    return out
 
 
 def update_pm_frame_exclusions(
@@ -899,9 +1110,17 @@ def get_compressed_storage_summary(conn: sqlite3.Connection) -> dict[str, Any]:
         if "sat_hwinfo_series" in tables
         else (0, 0, 0)
     )
+    pso_caps, pso_events, pso_bytes = (
+        _agg(
+            "SELECT COUNT(*), COALESCE(SUM(event_count), 0), COALESCE(SUM(LENGTH(payload)), 0) "
+            "FROM sat_pm_pso_series;"
+        )
+        if "sat_pm_pso_series" in tables
+        else (0, 0, 0)
+    )
 
-    total_bytes = pm_bytes + cfx_bytes + ft_bytes + wf_bytes + sc_bytes + hw_bytes
-    total_samples = pm_frames + cfx_frames + ft_frames + wf_samples + sc_ticks + hw_ticks
+    total_bytes = pm_bytes + cfx_bytes + ft_bytes + wf_bytes + sc_bytes + hw_bytes + pso_bytes
+    total_samples = pm_frames + cfx_frames + ft_frames + wf_samples + sc_ticks + hw_ticks + pso_events
     return {
         "pm_captures": pm_caps,
         "pm_frames": pm_frames,
@@ -922,6 +1141,9 @@ def get_compressed_storage_summary(conn: sqlite3.Connection) -> dict[str, Any]:
         "hwinfo_captures": hw_caps,
         "hwinfo_ticks": hw_ticks,
         "hwinfo_bytes": hw_bytes,
+        "pso_captures": pso_caps,
+        "pso_events": pso_events,
+        "pso_bytes": pso_bytes,
         "total_compressed_bytes": total_bytes,
         "total_compressed_samples": total_samples,
     }

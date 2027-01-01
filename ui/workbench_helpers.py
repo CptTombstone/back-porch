@@ -1907,6 +1907,13 @@ WARNING_REGISTRY: tuple[dict[str, str], ...] = (
         "description": "Hard anomaly / soft tail flags from pooled case fences or photodiode waveform faults.",
         "icon": "flag",
     },
+    {
+        "code": "pso_stalls",
+        "tier": "data_integrity",
+        "label": "PSO Shader Stalls",
+        "description": "Frame-correlated shader PSO compilation hitches exceeding live frame budget.",
+        "icon": "bolt",
+    },
 )
 
 WARNING_REGISTRY_BY_CODE: dict[str, dict[str, str]] = {w["code"]: w for w in WARNING_REGISTRY}
@@ -1998,6 +2005,9 @@ def count_project_active_warnings(
                 continue
             if int(rs.get("outlier_count") or 0) > 0:
                 counts["sensor_anomalies"] += 1
+            pso_s = rs.get("pso_summary")
+            if isinstance(pso_s, Mapping) and str(pso_s.get("severity") or "") == "stall":
+                counts["pso_stalls"] += 1
             mis = rs.get("misplaced")
             if isinstance(mis, Mapping):
                 sev = str(mis.get("severity") or "")
