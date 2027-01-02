@@ -46,6 +46,7 @@ from analysis.metrics import (
     normalize_project_domain,
     resolve_workbench_metric_id,
 )
+from analysis.duplicate_cases import DUP_CLUSTER_DISMISS_PREFIX, find_duplicate_case_clusters
 from analysis.pareto import extract_effective_fps
 from analysis.sync_heuristics import classify_run_sync_and_cap
 from capture.hw_snapshot import COMPONENT_DOMAIN_LABELS
@@ -80,6 +81,7 @@ from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
 from ui.case_matrix_dialogs import open_bulk_edit_group_dialog
 from ui.components import AdaptiveSplit
+from ui.duplicate_triage_wizard import open_duplicate_triage_wizard
 from ui.matrix_planner import open_matrix_planner_dialog
 from ui.colors import (
     INK_ON_DARK,
@@ -2175,6 +2177,28 @@ def render_workbench(
     ):
         capture_mgr.arm_project_root(int(default_arm["project_id"]), str(default_arm["project_name"]))
 
+    def _compute_dup_clusters_state(
+        cases_list: Sequence[Mapping[str, Any]],
+        suppressed_codes: set[str],
+    ) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+        dismissed_keys = {
+            code[len(DUP_CLUSTER_DISMISS_PREFIX):]
+            for code in (suppressed_codes or ())
+            if code.startswith(DUP_CLUSTER_DISMISS_PREFIX)
+        }
+        clusters = find_duplicate_case_clusters(
+            cases_list,
+            dismissed_keys=dismissed_keys,
+            require_quick_capture=True,
+        )
+        by_cid: dict[int, dict[str, Any]] = {}
+        for cl in clusters:
+            for cid_i in cl["case_ids"]:
+                by_cid[int(cid_i)] = cl
+        return clusters, by_cid
+
+    init_dup_clusters, init_dup_by_cid = _compute_dup_clusters_state(init_cases, set(init_suppressed_warnings))
+
     wb_data: dict[str, Any] = {
         "proj": dict(proj),
         "ref_data": init_ref_data,
@@ -2184,6 +2208,8 @@ def render_workbench(
         "cases_by_id": {int(c["id"]): c for c in init_cases},
         "facet_catalog": _build_facet_catalog(init_cases, init_ref_data),
         "suppressed_warnings": set(init_suppressed_warnings),
+        "dup_clusters": init_dup_clusters,
+        "dup_cluster_by_case_id": init_dup_by_cid,
         "group_invariants": {},
         "node_hoisted": {},
         "node_effective_hoisted": {},
@@ -2277,6 +2303,9 @@ def render_workbench(
         wb_data["queue"] = services.get_or_init_project_queue(pid_int)
         wb_data["cases_by_id"] = {int(c["id"]): c for c in fresh_cases}
         wb_data["facet_catalog"] = _build_facet_catalog(fresh_cases, wb_data["ref_data"])
+        d_cls, d_by_cid = _compute_dup_clusters_state(fresh_cases, wb_data["suppressed_warnings"])
+        wb_data["dup_clusters"] = d_cls
+        wb_data["dup_cluster_by_case_id"] = d_by_cid
         if not ui_state.get("last_template") and fresh_cases:
             ui_state["last_template"] = dict(fresh_cases[-1])
 
@@ -3861,6 +3890,122 @@ def render_workbench(
                         _project_root_row()
                         project_root_refresher["fn"] = guard_refreshable(_project_root_row)
 
+                        # Stage 2: Non-blocking Outliner Duplicate-Cluster Banner(s) (never auto-pops during capture)
+                        dup_clusters_now = wb_data.get("dup_clusters") or []
+                        if dup_clusters_now:
+                            def _open_cluster_wizard(cl_obj: Mapping[str, Any]) -> None:
+                                def _handle_resolved(receipt: dict[str, Any]) -> None:
+                                    del_ids = {int(x) for x in (receipt.get("deleted_case_ids") or ())}
+                                    upd_ids = {int(x) for x in (receipt.get("updated_case_ids") or ())}
+                                    tgt_cid = receipt.get("target_case_id")
+
+                                    # Safely redirect selection if a merged/deleted source case was selected
+                                    if del_ids and wb["sel"].get("case_id") in del_ids:
+                                        if tgt_cid is not None:
+                                            wb["sel"]["level"] = 2
+                                            wb["sel"]["case_id"] = int(tgt_cid)
+                                            wb["sel"]["run_id"] = None
+                                        else:
+                                            wb["sel"]["level"] = 0
+                                            wb["sel"]["case_id"] = None
+                                            wb["sel"]["run_id"] = None
+
+                                    # Safely redirect case-arming if a deleted source case was armed (leave Project Root quick-arm intact!)
+                                    if del_ids and capture_mgr.armed_case_id in del_ids:
+                                        if tgt_cid is not None:
+                                            on_smart_arm(int(tgt_cid))
+                                        else:
+                                            on_smart_arm(None)
+                                    else:
+                                        capture_mgr.sync_overlay_state(refresh_case=True)
+
+                                    _reload_wb_data(reload_refs=True)
+                                    normalize_selection()
+                                    _refresh_outliner_full()
+                                    if "fn" in safe_detail_ref:
+                                        safe_detail_ref["fn"]()
+                                    _notify_case_mutated(del_ids | upd_ids, structural=True)
+
+                                def _handle_dismissed(_ckey: str) -> None:
+                                    _reload_wb_data(reload_refs=False)
+                                    _refresh_outliner_full()
+
+                                open_duplicate_triage_wizard(
+                                    project_id=pid_int,
+                                    cluster=cl_obj,
+                                    project_cases=wb_data["cases"],
+                                    ref_data=wb_data["ref_data"],
+                                    dark_mode=dark_mode,
+                                    on_resolved=_handle_resolved,
+                                    on_dismissed=_handle_dismissed,
+                                )
+
+                            def _dismiss_cluster_inline(ckey: str) -> None:
+                                local_aid_d = str(wb_data["ref_data"].get("local_author_id") or "")
+                                services.dismiss_duplicate_cluster(pid_int, ckey, author_id=local_aid_d)
+                                _reload_wb_data(reload_refs=False)
+                                _refresh_outliner_full()
+                                ui.notify("Duplicate cluster dismissed.", type="info")
+
+                            show_multi_app = len({cl.get("app_id") for cl in dup_clusters_now}) > 1
+                            with ui.column().classes("w-full gap-1"):
+                                for cl_item in dup_clusters_now[:2]:
+                                    cl_cnt = len(cl_item["case_ids"])
+                                    cl_ids_txt = ", ".join(f"#{x}" for x in cl_item["case_ids"])
+                                    cl_lbl = (
+                                        f"≡ {cl_cnt} identical quick-captured ({cl_item['app_name']})"
+                                        if show_multi_app
+                                        else f"≡ {cl_cnt} identical quick-captured cases"
+                                    )
+                                    with ui.row().classes(
+                                        "w-full items-center justify-between gap-1 px-2 py-1 ll-badge ll-badge-warn flex-nowrap"
+                                    ).style("border-radius: 3px;"):
+                                        ui.label(cl_lbl).classes("text-[0.67rem] font-medium truncate").tooltip(
+                                            f"Identical structured metadata: {cl_ids_txt}"
+                                        )
+                                        with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap"):
+                                            ui.button(
+                                                "Resolve",
+                                                color=None,
+                                                on_click=lambda c_obj=cl_item: _open_cluster_wizard(c_obj),
+                                            ).props("dense no-caps").classes(
+                                                "ll-btn-secondary text-[0.64rem] px-1.5 py-0 min-h-0"
+                                            )
+                                            ui.button(
+                                                icon="close",
+                                                color=None,
+                                                on_click=lambda ck=str(cl_item["cluster_key"]): _dismiss_cluster_inline(ck),
+                                            ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip(
+                                                "Keep separate / dismiss banner"
+                                            )
+                                if len(dup_clusters_now) > 2:
+                                    extra_cls = dup_clusters_now[2:]
+                                    with ui.expansion(
+                                        f"+{len(extra_cls)} more duplicate cluster{'s' if len(extra_cls) != 1 else ''}",
+                                        dense=True,
+                                    ).classes("w-full text-[0.66rem] ll-text-muted"):
+                                        for cl_item in extra_cls:
+                                            cl_cnt = len(cl_item["case_ids"])
+                                            with ui.row().classes(
+                                                "w-full items-center justify-between gap-1 px-1.5 py-0.5 flex-nowrap"
+                                            ):
+                                                ui.label(
+                                                    f"≡ {cl_cnt} · {cl_item['app_name']}"
+                                                ).classes("text-[0.65rem] truncate")
+                                                with ui.row().classes("items-center gap-0.5 shrink-0"):
+                                                    ui.button(
+                                                        "Resolve",
+                                                        color=None,
+                                                        on_click=lambda c_obj=cl_item: _open_cluster_wizard(c_obj),
+                                                    ).props("dense no-caps").classes(
+                                                        "ll-btn-secondary text-[0.62rem] px-1.5 py-0 min-h-0"
+                                                    )
+                                                    ui.button(
+                                                        icon="close",
+                                                        color=None,
+                                                        on_click=lambda ck=str(cl_item["cluster_key"]): _dismiss_cluster_inline(ck),
+                                                    ).props("flat round dense size=xs").classes("ll-btn-ghost")
+
                         if not wb_data["cases"]:
                             ui.label(
                                 "Press capture hotkey in any 3D app to auto-create cases, or use + Case / + Plan Matrix."
@@ -3936,6 +4081,14 @@ def render_workbench(
 
                                             ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
                                             _render_baseline_badge(is_explicit_base, is_auto_base)
+                                            dup_cl_for_card = (wb_data.get("dup_cluster_by_case_id") or {}).get(cid)
+                                            if dup_cl_for_card is not None:
+                                                sib_ids_str = ", ".join(f"#{x}" for x in dup_cl_for_card["case_ids"])
+                                                ui.label("≡ Dup").classes(
+                                                    "ll-badge ll-badge-warn text-[0.58rem] px-1 py-0 shrink-0"
+                                                ).tooltip(
+                                                    f"Identical structured metadata to {sib_ids_str} — click Resolve in Outliner banner"
+                                                )
                                             with ui.element("div").classes("flex-1 min-w-0 overflow-hidden"):
                                                 if cur_card_pills is not None:
                                                     render_pill_list(cur_card_pills)
