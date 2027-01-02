@@ -68,7 +68,10 @@ from capture.quick_capture import (
     make_case_arm_target,
     make_project_root_arm_target,
 )
-from parsers.presentmon import extract_present_mode_counts_from_csv
+from parsers.presentmon import (
+    extract_present_mode_counts_from_csv,
+    gate_presentmon_csv_by_start_timestamp,
+)
 from capture.presentmon_bridge import (
     BridgeSnapshot,
     PresentMonBridgeController,
@@ -3386,6 +3389,29 @@ class CaptureManager:
 
         try:
             raw_csv = csv_path.read_bytes()
+            raw_csv, gate_info = gate_presentmon_csv_by_start_timestamp(
+                raw_csv,
+                result.get("capture_start_qpc_s"),
+                rezero_time=True,
+            )
+            if gate_info.get("dropped_pre_start", 0) > 0:
+                self._log(
+                    "INFO",
+                    f"Dropped {int(gate_info['dropped_pre_start'])} pre-trigger ETW frame(s) prior to capture start",
+                )
+            if gate_info.get("gated") and int(gate_info.get("kept") or 0) <= 0:
+                self._stop_sc_telemetry_safe(discard=True)
+                self._stop_hwinfo_safe(discard=True)
+                self._emit_ui(
+                    "bridge_empty",
+                    f"PresentMon Bridge captured 0 post-trigger frames for '{proc_name}' — nothing ingested.",
+                    level="warning",
+                )
+                if is_quick_capture:
+                    self.sync_overlay_state(refresh_case=False)
+                return
+            if gate_info.get("gated"):
+                frames = int(gate_info["kept"])
             safe_proc = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(proc_name).stem).strip("_") or "bridge"
             fname = f"pmbridge_{safe_proc}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
             pm_pid_raw = result.get("pid")

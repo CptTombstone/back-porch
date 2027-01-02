@@ -2133,13 +2133,18 @@ def normalize_outliner_grouping(
 
 
 def _format_cap_pure(cap: Any, provider: Any) -> str:
-    if cap in (None, "", 0, "0"):
-        return "Uncapped"
+    """Format framerate cap with 3-state semantics: None='' (Unspecified), 0='Uncapped', >0='Cap N'."""
+    if cap in (None, ""):
+        return ""
     try:
         cap_f = float(cap)
+        if cap_f <= 0.0:
+            return "Uncapped"
         cap_s = f"{int(cap_f)}" if cap_f.is_integer() else f"{cap_f:g}"
     except (TypeError, ValueError):
         cap_s = str(cap).strip()
+        if not cap_s or cap_s == "0":
+            return "Uncapped" if cap_s == "0" else ""
     prov = str(provider or "").strip()
     return f"Cap {cap_s} ({prov})" if prov else f"Cap {cap_s}"
 
@@ -2254,7 +2259,20 @@ def _format_app_cap_label(
 def _extract_case_app_cap(tc: Mapping[str, Any]) -> tuple[str, str, str, dict[str, str]]:
     """Extract decoupled ``app_cap`` grouping key (excluding preset and V-Sync) and label parts."""
     app_id_key, base_app = _extract_case_base_app(tc)
-    cap_str = _format_cap_pure(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+    cap_raw = tc.get("tested_framerate_cap")
+    cap_prov = tc.get("tested_framerate_cap_provider")
+    cap_str = _format_cap_pure(cap_raw, cap_prov)
+    if cap_raw in (None, ""):
+        cap_key = "unspecified"
+    elif cap_str == "Uncapped":
+        cap_key = "uncapped"
+    else:
+        try:
+            cap_num_s = f"{int(float(cap_raw))}" if float(cap_raw).is_integer() else f"{float(cap_raw):g}"
+        except (TypeError, ValueError):
+            cap_num_s = str(cap_raw).strip().lower()
+        prov_k = str(cap_prov or "").strip().lower()
+        cap_key = f"cap_{cap_num_s}_{prov_k}" if prov_k else f"cap_{cap_num_s}"
     raw_hz = tc.get("tested_refresh_rate_hz")
     hz_str = ""
     if raw_hz not in (None, ""):
@@ -2267,7 +2285,7 @@ def _extract_case_app_cap(tc: Mapping[str, Any]) -> tuple[str, str, str, dict[st
 
     disp_tail = " ".join(p for p in (hz_str, vrr_str) if p).strip()
     label = _format_app_cap_label(base_app, cap_str, disp_tail)
-    key = f"{app_id_key}|{cap_str.lower()}|{hz_str.lower()}|{vrr_str.lower()}"
+    key = f"{app_id_key}|{cap_key}|{hz_str.lower()}|{vrr_str.lower()}"
     parts = {
         "base_app": base_app,
         "cap_str": cap_str,
@@ -3636,7 +3654,7 @@ def build_case_identity_display(
     cap_raw = case.get("tested_framerate_cap")
     if "tested_framerate_cap" in case:
         cap_lbl = _format_cap_pure(cap_raw, case.get("tested_framerate_cap_provider"))
-        if "fps_cap" in varying_slot_keys or (cap_lbl and cap_lbl != "Uncapped"):
+        if cap_lbl and ("fps_cap" in varying_slot_keys or cap_lbl != "Uncapped"):
             _push_pill(
                 _make_pill(cap_lbl, "sync", "ll-tag-sync", slot="fps_cap"),
                 is_varying=("fps_cap" in varying_slot_keys),

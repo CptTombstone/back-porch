@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
+import ctypes
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -30,6 +32,21 @@ EARLY_STOP_REASONS = frozenset({"idle_timeout", "fullscreen_lost"})
 _LOSSLESS_EXE = "LosslessScaling.exe"
 _DEFAULT_BRIDGE_EXE = "presentmon-bridge.exe"
 _DEFAULT_BRIDGE_REQUIRED_FILES = ("presentmon-bridge.exe", "PresentMonAPI2Loader.dll")
+
+
+def query_qpc_seconds() -> float:
+    """Return current Windows QPC clock in seconds (exact timebase of PresentMon `TimeInSeconds`)."""
+    if sys.platform == "win32":
+        try:
+            qpc = ctypes.c_int64()
+            freq = ctypes.c_int64()
+            k32 = ctypes.windll.kernel32
+            if k32.QueryPerformanceCounter(ctypes.byref(qpc)) and k32.QueryPerformanceFrequency(ctypes.byref(freq)):
+                if freq.value > 0:
+                    return float(qpc.value) / float(freq.value)
+        except Exception:
+            pass
+    return float(time.perf_counter())
 
 
 def bundled_bridge_dir(repo_root: Path = BASE_DIR) -> Path:
@@ -353,6 +370,7 @@ class PresentMonBridgeController:
         self._recording_started_notified = False
         self._recording_started_mono: float | None = None
         self._recording_started_epoch_s: float | None = None
+        self._capture_start_qpc_s: float | None = None
 
     def _copy_snap_locked(self) -> BridgeSnapshot:
         return replace(
@@ -505,6 +523,7 @@ class PresentMonBridgeController:
                 self._recording_started_notified = False
                 self._recording_started_mono = None
                 self._recording_started_epoch_s = None
+                self._capture_start_qpc_s = None if bool(wait_for_start) else query_qpc_seconds()
                 self._snap = BridgeSnapshot(
                     state="STARTING",
                     case_id=int(case_id),
@@ -537,6 +556,9 @@ class PresentMonBridgeController:
         with self._stdin_lock:
             try:
                 if proc.stdin is not None and not getattr(proc.stdin, "closed", False):
+                    with self._lock:
+                        if self._proc is proc:
+                            self._capture_start_qpc_s = query_qpc_seconds()
                     proc.stdin.write("start\n")
                     proc.stdin.flush()
                     return True
@@ -643,6 +665,7 @@ class PresentMonBridgeController:
                     self._recording_started_notified = True
                     self._recording_started_mono = time.monotonic()
                     self._recording_started_epoch_s = time.time()
+                    self._capture_start_qpc_s = query_qpc_seconds()
                     notify_rec_case_id = self._snap.case_id
                 emit_kind = "locked"
                 emit_extra.update(
@@ -661,6 +684,7 @@ class PresentMonBridgeController:
                     self._recording_started_notified = True
                     self._recording_started_mono = time.monotonic()
                     self._recording_started_epoch_s = time.time()
+                    self._capture_start_qpc_s = query_qpc_seconds()
                     notify_rec_case_id = self._snap.case_id
                 emit_kind = "recording_started"
             elif ev == "recording":
@@ -669,6 +693,7 @@ class PresentMonBridgeController:
                     self._recording_started_notified = True
                     self._recording_started_mono = time.monotonic()
                     self._recording_started_epoch_s = time.time()
+                    self._capture_start_qpc_s = query_qpc_seconds()
                     notify_rec_case_id = self._snap.case_id
                 frames_v = parse_int(obj.get("frames"))
                 if frames_v is not None:
@@ -792,6 +817,7 @@ class PresentMonBridgeController:
                 already_warned = self._warned_this_run if is_current else True
                 rec_mono = self._recording_started_mono if is_current else None
                 rec_epoch = self._recording_started_epoch_s if is_current else None
+                cap_start_qpc = self._capture_start_qpc_s if is_current else None
                 if is_current:
                     if rc not in (0, None) and not had_error and not discard:
                         self._snap.last_error = stderr_txt or f"presentmon-bridge exited with code {rc}"
@@ -825,6 +851,7 @@ class PresentMonBridgeController:
                 "duration_s": elapsed_s,
                 "recording_started_mono": rec_mono,
                 "recording_started_epoch_s": rec_epoch,
+                "capture_start_qpc_s": cap_start_qpc,
                 "stop_reason": stop_reason,
                 "early_stop": early_stop,
                 "returncode": rc,

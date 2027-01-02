@@ -335,7 +335,7 @@ CREATE TABLE IF NOT EXISTS test_case (
         tested_v_sync_provider IS NULL OR tested_v_sync_provider IN ('APP', 'DRIVER')
     ),
     tested_vrr_condition          INTEGER CHECK (tested_vrr_condition IS NULL OR tested_vrr_condition IN (0, 1)),
-    tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap > 0),
+    tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap >= 0),
     tested_framerate_cap_provider TEXT CHECK (
         tested_framerate_cap_provider IS NULL OR tested_framerate_cap_provider IN ('APP', 'DRIVER', 'RTSS', 'SPECIALK')
     ),

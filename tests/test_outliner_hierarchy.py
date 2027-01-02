@@ -448,7 +448,7 @@ class TestMultiPresetAndGeneralizedVariancePills(unittest.TestCase):
                 app_title="Death Stranding 2",
                 preset=preset,
                 app_settings=settings,
-                cap=None,
+                cap=0,
                 cap_prov=None,
                 hz=540.0,
                 vrr=True,
@@ -553,7 +553,7 @@ class TestMultiPresetAndGeneralizedVariancePills(unittest.TestCase):
                 app_title="Death Stranding 2",
                 preset="Max Settings",
                 app_settings={"ambient_occlusion": "Ray Tracing"},
-                cap=None,
+                cap=0,
                 cap_prov=None,
                 hz=540.0,
                 vrr=True,
@@ -569,7 +569,7 @@ class TestMultiPresetAndGeneralizedVariancePills(unittest.TestCase):
                 app_title="Death Stranding 2",
                 preset="Very High",
                 app_settings={"ambient_occlusion": "Very High"},
-                cap=None,
+                cap=0,
                 cap_prov=None,
                 hz=540.0,
                 vrr=True,
@@ -753,6 +753,74 @@ class TestMultiPresetAndGeneralizedVariancePills(unittest.TestCase):
         plan_auto = compute_sibling_pill_plan([base_case, fg_case], hoisted_dimensions=frozenset({"app_cap", "preset"}))
         self.assertEqual(plan_auto["case_pills"][601], [])
         self.assertEqual([p["text"] for p in plan_auto["case_pills"][602]], ["DLSS-FG X2", "Reflex"])
+
+    def test_fps_cap_three_state_none_vs_zero_vs_numeric(self) -> None:
+        # 1. Quick-captured / unspecified case (cap=None, vrr=None) omits "Uncapped" from app_cap header
+        c_unspec = _make_case(
+            701,
+            application_id=99,
+            app_title="Half-Life 2",
+            cap=None,
+            cap_prov=None,
+            hz=165.0,
+            vrr=None,  # type: ignore[arg-type]
+            vsync=None,
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=[],
+        )
+        c_unspec["tested_vrr_condition"] = None
+        tree_unspec = build_outliner_tree([c_unspec], mode="auto")
+        self.assertEqual(tree_unspec["roots"][0]["label"], "Half-Life 2 · 165Hz")
+        self.assertNotIn("Uncapped", tree_unspec["roots"][0]["label"])
+
+        # 2. Explicitly uncapped case (cap=0) renders "Uncapped"
+        c_zero = _make_case(
+            702,
+            application_id=99,
+            app_title="Half-Life 2",
+            cap=0,
+            cap_prov=None,
+            hz=165.0,
+            vrr=None,  # type: ignore[arg-type]
+            vsync=None,
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=[],
+        )
+        c_zero["tested_vrr_condition"] = None
+        tree_zero = build_outliner_tree([c_zero], mode="auto")
+        self.assertEqual(tree_zero["roots"][0]["label"], "Half-Life 2 · Uncapped · 165Hz")
+
+        # 3. Numeric cap (cap=158) renders "Cap 158"
+        c_num = _make_case(
+            703,
+            application_id=99,
+            app_title="Half-Life 2",
+            cap=158,
+            cap_prov=None,
+            hz=165.0,
+            vrr=None,  # type: ignore[arg-type]
+            vsync=None,
+            scene=None,
+            no_profile=True,
+            tech="",
+            tech_stack=[],
+        )
+        c_num["tested_vrr_condition"] = None
+        tree_num = build_outliner_tree([c_num], mode="auto")
+        self.assertEqual(tree_num["roots"][0]["label"], "Half-Life 2 · Cap 158 · 165Hz")
+
+        # 4. Sibling pill diffing: None never emits "Uncapped"; 0 vs 158 diffs cleanly
+        plan_none_vs_num = compute_sibling_pill_plan([c_unspec, c_num], hoisted_dimensions=frozenset())
+        self.assertNotIn("Uncapped", [p["text"] for p in plan_none_vs_num["case_pills"][701]])
+        self.assertIn("Cap 158", [p["text"] for p in plan_none_vs_num["case_pills"][703]])
+
+        plan_zero_vs_num = compute_sibling_pill_plan([c_zero, c_num], hoisted_dimensions=frozenset())
+        self.assertIn("Uncapped", [p["text"] for p in plan_zero_vs_num["case_pills"][702]])
+        self.assertIn("Cap 158", [p["text"] for p in plan_zero_vs_num["case_pills"][703]])
 
 
 if __name__ == "__main__":

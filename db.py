@@ -2565,7 +2565,7 @@ CREATE TABLE test_case__new (
         tested_v_sync_provider IS NULL OR tested_v_sync_provider IN ('APP', 'DRIVER')
     ),
     tested_vrr_condition          INTEGER CHECK (tested_vrr_condition IS NULL OR tested_vrr_condition IN (0, 1)),
-    tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap > 0),
+    tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap >= 0),
     tested_framerate_cap_provider TEXT CHECK (
         tested_framerate_cap_provider IS NULL OR tested_framerate_cap_provider IN ('APP', 'DRIVER', 'RTSS', 'SPECIALK')
     ),
@@ -2669,6 +2669,91 @@ def ensure_quick_capture_case_schema(db_path: Path | None = None) -> bool:
         elif missing_created_via:
             conn.execute("ALTER TABLE test_case ADD COLUMN created_via TEXT DEFAULT NULL;")
             mutated = True
+    if mutated:
+        bump_db_mutation_version(resolved)
+    return mutated
+
+
+def ensure_framerate_cap_zero_schema(db_path: Path | None = None) -> bool:
+    """Idempotently allow `tested_framerate_cap = 0` (explicit Uncapped) and migrate legacy manual NULLs once.
+
+    - Relaxes `test_case.tested_framerate_cap` CHECK constraint from `> 0` to `>= 0`.
+    - Guarded by `db_meta['fps_cap_zero_migration_v1'] = '1'` so legacy non-quick-capture rows with
+      `tested_framerate_cap IS NULL` are converted to `0` (`Uncapped`) exactly once, while
+      `created_via = 'quick_capture'` rows remain `NULL` (`Unspecified`) and subsequent user edits
+      to `NULL` are never overwritten.
+    """
+    resolved = _active_db_path(db_path)
+    mutated = False
+    with get_connection(resolved) as conn:
+        tables = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            )
+        }
+        if "test_case" not in tables:
+            return False
+
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='test_case';"
+        ).fetchone()
+        ddl_sql = str(row["sql"] or "") if row else ""
+        if "tested_framerate_cap > 0" in ddl_sql and "tested_framerate_cap >= 0" not in ddl_sql:
+            _rebuild_table_preserve_data(
+                conn,
+                "test_case",
+                "test_case__new",
+                _TEST_CASE_NEW_DDL,
+                post_indexes=(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_test_case_uid ON test_case(uid);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_author ON test_case(author_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_scene ON test_case(scene_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);",
+                ),
+            )
+            mutated = True
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS db_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        )
+        marker = conn.execute(
+            "SELECT value FROM db_meta WHERE key = 'fps_cap_zero_migration_v1';"
+        ).fetchone()
+        if marker is None:
+            tc_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(test_case);")}
+            if "created_via" in tc_cols:
+                cur = conn.execute(
+                    """
+                    UPDATE test_case
+                    SET tested_framerate_cap = 0,
+                        tested_framerate_cap_provider = NULL
+                    WHERE (created_via IS NULL OR created_via != 'quick_capture')
+                      AND tested_framerate_cap IS NULL;
+                    """
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE test_case
+                    SET tested_framerate_cap = 0,
+                        tested_framerate_cap_provider = NULL
+                    WHERE tested_framerate_cap IS NULL;
+                    """
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO db_meta (key, value) VALUES ('fps_cap_zero_migration_v1', '1');"
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                mutated = True
     if mutated:
         bump_db_mutation_version(resolved)
     return mutated
@@ -4864,6 +4949,7 @@ def migrate_db(
     ensure_app_settings_model_schema(resolved)
     ensure_system_profile_and_case_env_schema(resolved)
     ensure_quick_capture_case_schema(resolved)
+    ensure_framerate_cap_zero_schema(resolved)
     series_res = migrate_cold_series_storage(resolved)
     with get_connection(resolved) as conn:
         ensure_catalog_schema(conn)

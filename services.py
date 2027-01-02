@@ -192,6 +192,7 @@ from analysis.pso import (
     classify_legacy_pso_summary,
     detect_frametime_spikes,
 )
+from analysis.sync_heuristics import classify_run_sync_and_cap
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv, parse_osltt_raw_csv
 from parsers.presentmon import parse_presentmon_csv
@@ -6142,25 +6143,7 @@ def list_test_runs(
         run["run_environment"] = run_env_by_run.get(rid)
         hw_h = str(run.get("hw_snapshot_hash") or "").strip()
         run["hardware_snapshot"] = hw_snaps_by_hash.get(hw_h) if hw_h else None
-        r_ft_d = run["frame_time"] or {}
         r_pm_d = run["pm_frametime"] or {}
-        r_sc_d = run["sc_telemetry"] or {}
-        r_ft_ms = (
-            r_ft_d.get("avg_ms_between_display_change")
-            or r_ft_d.get("avg_ms_between_presents")
-            or r_sc_d.get("sc_frame_time_ms_avg")
-        )
-        run["bottleneck"] = classify_bottleneck(
-            r_ft_ms,
-            gpu_busy_ms=r_ft_d.get("avg_gpu_busy_ms") or r_pm_d.get("avg_ms_gpu_busy"),
-            cpu_busy_ms=r_ft_d.get("avg_ms_cpu_busy") or r_pm_d.get("avg_ms_cpu_busy"),
-            cpu_wait_ms=r_ft_d.get("avg_ms_cpu_wait") if r_ft_d.get("avg_ms_cpu_wait") is not None else r_pm_d.get("avg_ms_cpu_wait"),
-            gpu_wait_ms=r_ft_d.get("avg_ms_gpu_wait") if r_ft_d.get("avg_ms_gpu_wait") is not None else r_pm_d.get("avg_ms_gpu_wait"),
-            engine_gpu_ms=r_sc_d.get("sc_gpu_ms_avg"),
-            render_thread_ms=r_sc_d.get("sc_render_thread_ms_avg"),
-            main_thread_ms=r_sc_d.get("sc_main_thread_ms_avg"),
-            fps_cap=tc_dict.get("tested_framerate_cap") if tc_dict else None,
-        )
         run_pso_analysis: dict[str, Any] | None = None
         if r_pm_d and r_pm_d.get("pso_compile_count") is not None and int(r_pm_d.get("pso_compile_count") or 0) > 0:
             p_cid_r = int(r_pm_d["capture_id"]) if r_pm_d.get("capture_id") is not None else None
@@ -6607,11 +6590,86 @@ def list_test_runs(
 
     p_ft_d = pooled_frame_time or {}
     p_eng_d = pooled_engine_telemetry or {}
+    case_explicit_cap = tc_dict.get("tested_framerate_cap") if tc_dict else None
+    case_explicit_vsync = tc_dict.get("tested_v_sync_condition") if tc_dict else None
+
+    for run in runs:
+        r_env_d = run.get("run_environment") if isinstance(run.get("run_environment"), dict) else {}
+        r_hz = (
+            r_env_d.get("display_refresh_hz")
+            or effective_refresh_hz
+            or (tc_dict.get("tested_refresh_rate_hz") if tc_dict else None)
+        )
+        r_sync_cap = classify_run_sync_and_cap(run, refresh_hz=r_hz)
+        run["sync_cap"] = r_sync_cap
+        r_ft_d = run.get("frame_time") or {}
+        r_pm_d = run.get("pm_frametime") or {}
+        r_sc_d = run.get("sc_telemetry") or {}
+        r_gw_d = run.get("gpu_work_metrics") or {}
+        r_hw_d = run.get("hw_telemetry") or {}
+        r_dfps = run.get("display_framerate_stats") or run.get("framerate_stats") or {}
+        r_ft_ms = (
+            r_ft_d.get("avg_ms_between_display_change")
+            or r_ft_d.get("avg_ms_between_presents")
+            or r_sc_d.get("sc_frame_time_ms_avg")
+        )
+        run["bottleneck"] = classify_bottleneck(
+            r_ft_ms,
+            gpu_busy_ms=r_ft_d.get("avg_gpu_busy_ms") or r_pm_d.get("avg_ms_gpu_busy"),
+            cpu_busy_ms=r_ft_d.get("avg_ms_cpu_busy") or r_pm_d.get("avg_ms_cpu_busy"),
+            cpu_wait_ms=r_ft_d.get("avg_ms_cpu_wait") if r_ft_d.get("avg_ms_cpu_wait") is not None else r_pm_d.get("avg_ms_cpu_wait"),
+            gpu_wait_ms=r_ft_d.get("avg_ms_gpu_wait") if r_ft_d.get("avg_ms_gpu_wait") is not None else r_pm_d.get("avg_ms_gpu_wait"),
+            engine_gpu_ms=r_sc_d.get("sc_gpu_ms_avg"),
+            render_thread_ms=r_sc_d.get("sc_render_thread_ms_avg"),
+            main_thread_ms=r_sc_d.get("sc_main_thread_ms_avg"),
+            explicit_fps_cap=case_explicit_cap,
+            explicit_vsync_mode=case_explicit_vsync,
+            display_fps_med=r_dfps.get("median") or r_dfps.get("avg_fps"),
+            refresh_hz=r_hz,
+            gpu_busy_pct=r_gw_d.get("gpu_work_index_pct") if r_gw_d.get("gpu_work_index_pct") is not None else r_hw_d.get("avg_gpu_load_pct"),
+            sync_cap_result=r_sync_cap,
+        )
+
+    pooled_disp_chunks = [
+        r["display_frametime_array"]
+        for r in (agg_runs or runs)
+        if r.get("display_frametime_array") is not None and len(r["display_frametime_array"]) > 0
+    ]
+    pooled_pres_chunks = [
+        r["present_frametime_array"]
+        for r in (agg_runs or runs)
+        if r.get("present_frametime_array") is not None and len(r["present_frametime_array"]) > 0
+    ]
+    pooled_disp_arr = np.concatenate(pooled_disp_chunks) if pooled_disp_chunks else (pooled_ft_all if pooled_ft_all.size > 0 else None)
+    pooled_pres_arr = np.concatenate(pooled_pres_chunks) if pooled_pres_chunks else None
+    sample_pm_ft = next(
+        (rr.get("pm_frametime") for rr in (agg_runs or runs) if isinstance(rr.get("pm_frametime"), dict)),
+        {},
+    )
+    pooled_hz = (
+        effective_refresh_hz
+        or (tc_dict.get("tested_refresh_rate_hz") if tc_dict else None)
+    )
+    pooled_sync_cap = classify_run_sync_and_cap(
+        {
+            "frame_time": pooled_frame_time or {},
+            "pm_frametime": sample_pm_ft or {},
+            "display_framerate_stats": agg_display_fps_stats or agg_fps_stats or {},
+            "present_framerate_stats": agg_present_fps_stats or {},
+            "hw_telemetry": pooled_hw_telemetry or {},
+            "gpu_work_metrics": pooled_gpu_work or {},
+            "effective_refresh_hz": pooled_hz,
+        },
+        refresh_hz=pooled_hz,
+        display_ft_ms=pooled_disp_arr,
+        present_ft_ms=pooled_pres_arr,
+    )
     p_ft_ms = (
         p_ft_d.get("avg_ms_between_display_change")
         or p_ft_d.get("avg_ms_between_presents")
         or p_eng_d.get("frame_time_ms")
     )
+    p_dfps = agg_display_fps_stats or agg_fps_stats or {}
     pooled_bottleneck = classify_bottleneck(
         p_ft_ms,
         gpu_busy_ms=p_ft_d.get("avg_gpu_busy_ms"),
@@ -6621,7 +6679,16 @@ def list_test_runs(
         engine_gpu_ms=p_eng_d.get("gpu_ms"),
         render_thread_ms=p_eng_d.get("render_thread_ms"),
         main_thread_ms=p_eng_d.get("main_thread_ms"),
-        fps_cap=tc_dict.get("tested_framerate_cap") if tc_dict else None,
+        explicit_fps_cap=case_explicit_cap,
+        explicit_vsync_mode=case_explicit_vsync,
+        display_fps_med=p_dfps.get("median") or p_dfps.get("avg_fps"),
+        refresh_hz=pooled_hz,
+        gpu_busy_pct=(
+            (pooled_gpu_work or {}).get("gpu_work_index_pct")
+            if (pooled_gpu_work or {}).get("gpu_work_index_pct") is not None
+            else (pooled_hw_telemetry or {}).get("avg_gpu_load_pct")
+        ),
+        sync_cap_result=pooled_sync_cap,
     )
 
     log_slow_operation(
@@ -6641,6 +6708,7 @@ def list_test_runs(
         "excluded_sw_run_count": excluded_sw_runs,
         "aggregate_stats": agg_stats,
         "pooled_engine_telemetry": pooled_engine_telemetry,
+        "pooled_sync_cap": pooled_sync_cap,
         "pooled_bottleneck": pooled_bottleneck,
         "aggregate_framerate_stats": agg_fps_stats,
         "aggregate_display_framerate_stats": agg_display_fps_stats,

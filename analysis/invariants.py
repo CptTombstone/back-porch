@@ -139,10 +139,16 @@ def format_cap(
     suffix: str = "",
     parens: bool = True,
 ) -> str:
-    if not cap or int(cap) <= 0:
+    if cap in (None, ""):
+        return ""
+    try:
+        cap_int = int(float(cap))
+    except (TypeError, ValueError):
+        return ""
+    if cap_int <= 0:
         return "Uncapped"
     prov_txt = (f" ({provider})" if parens else f" {provider}") if provider else ""
-    return f"{prefix}{int(cap)}{suffix}{prov_txt}"
+    return f"{prefix}{cap_int}{suffix}{prov_txt}"
 
 
 def format_quality_preset(raw: str | None) -> str | None:

@@ -799,6 +799,16 @@ body {
     border-color: var(--ll-border);
     color: var(--ll-text-muted);
 }
+.ll-badge-slate {
+    background-color: rgba(100, 116, 139, 0.16);
+    border-color: rgba(148, 163, 184, 0.42);
+    color: #94a3b8;
+}
+body.body--light .ll-badge-slate {
+    background-color: rgba(71, 85, 105, 0.10);
+    border-color: rgba(71, 85, 105, 0.34);
+    color: #475569;
+}
 .ll-badge-misplaced {
     background-color: var(--ll-warning-bg);
     border-color: var(--ll-warning-border);

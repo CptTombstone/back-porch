@@ -209,11 +209,13 @@ class TestBottleneckClassifier(unittest.TestCase):
             cpu_busy_ms=4.2,
             cpu_wait_ms=12.4,
         )
-        self.assertEqual(res.label, "Cap / Sync-Limited")
+        self.assertEqual(res.label, "Wait / Limiter-Bound")
+        self.assertEqual(res.category, "wait_limited")
 
         # Also via explicit FPS cap match
         res_cap = classify_bottleneck(10.0, gpu_busy_ms=6.0, fps_cap=100)
-        self.assertEqual(res_cap.label, "Cap / Sync-Limited")
+        self.assertEqual(res_cap.label, "Cap Limited")
+        self.assertEqual(res_cap.category, "cap_limited")
 
     def test_generic_presentmon_cpu_bound_and_indeterminate(self) -> None:
         res = classify_bottleneck(12.0, gpu_busy_ms=6.0, cpu_busy_ms=11.0)

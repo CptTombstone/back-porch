@@ -139,12 +139,12 @@ def tech_stack_key(raw_ids: Any) -> str:
 
 
 def normalize_cap_pair(cap: Any, provider: Any) -> tuple[int | None, str | None]:
-    """Normalize (framerate_cap, cap_provider); Uncapped forces provider=None."""
-    if cap in (None, "", 0, "0"):
+    """Normalize (framerate_cap, cap_provider): None=Unspecified, 0=Uncapped (provider=None), >0=Cap."""
+    if cap in (None, ""):
         return (None, None)
     cap_int = int(float(cap))
     if cap_int <= 0:
-        return (None, None)
+        return (0, None)
     prov = str(provider).strip().upper() if provider not in (None, "") else None
     return (cap_int, prov if prov in ("APP", "DRIVER", "RTSS", "SPECIALK") else None)
 
@@ -158,8 +158,10 @@ def normalize_resolution(res_w: Any, res_h: Any) -> tuple[int | None, int | None
 
 def format_cap_pair(pair: tuple[int | None, str | None] | None) -> str:
     if not pair or pair[0] is None:
-        return "Uncapped"
+        return "Unspecified"
     cap, prov = pair
+    if int(cap) <= 0:
+        return "Uncapped"
     return f"{int(cap)} FPS ({prov})" if prov else f"{int(cap)} FPS"
 
 

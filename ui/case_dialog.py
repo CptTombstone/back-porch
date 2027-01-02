@@ -189,8 +189,13 @@ def open_case_dialog(
         init_vrr = True if src.get("tested_vrr_condition") is None else bool(src["tested_vrr_condition"])
     init_vsync_prov = None if init_vsync in (None, "OFF") else src.get("tested_v_sync_provider")
     raw_cap = _parse_num(src.get("tested_framerate_cap"))
-    init_cap = int(raw_cap) if raw_cap is not None and raw_cap > 0 else None
-    init_cap_prov = None if init_cap is None else src.get("tested_framerate_cap_provider")
+    if raw_cap is not None and raw_cap >= 0:
+        init_cap: int | None = int(raw_cap)
+    elif is_edit or template_case:
+        init_cap = None
+    else:
+        init_cap = 0
+    init_cap_prov = None if (init_cap is None or init_cap <= 0) else src.get("tested_framerate_cap_provider")
     if is_edit or template_case:
         raw_stim = src.get("input_stimulus")
         init_stimulus = str(raw_stim).strip().upper() if raw_stim not in (None, "") else None
@@ -497,7 +502,12 @@ def open_case_dialog(
                 vsync_sel = ui.select(_VSYNC_CONDITIONS, value=init_vsync, label="V-Sync Condition").props("dense outlined")
                 vsync_prov = ui.select(_VSYNC_PROVIDERS, value=init_vsync_prov, label="V-Sync Provider").props("dense outlined")
 
-                cap_in = ui.number("Framerate Cap", value=init_cap, min=1, placeholder="Uncapped").props("dense outlined")
+                cap_in = ui.number(
+                    "Framerate Cap",
+                    value=init_cap,
+                    min=0,
+                    placeholder="Blank = Unspecified · 0 = Uncapped",
+                ).props("dense outlined")
                 cap_prov = ui.select(_CAP_PROVIDERS, value=init_cap_prov, label="Cap Provider").props("dense outlined")
 
                 vrr_sel = ui.select(_VRR_OPTIONS, value=init_vrr, label="VRR").props("dense outlined")
@@ -755,7 +765,10 @@ def open_case_dialog(
                 return
 
             cap_num = _parse_num(cap_in.value)
-            cap_val = int(cap_num) if cap_num is not None and cap_num > 0 else None
+            if cap_num is not None and cap_num < 0:
+                ui.notify("Framerate Cap must be 0 (Uncapped) or a positive number.", type="warning")
+                return
+            cap_val = int(cap_num) if cap_num is not None and cap_num >= 0 else None
 
             sel_pid = int(preset_sel.value) if preset_sel.value is not None else None
             pr_obj = preset_by_id.get(sel_pid) if sel_pid is not None else None
@@ -785,7 +798,7 @@ def open_case_dialog(
                 "tested_v_sync_provider": None if vsync_sel.value in (None, "OFF") else vsync_prov.value,
                 "tested_vrr_condition": (bool(vrr_sel.value) if vrr_sel.value is not None else None),
                 "tested_framerate_cap": cap_val,
-                "tested_framerate_cap_provider": None if cap_val is None else cap_prov.value,
+                "tested_framerate_cap_provider": None if (cap_val is None or cap_val <= 0) else cap_prov.value,
                 "input_stimulus": stim_sel.value if show_lat_state["open"] else None,
                 "input_action": ((action_in.value or "").strip() or None) if show_lat_state["open"] else None,
                 "tech_config_ids": list(active_stack_ids),

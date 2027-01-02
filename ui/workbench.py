@@ -375,6 +375,7 @@ _BOTTLENECK_BADGE_CLS: dict[str, str] = {
     "warning": "ll-badge-warn",
     "info": "ll-badge-info",
     "danger": "ll-badge-danger",
+    "slate": "ll-badge-slate",
     "neutral": "ll-badge-neutral",
 }
 
@@ -399,9 +400,6 @@ def _format_sync_heuristic_tooltip(
     mismatch = False
     if conf == "high" and vs_case == "OFF" and regime in ("vsync_fifo", "vsync_mailbox"):
         lines.append("Note: case metadata says V-Sync OFF")
-        mismatch = True
-    elif conf == "high" and vs_case in ("DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX") and regime == "fps_cap":
-        lines.append(f"Note: case metadata says V-Sync {vs_case}")
         mismatch = True
     return "\n".join(lines), mismatch
 
@@ -8181,15 +8179,19 @@ def render_workbench(
                         (rr.get("pm_frametime") for rr in runs if isinstance(rr.get("pm_frametime"), dict)),
                         None,
                     )
-                    l2_sync_heur = classify_run_sync_and_cap(
-                        {
-                            **cur_data,
-                            "frame_time": pooled_ft,
-                            "pm_frametime": l2_pm_ft_sample or {},
-                            "hw_telemetry": pooled_hw,
-                            "gpu_work_metrics": pooled_wm,
-                        },
-                        refresh_hz=l2_obs_hz,
+                    l2_sync_heur = (
+                        cur_data.get("pooled_sync_cap")
+                        if isinstance(cur_data.get("pooled_sync_cap"), Mapping)
+                        else classify_run_sync_and_cap(
+                            {
+                                **cur_data,
+                                "frame_time": pooled_ft,
+                                "pm_frametime": l2_pm_ft_sample or {},
+                                "hw_telemetry": pooled_hw,
+                                "gpu_work_metrics": pooled_wm,
+                            },
+                            refresh_hz=l2_obs_hz,
+                        )
                     )
                     _set_sys_drawer_context(
                         (
@@ -9161,7 +9163,11 @@ def render_workbench(
                         l3_run_env.get("graphics_api")
                         or ((l3_ft or {}).get("present_runtime") if isinstance(l3_ft, dict) else None)
                     )
-                    l3_sync_heur = classify_run_sync_and_cap(r, refresh_hz=l3_obs_hz)
+                    l3_sync_heur = (
+                        r.get("sync_cap")
+                        if isinstance(r.get("sync_cap"), Mapping)
+                        else classify_run_sync_and_cap(r, refresh_hz=l3_obs_hz)
+                    )
                     _set_sys_drawer_context(
                         ("L3", run_id, tuple(sorted(set(l3_cap_ids))), r.get("hw_snapshot_hash") or ""),
                         {

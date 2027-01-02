@@ -335,3 +335,111 @@ def extract_present_mode_counts_from_csv(content: bytes) -> dict[str, int]:
             if pm_val := normalize_present_mode(row[pm_idx]):
                 counts[pm_val] += 1
     return dict(counts)
+
+
+def gate_presentmon_csv_by_start_timestamp(
+    content: bytes,
+    capture_start_qpc_s: float | None,
+    *,
+    rezero_time: bool = True,
+    max_clock_delta_s: float = 3600.0,
+) -> tuple[bytes, dict[str, Any]]:
+    """Drop pre-trigger buffered PresentMon ETW frames predating `capture_start_qpc_s` and re-zero `TimeInSeconds`.
+
+    Pure & unit-testable:
+    - Keeps every row whose `TimeInSeconds >= capture_start_qpc_s` when the CSV timestamps
+      are in the same QPC clock domain (`abs(t_max_csv - capture_start_qpc_s) <= max_clock_delta_s`).
+    - Leaves synthetic/legacy CSVs whose timestamps are outside the QPC clock domain untouched
+      for gating, while still optionally re-zeroing `TimeInSeconds` to start cleanly at `0.000000`.
+    - Returns `(gated_csv_bytes, info_dict)`.
+    """
+    info: dict[str, Any] = {
+        "gated": False,
+        "dropped_pre_start": 0,
+        "kept": 0,
+        "rezeroed": False,
+        "t0_qpc_s": None,
+    }
+    if not content:
+        return content, info
+
+    text = decode_text_bytes(content)
+    if "\x00" in text:
+        return content, info
+
+    try:
+        rows_all = list(csv.reader(io.StringIO(text)))
+    except csv.Error:
+        return content, info
+    if not rows_all:
+        return content, info
+
+    headers = rows_all[0]
+    ts_idx: int | None = None
+    for idx, h in enumerate(headers):
+        if str(h or "").strip().lower() == "timeinseconds":
+            ts_idx = idx
+            break
+    if ts_idx is None:
+        info["kept"] = max(0, len(rows_all) - 1)
+        return content, info
+
+    data_rows: list[tuple[list[str], float | None]] = []
+    t_max_csv: float | None = None
+    for row in rows_all[1:]:
+        if not row or not any((c or "").strip() for c in row):
+            continue
+        ts_val = parse_finite_float(row[ts_idx]) if ts_idx < len(row) else None
+        if ts_val is not None:
+            t_max_csv = ts_val if t_max_csv is None else max(t_max_csv, ts_val)
+        data_rows.append((row, ts_val))
+
+    if not data_rows:
+        return content, info
+
+    gate_s: float | None = None
+    if capture_start_qpc_s is not None:
+        try:
+            g_f = float(capture_start_qpc_s)
+            if math.isfinite(g_f) and t_max_csv is not None and abs(t_max_csv - g_f) <= float(max_clock_delta_s):
+                gate_s = g_f
+        except (TypeError, ValueError):
+            gate_s = None
+
+    kept_rows: list[tuple[list[str], float | None]] = []
+    dropped = 0
+    if gate_s is not None:
+        info["gated"] = True
+        for row, ts_val in data_rows:
+            if ts_val is not None and ts_val < gate_s:
+                dropped += 1
+                continue
+            kept_rows.append((row, ts_val))
+    else:
+        kept_rows = data_rows
+
+    info["dropped_pre_start"] = dropped
+    info["kept"] = len(kept_rows)
+
+    t0: float | None = None
+    for _r, ts_val in kept_rows:
+        if ts_val is not None:
+            t0 = ts_val
+            break
+    info["t0_qpc_s"] = t0
+
+    need_rezero = bool(rezero_time and t0 is not None and abs(t0) > 1e-9)
+    if dropped == 0 and not need_rezero:
+        return content, info
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(headers)
+    for row, ts_val in kept_rows:
+        out_row = list(row)
+        if need_rezero and ts_val is not None and t0 is not None and ts_idx < len(out_row):
+            out_row[ts_idx] = f"{max(0.0, ts_val - t0):.6f}"
+        writer.writerow(out_row)
+
+    info["rezeroed"] = bool(need_rezero and len(kept_rows) > 0)
+    return buf.getvalue().encode("utf-8"), info
