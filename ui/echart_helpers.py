@@ -5411,6 +5411,11 @@ def build_compare_distribution_option(
             }
         )
 
+    legend_names = [
+        str(s["name"])
+        for s in series
+        if str(s.get("name") or "") and not str(s.get("name") or "").startswith("_")
+    ]
     data_zoom: list[dict[str, Any]] = [{"type": "inside", "xAxisIndex": 0, "filterMode": "none"}]
     if show_slider:
         data_zoom.append(_echart_slider_datazoom(pal, x_axis_index=0, height=18, bottom=6))
@@ -5424,6 +5429,7 @@ def build_compare_distribution_option(
             "top": 4,
             "right": 16,
             "type": "scroll",
+            "data": legend_names,
             "textStyle": {"color": pal["text_muted"], "fontFamily": SANS_FONT, "fontSize": fs["legend"]},
         },
         "tooltip": _nearest_xy_tooltip(

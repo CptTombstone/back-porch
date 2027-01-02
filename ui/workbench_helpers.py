@@ -4191,3 +4191,306 @@ def compute_outliner_min_width(
         "min_width_px": min_width_px,
         "auto_fit_px": auto_fit_px,
     }
+
+
+def _first_run_note_snippet(tc: Mapping[str, Any], *, max_len: int = 28) -> str:
+    """Extract the first non-empty run note snippet from `run_summaries` or `runs`."""
+    runs = tc.get("run_summaries") or tc.get("runs") or ()
+    for rs in runs:
+        if not isinstance(rs, Mapping):
+            continue
+        raw = " ".join(str(rs.get("note") or "").split())
+        if raw:
+            return raw if len(raw) <= max_len else (raw[: max_len - 1].rstrip() + "…")
+    return ""
+
+
+def _concise_case_descriptor(tc: Mapping[str, Any]) -> str:
+    """Build a concise non-empty structured descriptor when no varying pills exist."""
+    bits: list[str] = []
+
+    preset = _extract_case_preset_name(tc)
+    if preset:
+        bits.append(preset)
+
+    scene = str(tc.get("scene_name") or "").strip()
+    if scene:
+        bits.append(scene)
+
+    if not is_empty_pipeline_case(tc):
+        _k, tech_lbl, _tip = _extract_case_tech(tc)
+        if tech_lbl and tech_lbl.lower() not in ("no pipeline tech", "baseline"):
+            bits.append(tech_lbl)
+
+    cap_lbl = _format_cap_pure(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+    if cap_lbl:
+        bits.append(cap_lbl)
+
+    vs_lbl = format_vsync_label(tc.get("tested_v_sync_condition"), tc.get("tested_v_sync_provider"))
+    if vs_lbl:
+        bits.append(vs_lbl)
+
+    drv_raw = str(tc.get("gpu_driver_version") or "").strip()
+    if drv_raw and not bits:
+        bits.append(drv_raw if drv_raw.lower().startswith("drv ") else f"Drv {drv_raw}")
+
+    raw_hz = tc.get("tested_refresh_rate_hz")
+    if raw_hz not in (None, ""):
+        try:
+            hz_txt = f"{float(raw_hz):g}Hz"
+        except (TypeError, ValueError):
+            hz_txt = str(raw_hz).strip()
+        if hz_txt and len(bits) < 2:
+            bits.append(hz_txt)
+
+    return " · ".join(bits[:3])
+
+
+def _case_search_text(
+    tc: Mapping[str, Any],
+    *,
+    cid: int,
+    base_app: str,
+    pills: Sequence[str],
+    fallback_tag: str,
+) -> str:
+    """Build comprehensive lowercase search haystack covering ID, app, pills, cap/sync/tech, and run notes."""
+    cap_str = _format_cap_pure(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+    vs_lbl = format_vsync_label(tc.get("tested_v_sync_condition"), tc.get("tested_v_sync_provider"))
+    vrr_raw = tc.get("tested_vrr_condition")
+    vrr_lbl = "" if vrr_raw is None else ("VRR ON" if bool(vrr_raw) else "VRR OFF")
+    tech_names = [
+        str(st.get("technology_name") or "")
+        for st in (tc.get("tech_stack") or ())
+        if isinstance(st, Mapping)
+    ]
+    runs = tc.get("run_summaries") or tc.get("runs") or ()
+    run_bits: list[str] = []
+    for rs in runs:
+        if not isinstance(rs, Mapping):
+            continue
+        if rs.get("title"):
+            run_bits.append(str(rs["title"]))
+        if rs.get("note"):
+            run_bits.append(str(rs["note"]))
+        if rs.get("author_name"):
+            run_bits.append(str(rs["author_name"]))
+
+    parts = [
+        f"#{cid}",
+        str(cid),
+        base_app,
+        str(tc.get("tested_app") or ""),
+        str(tc.get("project_name") or ""),
+        str(tc.get("author_name") or ""),
+        str(tc.get("app_preset_name") or tc.get("preset_name") or ""),
+        str(tc.get("scene_name") or ""),
+        str(tc.get("display_model") or ""),
+        str(tc.get("gpu_driver_version") or ""),
+        str(tc.get("component_profiles_summary") or ""),
+        cap_str,
+        vs_lbl,
+        vrr_lbl,
+        " ".join(tech_names),
+        " ".join(pills),
+        fallback_tag,
+        " ".join(run_bits),
+    ]
+    return " ".join(p for p in parts if p).lower()
+
+
+def build_compare_case_labels(
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    context_cases: Sequence[Mapping[str, Any]] | None = None,
+    include_case_id: bool = True,
+    include_app_name: bool = True,
+    ref_data: Mapping[str, Any] | None = None,
+    dark_mode: bool = True,
+) -> dict[int, dict[str, Any]]:
+    """Build variance-aware labels, pill lists, subtitles, and search text for Compare & Chart Studio.
+
+    Powered directly by Workbench's `compute_sibling_pill_plan()`:
+    - When `len(cases) >= 2`, diffs across `cases`.
+    - When `len(cases) == 1`, diffs across `context_cases` (e.g. active project) if available,
+      otherwise emits factual single-case pills / concise structured descriptor.
+    - Respects 3-state `fps_cap` (`None` omitted, `0` = `Uncapped`, `> 0` = `Cap N`).
+    - Falls back cleanly to run-note snippet or `Quick · HH:MM` for unresolved identical quick captures,
+      only using `"Baseline"` when explicitly marked `is_baseline` or no other descriptor exists.
+    """
+    unique_cases: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+    for tc in (cases or ()):
+        if not isinstance(tc, Mapping) or tc.get("id") is None:
+            continue
+        cid = int(tc["id"])
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            unique_cases.append(tc)
+
+    if not unique_cases:
+        return {}
+
+    def _normalize_for_planner(tc_in: Mapping[str, Any]) -> Mapping[str, Any]:
+        # Ensure `run_summaries` is populated if caller passed Compare candidates with `runs`
+        if "run_summaries" not in tc_in and isinstance(tc_in.get("runs"), Sequence):
+            return {**tc_in, "run_summaries": tc_in["runs"]}
+        return tc_in
+
+    norm_cases = [_normalize_for_planner(tc) for tc in unique_cases]
+
+    if len(norm_cases) >= 2:
+        plan = compute_sibling_pill_plan(
+            norm_cases,
+            hoisted_dimensions=frozenset(),
+            ref_data=ref_data,
+            dark_mode=dark_mode,
+        )
+    else:
+        single_cid = int(norm_cases[0]["id"])
+        ctx_list = [
+            _normalize_for_planner(c)
+            for c in (context_cases or ())
+            if isinstance(c, Mapping) and c.get("id") is not None
+        ]
+        ctx_ids = {int(c["id"]) for c in ctx_list}
+        if len(ctx_list) >= 2 and single_cid in ctx_ids:
+            plan = compute_sibling_pill_plan(
+                ctx_list,
+                hoisted_dimensions=frozenset(),
+                ref_data=ref_data,
+                dark_mode=dark_mode,
+            )
+            # If the single case had zero varying pills against context, fall back to single-case factual pills
+            if not [
+                p for p in (plan["case_pills"].get(single_cid) or ()) if p.get("category") != "quick_fallback"
+            ]:
+                plan = compute_sibling_pill_plan(
+                    norm_cases,
+                    hoisted_dimensions=frozenset(),
+                    ref_data=ref_data,
+                    dark_mode=dark_mode,
+                )
+        else:
+            plan = compute_sibling_pill_plan(
+                norm_cases,
+                hoisted_dimensions=frozenset(),
+                ref_data=ref_data,
+                dark_mode=dark_mode,
+            )
+
+    out: dict[int, dict[str, Any]] = {}
+    for tc in norm_cases:
+        cid = int(tc["id"])
+        _app_k, base_app = _extract_case_base_app(tc)
+        app_display = base_app if (base_app and base_app != "Unknown App") else ""
+
+        raw_pills = list(plan["case_pills"].get(cid) or ())
+        structured_pill_dicts = [
+            p
+            for p in raw_pills
+            if p.get("category") != "quick_fallback" and str(p.get("text") or "").strip()
+        ]
+        pills = [str(p["text"]).strip() for p in structured_pill_dicts]
+
+        fallback_tag = ""
+        display_pill_dicts = list(structured_pill_dicts)
+        if not pills:
+            note_snip = _first_run_note_snippet(tc)
+            if note_snip:
+                fallback_tag = note_snip
+                display_pill_dicts = [
+                    _make_pill(
+                        note_snip,
+                        "quick_fallback",
+                        "ll-tag-neutral",
+                        css_class="ll-tag ll-tag-neutral italic opacity-85",
+                        slot="note_fallback",
+                    )
+                ]
+            elif str(tc.get("created_via") or "").strip().lower() == "quick_capture":
+                fb_p = build_quick_capture_fallback_pill(tc)
+                if fb_p is not None and str(fb_p.get("text") or "").strip():
+                    fallback_tag = str(fb_p["text"]).strip()
+                    display_pill_dicts = [fb_p]
+            if not fallback_tag:
+                desc = _concise_case_descriptor(tc)
+                if desc:
+                    fallback_tag = desc
+                    display_pill_dicts = [
+                        _make_pill(
+                            desc,
+                            "descriptor",
+                            "ll-tag-neutral",
+                            css_class="ll-tag ll-tag-neutral",
+                            slot="descriptor",
+                        )
+                    ]
+                elif bool(tc.get("is_baseline")) or not app_display:
+                    fallback_tag = "Baseline"
+                    display_pill_dicts = [
+                        _make_pill("Baseline", "descriptor", "ll-tag-neutral", slot="baseline_fallback")
+                    ]
+                else:
+                    fallback_tag = "Baseline"
+                    display_pill_dicts = [
+                        _make_pill("Baseline", "descriptor", "ll-tag-neutral", slot="baseline_fallback")
+                    ]
+
+        tokens = list(pills) if pills else ([fallback_tag] if fallback_tag else [])
+
+        if include_app_name and app_display:
+            body = " · ".join([app_display, *tokens]) if tokens else app_display
+            short_label = f"#{cid} {body}" if include_case_id else body
+        else:
+            if include_case_id:
+                short_label = " · ".join([f"#{cid}", *tokens]) if tokens else f"#{cid}"
+            else:
+                short_label = " · ".join(tokens) if tokens else (app_display or f"#{cid}")
+
+        subtitle = " · ".join([app_display, *tokens]) if app_display else " · ".join(tokens)
+        search_text = _case_search_text(
+            tc,
+            cid=cid,
+            base_app=app_display,
+            pills=pills,
+            fallback_tag=fallback_tag,
+        )
+
+        out[cid] = {
+            "case_id": cid,
+            "app_name": app_display,
+            "pills": pills,
+            "pill_dicts": display_pill_dicts,
+            "fallback_tag": fallback_tag,
+            "short_label": short_label,
+            "subtitle": subtitle,
+            "search_text": search_text,
+        }
+    return out
+
+
+def format_compare_run_label(
+    case_label_info: Mapping[str, Any] | None,
+    run_index: int,
+    *,
+    case_id: int | None = None,
+    run_note: str | None = None,
+    project_name: str | None = None,
+    author_name: str | None = None,
+) -> str:
+    """Format a Compare label for an individual RUN preserving its resolved case identity + Run N."""
+    base = str((case_label_info or {}).get("short_label") or "").strip()
+    if not base:
+        base = f"#{int(case_id)}" if case_id is not None else "Case"
+    lbl = f"{base} · Run {int(run_index)}"
+    note_clean = " ".join(str(run_note or "").split())
+    if note_clean:
+        snip = note_clean if len(note_clean) <= 24 else (note_clean[:23].rstrip() + "…")
+        if snip.lower() not in base.lower():
+            lbl = f"{lbl} ({snip})"
+    if project_name:
+        lbl += f" [{project_name}]"
+    if author_name:
+        lbl += f" ({author_name})"
+    return lbl

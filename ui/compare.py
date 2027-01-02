@@ -39,16 +39,18 @@ from ui.echart_helpers import (
 from ui.helpers import (
     build_author_filter_options,
     current_client,
-    fg_title,
     fmt,
     format_compact_count,
     matches_author_filter,
-    render_pipeline_tech_tags,
     safe_notify,
     segmented_toggle,
 )
 from ui.refresh_coalescer import guard_refreshable
 from ui.sc_telemetry_views import format_sc_meta_tooltip, open_sc_series_dialog
+from ui.workbench_helpers import (
+    build_compare_case_labels,
+    format_compare_run_label,
+)
 
 
 _MAX_TRAY_ITEMS = 10
@@ -107,48 +109,41 @@ def _format_count_short(n: int) -> str:
     return format_compact_count(n)
 
 
+def _render_compare_pills(pill_dicts: list[dict[str, Any]]) -> None:
+    """Render compact variance-aware pills matching Workbench Outliner card styling."""
+    if not pill_dicts:
+        return
+    with ui.row().classes("items-center gap-1 flex-wrap"):
+        for p in pill_dicts:
+            cls = str(p.get("css_class") or f"ll-tag {p.get('tone') or 'll-tag-neutral'}")
+            sty = str(p.get("css_style") or "")
+            lbl = ui.label(str(p.get("text") or "")).classes(cls)
+            if sty:
+                lbl.style(sty)
+            if p.get("tooltip"):
+                lbl.tooltip(str(p["tooltip"]))
+
+
 def _build_case_label(
     tc: dict[str, Any],
     *,
+    context_cases: list[dict[str, Any]] | None = None,
     include_project: bool = False,
     include_author: bool = False,
+    ref_data: dict[str, Any] | None = None,
+    dark_mode: bool = True,
 ) -> str:
-    app = str(tc.get("tested_app") or "").strip()
-    short_app = app.split("(")[0].strip() if app else ""
-    app_ver = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
-    sc_name = str(tc.get("scene_name") or "").strip()
-    cp_summary = str(tc.get("component_profiles_summary") or "").strip()
-    res_p = tc.get("resolved_profiles") if isinstance(tc.get("resolved_profiles"), dict) else {}
-    eff_ram = (res_p.get("effective") or {}).get("ram_mts")
-    nom_ram = (res_p.get("nominal") or {}).get("ram_mts")
-    if eff_ram and nom_ram and eff_ram != nom_ram:
-        cp_summary = f"{cp_summary} (Eff {eff_ram} MT/s)" if cp_summary else f"Eff {eff_ram} MT/s"
-    ht_badge = cp_summary
-    ups_stages = upscaling_stages_for_case(tc)
-    ups_txt = " + ".join(format_upscaling_stage_label(s) for s in ups_stages) if ups_stages else ""
-    fg_txt = fg_title(tc)
-
-    ov = parse_json_dict(tc.get("setting_overrides_json"))
-    ov_tokens = [format_setting_token(k, v) for k, v in sorted(ov.items())]
-
-    parts: list[str] = [f"#{tc['id']}"]
-    if short_app:
-        parts.append(f"{short_app} v{app_ver}" if app_ver else short_app)
-    elif app_ver:
-        parts.append(f"v{app_ver}")
-    if sc_name:
-        parts.append(sc_name)
-    if ht_badge:
-        parts.append(ht_badge)
-
-    if ups_txt:
-        parts.append(ups_txt)
-    if fg_txt != "Baseline" or (not ups_txt and not ov_tokens and not ht_badge):
-        parts.append(fg_txt)
-    if ov_tokens:
-        parts.append(" · ".join(ov_tokens[:3]))
-
-    base = f"{parts[0]} {' · '.join(parts[1:])}" if len(parts) > 1 else parts[0]
+    """Build variance-aware case label via shared `build_compare_case_labels()`."""
+    cid = int(tc["id"])
+    lbl_map = build_compare_case_labels(
+        [tc],
+        context_cases=context_cases,
+        include_case_id=True,
+        include_app_name=True,
+        ref_data=ref_data,
+        dark_mode=dark_mode,
+    )
+    base = str((lbl_map.get(cid) or {}).get("short_label") or f"#{cid}")
     if include_project and tc.get("project_name"):
         base += f" [{tc['project_name']}]"
     if include_author and tc.get("author_name"):
@@ -185,6 +180,9 @@ def add_item_to_compare_tray(
     case_meta: dict[str, Any] | None = None,
     sublabel: str = "",
     project_name: str = "",
+    run_index: int | None = None,
+    run_note: str | None = None,
+    custom_label: str = "",
 ) -> tuple[bool, str]:
     """Append a Case or Run to the persistent Compare tray (deduplicated, capped at 10 items)."""
     cs = ensure_compare_state(ui_state, ui_state.get("project_id"))
@@ -193,7 +191,7 @@ def add_item_to_compare_tray(
     for existing in tray:
         if (existing["kind"], int(existing["id"])) == key:
             existing["visible"] = True
-            return False, f"{label} is already in Compare"
+            return False, f"{existing.get('label') or label} is already in Compare"
     if len(tray) >= _MAX_TRAY_ITEMS:
         return False, f"Compare tray is full (max {_MAX_TRAY_ITEMS} items)"
 
@@ -202,9 +200,12 @@ def add_item_to_compare_tray(
             "kind": key[0],
             "id": key[1],
             "label": label,
+            "custom_label": str(custom_label or "").strip(),
             "sublabel": sublabel,
             "project_name": project_name,
             "case_meta": dict(case_meta) if isinstance(case_meta, dict) else None,
+            "run_index": int(run_index) if run_index is not None else None,
+            "run_note": str(run_note or "").strip() if run_note else "",
             "visible": True,
             "custom_color": "",
         }
@@ -247,7 +248,114 @@ def render_compare_tab(
     def _resolved_tray_colors() -> list[str]:
         return assign_compare_tray_colors(cs["tray"], dark_mode=dark_mode)
 
+    def _sync_tray_labels() -> None:
+        """Recompute variance-aware labels across the active tray (preserving explicit custom_label)."""
+        tray: list[dict[str, Any]] = cs["tray"]
+        if not tray:
+            return
+        cands_by_id: dict[int, dict[str, Any]] = {
+            int(c["id"]): c for c in (view_state.get("candidates") or ()) if c.get("id") is not None
+        }
+        run_info_by_rid: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+        for c in cands_by_id.values():
+            for r in (c.get("runs") or ()):
+                if r.get("id") is not None:
+                    run_info_by_rid[int(r["id"])] = (c, r)
+
+        tray_cases: list[dict[str, Any]] = []
+        seen_cids: set[int] = set()
+        resolved_meta_per_item: list[tuple[dict[str, Any] | None, dict[str, Any] | None]] = []
+        for item in tray:
+            kind = str(item.get("kind") or "case").lower()
+            iid = int(item["id"])
+            tc_meta = item.get("case_meta") if isinstance(item.get("case_meta"), dict) else None
+            r_obj: dict[str, Any] | None = None
+            if kind == "case" and iid in cands_by_id:
+                tc_meta = cands_by_id[iid]
+                item["case_meta"] = dict(tc_meta)
+            elif kind == "run" and iid in run_info_by_rid:
+                tc_meta, r_obj = run_info_by_rid[iid]
+                item["case_meta"] = dict(tc_meta)
+                if item.get("run_index") is None and r_obj.get("index") is not None:
+                    item["run_index"] = int(r_obj["index"])
+                if not item.get("run_note") and r_obj.get("note"):
+                    item["run_note"] = str(r_obj["note"]).strip()
+            elif tc_meta is not None and tc_meta.get("id") is not None and int(tc_meta["id"]) in cands_by_id:
+                tc_meta = cands_by_id[int(tc_meta["id"])]
+                item["case_meta"] = dict(tc_meta)
+            resolved_meta_per_item.append((tc_meta, r_obj))
+            if tc_meta is not None and tc_meta.get("id") is not None:
+                cid = int(tc_meta["id"])
+                if cid not in seen_cids:
+                    seen_cids.add(cid)
+                    tray_cases.append(tc_meta)
+
+        if not tray_cases:
+            return
+
+        ctx_cases = view_state.get("candidates") or None
+        lbl_map = build_compare_case_labels(
+            tray_cases,
+            context_cases=ctx_cases,
+            include_case_id=True,
+            include_app_name=True,
+            ref_data=ref_meta,
+            dark_mode=dark_mode,
+        )
+        proj_names = {
+            str(it.get("project_name") or (m.get("project_name") if m else "") or "").strip()
+            for it, (m, _r) in zip(tray, resolved_meta_per_item)
+        }
+        proj_names.discard("")
+        multi_proj_tray = len(proj_names) > 1
+
+        for item, (tc_meta, r_obj) in zip(tray, resolved_meta_per_item):
+            if str(item.get("custom_label") or "").strip():
+                item["label"] = str(item["custom_label"]).strip()
+                continue
+            if tc_meta is None or tc_meta.get("id") is None:
+                continue
+            cid = int(tc_meta["id"])
+            info = lbl_map.get(cid)
+            if not info:
+                continue
+            p_name = str(item.get("project_name") or tc_meta.get("project_name") or "").strip() if multi_proj_tray else ""
+            auth_name = (
+                str((r_obj or {}).get("author_name") or tc_meta.get("author_name") or "").strip()
+                if is_multi_author
+                else ""
+            )
+            if str(item.get("kind") or "case").lower() == "run":
+                r_idx = item.get("run_index")
+                if r_idx is None and r_obj is not None and r_obj.get("index") is not None:
+                    r_idx = int(r_obj["index"])
+                r_note = item.get("run_note") or ((r_obj or {}).get("note") if r_obj else None)
+                if r_idx is not None:
+                    item["label"] = format_compare_run_label(
+                        info,
+                        int(r_idx),
+                        case_id=cid,
+                        run_note=r_note,
+                        project_name=p_name or None,
+                        author_name=auth_name or None,
+                    )
+                else:
+                    lbl = f"{info['short_label']} · Run #{int(item['id'])}"
+                    if p_name:
+                        lbl += f" [{p_name}]"
+                    if auth_name:
+                        lbl += f" ({auth_name})"
+                    item["label"] = lbl
+            else:
+                lbl = str(info["short_label"])
+                if p_name:
+                    lbl += f" [{p_name}]"
+                if auth_name:
+                    lbl += f" ({auth_name})"
+                item["label"] = lbl
+
     def _build_compare_items() -> list[CompareItem]:
+        _sync_tray_labels()
         colors = _resolved_tray_colors()
         out: list[CompareItem] = []
         for item, clr in zip(cs["tray"], colors):
@@ -306,7 +414,14 @@ def render_compare_tab(
             return
         view_state["candidates"] = cands
         view_state["picker_loading"] = False
+        prev_labels = [str(it.get("label") or "") for it in cs["tray"]]
+        _sync_tray_labels()
+        new_labels = [str(it.get("label") or "") for it in cs["tray"]]
         _refresh_picker()
+        if prev_labels != new_labels:
+            _refresh_tray()
+            if cs["tray"]:
+                _trigger_chart_reload()
 
     async def _load_active_chart() -> None:
         view_state["chart_seq"] += 1
@@ -668,6 +783,13 @@ def render_compare_tab(
                     p_filter = str(cs.get("picker_filter") or "all")
                     multi_proj = cs.get("picker_scope") == "all"
                     expanded: set[int] = cs["expanded_cases"]
+                    lib_labels = build_compare_case_labels(
+                        cands,
+                        include_case_id=True,
+                        include_app_name=True,
+                        ref_data=ref_meta,
+                        dark_mode=dark_mode,
+                    )
 
                     with ui.element("div").classes("flex flex-col gap-1.5 w-full"):
                         for tc in cands:
@@ -675,11 +797,12 @@ def render_compare_tab(
                             is_exp = (cid in expanded) or (p_filter == "runs")
                             case_in_tray = ("case", cid) in tray_keys
                             runs_list = tc.get("runs") or []
-                            case_lbl = _build_case_label(
-                                tc,
-                                include_project=multi_proj,
-                                include_author=is_multi_author,
-                            )
+                            c_lbl_info = lib_labels.get(cid) or {}
+                            case_lbl = str(c_lbl_info.get("short_label") or f"#{cid}")
+                            if multi_proj and tc.get("project_name"):
+                                case_lbl += f" [{tc['project_name']}]"
+                            if is_multi_author and tc.get("author_name"):
+                                case_lbl += f" ({tc['author_name']})"
                             case_sub = _build_tray_sublabel(
                                 "case",
                                 run_count=len(runs_list),
@@ -703,6 +826,7 @@ def render_compare_tab(
                                     sublabel=sub,
                                     project_name=str(meta.get("project_name") or ""),
                                 )
+                                _sync_tray_labels()
                                 safe_notify(msg, client=client, type="positive" if added else "info")
                                 _refresh_picker()
                                 _refresh_tray()
@@ -721,7 +845,7 @@ def render_compare_tab(
 
                                             ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
                                             with ui.element("div").classes("flex-1 min-w-0 overflow-hidden"):
-                                                render_pipeline_tech_tags(tc, dark_mode=dark_mode)
+                                                _render_compare_pills(list(c_lbl_info.get("pill_dicts") or ()))
 
                                             ui.button(
                                                 icon="check" if case_in_tray else "add",
@@ -732,7 +856,7 @@ def render_compare_tab(
                                             ).tooltip("In tray" if case_in_tray else "Add Case (aggregate) to Compare")
 
                                         with ui.row().classes("w-full items-center justify-between gap-1 pl-5 flex-nowrap"):
-                                            app_txt = str(tc.get("tested_app") or "").split("(")[0].strip()
+                                            app_txt = str(c_lbl_info.get("app_name") or tc.get("tested_app") or "").split("(")[0].strip()
                                             if multi_proj:
                                                 app_txt = f"{tc['project_name']} · {app_txt}"
                                             ui.label(app_txt).classes(
@@ -754,31 +878,15 @@ def render_compare_tab(
                                         for r in runs_list:
                                             rid = int(r["id"])
                                             run_in_tray = ("run", rid) in tray_keys
-                                            ups_stages = upscaling_stages_for_case(tc)
-                                            ups_txt = " + ".join(format_upscaling_stage_label(s) for s in ups_stages) if ups_stages else ""
-                                            ov = parse_json_dict(tc.get("setting_overrides_json"))
-                                            ov_txt = " · ".join(format_setting_token(k, v) for k, v in sorted(ov.items())[:2])
-                                            run_bits = [f"#{cid} R{r['index']}"]
-                                            app_ver_r = str(tc.get("app_version_label") or tc.get("app_version") or "").strip()
-                                            if app_ver_r:
-                                                run_bits.append(f"v{app_ver_r}")
-                                            sc_name_r = str(tc.get("scene_name") or "").strip()
-                                            if sc_name_r:
-                                                run_bits.append(sc_name_r)
-                                            if ups_txt:
-                                                run_bits.append(ups_txt)
-                                            fg_r = fg_title(tc)
-                                            if fg_r != "Baseline" or (not ups_txt and not ov_txt):
-                                                run_bits.append(fg_r)
-                                            if ov_txt:
-                                                run_bits.append(ov_txt)
-                                            run_lbl = " · ".join(run_bits)
-                                            if multi_proj:
-                                                run_lbl += f" [{tc['project_name']}]"
-                                            if is_multi_author:
-                                                r_aname = str(r.get("author_name") or tc.get("author_name") or "").strip()
-                                                if r_aname:
-                                                    run_lbl += f" ({r_aname})"
+                                            r_aname = str(r.get("author_name") or tc.get("author_name") or "").strip() if is_multi_author else ""
+                                            run_lbl = format_compare_run_label(
+                                                c_lbl_info,
+                                                int(r["index"]),
+                                                case_id=cid,
+                                                run_note=r.get("note"),
+                                                project_name=str(tc.get("project_name") or "") if multi_proj else None,
+                                                author_name=r_aname or None,
+                                            )
                                             run_sub = _build_tray_sublabel(
                                                 "run",
                                                 osltt_shots=int(r.get("osltt_shots") or 0),
@@ -791,6 +899,8 @@ def render_compare_tab(
                                                 lbl: str = run_lbl,
                                                 sub: str = run_sub,
                                                 meta: dict[str, Any] = tc,
+                                                r_idx: int = int(r["index"]),
+                                                r_nt: str = str(r.get("note") or ""),
                                             ) -> None:
                                                 added, msg = add_item_to_compare_tray(
                                                     ui_state,
@@ -800,7 +910,10 @@ def render_compare_tab(
                                                     case_meta=meta,
                                                     sublabel=sub,
                                                     project_name=str(meta.get("project_name") or ""),
+                                                    run_index=r_idx,
+                                                    run_note=r_nt,
                                                 )
+                                                _sync_tray_labels()
                                                 safe_notify(msg, client=client, type="positive" if added else "info")
                                                 _refresh_picker()
                                                 _refresh_tray()
@@ -813,7 +926,11 @@ def render_compare_tab(
                                                         ui.label(f"{fmt(r['geomean'], 1)} ms").classes("ll-text font-semibold shrink-0")
                                                     if r.get("has_waveforms"):
                                                         ui.icon("waves", size="11px").classes("ll-text-positive shrink-0")
-                                                    ui.label(run_sub).classes("text-[0.64rem] ll-text-subtle truncate")
+                                                    r_note_s = " ".join(str(r.get("note") or "").split())
+                                                    if r_note_s:
+                                                        ui.label(r_note_s).classes("text-[0.64rem] ll-text-muted italic truncate").tooltip(r_note_s)
+                                                    else:
+                                                        ui.label(run_sub).classes("text-[0.64rem] ll-text-subtle truncate")
 
                                                 ui.button(
                                                     icon="check" if run_in_tray else "add",
@@ -1152,6 +1269,7 @@ def render_compare_tab(
         # ---------------------------------------------------------------------
         @ui.refreshable
         def tray_panel() -> None:
+            _sync_tray_labels()
             tray: list[dict[str, Any]] = cs["tray"]
             colors = _resolved_tray_colors()
 
@@ -1193,6 +1311,7 @@ def render_compare_tab(
                                 def _remove_item(i: int = idx) -> None:
                                     if 0 <= i < len(tray):
                                         tray.pop(i)
+                                        _sync_tray_labels()
                                         _refresh_picker()
                                         _refresh_tray()
                                         _trigger_chart_reload()

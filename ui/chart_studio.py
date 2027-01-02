@@ -42,6 +42,7 @@ from ui.chart_renderers import (
     pick_waterfall_case,
 )
 from ui.helpers import bar_color_for_case, current_client, fg_title, is_case_measured, safe_notify
+from ui.workbench_helpers import build_compare_case_labels
 
 
 _FACET_SPECS = [
@@ -508,11 +509,20 @@ def render_chart_studio_workspace(
         return sort_cases([c for c in get_filtered_cases() if c["id"] not in state["excluded_ids"]])
 
     def _waterfall_case_options(chosen: list[dict[str, Any]]) -> dict[int, str]:
+        lbl_map = build_compare_case_labels(
+            chosen,
+            context_cases=cases,
+            include_case_id=True,
+            include_app_name=False,
+            ref_data=ref_data,
+        )
         opts: dict[int, str] = {}
         for c in chosen:
+            cid = int(c["id"])
             bd = c.get("pipeline_breakdown")
             tag = _BD_BADGE.get(bd["mode"], "") if bd else "no data"
-            opts[c["id"]] = f"#{c['id']} {fg_title(c)} [{tag}]"
+            short = str((lbl_map.get(cid) or {}).get("short_label") or f"#{cid} {fg_title(c)}")
+            opts[cid] = f"{short} [{tag}]"
         return opts
 
     def _props_cases_for_mode(chosen: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1504,6 +1514,13 @@ def render_chart_studio_workspace(
                         ui.label("No test cases match the active filters.").classes("text-xs ll-text-warning py-2")
                         return
 
+                    studio_lbl_map = build_compare_case_labels(
+                        filtered,
+                        context_cases=cases,
+                        include_case_id=True,
+                        include_app_name=False,
+                        ref_data=ref_data,
+                    )
                     with ui.column().classes("w-full gap-0"):
                         for tc in filtered:
                             cid = tc["id"]
@@ -1515,6 +1532,7 @@ def render_chart_studio_workspace(
                             )
                             bd = tc.get("pipeline_breakdown")
                             bd_tag = _BD_BADGE.get(bd["mode"], "") if bd else ""
+                            cb_short = str((studio_lbl_map.get(int(cid)) or {}).get("short_label") or f"#{cid} {fg_title(tc)}")
 
                             with ui.column().classes("w-full py-2 ll-divider-b last:border-b-0 gap-1.5"):
                                 with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
@@ -1523,7 +1541,7 @@ def render_chart_studio_workspace(
                                         _sync()
 
                                     cb_el = ui.checkbox(
-                                        f"#{cid} {fg_title(tc)} ({m_str})", value=included, on_change=on_toggle
+                                        f"{cb_short} ({m_str})", value=included, on_change=on_toggle
                                     ).props("dense").classes("text-xs ll-text min-w-0 truncate")
                                     if cfg.chart_type == "pareto":
                                         pt_tip = build_pareto_point_tooltip(

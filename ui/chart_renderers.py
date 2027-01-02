@@ -25,6 +25,7 @@ from analysis.invariants import (
     denoiser_stages_for_case,
     fg_stages_or_fallback,
     format_upscaling_stage_label,
+    format_vsync_label,
     short_tech_pill_name,
     upscaling_stages_for_case,
 )
@@ -645,8 +646,21 @@ def case_label_lines(
                 setting_tokens.append(format_setting_token(sk, sv))
 
     base_fg = fg_title(tc)
+    cap_varies_txt = (
+        format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+        if ("cap" not in common_set and tc.get("tested_framerate_cap") is not None)
+        else ""
+    )
+    vsync_varies_txt = (
+        format_vsync_label(tc.get("tested_v_sync_condition"), tc.get("tested_v_sync_provider"))
+        if ("vsync" not in common_set and tc.get("tested_v_sync_condition"))
+        else ""
+    )
+    has_other_distinguishing = bool(
+        ups_txt or den_txt or setting_tokens or cap_varies_txt or vsync_varies_txt
+    )
     lines: list[str] = []
-    if base_fg != "Baseline" or (not ups_txt and not setting_tokens):
+    if base_fg != "Baseline" or bool(tc.get("is_baseline")) or not has_other_distinguishing:
         lines.append(base_fg)
     if ups_txt:
         lines.append(ups_txt)
@@ -721,8 +735,10 @@ def case_label_lines(
         lines.append(str(tc["tested_latency_reduction_tech"]))
     if "input_stimulus" not in common_set:
         lines.append(stimulus_label(tc.get("input_stimulus"), tc.get("input_action")))
-    if "cap" not in common_set and tc.get("tested_framerate_cap") and tc["tested_framerate_cap"] > 0:
-        lines.append(format_cap(tc["tested_framerate_cap"], tc.get("tested_framerate_cap_provider")))
+    if cap_varies_txt:
+        lines.append(cap_varies_txt)
+    if vsync_varies_txt:
+        lines.append(vsync_varies_txt)
     if "tested_app" not in common_set:
         lines.append(str(tc["tested_app"]))
     author_nm = str(tc.get("author_name") or "").strip()
