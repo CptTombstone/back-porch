@@ -1394,8 +1394,10 @@ def _load_hw_and_ft_for_runs(
                 "source_priority": 1,
                 "avg_ms_between_presents": pres,
                 "p99_ms_between_presents": p_ft.get("p99_ms_between_presents"),
+                "p999_ms_between_presents": p_ft.get("p999_ms_between_presents"),
                 "avg_ms_between_display_change": p_ft.get("avg_ms_between_display_change"),
                 "p99_ms_between_display_change": p_ft.get("p99_ms_between_display_change"),
+                "p999_ms_between_display_change": p_ft.get("p999_ms_between_display_change"),
                 "avg_gpu_busy_ms": gpu_b,
                 "avg_gpu_busy_pct": busy_pct,
                 "avg_ms_gpu_wait": p_ft.get("avg_ms_gpu_wait"),
@@ -1423,8 +1425,10 @@ def _load_hw_and_ft_for_runs(
                 "source_priority": 2,
                 "avg_ms_between_presents": pres,
                 "p99_ms_between_presents": c_ft.get("p99_ms_between_presents"),
+                "p999_ms_between_presents": c_ft.get("p999_ms_between_presents"),
                 "avg_ms_between_display_change": c_ft.get("avg_ms_between_display_change"),
                 "p99_ms_between_display_change": c_ft.get("p99_ms_between_display_change"),
+                "p999_ms_between_display_change": c_ft.get("p999_ms_between_display_change"),
                 "avg_gpu_busy_ms": gpu_b,
                 "avg_gpu_busy_pct": busy_pct,
                 "avg_ms_cpu_busy": c_ft.get("avg_ms_cpu_busy"),
@@ -4096,6 +4100,8 @@ def list_test_cases_with_stats(
             pres_vals: list[float] = []
             p99_disp_vals: list[float] = []
             p99_pres_vals: list[float] = []
+            p999_disp_vals: list[float] = []
+            p999_pres_vals: list[float] = []
             active_vals: list[float] = []
             busy_pct_vals: list[float] = []
             for rm in c_runs:
@@ -4111,6 +4117,8 @@ def list_test_cases_with_stats(
                 r_pres = ft.get("avg_ms_between_presents") if (ft and ft.get("avg_ms_between_presents") is not None and float(ft["avg_ms_between_presents"]) > 0) else None
                 r_p99_disp = ft.get("p99_ms_between_display_change") if (ft and ft.get("p99_ms_between_display_change") is not None and float(ft["p99_ms_between_display_change"]) > 0) else None
                 r_p99_pres = ft.get("p99_ms_between_presents") if (ft and ft.get("p99_ms_between_presents") is not None and float(ft["p99_ms_between_presents"]) > 0) else None
+                r_p999_disp = ft.get("p999_ms_between_display_change") if (ft and ft.get("p999_ms_between_display_change") is not None and float(ft["p999_ms_between_display_change"]) > 0) else None
+                r_p999_pres = ft.get("p999_ms_between_presents") if (ft and ft.get("p999_ms_between_presents") is not None and float(ft["p999_ms_between_presents"]) > 0) else None
                 r_act = ft.get("avg_gpu_busy_ms") if (ft and ft.get("avg_gpu_busy_ms") is not None and float(ft["avg_gpu_busy_ms"]) > 0) else None
                 r_bpct = ft.get("avg_gpu_busy_pct") if ft else None
 
@@ -4132,6 +4140,10 @@ def list_test_cases_with_stats(
                     p99_disp_vals.append(float(r_p99_disp))
                 if r_p99_pres is not None:
                     p99_pres_vals.append(float(r_p99_pres))
+                if r_p999_disp is not None:
+                    p999_disp_vals.append(float(r_p999_disp))
+                if r_p999_pres is not None:
+                    p999_pres_vals.append(float(r_p999_pres))
                 if r_act is not None:
                     active_vals.append(float(r_act))
                 if r_bpct is not None:
@@ -4152,6 +4164,8 @@ def list_test_cases_with_stats(
                         "avg_present_ms": r_pres,
                         "p99_disp_ms": r_p99_disp,
                         "p99_present_ms": r_p99_pres,
+                        "p999_disp_ms": r_p999_disp,
+                        "p999_present_ms": r_p999_pres,
                         "avg_gpu_active_ms": r_act,
                         "avg_gpu_busy_pct": r_bpct,
                     }
@@ -4160,10 +4174,14 @@ def list_test_cases_with_stats(
             avg_pres_case = (sum(pres_vals) / len(pres_vals)) if pres_vals else None
             p99_disp_case = (sum(p99_disp_vals) / len(p99_disp_vals)) if p99_disp_vals else None
             p99_pres_case = (sum(p99_pres_vals) / len(p99_pres_vals)) if p99_pres_vals else None
+            p999_disp_case = (sum(p999_disp_vals) / len(p999_disp_vals)) if p999_disp_vals else None
+            p999_pres_case = (sum(p999_pres_vals) / len(p999_pres_vals)) if p999_pres_vals else None
             eff_ft_case = avg_disp_case if avg_disp_case is not None else avg_pres_case
             eff_p99_case = p99_disp_case if p99_disp_case is not None else p99_pres_case
+            eff_p999_case = p999_disp_case if p999_disp_case is not None else p999_pres_case
             avg_fps_case = (1000.0 / eff_ft_case) if (eff_ft_case is not None and eff_ft_case > 0.0) else None
             p1_low_case = (1000.0 / eff_p99_case) if (eff_p99_case is not None and eff_p99_case > 0.0) else None
+            p01_low_case = (1000.0 / eff_p999_case) if (eff_p999_case is not None and eff_p999_case > 0.0) else None
             avg_pwr_case = (sum(pwr_vals) / len(pwr_vals)) if pwr_vals else None
             fps_per_w_case = (
                 (avg_fps_case / avg_pwr_case)
@@ -4181,10 +4199,14 @@ def list_test_cases_with_stats(
                 "avg_present_ms": avg_pres_case,
                 "p99_disp_ms": p99_disp_case,
                 "p99_present_ms": p99_pres_case,
+                "p999_disp_ms": p999_disp_case,
+                "p999_present_ms": p999_pres_case,
                 "avg_ft_ms": eff_ft_case,
                 "p99_ft_ms": eff_p99_case,
+                "p999_ft_ms": eff_p999_case,
                 "avg_fps": avg_fps_case,
                 "p1_low_fps": p1_low_case,
+                "p01_low_fps": p01_low_case,
                 "fps_per_watt": fps_per_w_case,
                 "avg_gpu_active_ms": (sum(active_vals) / len(active_vals)) if active_vals else None,
                 "avg_gpu_busy_pct": (sum(busy_pct_vals) / len(busy_pct_vals)) if busy_pct_vals else None,
@@ -4273,10 +4295,16 @@ def list_test_cases_with_stats(
             r_p99_disp = float(r_p99_disp) if (r_p99_disp is not None and float(r_p99_disp) > 0) else None
             r_p99_pres = r_ft_d.get("p99_ms_between_presents")
             r_p99_pres = float(r_p99_pres) if (r_p99_pres is not None and float(r_p99_pres) > 0) else None
+            r_p999_disp = r_ft_d.get("p999_ms_between_display_change")
+            r_p999_disp = float(r_p999_disp) if (r_p999_disp is not None and float(r_p999_disp) > 0) else None
+            r_p999_pres = r_ft_d.get("p999_ms_between_presents")
+            r_p999_pres = float(r_p999_pres) if (r_p999_pres is not None and float(r_p999_pres) > 0) else None
             r_eff_ft = r_disp_ms if r_disp_ms is not None else r_pres_ms
             r_eff_p99 = r_p99_disp if r_p99_disp is not None else r_p99_pres
+            r_eff_p999 = r_p999_disp if r_p999_disp is not None else r_p999_pres
             r_avg_fps = (1000.0 / r_eff_ft) if (r_eff_ft is not None and r_eff_ft > 0) else None
             r_p1_low = (1000.0 / r_eff_p99) if (r_eff_p99 is not None and r_eff_p99 > 0) else None
+            r_p01_low = (1000.0 / r_eff_p999) if (r_eff_p999 is not None and r_eff_p999 > 0) else None
             r_gpu_w = r_hw_d.get("avg_gpu_power_w")
             r_gpu_w = float(r_gpu_w) if (r_gpu_w is not None and float(r_gpu_w) > 0) else None
             r_fps_per_w = (r_avg_fps / r_gpu_w) if (r_avg_fps is not None and r_gpu_w is not None) else None
@@ -4312,10 +4340,14 @@ def list_test_cases_with_stats(
                     "avg_present_ms": r_pres_ms,
                     "p99_disp_ms": r_p99_disp,
                     "p99_present_ms": r_p99_pres,
+                    "p999_disp_ms": r_p999_disp,
+                    "p999_present_ms": r_p999_pres,
                     "avg_ft_ms": r_eff_ft,
                     "p99_ft_ms": r_eff_p99,
+                    "p999_ft_ms": r_eff_p999,
                     "avg_fps": r_avg_fps,
                     "p1_low_fps": r_p1_low,
+                    "p01_low_fps": r_p01_low,
                     "avg_gpu_power_w": r_gpu_w,
                     "fps_per_watt": r_fps_per_w,
                     "mj_per_frame": r_mj_frame,
@@ -5450,6 +5482,168 @@ def _persist_frametime_series_conn(
         ),
     )
     return True
+
+
+def _p999_from_blob(blob: bytes | None, encoding: str | None) -> float | None:
+    if not blob:
+        return None
+    arr = decode_float32_series(blob, str(encoding or FRAMETIME_SERIES_ENCODING))
+    if arr.size == 0:
+        return None
+    valid = arr[np.isfinite(arr) & (arr > 0.0) & (arr < 10_000.0)]
+    if valid.size == 0:
+        return None
+    p999 = float(np.percentile(valid, 99.9))
+    return p999 if (math.isfinite(p999) and p999 > 0.0) else None
+
+
+def hydrate_cases_p01_low_fps(cases: Sequence[dict[str, Any]]) -> bool:
+    """Lazily compute and backfill 0.1% Low FPS (P99.9 frametime) for cases missing summary P99.9.
+
+    Intended to be called from worker threads (e.g. Chart Studio inside ``run.io_bound``),
+    never from hot-path listing queries. Backfills ``p999_ms_between_display_change`` and
+    ``p999_ms_between_presents`` onto ``sat_pm_frametime`` / ``sat_cfx_frametime`` once so
+    subsequent hot-path loads have ``p01_low_fps`` immediately with zero BLOB decoding.
+    """
+    missing_cases: dict[int, dict[str, Any]] = {}
+    for tc in cases:
+        if not isinstance(tc, dict):
+            continue
+        if (
+            tc.get("p01_low_fps") is not None
+            or tc.get("p999_disp_ms") is not None
+            or tc.get("p999_ft_ms") is not None
+            or tc.get("p999_present_ms") is not None
+        ):
+            continue
+        cid = tc.get("id")
+        if cid is None:
+            continue
+        try:
+            missing_cases[int(cid)] = tc
+        except (TypeError, ValueError):
+            continue
+    if not missing_cases:
+        return False
+
+    case_ids = sorted(missing_cases.keys())
+    updated_any = False
+    with get_connection() as conn:
+        pm_cols = set(table_columns(conn, "sat_pm_frametime"))
+        cfx_cols = set(table_columns(conn, "sat_cfx_frametime"))
+        has_pm_p999 = "p999_ms_between_display_change" in pm_cols
+        has_cfx_p999 = "p999_ms_between_display_change" in cfx_cols
+        pm_sel = (
+            "pm.p999_ms_between_display_change AS pm_p999_disp, pm.p999_ms_between_presents AS pm_p999_pres"
+            if has_pm_p999
+            else "NULL AS pm_p999_disp, NULL AS pm_p999_pres"
+        )
+        cfx_sel = (
+            "cfx.p999_ms_between_display_change AS cfx_p999_disp, cfx.p999_ms_between_presents AS cfx_p999_pres"
+            if has_cfx_p999
+            else "NULL AS cfx_p999_disp, NULL AS cfx_p999_pres"
+        )
+
+        ph = ", ".join("?" for _ in case_ids)
+        rows = conn.execute(
+            f"""
+            SELECT
+                tr.test_case_id,
+                tr.id AS test_run_id,
+                hc.id AS capture_id,
+                hc.source_system,
+                s.encoding,
+                s.presents_blob,
+                s.display_blob,
+                {pm_sel},
+                {cfx_sel}
+            FROM test_run tr
+            JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            LEFT JOIN sat_frametime_series s ON s.capture_id = hc.id
+            LEFT JOIN sat_pm_frametime pm ON pm.capture_id = hc.id AND hc.source_system = 'PRESENTMON'
+            LEFT JOIN sat_cfx_frametime cfx ON cfx.capture_id = hc.id AND hc.source_system = 'CAPFRAMEX'
+            WHERE tr.test_case_id IN ({ph})
+              AND hc.source_system IN ('PRESENTMON', 'CAPFRAMEX')
+            ORDER BY tr.test_case_id ASC, tr.id ASC,
+                     CASE WHEN hc.source_system = 'PRESENTMON' THEN 0 ELSE 1 END ASC,
+                     hc.id DESC;
+            """,
+            case_ids,
+        ).fetchall()
+
+        per_case_disp: dict[int, list[float]] = defaultdict(list)
+        per_case_pres: dict[int, list[float]] = defaultdict(list)
+        seen_runs: set[int] = set()
+        pm_backfills: list[tuple[float | None, float | None, int]] = []
+        cfx_backfills: list[tuple[float | None, float | None, int]] = []
+
+        for r in rows:
+            rid = int(r["test_run_id"])
+            if rid in seen_runs:
+                continue
+            src = str(r["source_system"] or "").upper()
+            cap_id = int(r["capture_id"])
+            p999_disp = r["pm_p999_disp"] if src == "PRESENTMON" else r["cfx_p999_disp"]
+            p999_pres = r["pm_p999_pres"] if src == "PRESENTMON" else r["cfx_p999_pres"]
+
+            computed = False
+            if p999_disp is None and r["display_blob"]:
+                p999_disp = _p999_from_blob(r["display_blob"], r["encoding"])
+                computed = computed or (p999_disp is not None)
+            if p999_pres is None and r["presents_blob"]:
+                p999_pres = _p999_from_blob(r["presents_blob"], r["encoding"])
+                computed = computed or (p999_pres is not None)
+
+            if p999_disp is None and p999_pres is None:
+                continue
+            seen_runs.add(rid)
+            cid = int(r["test_case_id"])
+            if p999_disp is not None and float(p999_disp) > 0:
+                per_case_disp[cid].append(float(p999_disp))
+            if p999_pres is not None and float(p999_pres) > 0:
+                per_case_pres[cid].append(float(p999_pres))
+            if computed:
+                if src == "PRESENTMON" and has_pm_p999:
+                    pm_backfills.append((p999_pres, p999_disp, cap_id))
+                elif src == "CAPFRAMEX" and has_cfx_p999:
+                    cfx_backfills.append((p999_pres, p999_disp, cap_id))
+
+        if pm_backfills:
+            conn.executemany(
+                """
+                UPDATE sat_pm_frametime
+                SET p999_ms_between_presents = COALESCE(p999_ms_between_presents, ?),
+                    p999_ms_between_display_change = COALESCE(p999_ms_between_display_change, ?)
+                WHERE capture_id = ?;
+                """,
+                pm_backfills,
+            )
+        if cfx_backfills:
+            conn.executemany(
+                """
+                UPDATE sat_cfx_frametime
+                SET p999_ms_between_presents = COALESCE(p999_ms_between_presents, ?),
+                    p999_ms_between_display_change = COALESCE(p999_ms_between_display_change, ?)
+                WHERE capture_id = ?;
+                """,
+                cfx_backfills,
+            )
+
+        for cid, tc in missing_cases.items():
+            d_vals = per_case_disp.get(cid) or []
+            p_vals = per_case_pres.get(cid) or []
+            p999_disp_case = (sum(d_vals) / len(d_vals)) if d_vals else None
+            p999_pres_case = (sum(p_vals) / len(p_vals)) if p_vals else None
+            eff_p999 = p999_disp_case if p999_disp_case is not None else p999_pres_case
+            if eff_p999 is not None and eff_p999 > 0.0:
+                tc["p999_disp_ms"] = p999_disp_case
+                tc["p999_present_ms"] = p999_pres_case
+                tc["p999_ft_ms"] = eff_p999
+                tc["p01_low_fps"] = 1000.0 / eff_p999
+                updated_any = True
+
+    return updated_any
 
 
 def _load_framerate_series_for_runs(
@@ -8256,7 +8450,12 @@ def import_capframex_bytes(
         if created:
             hw_row = {k: v for k, v in parsed["hw_telemetry"].items() if k != "avg_vram_used_gb"}
             _upsert_row(conn, "sat_cfx_hw_telemetry", {"capture_id": capture_id, **hw_row})
-            _upsert_row(conn, "sat_cfx_frametime", {"capture_id": capture_id, **parsed["frametime"]})
+            cfx_ft_cols = set(table_columns(conn, "sat_cfx_frametime"))
+            cfx_ft_row = {
+                "capture_id": capture_id,
+                **{k: v for k, v in parsed["frametime"].items() if (not cfx_ft_cols or k in cfx_ft_cols)},
+            }
+            _upsert_row(conn, "sat_cfx_frametime", cfx_ft_row)
             _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
             lat_rows = parsed.get("latency_samples")
             if lat_rows:

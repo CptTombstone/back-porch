@@ -565,8 +565,10 @@ CREATE TABLE IF NOT EXISTS sat_pm_frametime (
     generated_frame_pct           REAL,
     avg_ms_between_presents       REAL,
     p99_ms_between_presents       REAL,
+    p999_ms_between_presents      REAL,
     avg_ms_between_display_change REAL,
     p99_ms_between_display_change REAL,
+    p999_ms_between_display_change REAL,
     avg_ms_until_displayed        REAL,
     avg_ms_render_present_latency REAL,
     avg_ms_gpu_latency            REAL,
@@ -628,8 +630,10 @@ CREATE TABLE IF NOT EXISTS sat_cfx_frametime (
     avg_abs_animation_error_ms    REAL,
     avg_ms_between_presents       REAL,
     p99_ms_between_presents       REAL,
+    p999_ms_between_presents      REAL,
     avg_ms_between_display_change REAL,
     p99_ms_between_display_change REAL,
+    p999_ms_between_display_change REAL,
     avg_pc_latency_ms             REAL  -- Retained for legacy v1 captures lacking per-frame PcLatency
 );
 
@@ -829,8 +833,10 @@ SELECT
     2 AS source_priority,
     s.avg_ms_between_presents,
     s.p99_ms_between_presents,
+    s.p999_ms_between_presents,
     s.avg_ms_between_display_change,
     s.p99_ms_between_display_change,
+    s.p999_ms_between_display_change,
     s.avg_gpu_active_ms AS avg_gpu_busy_ms,
     CASE
         WHEN s.avg_gpu_active_ms > 0 AND s.avg_ms_between_presents > 0
@@ -858,8 +864,10 @@ SELECT
     1 AS source_priority,  -- Prefer PresentMon 2.6 for native ETW frame pacing & PresentMode
     s.avg_ms_between_presents,
     s.p99_ms_between_presents,
+    s.p999_ms_between_presents,
     s.avg_ms_between_display_change,
     s.p99_ms_between_display_change,
+    s.p999_ms_between_display_change,
     s.avg_ms_gpu_busy AS avg_gpu_busy_ms,
     CASE
         WHEN s.avg_ms_gpu_busy > 0 AND s.avg_ms_between_presents > 0

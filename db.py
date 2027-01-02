@@ -2193,6 +2193,10 @@ _CFX_V192_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("sat_cfx_frametime", "avg_ms_in_present_api", "REAL"),
     ("sat_cfx_frametime", "avg_ms_until_render_complete", "REAL"),
     ("sat_cfx_frametime", "avg_abs_animation_error_ms", "REAL"),
+    ("sat_cfx_frametime", "p999_ms_between_presents", "REAL"),
+    ("sat_cfx_frametime", "p999_ms_between_display_change", "REAL"),
+    ("sat_pm_frametime", "p999_ms_between_presents", "REAL"),
+    ("sat_pm_frametime", "p999_ms_between_display_change", "REAL"),
     ("sat_cfx_latency", "until_displayed_ms", "REAL"),
     ("sat_cfx_latency", "until_render_complete_ms", "REAL"),
 )
@@ -2246,7 +2250,14 @@ def ensure_capframex_v192_schema(conn: sqlite3.Connection) -> None:
             changed = True
 
     ft_view_cols = set(table_columns(conn, "vw_run_frame_time"))
-    if changed or (ft_view_cols and ("avg_ms_until_displayed" not in ft_view_cols or "avg_ms_cpu_busy" not in ft_view_cols)):
+    if changed or (
+        ft_view_cols
+        and (
+            "avg_ms_until_displayed" not in ft_view_cols
+            or "avg_ms_cpu_busy" not in ft_view_cols
+            or "p999_ms_between_display_change" not in ft_view_cols
+        )
+    ):
         _refresh_curated_views(conn)
 
 
@@ -2783,6 +2794,20 @@ def ensure_observability_columns_schema(conn: sqlite3.Connection) -> bool:
             changed = True
         if "dropped_pct" not in ft_cols:
             conn.execute("ALTER TABLE sat_pm_frametime ADD COLUMN dropped_pct REAL;")
+            changed = True
+        if "p999_ms_between_presents" not in ft_cols:
+            conn.execute("ALTER TABLE sat_pm_frametime ADD COLUMN p999_ms_between_presents REAL;")
+            changed = True
+        if "p999_ms_between_display_change" not in ft_cols:
+            conn.execute("ALTER TABLE sat_pm_frametime ADD COLUMN p999_ms_between_display_change REAL;")
+            changed = True
+    if "sat_cfx_frametime" in tables:
+        cfx_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sat_cfx_frametime);")}
+        if "p999_ms_between_presents" not in cfx_cols:
+            conn.execute("ALTER TABLE sat_cfx_frametime ADD COLUMN p999_ms_between_presents REAL;")
+            changed = True
+        if "p999_ms_between_display_change" not in cfx_cols:
+            conn.execute("ALTER TABLE sat_cfx_frametime ADD COLUMN p999_ms_between_display_change REAL;")
             changed = True
     return changed
 

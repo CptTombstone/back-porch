@@ -13,6 +13,7 @@ from parsers._common import (
     decode_text_bytes,
     is_generated_frame_type,
     mean_and_p99,
+    mean_p99_and_p999,
     normalize_present_mode,
     parse_finite_float,
     parse_int,
@@ -237,8 +238,8 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
     if total_frames == 0 or (not buckets["presents"] and not buckets["disp_change"]):
         raise ValueError("PresentMon CSV contains no valid frame timing rows.")
 
-    avg_pres, p99_pres = mean_and_p99(buckets["presents"])
-    avg_disp, p99_disp = mean_and_p99(buckets["disp_change"])
+    avg_pres, p99_pres, p999_pres = mean_p99_and_p999(buckets["presents"])
+    avg_disp, p99_disp, p999_disp = mean_p99_and_p999(buckets["disp_change"])
     avg_gpu_clk = safe_mean(buckets["gpu_clock"])
     avg_cpu_clk = safe_mean(buckets["cpu_clock"])
     avg_vram = safe_mean(buckets["vram_bytes"])
@@ -282,8 +283,10 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
         "generated_frame_pct": (gen_frames / frame_type_seen * 100.0) if frame_type_seen > 0 else None,
         "avg_ms_between_presents": avg_pres,
         "p99_ms_between_presents": p99_pres,
+        "p999_ms_between_presents": p999_pres,
         "avg_ms_between_display_change": avg_disp,
         "p99_ms_between_display_change": p99_disp,
+        "p999_ms_between_display_change": p999_disp,
         "avg_ms_until_displayed": safe_mean(until_disp),
         "avg_ms_render_present_latency": safe_mean(render_pres),
         "avg_ms_gpu_latency": safe_mean(gpu_lat),

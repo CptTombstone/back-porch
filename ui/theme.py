@@ -174,13 +174,88 @@ _LIGHT_CHART_PALETTE: dict[str, Any] = {
     "datazoom_fill": "rgba(25, 118, 210, 0.16)",
     "warn_band_bg": "rgba(217, 119, 6, 0.14)",
     "is_dark": False,
+    "is_transparent": False,
+    "theme_id": "light",
+}
+
+CHART_THEME_DARK = "dark"
+CHART_THEME_LIGHT = "light"
+CHART_THEME_VIDEO_OVERLAY = "video_overlay"
+
+CHART_THEME_LABELS: dict[str, str] = {
+    CHART_THEME_DARK: "Dark",
+    CHART_THEME_LIGHT: "Light",
+    CHART_THEME_VIDEO_OVERLAY: "Transparent",
+}
+
+_VIDEO_OVERLAY_CHART_PALETTE: dict[str, Any] = {
+    **_DARK_CHART_PALETTE,
+    "bg": "none",
+    "surface": (11 / 255.0, 16 / 255.0, 26 / 255.0, 0.82),
+    "ax_bg": "none",
+    "grid": "#FFFFFF",
+    "grid_alpha": 0.18,
+    "grid_linestyle": "--",
+    "spine": "#E2E8F0",
+    "text": "#F8FAFC",
+    "text_muted": "#E2E8F0",
+    "text_subtle": "#CBD5E1",
+    "chip_bg": (11 / 255.0, 16 / 255.0, 26 / 255.0, 0.82),
+    "chip_ec": (148 / 255.0, 163 / 255.0, 184 / 255.0, 0.85),
+    "chip_text": "#F8FAFC",
+    "ok_bg": (12 / 255.0, 38 / 255.0, 32 / 255.0, 0.84),
+    "ok_ec": (32 / 255.0, 201 / 255.0, 151 / 255.0, 0.85),
+    "ok_text": "#5EEAD4",
+    "warn_bg": (46 / 255.0, 32 / 255.0, 12 / 255.0, 0.84),
+    "warn_ec": (245 / 255.0, 166 / 255.0, 35 / 255.0, 0.85),
+    "warn_text": "#FDE047",
+    "info_bg": (12 / 255.0, 34 / 255.0, 52 / 255.0, 0.84),
+    "info_ec": (56 / 255.0, 189 / 255.0, 248 / 255.0, 0.85),
+    "info_text": "#7DD3FC",
+    "bar_edge": "#090D16",
+    "bar_edge_lw": 0.85,
+    "bar_alpha": 0.96,
+    "err_bar": "#F87171",
+    "ci_bar": "#38BDF8",
+    "text_stroke_color": "#000000",
+    "text_stroke_alpha": 0.88,
+    "text_stroke_lw": 2.6,
+    "title_stroke_lw": 3.2,
+    "is_dark": True,
+    "is_transparent": True,
+    "theme_id": CHART_THEME_VIDEO_OVERLAY,
 }
 
 
-def get_chart_palette(dark: bool = True, density: str = DEFAULT_UI_DENSITY) -> dict[str, Any]:
+def normalize_chart_theme(theme: str | None, *, dark_mode: bool = True) -> str:
+    """Normalize chart theme token to 'dark', 'light', or 'video_overlay'."""
+    raw = str(theme or "").strip().lower()
+    if raw in ("video_overlay", "video overlay (transparent)", "transparent", "overlay"):
+        return CHART_THEME_VIDEO_OVERLAY
+    if raw == "light":
+        return CHART_THEME_LIGHT
+    if raw == "dark":
+        return CHART_THEME_DARK
+    return CHART_THEME_DARK if dark_mode else CHART_THEME_LIGHT
+
+
+def get_chart_palette(
+    dark: bool = True,
+    density: str = DEFAULT_UI_DENSITY,
+    *,
+    theme: str | None = None,
+) -> dict[str, Any]:
     """Return surface, grid, text, semantic colors, and density-scaled font sizes for ECharts & Matplotlib."""
     d = normalize_ui_density(density)
-    pal = dict(_DARK_CHART_PALETTE if dark else _LIGHT_CHART_PALETTE)
+    eff_theme = normalize_chart_theme(theme, dark_mode=bool(dark))
+    if eff_theme == CHART_THEME_VIDEO_OVERLAY:
+        pal = dict(_VIDEO_OVERLAY_CHART_PALETTE)
+    elif eff_theme == CHART_THEME_LIGHT:
+        pal = dict(_LIGHT_CHART_PALETTE)
+    else:
+        pal = dict(_DARK_CHART_PALETTE)
+        pal["is_transparent"] = False
+        pal["theme_id"] = CHART_THEME_DARK
     pal["density"] = d
     pal["fonts"] = chart_font_sizes(d)
     return pal
@@ -2307,6 +2382,19 @@ body.body--light .ll-pw-table .is-xhair-hdr {
     display: flex;
     align-items: center;
     justify-content: center;
+}
+.ll-chart-preview--checkerboard {
+    border-radius: 4px;
+    padding: 0.75rem;
+    background-color: #16181d;
+    background-image:
+        linear-gradient(45deg, #22262f 25%, transparent 25%),
+        linear-gradient(-45deg, #22262f 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #22262f 75%),
+        linear-gradient(-45deg, transparent 75%, #22262f 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    border: 1px solid var(--ll-border);
 }
 .ll-chart-preview > svg {
     width: 100% !important;

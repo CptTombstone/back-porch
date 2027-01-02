@@ -10,6 +10,7 @@ from parsers._common import (
     compute_generated_frame_pct,
     filter_finite_floats,
     mean_and_p99,
+    mean_p99_and_p999,
     normalize_present_mode,
     parse_finite_float,
     safe_mean,
@@ -233,8 +234,10 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
 
         frame_offset += run_len
 
-    avg_presents, p99_presents = mean_and_p99(all_presents, positive_only=True)
-    avg_disp_change, p99_disp_change = mean_and_p99(all_valid_disp_change, positive_only=True)
+    avg_presents, p99_presents, p999_presents = mean_p99_and_p999(all_presents, positive_only=True)
+    avg_disp_change, p99_disp_change, p999_disp_change = mean_p99_and_p999(
+        all_valid_disp_change, positive_only=True
+    )
     if avg_presents is None and avg_disp_change is None:
         raise ValueError("CapFrameX JSON contains no valid frame timing data.")
 
@@ -295,8 +298,10 @@ def parse_capframex_json(content: bytes, filename: str) -> dict[str, Any]:
         "avg_abs_animation_error_ms": aggregate_animation_error_ms(all_anim_error),
         "avg_ms_between_presents": avg_presents,
         "p99_ms_between_presents": p99_presents,
+        "p999_ms_between_presents": p999_presents,
         "avg_ms_between_display_change": avg_disp_change,
         "p99_ms_between_display_change": p99_disp_change,
+        "p999_ms_between_display_change": p999_disp_change,
         "avg_pc_latency_ms": safe_mean(all_pc_latency, positive_only=True),
     }
 
