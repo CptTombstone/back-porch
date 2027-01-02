@@ -25,7 +25,9 @@ from analysis.metrics import (
 )
 from capture.app_metadata import extract_exe_metadata
 from capture.auto_converge import AutoConvergeConfig, AutoConvergeController, AutoConvergeSnapshot
+from capture.display_matcher import query_window_display_info
 from capture.env_snapshot import capture_host_environment
+from capture.graphics_api import _snapshot_process_modules_win32, classify_graphics_api, detect_process_graphics_api
 from capture.hw_snapshot import collect_hardware_snapshot, verify_profiles_against_snapshot
 from capture.hotkey import HotkeySender, parse_hotkey, send_hotkey
 from capture.hotkey_listener import GlobalHotkeyListener, HotkeyListenerStatus, parse_hotkey_spec
@@ -650,6 +652,7 @@ class CaptureManager:
 
         self._latest_run_by_case: dict[int, dict[str, Any]] = {}
         self._case_process_snapshots: dict[int, CaptureProcessSnapshot] = {}
+        self._capture_start_probes: dict[int, dict[str, Any]] = {}
         self._activity_log: deque[dict[str, str]] = deque(maxlen=25)
         self._bridge_target_process: str = ""
         self._bridge_require_fullscreen: bool | None = None
@@ -2708,6 +2711,92 @@ class CaptureManager:
         except Exception as exc:
             self._emit_ui("error", f"Bridge auto-stop failed: {exc}", level="negative")
 
+    def _probe_capture_start_context(self, case_id: int, *, pid: int | None = None) -> dict[str, Any]:
+        """One-shot fail-soft probe of target window's monitor (EDID) and loaded graphics API modules at capture start."""
+        hwnd: int | None = None
+        if sys.platform == "win32":
+            try:
+                user32 = ctypes.WinDLL("user32", use_last_error=False)
+                raw_hwnd = int(user32.GetForegroundWindow() or 0)
+                hwnd = raw_hwnd if raw_hwnd != 0 else None
+            except Exception:
+                hwnd = None
+
+        wdi: dict[str, Any] = {}
+        try:
+            wdi = query_window_display_info(hwnd)
+        except Exception:
+            wdi = {}
+
+        eff_pid = int(pid) if (pid is not None and int(pid) > 0) else None
+        if eff_pid is None:
+            try:
+                fg_st = self.overlay_live_stream.current_state()
+                if fg_st.is_3d_app_focused and fg_st.active_pid:
+                    eff_pid = int(fg_st.active_pid)
+            except Exception:
+                pass
+
+        loaded_mods: list[dict[str, Any]] = []
+        api_info: dict[str, Any] = {}
+        if eff_pid is not None and eff_pid > 0:
+            try:
+                loaded_mods = _snapshot_process_modules_win32(eff_pid)
+                api_info = classify_graphics_api(loaded_mods)
+            except Exception:
+                loaded_mods = []
+                api_info = {}
+
+        probe = {
+            "hwnd": hwnd,
+            "pid": eff_pid,
+            "window_display_info": wdi,
+            "loaded_modules": loaded_mods,
+            "graphics_api_info": api_info,
+        }
+        with self._lock:
+            self._capture_start_probes[int(case_id)] = probe
+        return probe
+
+    def _resolve_graphics_api_from_probe(
+        self,
+        probe: dict[str, Any] | None,
+        *,
+        fallback_pid: int | None = None,
+        pm_runtime: str | None = None,
+    ) -> str | None:
+        try:
+            mods = (probe or {}).get("loaded_modules") or []
+            if not mods and fallback_pid is not None and int(fallback_pid) > 0:
+                res = detect_process_graphics_api(int(fallback_pid), pm_runtime=pm_runtime)
+                return str(res.get("graphics_api") or "").strip() or None
+            if mods or pm_runtime:
+                res = classify_graphics_api(mods, pm_runtime=pm_runtime)
+                return str(res.get("graphics_api") or "").strip() or None
+            g_api = ((probe or {}).get("graphics_api_info") or {}).get("graphics_api")
+            return str(g_api).strip() or None if g_api else None
+        except Exception:
+            return None
+
+    def _extract_pm_runtime_from_csv_head(self, raw_csv: bytes) -> str | None:
+        try:
+            lines = raw_csv[:4096].decode("utf-8", errors="ignore").splitlines()
+            if len(lines) < 2:
+                return None
+            headers = [h.strip().lower() for h in lines[0].split(",")]
+            if "presentruntime" not in headers:
+                return None
+            idx = headers.index("presentruntime")
+            for ln in lines[1:12]:
+                parts = ln.split(",")
+                if idx < len(parts):
+                    val = parts[idx].strip()
+                    if val and val.lower() not in ("na", "n/a", "other", "unknown"):
+                        return val
+        except Exception:
+            pass
+        return None
+
     def _handle_bridge_recording_started(self, case_id: int) -> None:
         """Called by PresentMonBridgeController the instant frames begin recording."""
         rec_mono = self.bridge.recording_started_mono
@@ -2722,6 +2811,16 @@ class CaptureManager:
                 self.hwinfo.rebase_t0(rec_epoch)
             except Exception:
                 pass
+        # Probe loaded modules / monitor once lock-on PID is known if not already captured
+        try:
+            b_snap = self.bridge.snapshot()
+            b_pid = int(b_snap.pid) if (b_snap.pid is not None and int(b_snap.pid) > 0) else None
+            with self._lock:
+                existing_probe = self._capture_start_probes.get(int(case_id))
+            if existing_probe is None or (not existing_probe.get("loaded_modules") and b_pid is not None):
+                self._probe_capture_start_context(int(case_id), pid=b_pid)
+        except Exception:
+            pass
         with self._standalone_lock:
             if self._standalone_phase not in ("WAITING", "RECORDING") or self._standalone_case_id != int(case_id):
                 return
@@ -2824,8 +2923,10 @@ class CaptureManager:
                 self._standalone_phase = "WAITING"
                 self._standalone_countdown_end = 0.0
 
-        # Snapshot live game/scaler processes right as capture begins
-        self._resolve_process_snapshot_for_case(target_case, presentmon_pid=None, merge_cached=False)
+        # Snapshot live game/scaler processes & target monitor / graphics API right as capture begins
+        proc_snap_start = self._resolve_process_snapshot_for_case(target_case, presentmon_pid=None, merge_cached=False)
+        start_pid = proc_snap_start.game.pid if (proc_snap_start and proc_snap_start.game is not None) else None
+        self._probe_capture_start_context(target_case, pid=start_pid)
 
         try:
             snap = self.start_bridge(
@@ -2938,6 +3039,7 @@ class CaptureManager:
                 self._standalone_phase = "WAITING"
                 self._standalone_countdown_end = 0.0
 
+        self._probe_capture_start_context(sentinel_case_id, pid=pending.get("pid"))
         try:
             snap = self.start_bridge(
                 sentinel_case_id,
@@ -3118,6 +3220,8 @@ class CaptureManager:
         b_pid = b_snap.pid if (self.bridge.is_active() and b_snap.case_id == int(case_id)) else None
         proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=False)
         live_game_exe = proc_snap.game.exe if proc_snap.game is not None else None
+        live_game_pid = proc_snap.game.pid if proc_snap.game is not None else b_pid
+        self._probe_capture_start_context(int(case_id), pid=live_game_pid)
         self._start_sc_telemetry_if_applicable(case_id, process_name=live_game_exe)
         self._start_hwinfo_if_applicable()
         if self.settings.capture_source in ("PRESENTMON_BRIDGE", "OSLTT_COMPANION"):
@@ -3239,6 +3343,8 @@ class CaptureManager:
     def _handle_bridge_session_complete(self, result: dict[str, Any]) -> None:
         self._cancel_standalone_timer_and_reset()
         case_id = int(result["case_id"])
+        with self._lock:
+            start_probe = self._capture_start_probes.pop(case_id, None)
         pending_qc = self._clear_pending_quick_capture() if case_id <= 0 else None
         is_quick_capture = pending_qc is not None
         proc_name = str((pending_qc or {}).get("exe_name") or result.get("process_name") or "target")
@@ -3290,7 +3396,17 @@ class CaptureManager:
             anchor_epoch = float(rec_epoch_raw) if rec_epoch_raw is not None else None
             sc_result = self._stop_sc_telemetry_safe(discard=False, anchor_mono=anchor_mono)
             hwinfo_result = self._stop_hwinfo_safe(discard=False, anchor_epoch_s=anchor_epoch)
-            run_env = capture_host_environment(capture_source="presentmon_bridge")
+            pm_rt_hint = self._extract_pm_runtime_from_csv_head(raw_csv)
+            det_graphics_api = self._resolve_graphics_api_from_probe(
+                start_probe,
+                fallback_pid=pm_pid,
+                pm_runtime=pm_rt_hint,
+            )
+            run_env = capture_host_environment(
+                capture_source="presentmon_bridge",
+                window_display_info=(start_probe or {}).get("window_display_info"),
+                graphics_api=det_graphics_api,
+            )
             hw_snap = self._collect_hardware_snapshot_safe()
 
             if is_quick_capture and pending_qc is not None:
@@ -3430,7 +3546,15 @@ class CaptureManager:
         proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=b_pid, merge_cached=True)
         sc_result = self._stop_sc_telemetry_safe(discard=False)
         hwinfo_result = None if bridge_active_for_case else self._stop_hwinfo_safe(discard=False)
-        run_env = capture_host_environment(capture_source="osltt_direct")
+        with self._lock:
+            osltt_probe = self._capture_start_probes.pop(case_id, None)
+        osltt_game_pid = proc_snap.game.pid if (proc_snap and proc_snap.game is not None) else b_pid
+        det_osltt_api = self._resolve_graphics_api_from_probe(osltt_probe, fallback_pid=osltt_game_pid)
+        run_env = capture_host_environment(
+            capture_source="osltt_direct",
+            window_display_info=(osltt_probe or {}).get("window_display_info"),
+            graphics_api=det_osltt_api,
+        )
         hw_snap = self._collect_hardware_snapshot_safe()
         try:
             with self._ingest_lock:

@@ -34,9 +34,16 @@ from ui.helpers import app_option, build_hardware_option_maps, layer_rank, tech_
 from ui.refs_dialog import open_component_profile_dialog
 
 
-_VSYNC_CONDITIONS = list(VSYNC_CONDITIONS)
+_VSYNC_CONDITIONS: dict[str | None, str] = {
+    None: "Unspecified",
+    **{c: c for c in VSYNC_CONDITIONS},
+}
 _VSYNC_PROVIDERS = {p: (p if p is not None else "None") for p in VSYNC_PROVIDERS}
-_VRR_OPTIONS = {True: "ON", False: "OFF"}
+_VRR_OPTIONS: dict[bool | None, str] = {
+    None: "Unspecified",
+    True: "ON",
+    False: "OFF",
+}
 _CAP_PROVIDERS = dict(CAP_PROVIDER_OPTIONS)
 _STIMULUS_OPTIONS = {
     None: "None (Not Applicable)",
@@ -79,11 +86,11 @@ def open_case_dialog(
     primary_domain: str | None = None,
 ) -> None:
     """Open the v2 Add / Edit Test Case modal with Application picker, domain-gated inputs, and Composable Tech Stack."""
-    if not ref_data["displays"]:
-        ui.notify("Add at least one Display in '5. Library & DB' first.", type="warning")
-        return
     if not ref_data["applications"]:
         ui.notify("Add at least one Application in '5. Library & DB' first.", type="warning")
+        return
+    if editing_case is None and not ref_data["displays"]:
+        ui.notify("Add at least one Display in '5. Library & DB' first.", type="warning")
         return
 
     src = editing_case or template_case or {}
@@ -142,7 +149,7 @@ def open_case_dialog(
                 opts[int(sc["id"])] = f"{sc['name']} ({lp})" if lp else str(sc["name"])
         return opts
     hw_maps = build_hardware_option_maps(ref_data)
-    disp_opts: dict[Any, str] = dict(hw_maps["displays"])
+    disp_opts: dict[Any, str] = {None: "Unassigned / Unmatched", **dict(hw_maps["displays"])}
     sys_opts: dict[Any, str] = {None: "None", **dict(hw_maps["systems"])}
     os_opts: dict[Any, str] = {None: "None", **dict(hw_maps["os"])}
     periph_opts: dict[Any, str] = {None: "None", **dict(hw_maps["peripherals"])}
@@ -172,12 +179,18 @@ def open_case_dialog(
         val = src.get(key)
         return val if val in opts else default
 
-    init_vsync = src.get("tested_v_sync_condition") or "OFF"
-    init_vsync_prov = None if init_vsync == "OFF" else src.get("tested_v_sync_provider")
+    if is_edit:
+        raw_vsync = src.get("tested_v_sync_condition")
+        init_vsync = str(raw_vsync).strip() if raw_vsync not in (None, "") else None
+        init_vrr = None if src.get("tested_vrr_condition") is None else bool(src["tested_vrr_condition"])
+    else:
+        raw_vsync = src.get("tested_v_sync_condition")
+        init_vsync = (str(raw_vsync).strip() if raw_vsync not in (None, "") else ("OFF" if not template_case else None))
+        init_vrr = True if src.get("tested_vrr_condition") is None else bool(src["tested_vrr_condition"])
+    init_vsync_prov = None if init_vsync in (None, "OFF") else src.get("tested_v_sync_provider")
     raw_cap = _parse_num(src.get("tested_framerate_cap"))
     init_cap = int(raw_cap) if raw_cap is not None and raw_cap > 0 else None
     init_cap_prov = None if init_cap is None else src.get("tested_framerate_cap_provider")
-    init_vrr = True if src.get("tested_vrr_condition") is None else bool(src["tested_vrr_condition"])
     if is_edit or template_case:
         raw_stim = src.get("input_stimulus")
         init_stimulus = str(raw_stim).strip().upper() if raw_stim not in (None, "") else None
@@ -468,24 +481,26 @@ def open_case_dialog(
 
             with ui.grid(columns=2).classes("w-full gap-3"):
 
+                default_disp_val = None if is_edit else next(iter(hw_maps["displays"]), None)
                 disp_sel = ui.select(
                     disp_opts,
-                    value=_selected("display_id", disp_opts, next(iter(disp_opts))),
-                    label="Display *",
+                    value=_selected("display_id", disp_opts, default_disp_val),
+                    label="Display" if is_edit else "Display *",
                 ).props("dense outlined").classes("col-span-2")
 
-                hz_in = ui.number("Refresh Rate (Hz) *", value=src.get("tested_refresh_rate_hz") or 240, min=1, step=0.01).props("dense outlined")
+                init_hz = src.get("tested_refresh_rate_hz") if is_edit else (src.get("tested_refresh_rate_hz") or 240)
+                hz_in = ui.number("Refresh Rate (Hz)" if is_edit else "Refresh Rate (Hz) *", value=init_hz, min=1, step=0.01).props("dense outlined")
                 with ui.row().classes("w-full gap-2"):
-                    res_w = ui.number("Res W", value=src.get("tested_resolution_w", 3840), min=1).props("dense outlined").classes("flex-1")
-                    res_h = ui.number("Res H", value=src.get("tested_resolution_h", 2160), min=1).props("dense outlined").classes("flex-1")
+                    res_w = ui.number("Res W", value=src.get("tested_resolution_w") if is_edit else src.get("tested_resolution_w", 3840), min=1).props("dense outlined").classes("flex-1")
+                    res_h = ui.number("Res H", value=src.get("tested_resolution_h") if is_edit else src.get("tested_resolution_h", 2160), min=1).props("dense outlined").classes("flex-1")
 
-                vsync_sel = ui.select(_VSYNC_CONDITIONS, value=init_vsync, label="V-Sync Condition *").props("dense outlined")
+                vsync_sel = ui.select(_VSYNC_CONDITIONS, value=init_vsync, label="V-Sync Condition").props("dense outlined")
                 vsync_prov = ui.select(_VSYNC_PROVIDERS, value=init_vsync_prov, label="V-Sync Provider").props("dense outlined")
 
                 cap_in = ui.number("Framerate Cap", value=init_cap, min=1, placeholder="Uncapped").props("dense outlined")
                 cap_prov = ui.select(_CAP_PROVIDERS, value=init_cap_prov, label="Cap Provider").props("dense outlined")
 
-                vrr_sel = ui.select(_VRR_OPTIONS, value=init_vrr, label="VRR *").props("dense outlined")
+                vrr_sel = ui.select(_VRR_OPTIONS, value=init_vrr, label="VRR").props("dense outlined")
                 status_sel = ui.select(CASE_STATUS_LABELS, value=src.get("status", "PLANNED") if is_edit else "PLANNED", label="Status").props("dense outlined")
 
                 sys_sel = ui.select(sys_opts, value=_selected("system_profile_id", sys_opts), label="System Profile").props("dense outlined")
@@ -724,8 +739,14 @@ def open_case_dialog(
 
         def save() -> None:
             hz_val = _parse_num(hz_in.value)
-            if not app_sel.value or hz_val is None or hz_val <= 0 or not disp_sel.value:
+            if not app_sel.value:
+                ui.notify("Application is required.", type="warning")
+                return
+            if not is_edit and (hz_val is None or hz_val <= 0 or not disp_sel.value):
                 ui.notify("Application, Display, and a positive Refresh Rate are required.", type="warning")
+                return
+            if hz_val is not None and hz_val <= 0:
+                ui.notify("Refresh Rate must be a positive number.", type="warning")
                 return
 
             w_val, h_val = _parse_num(res_w.value), _parse_num(res_h.value)
@@ -748,7 +769,7 @@ def open_case_dialog(
                 "application_preset_id": sel_pid,
                 "scene_id": int(scene_sel.value) if scene_sel.value is not None else None,
                 "setting_overrides_json": sparse_ov,
-                "display_id": int(disp_sel.value),
+                "display_id": int(disp_sel.value) if disp_sel.value is not None else None,
                 "operating_system_id": os_sel.value,
                 "system_profile_id": sys_sel.value,
                 "mb_profile_id": int(cp_sels["motherboard"].value) if cp_sels["motherboard"].value is not None else None,
@@ -761,8 +782,8 @@ def open_case_dialog(
                 "tested_resolution_h": int(h_val) if h_val is not None else None,
                 "tested_refresh_rate_hz": hz_val,
                 "tested_v_sync_condition": vsync_sel.value,
-                "tested_v_sync_provider": None if vsync_sel.value == "OFF" else vsync_prov.value,
-                "tested_vrr_condition": bool(vrr_sel.value),
+                "tested_v_sync_provider": None if vsync_sel.value in (None, "OFF") else vsync_prov.value,
+                "tested_vrr_condition": (bool(vrr_sel.value) if vrr_sel.value is not None else None),
                 "tested_framerate_cap": cap_val,
                 "tested_framerate_cap_provider": None if cap_val is None else cap_prov.value,
                 "input_stimulus": stim_sel.value if show_lat_state["open"] else None,

@@ -15,6 +15,8 @@ import threading
 import time
 from typing import Any
 
+from capture.display_matcher import query_window_display_info
+
 
 _STATIC_CACHE_TTL_S: float = 60.0
 _CACHE_LOCK = threading.Lock()
@@ -278,15 +280,45 @@ def _get_static_host_info(*, use_cache: bool = True) -> dict[str, str | None]:
     return data
 
 
+def _probe_active_display_full(
+    *,
+    hwnd: int | None = None,
+    window_display_info: dict[str, Any] | None = None,
+) -> tuple[str | None, str | None, str | None, float | None]:
+    """Probe `(display_name, display_friendly_name, resolution, refresh_hz)` via target window EDID or primary display."""
+    disp_name: str | None = None
+    disp_friendly: str | None = None
+    disp_res: str | None = None
+    disp_hz: float | None = None
+
+    wdi = (
+        window_display_info
+        if isinstance(window_display_info, dict) and window_display_info
+        else query_window_display_info(hwnd)
+    )
+    if isinstance(wdi, dict) and wdi:
+        disp_friendly = str(wdi.get("friendly_device_name") or "").strip() or None
+        disp_name = disp_friendly or (str(wdi.get("gdi_device_name") or "").strip() or None)
+        disp_res = str(wdi.get("resolution") or "").strip() or None
+        raw_hz = wdi.get("refresh_hz")
+        if raw_hz is not None and float(raw_hz) > 0:
+            disp_hz = float(raw_hz)
+    return disp_name, disp_friendly, disp_res, disp_hz
+
+
 def capture_host_environment(
     *,
     capture_source: str | None = None,
     use_cache: bool = True,
+    hwnd: int | None = None,
+    window_display_info: dict[str, Any] | None = None,
+    graphics_api: str | None = None,
 ) -> dict[str, Any]:
     """Capture a fail-soft snapshot of the local host runtime environment for ``sat_run_environment``.
 
     Static host details (CPU/GPU/driver/OS) are cached briefly so live capture triggers are never
-    delayed, while active display resolution and refresh rate are probed instantaneously.
+    delayed, while active display resolution, refresh rate, and EDID friendly monitor name are
+    probed from the target window's monitor (`MonitorFromWindow` -> `QueryDisplayConfig`).
     Never raises.
     """
     try:
@@ -294,10 +326,36 @@ def capture_host_environment(
     except Exception:
         static_info = {"gpu_name": None, "gpu_driver_version": None, "cpu_name": None, "os_version": None}
 
-    try:
-        disp_name, disp_res, disp_hz = _probe_active_display()
-    except Exception:
-        disp_name, disp_res, disp_hz = None, None, None
+    disp_name: str | None = None
+    disp_friendly: str | None = None
+    disp_res: str | None = None
+    disp_hz: float | None = None
+
+    # Use explicit pre-captured window_display_info when supplied; otherwise probe via active display stack
+    if isinstance(window_display_info, dict) and window_display_info:
+        try:
+            disp_name, disp_friendly, disp_res, disp_hz = _probe_active_display_full(
+                hwnd=hwnd,
+                window_display_info=window_display_info,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            fb_name, fb_res, fb_hz = _probe_active_display()
+            disp_name, disp_res, disp_hz = fb_name, fb_res, fb_hz
+            # Enrich with target window EDID friendly monitor & exact mode when display probing succeeds
+            w_name, w_friendly, w_res, w_hz = _probe_active_display_full(hwnd=hwnd)
+            if w_friendly:
+                disp_friendly = w_friendly
+            if w_name:
+                disp_name = w_name
+            if w_res:
+                disp_res = w_res
+            if w_hz is not None:
+                disp_hz = w_hz
+        except Exception:
+            disp_name, disp_friendly, disp_res, disp_hz = None, None, None, None
 
     return {
         "gpu_name": static_info.get("gpu_name"),
@@ -305,7 +363,9 @@ def capture_host_environment(
         "cpu_name": static_info.get("cpu_name"),
         "os_version": static_info.get("os_version"),
         "display_name": disp_name,
+        "display_friendly_name": disp_friendly,
         "display_resolution": disp_res,
         "display_refresh_hz": disp_hz,
+        "graphics_api": (str(graphics_api).strip() or None) if graphics_api else None,
         "capture_source": (str(capture_source).strip() or None) if capture_source else None,
     }

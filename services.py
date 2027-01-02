@@ -107,6 +107,8 @@ from analysis.waveform import (
     parse_waveform_flags,
 )
 from capture.app_metadata import extract_exe_metadata
+from capture.display_matcher import match_registered_display
+from capture.graphics_api import classify_graphics_api
 from capture.hw_snapshot import (
     build_component_profiles_from_snapshot,
     format_component_profile_badge,
@@ -117,6 +119,7 @@ from capture.quick_capture import (
     CREATED_VIA_QUICK_CAPTURE,
     build_quick_capture_case_spec,
     extract_rich_telemetry_for_quick_capture,
+    parse_resolution,
 )
 from catalog_sync import (
     DEFAULT_CATALOG_DIR,
@@ -1477,8 +1480,10 @@ _RUN_ENV_COLUMNS: tuple[str, ...] = (
     "cpu_name",
     "os_version",
     "display_name",
+    "display_friendly_name",
     "display_resolution",
     "display_refresh_hz",
+    "graphics_api",
     "capture_source",
     "captured_at",
 )
@@ -1492,10 +1497,13 @@ def _persist_run_environment_conn(
     """Fail-soft, savepoint-isolated upsert into ``sat_run_environment``."""
     if not isinstance(run_environment, dict):
         return False
+    existing_cols = set(table_columns(conn, "sat_run_environment"))
+    if not existing_cols:
+        return False
     row_env: dict[str, Any] = {"capture_id": int(capture_id)}
     has_any = False
     for col in _RUN_ENV_COLUMNS:
-        if col not in run_environment:
+        if col not in run_environment or col not in existing_cols:
             continue
         val = run_environment[col]
         if col == "display_refresh_hz":
@@ -7742,7 +7750,12 @@ def _ingest_presentmon_parsed_conn(
     capture_id, created = _get_or_create_capture(conn, "PRESENTMON", file_hash, filename, ingest_method)
     if created:
         _upsert_row(conn, "sat_pm_hw_telemetry", {"capture_id": capture_id, **parsed["hw_telemetry"]})
-        _upsert_row(conn, "sat_pm_frametime", {"capture_id": capture_id, **parsed["frametime"]})
+        pm_ft_cols = set(table_columns(conn, "sat_pm_frametime"))
+        pm_ft_row = {
+            "capture_id": capture_id,
+            **{k: v for k, v in parsed["frametime"].items() if (not pm_ft_cols or k in pm_ft_cols)},
+        }
+        _upsert_row(conn, "sat_pm_frametime", pm_ft_row)
         _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
         if parsed["latency_samples"]:
             write_pm_latency_rows(conn, capture_id, parsed["latency_samples"])
@@ -7758,8 +7771,18 @@ def _ingest_presentmon_parsed_conn(
         _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
     if hwinfo_telemetry is not None:
         _persist_hwinfo_telemetry_conn(conn, capture_id, hwinfo_telemetry)
-    if run_environment is not None:
-        _persist_run_environment_conn(conn, capture_id, run_environment)
+    eff_run_env = dict(run_environment) if isinstance(run_environment, dict) else None
+    pm_runtime = str((parsed.get("frametime") or {}).get("present_runtime") or "").strip() or None
+    if eff_run_env is not None and not str(eff_run_env.get("graphics_api") or "").strip() and pm_runtime:
+        fb_api = classify_graphics_api([], pm_runtime=pm_runtime).get("graphics_api")
+        if fb_api:
+            eff_run_env["graphics_api"] = fb_api
+    elif eff_run_env is None and pm_runtime:
+        fb_api = classify_graphics_api([], pm_runtime=pm_runtime).get("graphics_api")
+        if fb_api:
+            eff_run_env = {"graphics_api": fb_api, "capture_source": "presentmon"}
+    if eff_run_env is not None:
+        _persist_run_environment_conn(conn, capture_id, eff_run_env)
 
     return _finalize_run_capture(
         conn,
@@ -7867,21 +7890,31 @@ def _resolve_default_rig_ids_conn(
     os_row = conn.execute("SELECT id FROM operating_system ORDER BY id DESC LIMIT 1;").fetchone()
     os_id = int(os_row["id"]) if os_row is not None else None
 
-    # 3. Display (match observed display name or fall back to single configured display; never fabricate)
-    disp_rows = [dict(r) for r in conn.execute("SELECT id, model FROM display ORDER BY id DESC;").fetchall()]
-    disp_id: int | None = None
-    if len(disp_rows) == 1:
-        disp_id = int(disp_rows[0]["id"])
-    elif disp_rows:
-        obs_disp = str(env.get("display_name") or "").strip().lower()
-        if obs_disp:
-            for r in disp_rows:
-                m = str(r.get("model") or "").strip().lower()
-                if m and (obs_disp in m or m in obs_disp):
-                    disp_id = int(r["id"])
-                    break
-        if disp_id is None:
-            disp_id = int(disp_rows[0]["id"])
+    # 3. Display: deterministic two-tier physical capability + EDID friendly name matcher (never assigns incompatible monitor)
+    disp_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT id, model, max_resolution_w, max_resolution_h, max_refresh_rate FROM display ORDER BY id ASC;"
+        ).fetchall()
+    ]
+    obs_w, obs_h = parse_resolution(env.get("display_resolution"))
+    obs_hz_raw = env.get("display_refresh_hz")
+    try:
+        obs_hz = float(obs_hz_raw) if obs_hz_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        obs_hz = None
+    friendly_disp = (
+        str(env.get("display_friendly_name") or "").strip()
+        or str(env.get("display_name") or "").strip()
+        or None
+    )
+    disp_id = match_registered_display(
+        disp_rows,
+        obs_width=obs_w,
+        obs_height=obs_h,
+        obs_hz=obs_hz,
+        friendly_device_name=friendly_disp,
+    )
 
     return sp_id, os_id, disp_id
 

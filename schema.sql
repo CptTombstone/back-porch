@@ -558,6 +558,8 @@ CREATE TABLE IF NOT EXISTS sat_pm_frametime (
     present_mode                  TEXT,
     sync_interval                 INTEGER,
     allows_tearing                INTEGER,
+    allows_tearing_pct            REAL,
+    dropped_pct                   REAL,
     duration_s                    REAL,
     total_frames                  INTEGER,
     generated_frame_pct           REAL,
@@ -716,8 +718,10 @@ CREATE TABLE IF NOT EXISTS sat_run_environment (
     cpu_name           TEXT,
     os_version         TEXT,
     display_name       TEXT,
+    display_friendly_name TEXT,
     display_resolution TEXT,
     display_refresh_hz REAL,
+    graphics_api       TEXT,
     capture_source     TEXT,
     captured_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );

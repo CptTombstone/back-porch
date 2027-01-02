@@ -90,6 +90,8 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
     mode_counts: Counter[str] = Counter()
     sync_counts: Counter[int] = Counter()
     tear_counts: Counter[int] = Counter()
+    tear_seen = tear_yes = 0
+    dropped_seen = dropped_yes = 0
 
     total_frames = gen_frames = frame_type_seen = 0
     has_pso_count_col = "psocompilecount" in col
@@ -120,6 +122,23 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
                 sync_counts[si] += 1
             if (at := parse_int(_get(row, "allowstearing"))) is not None:
                 tear_counts[at] += 1
+                tear_seen += 1
+                if at != 0:
+                    tear_yes += 1
+            raw_drop = _get(row, "dropped")
+            if raw_drop is not None and raw_drop.strip() != "":
+                drop_low = raw_drop.strip().lower()
+                if drop_low in ("1", "true", "yes"):
+                    dropped_seen += 1
+                    dropped_yes += 1
+                elif drop_low in ("0", "false", "no"):
+                    dropped_seen += 1
+                else:
+                    di = parse_int(raw_drop)
+                    if di is not None:
+                        dropped_seen += 1
+                        if di != 0:
+                            dropped_yes += 1
 
             ft_cls = is_generated_frame_type(_get(row, "frametype"))
             if ft_cls is not None:
@@ -256,6 +275,8 @@ def parse_presentmon_csv(content: bytes, filename: str) -> dict[str, Any]:
         "present_mode": _mode(mode_counts),
         "sync_interval": _mode(sync_counts),
         "allows_tearing": _mode(tear_counts),
+        "allows_tearing_pct": (tear_yes / tear_seen * 100.0) if tear_seen > 0 else None,
+        "dropped_pct": (dropped_yes / dropped_seen * 100.0) if dropped_seen > 0 else None,
         "duration_s": duration_s,
         "total_frames": total_frames,
         "generated_frame_pct": (gen_frames / frame_type_seen * 100.0) if frame_type_seen > 0 else None,

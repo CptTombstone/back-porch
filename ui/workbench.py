@@ -47,6 +47,7 @@ from analysis.metrics import (
     resolve_workbench_metric_id,
 )
 from analysis.pareto import extract_effective_fps
+from analysis.sync_heuristics import classify_run_sync_and_cap
 from capture.hw_snapshot import COMPONENT_DOMAIN_LABELS
 from capture.process_identity import list_candidate_game_processes
 from capture.quick_capture import resolve_default_arm_target
@@ -376,6 +377,78 @@ _BOTTLENECK_BADGE_CLS: dict[str, str] = {
     "danger": "ll-badge-danger",
     "neutral": "ll-badge-neutral",
 }
+
+
+def _format_sync_heuristic_tooltip(
+    sync_heur: Mapping[str, Any] | None,
+    *,
+    case_vsync_condition: str | None = None,
+) -> tuple[str, bool]:
+    """Build hover tooltip text for read-only Detected Sync / Cap pill, plus mismatch flag."""
+    if not isinstance(sync_heur, Mapping):
+        return "", False
+    ev_lines = [str(x) for x in (sync_heur.get("evidence") or ()) if str(x).strip()]
+    conf = str(sync_heur.get("confidence") or "").strip().lower()
+    regime = str(sync_heur.get("regime") or "").strip().lower()
+    header = "Read-only heuristic observation" + (f" ({conf} confidence)" if conf else "")
+    lines = [header]
+    if ev_lines:
+        lines.append(" · ".join(ev_lines))
+
+    vs_case = str(case_vsync_condition or "").strip().upper()
+    mismatch = False
+    if conf == "high" and vs_case == "OFF" and regime in ("vsync_fifo", "vsync_mailbox"):
+        lines.append("Note: case metadata says V-Sync OFF")
+        mismatch = True
+    elif conf == "high" and vs_case in ("DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX") and regime == "fps_cap":
+        lines.append(f"Note: case metadata says V-Sync {vs_case}")
+        mismatch = True
+    return "\n".join(lines), mismatch
+
+
+def _render_observed_telemetry_strip(
+    *,
+    graphics_api: str | None = None,
+    sync_heuristic: Mapping[str, Any] | None = None,
+    case_meta: Mapping[str, Any] | None = None,
+    observed_display_label: str | None = None,
+) -> None:
+    """Render compact read-only Graphics API, Detected Sync / Cap, and unmatched-display hints."""
+    g_api = str(graphics_api or "").strip()
+    heur = sync_heuristic if isinstance(sync_heuristic, Mapping) else {}
+    heur_regime = str(heur.get("regime") or "")
+    heur_label = str(heur.get("label") or "").strip() if heur_regime in ("vsync_fifo", "vsync_mailbox", "fps_cap") else ""
+    unmatched_disp = (
+        isinstance(case_meta, Mapping)
+        and case_meta.get("display_id") is None
+        and str(case_meta.get("created_via") or "").strip().lower() == "quick_capture"
+        and bool(str(observed_display_label or "").strip())
+    )
+    if not g_api and not heur_label and not unmatched_disp:
+        return
+
+    with ui.column().classes("w-full px-3 py-2 ll-border-b gap-1 shrink-0"):
+        if g_api:
+            with ui.row().classes("w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap"):
+                ui.label("Graphics API").classes("ll-text-muted shrink-0")
+                ui.label(g_api).classes("ll-tag ll-tag-mono ll-tag-neutral text-[0.66rem] truncate").tooltip(
+                    f"Detected Graphics API (read-only): {g_api}"
+                )
+        if heur_label:
+            tip_txt, is_mismatch = _format_sync_heuristic_tooltip(
+                heur,
+                case_vsync_condition=(case_meta.get("tested_v_sync_condition") if isinstance(case_meta, Mapping) else None),
+            )
+            badge_cls = "ll-badge-warn" if is_mismatch else "ll-badge-info"
+            with ui.row().classes("w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap"):
+                ui.label("Detected Sync / Cap").classes("ll-text-muted shrink-0")
+                ui.label(heur_label).classes(
+                    f"ll-badge {badge_cls} ll-num text-[0.66rem] truncate"
+                ).tooltip(tip_txt)
+        if unmatched_disp:
+            ui.label(
+                f"Unmatched display ({observed_display_label}) — assign in Edit Case or add in Library"
+            ).classes("text-[0.66rem] ll-text-subtle leading-snug")
 
 
 def _render_bottleneck_banner(
@@ -8088,6 +8161,36 @@ def render_workbench(
                     pooled_hw = cur_data.get("pooled_hw_telemetry")
                     pooled_ft = cur_data.get("pooled_frame_time")
                     pooled_wm = cur_data.get("pooled_gpu_work")
+                    env_cf_l2_pre = cur_data.get("env_confounds") if isinstance(cur_data.get("env_confounds"), dict) else None
+                    l2_obs_hz = (
+                        env_cf_l2_pre.get("dominant_display_refresh_hz")
+                        if env_cf_l2_pre
+                        else cur_tc.get("tested_refresh_rate_hz")
+                    )
+                    l2_obs_res = env_cf_l2_pre.get("dominant_display_resolution") if env_cf_l2_pre else None
+                    l2_disp_bits = [str(l2_obs_res)] if l2_obs_res else []
+                    if l2_obs_hz is not None:
+                        l2_disp_bits.append(f"{float(l2_obs_hz):g} Hz")
+                    l2_obs_disp_lbl = " @ ".join(l2_disp_bits) if l2_disp_bits else None
+                    l2_graphics_api = (
+                        (env_cf_l2_pre.get("dominant_graphics_api") if env_cf_l2_pre else None)
+                        or ((pooled_ft or {}).get("present_runtime") if isinstance(pooled_ft, dict) else None)
+                    )
+                    # Prefer first run's raw pm_frametime flags (sync_interval / allows_tearing_pct / dropped_pct) when pooled_ft omits them
+                    l2_pm_ft_sample = next(
+                        (rr.get("pm_frametime") for rr in runs if isinstance(rr.get("pm_frametime"), dict)),
+                        None,
+                    )
+                    l2_sync_heur = classify_run_sync_and_cap(
+                        {
+                            **cur_data,
+                            "frame_time": pooled_ft,
+                            "pm_frametime": l2_pm_ft_sample or {},
+                            "hw_telemetry": pooled_hw,
+                            "gpu_work_metrics": pooled_wm,
+                        },
+                        refresh_hz=l2_obs_hz,
+                    )
                     _set_sys_drawer_context(
                         (
                             "L2",
@@ -8111,6 +8214,9 @@ def render_workbench(
                             "hw_telemetry": pooled_hw,
                             "hwinfo_summary": l2_hwinfo_summary,
                             "run_timestamp": None,
+                            "graphics_api": l2_graphics_api,
+                            "sync_heuristic": l2_sync_heur,
+                            "case_meta": cur_tc,
                         },
                     )
                     with ui.element("div").classes("ll-lower-col min-w-0"):
@@ -8122,6 +8228,12 @@ def render_workbench(
 
                         with ui.element("div").classes("ll-col-scroll"):
                             _render_bottleneck_banner(cur_data.get("pooled_bottleneck"))
+                            _render_observed_telemetry_strip(
+                                graphics_api=l2_graphics_api,
+                                sync_heuristic=l2_sync_heur,
+                                case_meta=cur_tc,
+                                observed_display_label=l2_obs_disp_lbl,
+                            )
                             pipe_dec = cur_data.get("pooled_pipeline_decomposition")
                             if pipe_dec:
                                 pooled_sw = float(pipe_dec["pc_latency_median_ms"])
@@ -9037,6 +9149,19 @@ def render_workbench(
 
                     l3_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l3_cap_ids)
                     l3_hw_snap = r.get("hardware_snapshot") if isinstance(r.get("hardware_snapshot"), dict) else None
+                    l3_run_env = r.get("run_environment") if isinstance(r.get("run_environment"), dict) else {}
+                    l3_ft = r.get("frame_time") or r.get("pm_frametime")
+                    l3_obs_hz = l3_run_env.get("display_refresh_hz") or tc.get("tested_refresh_rate_hz")
+                    l3_obs_res = l3_run_env.get("display_resolution")
+                    l3_disp_bits = [str(l3_obs_res)] if l3_obs_res else []
+                    if l3_obs_hz is not None:
+                        l3_disp_bits.append(f"{float(l3_obs_hz):g} Hz")
+                    l3_obs_disp_lbl = " @ ".join(l3_disp_bits) if l3_disp_bits else None
+                    l3_graphics_api = (
+                        l3_run_env.get("graphics_api")
+                        or ((l3_ft or {}).get("present_runtime") if isinstance(l3_ft, dict) else None)
+                    )
+                    l3_sync_heur = classify_run_sync_and_cap(r, refresh_hz=l3_obs_hz)
                     _set_sys_drawer_context(
                         ("L3", run_id, tuple(sorted(set(l3_cap_ids))), r.get("hw_snapshot_hash") or ""),
                         {
@@ -9046,14 +9171,23 @@ def render_workbench(
                             "env_confounds": None,
                             "run_environment": r.get("run_environment"),
                             "hardware_snapshots": [l3_hw_snap] if l3_hw_snap else [],
-                            "frame_time": r.get("frame_time") or r.get("pm_frametime"),
+                            "frame_time": l3_ft,
                             "hw_telemetry": r.get("hw_telemetry"),
                             "hwinfo_summary": l3_hwinfo_summary,
                             "run_timestamp": r.get("run_timestamp"),
+                            "graphics_api": l3_graphics_api,
+                            "sync_heuristic": l3_sync_heur,
+                            "case_meta": tc,
                         },
                     )
                     with ui.element("div").classes("ll-col-scroll"):
                         _render_bottleneck_banner(r.get("bottleneck"))
+                        _render_observed_telemetry_strip(
+                            graphics_api=l3_graphics_api,
+                            sync_heuristic=l3_sync_heur,
+                            case_meta=tc,
+                            observed_display_label=l3_obs_disp_lbl,
+                        )
                         if r.get("note"):
                             ui.label(f"Note: {r['note']}").classes("text-xs ll-text-muted px-3 py-1.5 ll-divider-b")
                         cells = _telemetry_cells_from_run(r, hwinfo_summary=l3_hwinfo_summary)
@@ -9316,7 +9450,15 @@ def render_workbench(
                     if d_hz is not None:
                         d_parts.append(f"{float(d_hz):g} Hz")
                     obs_disp = " @ ".join(d_parts) if d_parts else None
+                    obs_graphics_api = (
+                        ctx.get("graphics_api")
+                        or (env_cf.get("dominant_graphics_api") if env_cf else None)
+                        or (run_env.get("graphics_api") if run_env else None)
+                        or ft_d.get("present_runtime")
+                    )
                     pres_mode = ft_d.get("present_mode")
+                    ctx_sync_heur = ctx.get("sync_heuristic") if isinstance(ctx.get("sync_heuristic"), Mapping) else None
+                    ctx_case_meta = ctx.get("case_meta") if isinstance(ctx.get("case_meta"), Mapping) else None
 
                     if obs_gpu:
                         sys_rows.append(("Observed GPU", str(obs_gpu)))
@@ -9330,6 +9472,8 @@ def render_workbench(
                         sys_rows.append(("Observed OS", str(obs_os)))
                     if obs_disp:
                         sys_rows.append(("Observed Display", str(obs_disp)))
+                    if obs_graphics_api:
+                        sys_rows.append(("Graphics API", str(obs_graphics_api)))
                     if pres_mode:
                         sys_rows.append(("Present Mode", str(pres_mode)))
                     if ctx.get("run_timestamp"):
@@ -9353,6 +9497,37 @@ def render_workbench(
                             ui.label("No observed host environment recorded for this selection.").classes(
                                 "text-[0.6875rem] ll-text-subtle"
                             )
+
+                        if (
+                            ctx_sync_heur is not None
+                            and str(ctx_sync_heur.get("regime") or "") in ("vsync_fifo", "vsync_mailbox", "fps_cap")
+                            and str(ctx_sync_heur.get("label") or "").strip()
+                        ):
+                            sh_lbl = str(ctx_sync_heur["label"]).strip()
+                            sh_tip, sh_mis = _format_sync_heuristic_tooltip(
+                                ctx_sync_heur,
+                                case_vsync_condition=(
+                                    ctx_case_meta.get("tested_v_sync_condition") if ctx_case_meta else None
+                                ),
+                            )
+                            sh_cls = "ll-badge-warn" if sh_mis else "ll-badge-info"
+                            with ui.row().classes(
+                                "w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap pt-0.5"
+                            ):
+                                ui.label("Detected Sync / Cap").classes("ll-text-muted shrink-0")
+                                ui.label(sh_lbl).classes(
+                                    f"ll-badge {sh_cls} ll-num text-[0.64rem] truncate"
+                                ).tooltip(sh_tip)
+
+                        if (
+                            ctx_case_meta is not None
+                            and ctx_case_meta.get("display_id") is None
+                            and str(ctx_case_meta.get("created_via") or "").strip().lower() == "quick_capture"
+                            and obs_disp
+                        ):
+                            ui.label(
+                                f"Unmatched display ({obs_disp}) — assign in Edit Case or add in Library"
+                            ).classes("text-[0.65rem] ll-text-subtle leading-snug pt-0.5")
 
                     # --- Section 1B: IMMUTABLE HARDWARE SNAPSHOT (SMBIOS + HWiNFO TUNING) ---
                     if hw_snaps:

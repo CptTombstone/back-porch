@@ -104,6 +104,7 @@ def compute_environment_confounds(runs_or_envs: Sequence[dict[str, Any]]) -> dic
                 "display_resolution",
                 "display_refresh_hz",
                 "cpu_name",
+                "graphics_api",
             )
         ):
             envs.append(env)
@@ -128,6 +129,7 @@ def compute_environment_confounds(runs_or_envs: Sequence[dict[str, Any]]) -> dic
     unique_os = _distinct_ordered("os_version")
     unique_res = _distinct_ordered("display_resolution")
     unique_gpus = _distinct_ordered("gpu_name")
+    unique_apis = _distinct_ordered("graphics_api")
 
     hz_vals = [v for v in (_safe_float(e.get("display_refresh_hz")) for e in envs) if v is not None and v > 0]
     distinct_hz_labels: list[str] = []
@@ -205,11 +207,13 @@ def compute_environment_confounds(runs_or_envs: Sequence[dict[str, Any]]) -> dic
         "unique_os_versions": unique_os,
         "unique_resolutions": unique_res,
         "unique_refresh_rates": distinct_hz_labels,
+        "unique_graphics_apis": unique_apis,
         "dominant_gpu_driver": _dominant_str([e.get("gpu_driver_version") for e in envs]),
         "dominant_gpu_name": _dominant_str([e.get("gpu_name") for e in envs]),
         "dominant_os_version": _dominant_str([e.get("os_version") for e in envs]),
         "dominant_display_resolution": _dominant_str([e.get("display_resolution") for e in envs]),
         "dominant_display_refresh_hz": dom_hz,
+        "dominant_graphics_api": _dominant_str([e.get("graphics_api") for e in envs]),
         "warnings": warnings,
         "has_warnings": bool(warnings),
     }
@@ -239,6 +243,8 @@ def format_run_environment_tooltip(env: dict[str, Any] | None) -> str:
         if hz is not None and hz > 0:
             d_bits.append(_fmt_hz(hz))
         lines.append("Display: " + " · ".join(d_bits))
+    if env.get("graphics_api"):
+        lines.append(f"Graphics API: {str(env['graphics_api']).strip()}")
     if env.get("capture_source"):
         lines.append(f"Capture Source: {str(env['capture_source']).strip()}")
     return "\n".join(lines)

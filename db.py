@@ -2674,6 +2674,34 @@ def ensure_quick_capture_case_schema(db_path: Path | None = None) -> bool:
     return mutated
 
 
+def ensure_observability_columns_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently add nullable `graphics_api` / `display_friendly_name` and PresentMon sync/dropped pct columns."""
+    changed = False
+    tables = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+        )
+    }
+    if "sat_run_environment" in tables:
+        env_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sat_run_environment);")}
+        if "display_friendly_name" not in env_cols:
+            conn.execute("ALTER TABLE sat_run_environment ADD COLUMN display_friendly_name TEXT;")
+            changed = True
+        if "graphics_api" not in env_cols:
+            conn.execute("ALTER TABLE sat_run_environment ADD COLUMN graphics_api TEXT;")
+            changed = True
+    if "sat_pm_frametime" in tables:
+        ft_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sat_pm_frametime);")}
+        if "allows_tearing_pct" not in ft_cols:
+            conn.execute("ALTER TABLE sat_pm_frametime ADD COLUMN allows_tearing_pct REAL;")
+            changed = True
+        if "dropped_pct" not in ft_cols:
+            conn.execute("ALTER TABLE sat_pm_frametime ADD COLUMN dropped_pct REAL;")
+            changed = True
+    return changed
+
+
 _OSLTT_WAVEFORM_LATENCY_COLUMNS: tuple[tuple[str, str], ...] = (
     ("t10_ms", "REAL"),
     ("t50_ms", "REAL"),
@@ -4822,6 +4850,7 @@ def migrate_db(
         ensure_frametime_series_schema(conn)
         ensure_compressed_frame_series_schema(conn)
         ensure_run_environment_schema(conn)
+        ensure_observability_columns_schema(conn)
         ensure_hardware_snapshots_schema(conn)
         ensure_reassignment_timestamps_schema(conn)
         ensure_test_case_baseline_schema(conn)
