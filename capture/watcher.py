@@ -23,6 +23,7 @@ from analysis.metrics import (
     default_capture_source_for_domain,
     resolve_ci_target_for_metric,
 )
+from capture.app_metadata import extract_exe_metadata
 from capture.auto_converge import AutoConvergeConfig, AutoConvergeController, AutoConvergeSnapshot
 from capture.env_snapshot import capture_host_environment
 from capture.hw_snapshot import collect_hardware_snapshot, verify_profiles_against_snapshot
@@ -55,6 +56,15 @@ from capture.overlay_live import (
     SAVED_GRACE_WINDOW_S,
     Foreground3DState,
     PassivePresentMonLiveStream,
+    query_exe_path_for_pid,
+    query_foreground_pid_exe_and_path,
+)
+from capture.quick_capture import (
+    ARM_KIND_CASE,
+    ARM_KIND_PROJECT_ROOT,
+    build_quick_arm_overlay_header_and_pills,
+    make_case_arm_target,
+    make_project_root_arm_target,
 )
 from parsers.presentmon import extract_present_mode_counts_from_csv
 from capture.presentmon_bridge import (
@@ -575,6 +585,7 @@ class CaptureManager:
         overlay_hotkey_listener: GlobalHotkeyListener | None = None,
         overlay_live_stream: PassivePresentMonLiveStream | None = None,
         start_overlay_live_stream: bool = True,
+        foreground_query: Callable[[], tuple[Any, ...]] | None = None,
         health_probe_interval_s: float = 5.0,
         hwinfo_probe_timeout_s: float = 0.8,
         start_health_monitor: bool = True,
@@ -584,6 +595,7 @@ class CaptureManager:
         self.events = EventBus()
         self._hotkey_sender: HotkeySender = hotkey_sender or send_hotkey
         self._beep_fn = beep_fn
+        self._foreground_query: Callable[[], tuple[Any, ...]] = foreground_query or query_foreground_pid_exe_and_path
 
         self._lock = threading.Lock()
         self._watch_lock = threading.Lock()
@@ -625,7 +637,9 @@ class CaptureManager:
                 checked_at=now_ts,
             ),
         }
-        self._armed_case_id: int | None = None
+        self._arm_target: dict[str, Any] | None = None
+        self._pending_quick_capture: dict[str, Any] | None = None
+        self._exe_display_cache: dict[tuple[str, str], str] = {}
         self._watching = False
         self._backend_name = "watchdog" if HAS_WATCHDOG else "polling"
         self._observer: Any = None
@@ -1244,9 +1258,114 @@ class CaptureManager:
         return target
 
     @property
+    def arm_target(self) -> dict[str, Any] | None:
+        """Return a copy of the unified mutually-exclusive arm target (`case`, `project_root`, or `None`)."""
+        with self._lock:
+            return dict(self._arm_target) if isinstance(self._arm_target, dict) else None
+
+    @property
     def armed_case_id(self) -> int | None:
         with self._lock:
-            return self._armed_case_id
+            if isinstance(self._arm_target, dict) and self._arm_target.get("kind") == ARM_KIND_CASE:
+                return int(self._arm_target["case_id"])
+            return None
+
+    @property
+    def armed_project_id(self) -> int | None:
+        with self._lock:
+            if isinstance(self._arm_target, dict) and self._arm_target.get("kind") == ARM_KIND_PROJECT_ROOT:
+                return int(self._arm_target["project_id"])
+            return None
+
+    def is_project_root_armed(self, project_id: int | None = None) -> bool:
+        with self._lock:
+            if not (isinstance(self._arm_target, dict) and self._arm_target.get("kind") == ARM_KIND_PROJECT_ROOT):
+                return False
+            if project_id is not None:
+                return int(self._arm_target["project_id"]) == int(project_id)
+            return True
+
+    def pending_quick_capture(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._pending_quick_capture) if isinstance(self._pending_quick_capture, dict) else None
+
+    def _clear_pending_quick_capture(self) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self._pending_quick_capture
+            self._pending_quick_capture = None
+            return dict(cur) if isinstance(cur, dict) else None
+
+    def _resolve_display_name_cached(self, exe_path: str, exe_name: str) -> str:
+        clean_exe = Path(str(exe_name or "").strip()).name
+        clean_path = str(exe_path or "").strip()
+        if not clean_exe:
+            return ""
+        cache_key = (clean_path.lower(), clean_exe.lower())
+        with self._lock:
+            cached = self._exe_display_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            meta = extract_exe_metadata(clean_path or None, clean_exe)
+            disp = str(meta.get("display_name") or clean_exe).strip() or clean_exe
+        except Exception:
+            disp = clean_exe
+        with self._lock:
+            if len(self._exe_display_cache) > 128:
+                self._exe_display_cache.clear()
+            self._exe_display_cache[cache_key] = disp
+        return disp
+
+    def resolve_focused_3d_target(self) -> dict[str, Any] | None:
+        """Query `Foreground3DTracker` for an active focused 3D process (`pid`, `exe_name`, `exe_path`).
+
+        Refuses cleanly (returns `None`) on desktop, denylisted browsers/IDEs, or Back Porch itself.
+        When the passive overlay stream is running (or tracker already observed a foreground window),
+        strictly enforces `Foreground3DTracker.is_3d_app_focused`; when the passive stream is stopped
+        (e.g. overlay disabled), falls back to querying the foreground window and validating against
+        `Foreground3DTracker.is_denylisted()`.
+        """
+        fg_state = self.overlay_live_stream.current_state()
+        if fg_state.is_3d_app_focused and fg_state.active_pid and fg_state.active_exe:
+            if not self.overlay_live_stream.tracker.is_denylisted(fg_state.active_pid, fg_state.active_exe):
+                exe_path = fg_state.active_exe_path or query_exe_path_for_pid(fg_state.active_pid)
+                return {
+                    "pid": int(fg_state.active_pid),
+                    "exe_name": Path(str(fg_state.active_exe)).name,
+                    "exe_path": str(exe_path or ""),
+                }
+            return None
+
+        # If live stream is running and tracker says no 3D app is focused, respect that gate strictly.
+        if self.overlay_live_stream.is_running() or fg_state.foreground_pid is not None:
+            return None
+
+        # Fallback when overlay passive stream is stopped: inspect current foreground window + denylist.
+        try:
+            raw = self._foreground_query()
+            if isinstance(raw, tuple) and len(raw) >= 3:
+                fg_pid, fg_exe, fg_path = raw[0], str(raw[1] or ""), str(raw[2] or "")
+            elif isinstance(raw, tuple) and len(raw) >= 2:
+                fg_pid, fg_exe, fg_path = raw[0], str(raw[1] or ""), ""
+            else:
+                return None
+        except Exception:
+            return None
+
+        if fg_pid is None or int(fg_pid) <= 0:
+            return None
+        clean_exe = Path(fg_exe or fg_path).name
+        if not clean_exe:
+            return None
+        if self.overlay_live_stream.tracker.is_denylisted(int(fg_pid), clean_exe):
+            return None
+        if not fg_path:
+            fg_path = query_exe_path_for_pid(int(fg_pid))
+        return {
+            "pid": int(fg_pid),
+            "exe_name": clean_exe,
+            "exe_path": str(fg_path or ""),
+        }
 
     def _resolve_process_snapshot_for_case(
         self,
@@ -1345,8 +1464,12 @@ class CaptureManager:
         if self.auto_converge.is_running() and norm_id != self.auto_converge.snapshot().case_id:
             self.auto_converge.stop()
         with self._lock:
-            prev_armed = self._armed_case_id
-            self._armed_case_id = norm_id
+            prev_armed = (
+                int(self._arm_target["case_id"])
+                if (isinstance(self._arm_target, dict) and self._arm_target.get("kind") == ARM_KIND_CASE)
+                else None
+            )
+            self._arm_target = make_case_arm_target(norm_id) if norm_id is not None else None
             if norm_id is not None:
                 self._case_process_snapshots.pop(norm_id, None)
         setup_cue: dict[str, str] | None = None
@@ -1380,6 +1503,31 @@ class CaptureManager:
         if norm_id is not None:
             self.probe_enabled_sources(force=True)
         self.sync_overlay_state(refresh_case=True)
+
+    def arm_project_root(self, project_id: int, project_name: str = "") -> None:
+        """Arm the active Project Root Node for Stage 1 Quick-Capture (mutually exclusive with case arming)."""
+        pid = int(project_id)
+        pname = str(project_name or "").strip() or f"Project #{pid}"
+        if self.auto_converge.is_running():
+            self.auto_converge.stop()
+        with self._lock:
+            self._arm_target = make_project_root_arm_target(pid, pname)
+        with self._overlay_cache_lock:
+            self._overlay_brief_cache = (None, None)
+            self._overlay_siblings_cache = (None, [])
+            self._overlay_setup_cue = None
+            self._overlay_tuning_cue = None
+            self._overlay_saved_active = False
+        with self._tuning_verification_lock:
+            self._armed_tuning_verification = None
+        self.events.put({"source": "UI", "kind": "tuning_verification", "case_id": None, "verification": None})
+        self._log("INFO", f"Quick-Armed Project Root '{pname}' (#{pid})")
+        self.probe_enabled_sources(force=True)
+        self.sync_overlay_state(refresh_case=True)
+
+    def disarm(self) -> None:
+        """Clear any armed Test Case or armed Project Root."""
+        self.arm_case(None)
 
     def forget_run(self, run_id: int) -> None:
         """Evict a deleted run_id from the pairing cache immediately."""
@@ -1958,7 +2106,7 @@ class CaptureManager:
         if kind == "armed":
             with self._live_osltt_lock:
                 self._live_osltt_active = True
-                self._live_osltt_case_id = cid if cid is not None else self._armed_case_id
+                self._live_osltt_case_id = cid if cid is not None else self.armed_case_id
                 if tgt is not None:
                     self._live_osltt_target_shots = tgt
                 self._live_osltt_shots = []
@@ -1970,7 +2118,7 @@ class CaptureManager:
                 if (not self._live_osltt_active) or (eff_cid is not None and self._live_osltt_case_id != eff_cid):
                     self._live_osltt_shots = []
                 self._live_osltt_active = True
-                self._live_osltt_case_id = eff_cid if eff_cid is not None else self._armed_case_id
+                self._live_osltt_case_id = eff_cid if eff_cid is not None else self.armed_case_id
                 if tgt is not None:
                     self._live_osltt_target_shots = tgt
             return
@@ -1990,7 +2138,7 @@ class CaptureManager:
 
             with self._live_osltt_lock:
                 eff_cid = cid if cid is not None else (
-                    self._live_osltt_case_id if self._live_osltt_case_id is not None else self._armed_case_id
+                    self._live_osltt_case_id if self._live_osltt_case_id is not None else self.armed_case_id
                 )
                 if not self._live_osltt_active or (
                     eff_cid is not None and self._live_osltt_case_id is not None and self._live_osltt_case_id != eff_cid
@@ -2097,12 +2245,15 @@ class CaptureManager:
         if not self.settings.overlay_enabled:
             return
         try:
-            armed_cid = self.armed_case_id
+            arm_t = self.arm_target
+            is_quick_armed = bool(arm_t is not None and arm_t.get("kind") == ARM_KIND_PROJECT_ROOT)
+            armed_cid = int(arm_t["case_id"]) if (arm_t is not None and arm_t.get("kind") == ARM_KIND_CASE) else None
             armed_tc, sibling_tcs = self._get_overlay_case_and_siblings(armed_cid, force_refresh=refresh_case)
             o_snap = self.osltt.snapshot()
             b_snap = self.bridge.snapshot()
             st_snap = self.standalone_bridge_snapshot()
             ac_snap = self.auto_converge.snapshot()
+            pending_qc = self.pending_quick_capture()
             now_mono = time.monotonic()
             b_path_key = str(self.settings.presentmon_bridge_path or "")
             with self._overlay_cache_lock:
@@ -2120,11 +2271,12 @@ class CaptureManager:
             s = self.settings
 
             with self._overlay_cache_lock:
-                saved_active = (
-                    self._overlay_saved_active
-                    and armed_cid is not None
-                    and self._overlay_saved_case_id == armed_cid
+                saved_cid = self._overlay_saved_case_id
+                saved_matches = (
+                    (armed_cid is not None and saved_cid == armed_cid)
+                    or (is_quick_armed and saved_cid is not None)
                 )
+                saved_active = self._overlay_saved_active and saved_matches
                 saved_grace_active = (
                     saved_active and (time.monotonic() - self._overlay_saved_at) < SAVED_GRACE_WINDOW_S
                 )
@@ -2146,7 +2298,7 @@ class CaptureManager:
                 session_state = "cooldown"
             elif saved_active and saved_grace_active and (saved_pm is not None or saved_osltt is not None):
                 session_state = "saved"
-            elif armed_tc is not None:
+            elif armed_tc is not None or is_quick_armed:
                 session_state = "armed"
             else:
                 session_state = "idle"
@@ -2190,14 +2342,68 @@ class CaptureManager:
                 live_summary, graph_payload = self.overlay_live_stream.snapshot_live_metrics_and_graph(frozen=True)
 
             title_override: str | None = None
+            pills_override: list[dict[str, Any]] | None = None
+            effective_armed_tc = armed_tc
+            effective_siblings = sibling_tcs
+
             if session_state == "capturing":
                 status = "CAPTURING"
+                if is_quick_armed or pending_qc is not None:
+                    qc_proj_name = (
+                        str((pending_qc or {}).get("project_name") or (arm_t or {}).get("project_name") or "Project")
+                    )
+                    qc_exe = str((pending_qc or {}).get("exe_name") or active_app or b_snap.process_name or "")
+                    qc_path = str((pending_qc or {}).get("exe_path") or fg_state.active_exe_path or "")
+                    qc_disp = self._resolve_display_name_cached(qc_path, qc_exe) if qc_exe else ""
+                    title_override, pills_override = build_quick_arm_overlay_header_and_pills(
+                        project_name=qc_proj_name,
+                        focused_exe=qc_exe,
+                        focused_display_name=qc_disp or qc_exe,
+                        is_3d_app_focused=bool(qc_exe),
+                    )
+                    effective_armed_tc = None
+                    effective_siblings = []
             elif session_state == "cooldown":
                 status = "COOLDOWN"
+                if is_quick_armed or pending_qc is not None:
+                    qc_proj_name = str((pending_qc or {}).get("project_name") or (arm_t or {}).get("project_name") or "Project")
+                    qc_exe = str((pending_qc or {}).get("exe_name") or active_app or "")
+                    qc_path = str((pending_qc or {}).get("exe_path") or fg_state.active_exe_path or "")
+                    qc_disp = self._resolve_display_name_cached(qc_path, qc_exe) if qc_exe else ""
+                    title_override, pills_override = build_quick_arm_overlay_header_and_pills(
+                        project_name=qc_proj_name,
+                        focused_exe=qc_exe,
+                        focused_display_name=qc_disp or qc_exe,
+                        is_3d_app_focused=bool(qc_exe),
+                    )
+                    effective_armed_tc = None
+                    effective_siblings = []
             elif session_state == "saved":
                 status = "SAVED"
+                if is_quick_armed and saved_cid is not None:
+                    saved_tc, saved_sibs = self._get_overlay_case_and_siblings(saved_cid, force_refresh=refresh_case)
+                    effective_armed_tc = saved_tc
+                    effective_siblings = saved_sibs
             elif session_state == "armed":
-                status = "ARMED"
+                if is_quick_armed:
+                    status = "QUICK ARM"
+                    qc_proj_name = str((arm_t or {}).get("project_name") or "Project")
+                    qc_exe = active_app
+                    qc_disp = (
+                        self._resolve_display_name_cached(fg_state.active_exe_path, qc_exe)
+                        if (fg_state.is_3d_app_focused and qc_exe)
+                        else ""
+                    )
+                    title_override, pills_override = build_quick_arm_overlay_header_and_pills(
+                        project_name=qc_proj_name,
+                        focused_exe=qc_exe,
+                        focused_display_name=qc_disp or qc_exe,
+                        is_3d_app_focused=fg_state.is_3d_app_focused,
+                    )
+                    effective_armed_tc = None
+                    effective_siblings = []
+                else:
+                    status = "ARMED"
             elif hud_mode == "live":
                 status = "LIVE"
                 title_override = active_app or str(live_summary.get("exe") or "3D Application")
@@ -2305,14 +2511,15 @@ class CaptureManager:
                     osltt_summary=saved_osltt,
                     present_mode_counts=saved_pm_counts,
                 )
-            elif status == "ARMED":
-                with self._overlay_cache_lock:
-                    tuning_cue_now = self._overlay_tuning_cue
-                    setup_cue_now = self._overlay_setup_cue
-                if tuning_cue_now is not None:
-                    warning_banner = dict(tuning_cue_now)
-                elif setup_cue_now is not None:
-                    warning_banner = dict(setup_cue_now)
+            elif status in ("ARMED", "QUICK ARM"):
+                if status == "ARMED":
+                    with self._overlay_cache_lock:
+                        tuning_cue_now = self._overlay_tuning_cue
+                        setup_cue_now = self._overlay_setup_cue
+                    if tuning_cue_now is not None:
+                        warning_banner = dict(tuning_cue_now)
+                    elif setup_cue_now is not None:
+                        warning_banner = dict(setup_cue_now)
                 if draw_graph and live_summary.get("sample_count", 0) > 0:
                     stats = build_overlay_live_stats(live_summary, hwinfo_gpu=hw_gpu)
             elif status == "LIVE":
@@ -2351,17 +2558,18 @@ class CaptureManager:
             payload = build_overlay_state_payload(
                 status=status,
                 visible=visible,
-                armed_tc=armed_tc if status != "LIVE" else None,
-                sibling_cases=sibling_tcs if status != "LIVE" else None,
+                armed_tc=effective_armed_tc if status != "LIVE" else None,
+                sibling_cases=effective_siblings if status != "LIVE" else None,
                 title_override=title_override,
-                run_count=armed_tc.get("run_count") if (armed_tc and status != "LIVE") else None,
-                target_runs=armed_tc.get("target_runs_per_case") if (armed_tc and status != "LIVE") else None,
+                pills_override=pills_override,
+                run_count=effective_armed_tc.get("run_count") if (effective_armed_tc and status != "LIVE") else None,
+                target_runs=effective_armed_tc.get("target_runs_per_case") if (effective_armed_tc and status != "LIVE") else None,
                 sources=sources,
                 progress=progress,
                 stats=stats,
                 warning=warning_banner,
                 graph=graph_payload,
-                pso_live=live_summary if status in ("LIVE", "ARMED", "CAPTURING") else None,
+                pso_live=live_summary if status in ("LIVE", "ARMED", "QUICK ARM", "CAPTURING") else None,
             )
             self.overlay.send_state(
                 payload,
@@ -2635,12 +2843,124 @@ class CaptureManager:
             self._handle_bridge_recording_started(target_case)
         return snap
 
+    def start_quick_capture_bridge(
+        self,
+        *,
+        project_id: int,
+        project_name: str,
+        exe_name: str,
+        exe_path: str = "",
+        pid: int | None = None,
+        duration_s: float | None = None,
+        delay_s: float | None = None,
+        triggered_by: str = "hotkey",
+    ) -> BridgeSnapshot:
+        """Start a pending Quick-Capture PresentMon Bridge session (writes NOTHING to SQLite until completion)."""
+        avail = self.bridge_availability()
+        if not avail["available"]:
+            raise RuntimeError(avail["reason"])
+
+        eff_proc = Path(str(exe_name or "").strip()).name
+        if not eff_proc:
+            raise ValueError("Focused 3D application executable is required for quick capture.")
+        eff_fs = is_lossless_scaling_process(eff_proc)
+        eff_dur = (
+            max(0.0, float(self.settings.bridge_capture_duration_s))
+            if duration_s is None
+            else max(0.0, float(duration_s))
+        )
+        eff_delay = (
+            max(0.0, float(self.settings.bridge_hotkey_delay_s))
+            if delay_s is None
+            else max(0.0, float(delay_s))
+        )
+
+        sentinel_case_id = 0
+        pending = {
+            "project_id": int(project_id),
+            "project_name": str(project_name or "").strip() or f"Project #{int(project_id)}",
+            "exe_name": eff_proc,
+            "exe_path": str(exe_path or ""),
+            "pid": int(pid) if (pid is not None and int(pid) > 0) else None,
+        }
+        with self._lock:
+            self._pending_quick_capture = dict(pending)
+
+        old_tmr: threading.Timer | None = None
+        with self._standalone_lock:
+            self._standalone_cancel_ev.set()
+            old_tmr = self._standalone_timer
+            self._standalone_timer = None
+            self._standalone_session_seq += 1
+            my_seq = self._standalone_session_seq
+            self._standalone_cancel_ev = threading.Event()
+            cancel_ev = self._standalone_cancel_ev
+            self._standalone_case_id = sentinel_case_id
+            self._standalone_triggered_by = triggered_by
+            self._standalone_duration_s = eff_dur
+            self._standalone_delay_s = eff_delay
+            self._standalone_rec_started = None
+            if eff_delay > 0.0:
+                self._standalone_phase = "COUNTDOWN"
+                self._standalone_countdown_end = time.monotonic() + eff_delay
+            else:
+                self._standalone_phase = "WAITING"
+                self._standalone_countdown_end = 0.0
+        if old_tmr is not None:
+            try:
+                old_tmr.cancel()
+            except Exception:
+                pass
+
+        if eff_delay > 0.0:
+            self._emit_ui(
+                "bridge_countdown",
+                f"Quick-capture starting in {eff_delay:g}s ({eff_proc})...",
+                level="info",
+            )
+            while True:
+                if cancel_ev.is_set():
+                    self._clear_pending_quick_capture()
+                    with self._standalone_lock:
+                        if self._standalone_session_seq == my_seq:
+                            self._standalone_phase = "IDLE"
+                    return self.bridge.snapshot()
+                rem = self._standalone_countdown_end - time.monotonic()
+                if rem <= 0.0:
+                    break
+                cancel_ev.wait(min(0.1, rem))
+                self.events.put({"source": "PM_BRIDGE", "kind": "standalone_tick", "case_id": sentinel_case_id})
+
+            with self._standalone_lock:
+                if cancel_ev.is_set() or self._standalone_session_seq != my_seq:
+                    self._clear_pending_quick_capture()
+                    return self.bridge.snapshot()
+                self._standalone_phase = "WAITING"
+                self._standalone_countdown_end = 0.0
+
+        try:
+            snap = self.start_bridge(
+                sentinel_case_id,
+                eff_proc,
+                require_fullscreen=eff_fs,
+                wait_for_start=False,
+            )
+        except Exception:
+            self._clear_pending_quick_capture()
+            self._cancel_standalone_timer_and_reset()
+            raise
+
+        if snap.state == "RECORDING":
+            self._handle_bridge_recording_started(sentinel_case_id)
+        return snap
+
     def handle_bridge_hotkey_press(self) -> str:
-        """Global hotkey state machine for standalone PresentMon Bridge captures.
+        """Global hotkey state machine for standalone PresentMon Bridge & Stage 1 Quick-Capture.
 
         Returns an action code for diagnostics & testing:
         ``'ignored_osltt_active' | 'cancelled_countdown' | 'stopped_early' | 'no_armed_case' |
-          'blocked_duplicate_pid' | 'no_target_process' | 'bridge_unavailable' | 'started' | 'error'``
+          'no_focused_3d_app' | 'blocked_duplicate_pid' | 'no_target_process' |
+          'bridge_unavailable' | 'started' | 'started_quick_capture' | 'error'``
         """
         # 1. Never collide with an active OSLTT burst or Auto-Converge loop
         o_snap = self.osltt.snapshot()
@@ -2651,6 +2971,7 @@ class CaptureManager:
         # 2. Cancel lead-in countdown if currently counting down
         st_snap = self.standalone_bridge_snapshot()
         if st_snap.phase == "COUNTDOWN":
+            self._clear_pending_quick_capture()
             self._cancel_standalone_timer_and_reset()
             self._play_cue_safe("stopped")
             self._emit_ui("bridge_aborted", "Bridge capture countdown cancelled by hotkey", level="info")
@@ -2663,18 +2984,53 @@ class CaptureManager:
             self.stop_bridge(ingest=True)
             return "stopped_early"
 
-        # 4. Idle + No Armed Test Case -> warning chime + log + toast
+        # 4. Project-Root Armed -> Stage 1 Quick-Capture (gated on active 3D application)
+        arm_t = self.arm_target
+        if arm_t is not None and arm_t.get("kind") == ARM_KIND_PROJECT_ROOT:
+            focused = self.resolve_focused_3d_target()
+            if focused is None:
+                self._play_cue_safe("warn")
+                self._emit_ui(
+                    "quick_capture_no_3d_app",
+                    "Focus a 3D application to quick-capture",
+                    level="warning",
+                )
+                return "no_focused_3d_app"
+
+            avail = self.bridge_availability()
+            if not avail["available"]:
+                self._play_cue_safe("warn")
+                self._emit_ui("bridge_error", f"PresentMon Bridge unavailable: {avail['reason']}", level="warning")
+                return "bridge_unavailable"
+
+            try:
+                self.start_quick_capture_bridge(
+                    project_id=int(arm_t["project_id"]),
+                    project_name=str(arm_t.get("project_name") or ""),
+                    exe_name=str(focused["exe_name"]),
+                    exe_path=str(focused.get("exe_path") or ""),
+                    pid=focused.get("pid"),
+                    triggered_by="hotkey",
+                )
+                return "started_quick_capture"
+            except Exception as exc:
+                self._clear_pending_quick_capture()
+                self._play_cue_safe("warn")
+                self._emit_ui("bridge_error", f"Failed starting quick-capture via hotkey: {exc}", level="negative")
+                return "error"
+
+        # 5. Idle + No Armed Test Case -> warning chime + log + toast
         case_id = self.armed_case_id
         if case_id is None:
             self._play_cue_safe("warn")
             self._emit_ui(
                 "hotkey_no_case",
-                "Hotkey pressed — arm a Test Case in Workbench first",
+                "Hotkey pressed — arm a Test Case or Project Root in Workbench first",
                 level="warning",
             )
             return "no_armed_case"
 
-        # 5. Non-blocking live session conflict check (duplicate PID warning / optional block)
+        # 6. Non-blocking live session conflict check (duplicate PID warning / optional block)
         tc_brief = None
         try:
             tc_brief = services.get_test_case_brief(case_id)
@@ -2698,7 +3054,7 @@ class CaptureManager:
         except Exception as exc:
             self._log("WARNING", f"Live session check skipped: {exc}")
 
-        # 6. Resolve target process & bridge availability
+        # 7. Resolve target process & bridge availability
         eff_proc, eff_fs = self._resolve_bridge_target(case_id, tc_brief=tc_brief)
         if not eff_proc:
             self._play_cue_safe("warn")
@@ -2715,7 +3071,7 @@ class CaptureManager:
             self._emit_ui("bridge_error", f"PresentMon Bridge unavailable: {avail['reason']}", level="warning")
             return "bridge_unavailable"
 
-        # 7. Start standalone Bridge capture (optional delay + optional duration auto-stop)
+        # 8. Start standalone Bridge capture (optional delay + optional duration auto-stop)
         try:
             self.start_standalone_bridge(
                 case_id,
@@ -2867,18 +3223,25 @@ class CaptureManager:
             f"PresentMon Bridge armed for '{process_name}' (Case #{target_case}{flag_suffix})",
         )
         if not wait_for_start:
-            self._start_sc_telemetry_if_applicable(target_case, process_name=process_name)
+            self._start_sc_telemetry_if_applicable(
+                target_case if target_case > 0 else None,
+                process_name=process_name,
+            )
             self._start_hwinfo_if_applicable()
         return snap
 
     def stop_bridge(self, *, ingest: bool = True) -> BridgeSnapshot:
         self._cancel_standalone_timer_and_reset()
+        if not ingest:
+            self._clear_pending_quick_capture()
         return self.bridge.stop(ingest=ingest)
 
     def _handle_bridge_session_complete(self, result: dict[str, Any]) -> None:
         self._cancel_standalone_timer_and_reset()
         case_id = int(result["case_id"])
-        proc_name = str(result.get("process_name") or "target")
+        pending_qc = self._clear_pending_quick_capture() if case_id <= 0 else None
+        is_quick_capture = pending_qc is not None
+        proc_name = str((pending_qc or {}).get("exe_name") or result.get("process_name") or "target")
         frames = int(result.get("frames") or 0)
         dur_raw = result.get("duration_s")
         dur_txt = f" · {float(dur_raw):.1f}s" if (dur_raw is not None and float(dur_raw) > 0.0) else ""
@@ -2891,6 +3254,8 @@ class CaptureManager:
             self._stop_sc_telemetry_safe(discard=True)
             self._stop_hwinfo_safe(discard=True)
             self._emit_ui("bridge_aborted", f"PresentMon Bridge stopped ({proc_name}, discarded)", level="info")
+            if is_quick_capture:
+                self.sync_overlay_state(refresh_case=False)
             return
 
         csv_path = result.get("output_csv")
@@ -2909,6 +3274,8 @@ class CaptureManager:
                     f"PresentMon Bridge captured 0 frames for '{proc_name}' ({stop_reason}) — nothing ingested.",
                     level="warning",
                 )
+            if is_quick_capture:
+                self.sync_overlay_state(refresh_case=False)
             return
 
         try:
@@ -2916,8 +3283,7 @@ class CaptureManager:
             safe_proc = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(proc_name).stem).strip("_") or "bridge"
             fname = f"pmbridge_{safe_proc}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
             pm_pid_raw = result.get("pid")
-            pm_pid = int(pm_pid_raw) if pm_pid_raw is not None else None
-            proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=pm_pid, merge_cached=True)
+            pm_pid = int(pm_pid_raw) if pm_pid_raw is not None else ((pending_qc or {}).get("pid"))
             rec_mono_raw = result.get("recording_started_mono")
             anchor_mono = float(rec_mono_raw) if rec_mono_raw is not None else None
             rec_epoch_raw = result.get("recording_started_epoch_s")
@@ -2926,6 +3292,59 @@ class CaptureManager:
             hwinfo_result = self._stop_hwinfo_safe(discard=False, anchor_epoch_s=anchor_epoch)
             run_env = capture_host_environment(capture_source="presentmon_bridge")
             hw_snap = self._collect_hardware_snapshot_safe()
+
+            if is_quick_capture and pending_qc is not None:
+                try:
+                    proc_snap = resolve_capture_processes(
+                        presentmon_pid=int(pm_pid) if pm_pid is not None else None,
+                        target_game_exe=proc_name,
+                    )
+                except Exception:
+                    proc_snap = CaptureProcessSnapshot()
+                with self._ingest_lock:
+                    qc_res = services.finalize_quick_capture_run(
+                        project_id=int(pending_qc["project_id"]),
+                        exe_name=str(pending_qc["exe_name"]),
+                        exe_path=str(pending_qc.get("exe_path") or "") or None,
+                        raw_bytes=raw_csv,
+                        filename=fname,
+                        ingest_method="FOLDER_WATCH",
+                        process_snapshot=proc_snap,
+                        sc_telemetry=sc_result,
+                        hwinfo_telemetry=hwinfo_result,
+                        run_environment=run_env,
+                        hardware_snapshot=hw_snap,
+                    )
+                if qc_res is None:
+                    self._emit_ui(
+                        "bridge_empty",
+                        f"Quick Capture yielded 0 valid frames for '{proc_name}' — nothing written.",
+                        level="warning",
+                    )
+                    self.sync_overlay_state(refresh_case=False)
+                    return
+
+                new_case_id = int(qc_res["case_id"])
+                new_run_id = int(qc_res["run_id"])
+                app_title = str(qc_res.get("app_title") or proc_name)
+                pm_mode_counts = extract_present_mode_counts_from_csv(raw_csv)
+                self._record_saved_run_for_overlay(new_case_id, new_run_id, present_mode_counts=pm_mode_counts)
+                self._emit_ui(
+                    "ingested",
+                    f"Quick Capture · {frames:,} frames{dur_txt} ({app_title}) → New Case #{new_case_id} (Run #{new_run_id})",
+                    refresh=True,
+                    level="positive",
+                    case_id=new_case_id,
+                    run_id=new_run_id,
+                    project_id=int(pending_qc["project_id"]),
+                    ingest_source="PRESENTMON_BRIDGE",
+                    quick_capture=True,
+                    structural=True,
+                    paired=False,
+                )
+                return
+
+            proc_snap = self._resolve_process_snapshot_for_case(case_id, presentmon_pid=pm_pid, merge_cached=True)
             with self._ingest_lock:
                 pair_run_id = self._resolve_pair_run_id(case_id, "PRESENTMON")
                 run_id = services.import_presentmon_bytes(
@@ -3218,7 +3637,11 @@ class CaptureManager:
                 sig = (0, len(raw))
             with self._lock:
                 self._seen_files[key] = sig
-                case_id = self._armed_case_id
+                case_id = (
+                    int(self._arm_target["case_id"])
+                    if (isinstance(self._arm_target, dict) and self._arm_target.get("kind") == ARM_KIND_CASE)
+                    else None
+                )
 
             if case_id is None:
                 self._emit_ui(

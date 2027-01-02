@@ -413,7 +413,7 @@ def _collect_exports(
             JOIN project p ON p.id = tc.project_id
             JOIN application a ON a.id = tc.application_id
             LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
-            JOIN display d ON d.id = tc.display_id
+            LEFT JOIN display d ON d.id = tc.display_id
             ORDER BY tc.project_id ASC, tc.id ASC;
             """
         ).fetchall()
@@ -494,11 +494,11 @@ def _collect_exports(
             c["project_name"],
             c["app_title"],
             c["app_preset_name"] or "",
-            c["display_model"],
+            c["display_model"] or "",
             res_str,
-            c["tested_refresh_rate_hz"],
-            c["tested_v_sync_condition"],
-            "ON" if c["tested_vrr_condition"] else "OFF",
+            c["tested_refresh_rate_hz"] if c["tested_refresh_rate_hz"] is not None else "",
+            c["tested_v_sync_condition"] or "",
+            ("ON" if c["tested_vrr_condition"] else "OFF") if c["tested_vrr_condition"] is not None else "",
             c["tested_framerate_cap"] or "",
             c["tested_framerate_cap_provider"] or "",
             c["input_stimulus"],

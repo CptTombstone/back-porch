@@ -474,7 +474,7 @@ def open_case_dialog(
                     label="Display *",
                 ).props("dense outlined").classes("col-span-2")
 
-                hz_in = ui.number("Refresh Rate (Hz) *", value=src.get("tested_refresh_rate_hz", 240), min=1, step=0.01).props("dense outlined")
+                hz_in = ui.number("Refresh Rate (Hz) *", value=src.get("tested_refresh_rate_hz") or 240, min=1, step=0.01).props("dense outlined")
                 with ui.row().classes("w-full gap-2"):
                     res_w = ui.number("Res W", value=src.get("tested_resolution_w", 3840), min=1).props("dense outlined").classes("flex-1")
                     res_h = ui.number("Res H", value=src.get("tested_resolution_h", 2160), min=1).props("dense outlined").classes("flex-1")

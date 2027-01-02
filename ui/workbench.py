@@ -49,6 +49,7 @@ from analysis.metrics import (
 from analysis.pareto import extract_effective_fps
 from capture.hw_snapshot import COMPONENT_DOMAIN_LABELS
 from capture.process_identity import list_candidate_game_processes
+from capture.quick_capture import resolve_default_arm_target
 from analysis.sc_telemetry import leaf_location as _sc_leaf_location, short_shard_id as _sc_short_shard
 from capture.watcher import CaptureManager
 from hwinfo_watchlist import (
@@ -1585,7 +1586,8 @@ def _group_cases(
         if group_by == "app-scene-tech":
             sc_name = str(tc.get("scene_name") or "").strip()
             cap_str = format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
-            hz = f"{tc['tested_refresh_rate_hz']:g}Hz"
+            hz_raw = tc.get("tested_refresh_rate_hz")
+            hz = f"{float(hz_raw):g}Hz" if hz_raw not in (None, "") else ""
             key = f"app-scene:{tc['tested_app']}|{sc_name}|{cap_str}|{hz}"
             label = f"{tc['tested_app']} · {sc_name}" if sc_name else f"{tc['tested_app']}"
         elif group_by == "tech-version":
@@ -1598,10 +1600,13 @@ def _group_cases(
             label = CASE_STATUS_LABELS.get(st, st)
         else:
             cap_str = format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
-            vrr_str = "VRR ON" if tc.get("tested_vrr_condition") else "VRR OFF"
-            hz = f"{tc['tested_refresh_rate_hz']:g}Hz"
+            vrr_raw = tc.get("tested_vrr_condition")
+            vrr_str = "" if vrr_raw is None else ("VRR ON" if vrr_raw else "VRR OFF")
+            hz_raw = tc.get("tested_refresh_rate_hz")
+            hz = f"{float(hz_raw):g}Hz" if hz_raw not in (None, "") else ""
             key = f"{tc['tested_app']}|{cap_str}|{hz}|{vrr_str}"
-            label = f"{tc['tested_app']} · {cap_str} · {hz} {vrr_str}"
+            tail = " ".join(p for p in (hz, vrr_str) if p)
+            label = " · ".join(p for p in (str(tc["tested_app"]), cap_str, tail) if p)
 
         if key not in groups:
             groups[key] = {"key": key, "label": label, "cases": []}
@@ -2066,6 +2071,7 @@ def render_workbench(
     *,
     on_data_changed: Callable[[], None],
     on_smart_arm: Callable[[int | None], None],
+    on_smart_arm_project_root: Callable[[int | None, str], None] | None = None,
     on_send_to_studio: Callable[[list[int]], None],
     on_case_mutated: Callable[[set[int], bool], None] | None = None,
     on_add_to_compare: Callable[..., None] | None = None,
@@ -2081,6 +2087,22 @@ def render_workbench(
     sync_default_case_collapse(wb, init_cases)
     if not ui_state.get("last_template") and init_cases:
         ui_state["last_template"] = dict(init_cases[-1])
+
+    # Auto-arm Project Root ONLY for empty projects (0 cases) unless user explicitly disarmed it
+    disarmed_quick_projects: set[int] = ui_state.setdefault("quick_arm_disarmed_projects", set())
+    default_arm = resolve_default_arm_target(
+        pid_int,
+        str(proj.get("name") or f"Project #{pid_int}"),
+        len(init_cases),
+        user_explicitly_disarmed=(pid_int in disarmed_quick_projects),
+    )
+    if (
+        default_arm is not None
+        and not capture_mgr.is_project_root_armed(pid_int)
+        and not capture_mgr.bridge.is_active()
+        and capture_mgr.osltt.snapshot().state not in ("ARMED", "RUNNING")
+    ):
+        capture_mgr.arm_project_root(int(default_arm["project_id"]), str(default_arm["project_name"]))
 
     wb_data: dict[str, Any] = {
         "proj": dict(proj),
@@ -2289,6 +2311,17 @@ def render_workbench(
         sel = wb["sel"]
         lvl = sel.get("level", 1)
         cases_by_id = wb_data["cases_by_id"]
+        if not wb_data["cases"]:
+            sel["level"] = 0
+            sel["group_key"] = None
+            sel["case_id"] = None
+            sel["run_id"] = None
+            return
+        if lvl == 0:
+            sel["group_key"] = None
+            sel["case_id"] = None
+            sel["run_id"] = None
+            return
         if lvl == 3:
             tc = cases_by_id.get(sel.get("case_id"))
             if not tc:
@@ -2313,6 +2346,7 @@ def render_workbench(
 
     normalize_selection()
 
+    project_root_refresher: dict[str, Callable[[], None]] = {}
     group_header_refreshers: dict[str, Callable[[], None]] = {}
     case_row_refreshers: dict[int, Callable[[], None]] = {}
     safe_tree_ref: dict[str, Callable[[], None]] = {}
@@ -2353,6 +2387,7 @@ def render_workbench(
 
     def _refresh_selection_visuals(prev_sel: dict[str, Any], new_sel: dict[str, Any]) -> None:
         """Update ONLY the previously-selected and newly-selected outliner rows instead of rebuilding all cases."""
+        touched_root = prev_sel.get("level") == 0 or new_sel.get("level") == 0
         touched_groups: set[str] = set()
         touched_cases: set[int] = set()
         for s in (prev_sel, new_sel):
@@ -2361,12 +2396,16 @@ def render_workbench(
             if s.get("case_id") is not None:
                 touched_cases.add(int(s["case_id"]))
 
-        missing = any(gk not in group_header_refreshers for gk in touched_groups) or any(
-            cid not in case_row_refreshers for cid in touched_cases
+        missing = (
+            (touched_root and "fn" not in project_root_refresher)
+            or any(gk not in group_header_refreshers for gk in touched_groups)
+            or any(cid not in case_row_refreshers for cid in touched_cases)
         )
         if missing:
             _refresh_outliner_full()
             return
+        if touched_root and "fn" in project_root_refresher:
+            project_root_refresher["fn"]()
         for gk in touched_groups:
             group_header_refreshers[gk]()
         for cid in touched_cases:
@@ -2377,6 +2416,32 @@ def render_workbench(
         if capture_mgr.armed_case_id is not None:
             capture_mgr.sync_overlay_state(refresh_case=True)
         on_data_changed()
+
+    def select_level0() -> None:
+        prev_sel = dict(wb["sel"])
+        wb["sel"] = {"level": 0, "group_key": None, "case_id": None, "run_id": None}
+        _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_protocol_safe()
+        _refresh_detail_safe()
+
+    def _toggle_quick_arm_project_root() -> None:
+        cur_proj = wb_data["proj"]
+        p_name = str(cur_proj.get("name") or f"Project #{pid_int}")
+        disarmed_set: set[int] = ui_state.setdefault("quick_arm_disarmed_projects", set())
+        if capture_mgr.is_project_root_armed(pid_int):
+            disarmed_set.add(pid_int)
+            if on_smart_arm_project_root is not None:
+                on_smart_arm_project_root(None, "")
+            else:
+                capture_mgr.disarm()
+                _refresh_arm_state(None, None)
+        else:
+            disarmed_set.discard(pid_int)
+            if on_smart_arm_project_root is not None:
+                on_smart_arm_project_root(pid_int, p_name)
+            else:
+                capture_mgr.arm_project_root(pid_int, p_name)
+                _refresh_arm_state(None, None)
 
     def select_level1(group_key: str) -> None:
         prev_sel = dict(wb["sel"])
@@ -3666,8 +3731,73 @@ def render_workbench(
                         wb_data["last_synced_depth"] = max_depth_now
 
                     with ui.element("div").classes("flex flex-col gap-1.5 w-full"):
+                        # Pinned Level 0 Project Root Node (always rendered for both empty and non-empty projects)
+                        @ui.refreshable
+                        def _project_root_row() -> None:
+                            cur_proj = wb_data["proj"]
+                            p_name = str(cur_proj.get("name") or f"Project #{pid_int}")
+                            all_c = wb_data["cases"]
+                            total_cases = len(all_c)
+                            total_runs = sum(int(c.get("run_count") or 0) for c in all_c)
+                            root_selected = wb["sel"].get("level") == 0
+                            root_quick_armed = capture_mgr.is_project_root_armed(pid_int)
+                            r_cls = "ll-ol-project-root"
+                            if root_quick_armed:
+                                r_cls += " ll-ol-project-root--quick-armed"
+                            if root_selected:
+                                r_cls += " ll-ol-project-root--selected"
+                            count_txt = (
+                                "0 cases"
+                                if total_cases == 0
+                                else f"{total_cases} {'case' if total_cases == 1 else 'cases'} · {total_runs} {'run' if total_runs == 1 else 'runs'}"
+                            )
+
+                            with ui.element("div").classes(r_cls).on("click", lambda _e: select_level0()):
+                                with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap"):
+                                    with ui.row().classes("items-center gap-1.5 min-w-0 flex-1 flex-nowrap"):
+                                        ui.icon(
+                                            "folder_special" if root_quick_armed else "folder_open",
+                                            size="15px",
+                                        ).classes("shrink-0" + (" ll-text-muted" if not root_quick_armed else "")).style(
+                                            "color: #22D3EE;" if root_quick_armed else ""
+                                        )
+                                        ui.label(p_name).classes("text-[0.75rem] font-semibold ll-text truncate")
+                                    with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap").on(
+                                        "click.stop", lambda: None
+                                    ):
+                                        arm_btn_cls = (
+                                            "ll-btn-quick-arm text-[0.65rem] px-1.5 py-0 min-h-0"
+                                            if root_quick_armed
+                                            else "ll-btn-secondary text-[0.65rem] px-1.5 py-0 min-h-0"
+                                        )
+                                        ui.button(
+                                            "Quick Armed" if root_quick_armed else "Arm",
+                                            icon="bolt" if root_quick_armed else None,
+                                            color=None,
+                                            on_click=_toggle_quick_arm_project_root,
+                                        ).props("dense no-caps").classes(arm_btn_cls).tooltip(
+                                            "Quick Armed: press capture hotkey in any 3D app to create a new case (click to disarm)"
+                                            if root_quick_armed
+                                            else "Arm Project Root for Quick-Capture (each hotkey capture creates a fresh test case)"
+                                        )
+                                with ui.row().classes("w-full items-center justify-between gap-1 pl-5 flex-nowrap"):
+                                    ui.label(count_txt).classes("ll-num text-[0.66rem] ll-text-muted truncate")
+                                    if root_quick_armed:
+                                        ui.label("New case per capture").classes("text-[0.62rem] truncate").style(
+                                            "color: #22D3EE; opacity: 0.88;"
+                                        )
+
+                        _project_root_row()
+                        project_root_refresher["fn"] = guard_refreshable(_project_root_row)
+
+                        if not wb_data["cases"]:
+                            ui.label(
+                                "Press capture hotkey in any 3D app to auto-create cases, or use + Case / + Plan Matrix."
+                            ).classes("text-[0.7rem] ll-text-subtle leading-snug px-1.5 pt-1")
+                            return
+
                         if not roots:
-                            with ui.column().classes("w-full items-center py-8 gap-2"):
+                            with ui.column().classes("w-full items-center py-6 gap-2"):
                                 ui.label("No matching cases or runs.").classes("text-xs ll-text-muted")
                                 if active_facet_count() > 0 or wb["search"].strip():
                                     ui.button("Clear Filters", color=None, on_click=reset_filters).props(
@@ -5056,23 +5186,12 @@ def render_workbench(
             cases_now = wb_data["cases"]
             cases_by_id = wb_data["cases_by_id"]
             with ui.element("div").classes("ll-detail-pane"):
-                if not cases_now:
-                    with ui.column().classes("w-full h-full items-center justify-center gap-3"):
-                        ui.icon("analytics", size="40px").classes("ll-text-subtle")
-                        ui.label("No test cases in this project yet.").classes("text-sm ll-text-muted")
-                        ui.button(
-                            "Add Test Case",
-                            icon="add",
-                            on_click=lambda: open_case_dialog(
-                                pid_int,
-                                wb_data["ref_data"],
-                                on_saved=on_case_saved,
-                                primary_domain=wb_data["proj"].get("primary_domain"),
-                            ),
-                        ).props("dense no-caps").classes("ll-btn-primary text-xs px-3.5")
+                sel = wb["sel"]
+                if not cases_now or sel.get("level") == 0:
+                    _set_sys_drawer_context(None, None)
+                    _render_level0_project_root()
                     return
 
-                sel = wb["sel"]
                 if sel["level"] == 1:
                     _set_sys_drawer_context(None, None)
                     _render_level1_group()
@@ -5092,6 +5211,166 @@ def render_workbench(
                         _render_level2_case(tc)
                     else:
                         _render_level1_group()
+
+        # =====================================================================
+        # LEVEL 0: PROJECT ROOT QUICK-CAPTURE OVERVIEW
+        # =====================================================================
+        def _render_level0_project_root() -> None:
+            cur_proj = wb_data["proj"]
+            p_name = str(cur_proj.get("name") or f"Project #{pid_int}")
+            p_desc = str(cur_proj.get("description") or "").strip()
+            cases_now = wb_data["cases"]
+            total_cases = len(cases_now)
+            total_runs = sum(int(c.get("run_count") or 0) for c in cases_now)
+            is_quick_armed = capture_mgr.is_project_root_armed(pid_int)
+            hk_combo = capture_mgr.settings.effective_bridge_hotkey_combo()
+            hk_st = capture_mgr.bridge_hotkey_status()
+            focused_3d = capture_mgr.resolve_focused_3d_target()
+            quick_cases = [
+                c for c in cases_now if str(c.get("created_via") or "").strip().lower() == "quick_capture"
+            ]
+
+            with ui.column().classes("w-full max-w-4xl gap-4 p-4"):
+                # Header card
+                with ui.column().classes("w-full ll-panel p-4 gap-3"):
+                    with ui.row().classes("w-full items-start justify-between gap-3 flex-wrap"):
+                        with ui.column().classes("gap-1 min-w-0 flex-1"):
+                            with ui.row().classes("items-center gap-2 flex-wrap"):
+                                ui.icon("folder_special" if is_quick_armed else "folder_open", size="20px").style(
+                                    "color: #22D3EE;" if is_quick_armed else ""
+                                ).classes("" if is_quick_armed else "ll-text-muted")
+                                ui.label(p_name).classes("text-base font-semibold ll-text")
+                                if is_quick_armed:
+                                    ui.label("QUICK ARMED").classes(
+                                        "ll-badge ll-badge-quick-arm text-[0.65rem] font-semibold tracking-wide"
+                                    )
+                                else:
+                                    ui.label("STANDBY").classes(
+                                        "ll-badge ll-badge-neutral text-[0.65rem] font-semibold tracking-wide"
+                                    )
+                            if p_desc:
+                                ui.label(p_desc).classes("text-xs ll-text-muted")
+                            ui.label(
+                                f"{total_cases} {'case' if total_cases == 1 else 'cases'} · "
+                                f"{total_runs} {'run' if total_runs == 1 else 'runs'} · "
+                                f"Primary domain: {normalize_project_domain(cur_proj.get('primary_domain')).title()}"
+                            ).classes("text-xs ll-num ll-text-subtle")
+
+                        with ui.row().classes("items-center gap-2 flex-wrap shrink-0"):
+                            ui.button(
+                                "Quick Armed" if is_quick_armed else "Arm Project Root",
+                                icon="bolt",
+                                color=None,
+                                on_click=_toggle_quick_arm_project_root,
+                            ).props("dense no-caps").classes(
+                                ("ll-btn-quick-arm" if is_quick_armed else "ll-btn-secondary") + " text-xs px-3"
+                            )
+                            ui.button(
+                                "+ Case",
+                                icon="add",
+                                color=None,
+                                on_click=lambda: open_case_dialog(
+                                    pid_int,
+                                    wb_data["ref_data"],
+                                    on_saved=on_case_saved,
+                                    template_case=ui_state.get("last_template"),
+                                    primary_domain=cur_proj.get("primary_domain"),
+                                ),
+                            ).props("dense no-caps").classes("ll-btn-primary text-xs px-3")
+                            ui.button(
+                                "+ Plan Matrix",
+                                icon="grid_on",
+                                color=None,
+                                on_click=lambda: open_matrix_planner_dialog(
+                                    pid_int,
+                                    on_created=on_data_changed,
+                                    primary_domain=cur_proj.get("primary_domain"),
+                                ),
+                            ).props("dense no-caps").classes("ll-btn-secondary text-xs px-3")
+
+                    # Readiness telemetry strip
+                    with ui.grid(columns=3).classes("w-full gap-2.5 pt-2 ll-divider-t"):
+                        with ui.column().classes("ll-surface-inset ll-border p-2.5 gap-0.5").style("border-radius: 3px;"):
+                            ui.label("CAPTURE HOTKEY").classes("text-[0.625rem] font-semibold tracking-wider ll-text-subtle")
+                            ui.label(hk_combo).classes("text-xs font-semibold ll-num ll-text")
+                            hk_detail = (
+                                "Global listener active"
+                                if hk_st.active
+                                else (
+                                    "Switch source to PresentMon Bridge for hotkey"
+                                    if capture_mgr.settings.capture_source != "PRESENTMON_BRIDGE"
+                                    else "Listener paused / inactive"
+                                )
+                            )
+                            ui.label(hk_detail).classes("text-[0.68rem] ll-text-muted")
+
+                        with ui.column().classes("ll-surface-inset ll-border p-2.5 gap-0.5").style("border-radius: 3px;"):
+                            ui.label("DETECTED 3D TARGET").classes("text-[0.625rem] font-semibold tracking-wider ll-text-subtle")
+                            if focused_3d is not None:
+                                ui.label(str(focused_3d.get("exe_name") or "")).classes(
+                                    "text-xs font-semibold ll-num ll-text-positive truncate w-full"
+                                )
+                                ui.label(f"PID {focused_3d.get('pid')} · ready to capture").classes(
+                                    "text-[0.68rem] ll-text-muted"
+                                )
+                            else:
+                                ui.label("None focused").classes("text-xs font-semibold ll-text-muted")
+                                ui.label("Focus any 3D application to quick-capture").classes(
+                                    "text-[0.68rem] ll-text-subtle"
+                                )
+
+                        with ui.column().classes("ll-surface-inset ll-border p-2.5 gap-0.5").style("border-radius: 3px;"):
+                            ui.label("QUICK-CAPTURE MODE").classes("text-[0.625rem] font-semibold tracking-wider ll-text-subtle")
+                            ui.label("New case per capture").classes("text-xs font-semibold ll-text")
+                            ui.label(
+                                "Stays armed across captures · zero orphan cases on abort"
+                            ).classes("text-[0.68rem] ll-text-muted")
+
+                # Recent Quick-Captured Cases / Runs
+                with ui.column().classes("w-full ll-panel p-4 gap-2.5"):
+                    with ui.row().classes("w-full items-center justify-between gap-2"):
+                        ui.label("RECENT QUICK-CAPTURED CASES").classes("ll-section-label")
+                        ui.label(f"{len(quick_cases)} quick-captured").classes("text-[0.6875rem] ll-num ll-text-subtle")
+
+                    if not quick_cases:
+                        ui.label(
+                            "No quick-captured cases yet. Focus a 3D app and press "
+                            f"{hk_combo} while Quick Armed — Back Porch will auto-register the app, "
+                            "record observable telemetry, and create a fresh test case on completion."
+                        ).classes("text-xs ll-text-muted leading-relaxed")
+                    else:
+                        with ui.column().classes("w-full gap-1.5"):
+                            for qc in reversed(quick_cases[-12:]):
+                                qid = int(qc["id"])
+                                q_app = str(qc.get("app_title") or qc.get("tested_app") or f"Case #{qid}")
+                                q_scene = str(qc.get("scene_name") or "").strip()
+                                q_kpi = format_outliner_case_kpi(qc, cur_proj.get("primary_domain"))
+                                q_runs = qc.get("run_summaries") or []
+                                q_note = ""
+                                q_time = ""
+                                if q_runs:
+                                    q_time = str(q_runs[0].get("time_str") or "")
+                                    for r_item in q_runs:
+                                        nt = " ".join(str(r_item.get("note") or "").split())
+                                        if nt:
+                                            q_note = nt
+                                            break
+                                with ui.row().classes(
+                                    "w-full items-center justify-between gap-2 px-3 py-2 ll-surface-inset ll-border cursor-pointer flex-nowrap"
+                                ).style("border-radius: 3px;").on("click", lambda _e, xid=qid: select_level2(xid)):
+                                    with ui.row().classes("items-center gap-2 min-w-0 flex-1 flex-nowrap"):
+                                        ui.label(f"#{qid}").classes("ll-num text-xs font-semibold ll-text-muted shrink-0")
+                                        ui.label(q_app).classes("text-xs font-semibold ll-text truncate")
+                                        if q_scene:
+                                            ui.label(q_scene).classes("ll-badge ll-badge-info text-[0.625rem] shrink-0")
+                                        if q_note:
+                                            ui.label(q_note).classes("text-[0.6875rem] ll-text-muted italic truncate")
+                                        elif q_time:
+                                            ui.label(f"Quick · {q_time}").classes("text-[0.66rem] ll-num ll-text-subtle shrink-0")
+                                    with ui.row().classes("items-center gap-2 shrink-0 flex-nowrap ll-num text-xs"):
+                                        if q_kpi["primary"]:
+                                            ui.label(q_kpi["primary"]).classes("font-semibold ll-text")
+                                        ui.icon("chevron_right", size="16px").classes("ll-text-subtle")
 
         # =====================================================================
         # LEVEL 1: CONDITION GROUP COMPARISON (ECharts Horizontal Bars + Table)
@@ -9488,6 +9767,8 @@ def render_workbench(
         )
 
     def _refresh_arm_state(prev_armed: int | None, new_armed: int | None) -> None:
+        if "fn" in project_root_refresher:
+            project_root_refresher["fn"]()
         touched = {int(x) for x in (prev_armed, new_armed) if x is not None}
         if touched and all(cid in case_row_refreshers for cid in touched):
             for cid in sorted(touched):
@@ -9495,7 +9776,7 @@ def render_workbench(
         elif touched:
             _refresh_outliner_full()
         sel = wb["sel"]
-        if sel.get("level") == 2 and sel.get("case_id") in touched:
+        if sel.get("level") == 0 or (sel.get("level") == 2 and sel.get("case_id") in touched):
             _refresh_detail_safe()
         _refresh_protocol_safe()
 

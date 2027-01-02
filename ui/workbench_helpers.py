@@ -2765,6 +2765,82 @@ def _extract_case_pipeline_slot_pills(
     }
 
 
+def build_quick_capture_fallback_pill(tc: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Build a subtle muted non-structural card label for identical quick-captured cases.
+
+    Only intended when ``created_via == 'quick_capture'`` and the case has zero varying
+    structured pills against its siblings, keeping structured fields (preset, scene,
+    pipeline, sync) untouched for Stage 2 duplicate-triage detection.
+    Prefers the first non-empty run note snippet; falls back to ``Quick · HH:MM``.
+    """
+    if str(tc.get("created_via") or "").strip().lower() != "quick_capture":
+        return None
+
+    runs = tc.get("run_summaries") or ()
+    # 1. Prefer first non-empty run note snippet
+    for rs in runs:
+        if not isinstance(rs, Mapping):
+            continue
+        raw_note = " ".join(str(rs.get("note") or "").split())
+        if raw_note:
+            snippet = raw_note if len(raw_note) <= 28 else (raw_note[:27].rstrip() + "…")
+            return _make_pill(
+                snippet,
+                "quick_fallback",
+                "ll-tag-neutral",
+                css_class="ll-tag ll-tag-neutral italic opacity-80",
+                tooltip=f"Quick Capture note: {raw_note}",
+                slot="quick_fallback",
+            )
+
+    # 2. Fall back to creation / first-run HH:MM timestamp
+    hhmm = ""
+    for rs in runs:
+        if not isinstance(rs, Mapping):
+            continue
+        t_str = str(rs.get("time_str") or "").strip()
+        if len(t_str) >= 5 and ":" in t_str:
+            # Formats like "14:23" or "Jan 02 14:23"
+            for tok in reversed(t_str.split()):
+                if ":" in tok and len(tok) >= 4:
+                    hhmm = tok[:5]
+                    break
+            if hhmm:
+                break
+        ts_raw = str(rs.get("run_timestamp") or "").strip()
+        if "T" in ts_raw:
+            t_part = ts_raw.split("T", 1)[1]
+            if len(t_part) >= 5:
+                hhmm = t_part[:5]
+                break
+        elif " " in ts_raw:
+            t_part = ts_raw.split(" ", 1)[1]
+            if len(t_part) >= 5:
+                hhmm = t_part[:5]
+                break
+
+    if not hhmm:
+        upd = str(tc.get("updated_at") or "").strip()
+        if "T" in upd:
+            t_part = upd.split("T", 1)[1]
+            if len(t_part) >= 5:
+                hhmm = t_part[:5]
+        elif " " in upd:
+            t_part = upd.split(" ", 1)[1]
+            if len(t_part) >= 5:
+                hhmm = t_part[:5]
+
+    lbl = f"Quick · {hhmm}" if hhmm else "Quick"
+    return _make_pill(
+        lbl,
+        "quick_fallback",
+        "ll-tag-neutral",
+        css_class="ll-tag ll-tag-neutral ll-num opacity-75",
+        tooltip="Quick-captured case (pending triage)",
+        slot="quick_fallback",
+    )
+
+
 def compute_sibling_pill_plan(
     cases: Sequence[Mapping[str, Any]],
     *,
@@ -2969,6 +3045,11 @@ def compute_sibling_pill_plan(
                         slot="gpu_driver",
                     )
                 )
+
+        if not out:
+            fb_pill = build_quick_capture_fallback_pill(tc)
+            if fb_pill is not None:
+                out.append(fb_pill)
 
         return {"case_pills": case_pills, "shared_constants": shared_constants}
 
@@ -3216,6 +3297,14 @@ def compute_sibling_pill_plan(
                             slot="hw_config",
                         )
                     )
+
+    # 8. Non-structural fallback card label for identical quick-captured cases (never mutates structured fields)
+    for tc in case_list:
+        cid = int(tc["id"])
+        if not case_pills[cid]:
+            fb_pill = build_quick_capture_fallback_pill(tc)
+            if fb_pill is not None:
+                case_pills[cid].append(fb_pill)
 
     return {
         "case_pills": case_pills,

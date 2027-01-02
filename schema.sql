@@ -322,18 +322,19 @@ CREATE TABLE IF NOT EXISTS test_case (
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
     gpu_driver_version            TEXT,  -- Optional pinned GPU driver version for intentional driver A/B sweeps
-    display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
+    display_id                    INTEGER REFERENCES display(id) ON DELETE RESTRICT,
     peripheral_id                 INTEGER REFERENCES peripheral(id) ON DELETE RESTRICT,
     tested_resolution_w           INTEGER CHECK (tested_resolution_w IS NULL OR tested_resolution_w > 0),
     tested_resolution_h           INTEGER CHECK (tested_resolution_h IS NULL OR tested_resolution_h > 0),
-    tested_refresh_rate_hz        REAL NOT NULL CHECK (tested_refresh_rate_hz > 0),
-    tested_v_sync_condition       TEXT NOT NULL CHECK (
-        tested_v_sync_condition IN ('OFF', 'DOUBLE_BUFFER', 'TRIPLE_BUFFER', 'MAILBOX')
+    tested_refresh_rate_hz        REAL CHECK (tested_refresh_rate_hz IS NULL OR tested_refresh_rate_hz > 0),
+    tested_v_sync_condition       TEXT CHECK (
+        tested_v_sync_condition IS NULL
+        OR tested_v_sync_condition IN ('OFF', 'DOUBLE_BUFFER', 'TRIPLE_BUFFER', 'MAILBOX')
     ),
     tested_v_sync_provider        TEXT CHECK (
         tested_v_sync_provider IS NULL OR tested_v_sync_provider IN ('APP', 'DRIVER')
     ),
-    tested_vrr_condition          INTEGER NOT NULL DEFAULT 1 CHECK (tested_vrr_condition IN (0, 1)),
+    tested_vrr_condition          INTEGER CHECK (tested_vrr_condition IS NULL OR tested_vrr_condition IN (0, 1)),
     tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap > 0),
     tested_framerate_cap_provider TEXT CHECK (
         tested_framerate_cap_provider IS NULL OR tested_framerate_cap_provider IN ('APP', 'DRIVER', 'RTSS', 'SPECIALK')
@@ -347,6 +348,7 @@ CREATE TABLE IF NOT EXISTS test_case (
         status IN ('PLANNED', 'IN-PROGRESS', 'COMPLETED', 'COMPLETED-PRIVATE')
     ),
     is_baseline                   INTEGER NOT NULL DEFAULT 0 CHECK (is_baseline IN (0, 1)),
+    created_via                   TEXT DEFAULT NULL,
     updated_at                    TEXT
 );
 

@@ -795,10 +795,15 @@ def build_grouped_subtitle_pills(
                 if first.get("tested_resolution_w") and first.get("tested_resolution_h")
                 else ""
             )
-            parts.append(f"Display: {first['display_model']} {res}{first['tested_refresh_rate_hz']:g}Hz")
-        if "vrr" in proj_set:
+            hz_raw = first.get("tested_refresh_rate_hz")
+            hz_s = f"{float(hz_raw):g}Hz" if hz_raw not in (None, "") else ""
+            disp_m = str(first.get("display_model") or "").strip()
+            disp_bits = " ".join(p for p in (disp_m, res.strip(), hz_s) if p)
+            if disp_bits:
+                parts.append(f"Display: {disp_bits}")
+        if "vrr" in proj_set and first.get("tested_vrr_condition") is not None:
             parts.append(f"VRR {'ON' if first.get('tested_vrr_condition') else 'OFF'}")
-        if "vsync" in proj_set:
+        if "vsync" in proj_set and first.get("tested_v_sync_condition"):
             cond = first["tested_v_sync_condition"]
             prov = first.get("tested_v_sync_provider")
             vs_txt = f"{cond} ({prov})" if (prov and cond != "OFF") else cond

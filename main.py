@@ -745,6 +745,17 @@ def main_page() -> None:
                                 ui.label(f"Armed: #{armed_tc['id']} {fg_title(armed_tc)}").classes(
                                     "ll-text-positive font-medium truncate max-w-xs"
                                 )
+                    elif capture_mgr.is_project_root_armed():
+                        arm_t_sb = capture_mgr.arm_target or {}
+                        qp_sb_name = str(arm_t_sb.get("project_name") or f"Project #{arm_t_sb.get('project_id')}")
+                        ui.element("span").classes("ll-status-sep")
+                        with ui.row().classes("items-center gap-1 flex-nowrap px-1").tooltip(
+                            "Project Root quick-armed: press capture hotkey in any 3D app to create a new case"
+                        ):
+                            ui.icon("bolt", size="13px").style("color: #22D3EE;")
+                            ui.label(f"Quick Arm: {qp_sb_name}").classes(
+                                "font-medium truncate max-w-xs"
+                            ).style("color: #22D3EE;")
 
                 with ui.row().classes("items-center gap-2 flex-nowrap shrink-0 ll-num"):
                     ui.label(
@@ -799,10 +810,12 @@ def main_page() -> None:
                     ingest_src = str(ev.get("ingest_source") or "")
                     awaiting_bridge = bool(ev.get("awaiting_bridge"))
                     pair_done = ingest_src == "PRESENTMON_BRIDGE" or bool(ev.get("paired"))
+                    is_quick_cap = bool(ev.get("quick_capture")) or bool(ev.get("structural"))
                     post_run_coalescer.request(
                         case_id=cid_val,
+                        structural=is_quick_cap,
                         deck_refresh=True,
-                        focus_case=True,
+                        focus_case=not is_quick_cap,
                         awaiting_pair=awaiting_bridge,
                         pair_completed=pair_done,
                     )
@@ -921,6 +934,7 @@ def main_page() -> None:
             capture_mgr,
             on_data_changed=refresh_all,
             on_smart_arm=capture_ui.smart_arm_case,
+            on_smart_arm_project_root=capture_ui.smart_arm_project_root,
             on_send_to_studio=send_group_to_studio,
             on_case_mutated=refresh_case_scoped,
             on_add_to_compare=add_to_compare,

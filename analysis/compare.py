@@ -306,7 +306,7 @@ def list_compare_candidates(
                 LEFT JOIN application_version av ON av.id = tc.application_version_id
                 LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
                 LEFT JOIN application_scene sc ON sc.id = tc.scene_id
-                JOIN display d ON d.id = tc.display_id
+                LEFT JOIN display d ON d.id = tc.display_id
                 {where_sql}
                 ORDER BY p.ts_last_modified DESC, p.id DESC, tc.id ASC;
                 """,

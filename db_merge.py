@@ -1497,7 +1497,8 @@ def _merge_tier3_observational(
             payload["system_profile_id"] = _remap_opt(
                 hw_maps["system_profile"], row.get("system_profile_id")
             )
-        payload["display_id"] = hw_maps["display"][int(row["display_id"])]
+        if "display_id" in payload:
+            payload["display_id"] = _remap_opt(hw_maps["display"], row.get("display_id"))
         if "peripheral_id" in payload:
             payload["peripheral_id"] = _remap_opt(hw_maps["peripheral"], row.get("peripheral_id"))
         if "author_id" in payload:

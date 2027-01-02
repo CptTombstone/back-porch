@@ -2552,18 +2552,19 @@ CREATE TABLE test_case__new (
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
     gpu_driver_version            TEXT,
-    display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
+    display_id                    INTEGER REFERENCES display(id) ON DELETE RESTRICT,
     peripheral_id                 INTEGER REFERENCES peripheral(id) ON DELETE RESTRICT,
     tested_resolution_w           INTEGER CHECK (tested_resolution_w IS NULL OR tested_resolution_w > 0),
     tested_resolution_h           INTEGER CHECK (tested_resolution_h IS NULL OR tested_resolution_h > 0),
-    tested_refresh_rate_hz        REAL NOT NULL CHECK (tested_refresh_rate_hz > 0),
-    tested_v_sync_condition       TEXT NOT NULL CHECK (
-        tested_v_sync_condition IN ('OFF', 'DOUBLE_BUFFER', 'TRIPLE_BUFFER', 'MAILBOX')
+    tested_refresh_rate_hz        REAL CHECK (tested_refresh_rate_hz IS NULL OR tested_refresh_rate_hz > 0),
+    tested_v_sync_condition       TEXT CHECK (
+        tested_v_sync_condition IS NULL
+        OR tested_v_sync_condition IN ('OFF', 'DOUBLE_BUFFER', 'TRIPLE_BUFFER', 'MAILBOX')
     ),
     tested_v_sync_provider        TEXT CHECK (
         tested_v_sync_provider IS NULL OR tested_v_sync_provider IN ('APP', 'DRIVER')
     ),
-    tested_vrr_condition          INTEGER NOT NULL DEFAULT 1 CHECK (tested_vrr_condition IN (0, 1)),
+    tested_vrr_condition          INTEGER CHECK (tested_vrr_condition IS NULL OR tested_vrr_condition IN (0, 1)),
     tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap > 0),
     tested_framerate_cap_provider TEXT CHECK (
         tested_framerate_cap_provider IS NULL OR tested_framerate_cap_provider IN ('APP', 'DRIVER', 'RTSS', 'SPECIALK')
@@ -2577,6 +2578,7 @@ CREATE TABLE test_case__new (
         status IN ('PLANNED', 'IN-PROGRESS', 'COMPLETED', 'COMPLETED-PRIVATE')
     ),
     is_baseline                   INTEGER NOT NULL DEFAULT 0 CHECK (is_baseline IN (0, 1)),
+    created_via                   TEXT DEFAULT NULL,
     updated_at                    TEXT
 );
 """
@@ -2614,6 +2616,62 @@ def ensure_test_case_status_schema(db_path: Path | None = None) -> bool:
         )
     bump_db_mutation_version(resolved)
     return True
+
+
+def ensure_quick_capture_case_schema(db_path: Path | None = None) -> bool:
+    """Idempotently add nullable `test_case.created_via` and relax unobservable sync/display columns to nullable."""
+    resolved = _active_db_path(db_path)
+    mutated = False
+    with get_connection(resolved) as conn:
+        tables = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            )
+        }
+        if "test_case" not in tables:
+            return False
+
+        tc_info = {str(r["name"]): dict(r) for r in conn.execute("PRAGMA table_info(test_case);")}
+        needs_nullable_rebuild = any(
+            bool(tc_info.get(col, {}).get("notnull"))
+            for col in (
+                "display_id",
+                "tested_refresh_rate_hz",
+                "tested_v_sync_condition",
+                "tested_vrr_condition",
+            )
+        )
+        missing_created_via = "created_via" not in tc_info
+
+        if needs_nullable_rebuild:
+            _rebuild_table_preserve_data(
+                conn,
+                "test_case",
+                "test_case__new",
+                _TEST_CASE_NEW_DDL,
+                post_indexes=(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_test_case_uid ON test_case(uid);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_author ON test_case(author_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_project ON test_case(project_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_app ON test_case(application_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_app_version ON test_case(application_version_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_app_preset ON test_case(application_preset_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_scene ON test_case(scene_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_os ON test_case(operating_system_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_sys_profile ON test_case(system_profile_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_display ON test_case(display_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_peripheral ON test_case(peripheral_id);",
+                    "CREATE INDEX IF NOT EXISTS idx_test_case_stack ON test_case(tech_stack_key);",
+                ),
+            )
+            mutated = True
+        elif missing_created_via:
+            conn.execute("ALTER TABLE test_case ADD COLUMN created_via TEXT DEFAULT NULL;")
+            mutated = True
+    if mutated:
+        bump_db_mutation_version(resolved)
+    return mutated
 
 
 _OSLTT_WAVEFORM_LATENCY_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -4776,6 +4834,7 @@ def migrate_db(
     ensure_test_case_status_schema(resolved)
     ensure_app_settings_model_schema(resolved)
     ensure_system_profile_and_case_env_schema(resolved)
+    ensure_quick_capture_case_schema(resolved)
     series_res = migrate_cold_series_storage(resolved)
     with get_connection(resolved) as conn:
         ensure_catalog_schema(conn)

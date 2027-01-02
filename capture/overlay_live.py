@@ -204,7 +204,7 @@ def resolve_overlay_runtime_state(
             "hud_mode": "saved",
         }
 
-    if sess in ("armed", "cooldown"):
+    if sess in ("armed", "quick_armed", "cooldown"):
         return {
             "process_running": True,
             "passive_stream_active": True,
@@ -286,6 +286,8 @@ class Foreground3DState:
     foreground_exe: str
     presents_in_window: int
     debouncing_hide: bool = False
+    active_exe_path: str = ""
+    foreground_exe_path: str = ""
 
 
 class Foreground3DTracker:
@@ -326,12 +328,15 @@ class Foreground3DTracker:
 
         self._fg_pid: int | None = None
         self._fg_exe: str = ""
+        self._fg_exe_path: str = ""
         self._presents_by_pid: dict[int, deque[float]] = {}
         self._exe_by_pid: dict[int, str] = {}
+        self._exe_path_by_pid: dict[int, str] = {}
 
         self._active_3d: bool = False
         self._active_pid: int | None = None
         self._active_exe: str = ""
+        self._active_exe_path: str = ""
         self._lost_since: float | None = None
 
     def set_excluded_pids(self, pids: Iterable[int]) -> None:
@@ -369,13 +374,19 @@ class Foreground3DTracker:
         pid: int | None,
         exe_name: str | None,
         *,
+        exe_path: str | None = None,
         now: float | None = None,
     ) -> Foreground3DState:
         t = self._clock() if now is None else float(now)
         self._fg_pid = int(pid) if (pid is not None and int(pid) > 0) else None
-        self._fg_exe = Path(str(exe_name or "").strip()).name
-        if self._fg_pid is not None and self._fg_exe:
-            self._exe_by_pid[self._fg_pid] = self._fg_exe
+        raw_path = str(exe_path or "").strip()
+        self._fg_exe = Path(str(exe_name or raw_path).strip()).name
+        self._fg_exe_path = raw_path
+        if self._fg_pid is not None:
+            if self._fg_exe:
+                self._exe_by_pid[self._fg_pid] = self._fg_exe
+            if self._fg_exe_path:
+                self._exe_path_by_pid[self._fg_pid] = self._fg_exe_path
         return self.evaluate(now=t)
 
     def record_presents(
@@ -385,12 +396,15 @@ class Foreground3DTracker:
         *,
         now: float | None = None,
         exe_name: str | None = None,
+        exe_path: str | None = None,
     ) -> Foreground3DState:
         t = self._clock() if now is None else float(now)
         pid_i = int(pid)
         if pid_i > 0 and count > 0:
             if exe_name:
                 self._exe_by_pid[pid_i] = Path(str(exe_name).strip()).name
+            if exe_path and str(exe_path).strip():
+                self._exe_path_by_pid[pid_i] = str(exe_path).strip()
             dq = self._presents_by_pid.get(pid_i)
             if dq is None:
                 dq = deque()
@@ -409,6 +423,7 @@ class Foreground3DTracker:
         t = self._clock() if now is None else float(now)
         fg_pid = self._fg_pid
         fg_exe = self._fg_exe or (self._exe_by_pid.get(fg_pid, "") if fg_pid is not None else "")
+        fg_exe_path = self._fg_exe_path or (self._exe_path_by_pid.get(fg_pid, "") if fg_pid is not None else "")
 
         fg_presents = self._prune_pid_presents(fg_pid, t) if fg_pid is not None else 0
         fg_allowed = fg_pid is not None and not self.is_denylisted(fg_pid, fg_exe)
@@ -418,6 +433,7 @@ class Foreground3DTracker:
             self._active_3d = True
             self._active_pid = fg_pid
             self._active_exe = fg_exe
+            self._active_exe_path = fg_exe_path
             self._lost_since = None
             return Foreground3DState(
                 is_3d_app_focused=True,
@@ -427,6 +443,8 @@ class Foreground3DTracker:
                 foreground_exe=fg_exe,
                 presents_in_window=fg_presents,
                 debouncing_hide=False,
+                active_exe_path=self._active_exe_path,
+                foreground_exe_path=fg_exe_path,
             )
 
         if self._active_3d:
@@ -442,11 +460,14 @@ class Foreground3DTracker:
                     foreground_exe=fg_exe,
                     presents_in_window=fg_presents,
                     debouncing_hide=True,
+                    active_exe_path=self._active_exe_path,
+                    foreground_exe_path=fg_exe_path,
                 )
             # Debounce expired -> hide
             self._active_3d = False
             self._active_pid = None
             self._active_exe = ""
+            self._active_exe_path = ""
             self._lost_since = None
 
         return Foreground3DState(
@@ -457,16 +478,21 @@ class Foreground3DTracker:
             foreground_exe=fg_exe,
             presents_in_window=fg_presents,
             debouncing_hide=False,
+            active_exe_path="",
+            foreground_exe_path=fg_exe_path,
         )
 
     def reset(self) -> None:
         self._fg_pid = None
         self._fg_exe = ""
+        self._fg_exe_path = ""
         self._presents_by_pid.clear()
         self._exe_by_pid.clear()
+        self._exe_path_by_pid.clear()
         self._active_3d = False
         self._active_pid = None
         self._active_exe = ""
+        self._active_exe_path = ""
         self._lost_since = None
 
 
@@ -1037,10 +1063,34 @@ class LiveFrametimeRingBuffer:
 # ---------------------------------------------------------------------------
 
 
-def query_foreground_pid_and_exe() -> tuple[int | None, str]:
-    """Query the active foreground window's `(pid, exe_basename)` via Win32 ctypes (fail-soft)."""
+def query_exe_path_for_pid(pid: int | None) -> str:
+    """Resolve full executable image path for a Windows PID (fail-soft, returns `""` on failure)."""
+    if sys.platform != "win32" or pid is None or int(pid) <= 0:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            buf_len = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(buf_len.value)
+            ok = kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len))
+            return str(buf.value or "") if ok else ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def query_foreground_pid_exe_and_path() -> tuple[int | None, str, str]:
+    """Query the active foreground window's `(pid, exe_basename, full_exe_path)` via Win32 ctypes."""
     if sys.platform != "win32":
-        return None, ""
+        return None, "", ""
     try:
         import ctypes
         from ctypes import wintypes
@@ -1048,29 +1098,25 @@ def query_foreground_pid_and_exe() -> tuple[int | None, str]:
         user32 = ctypes.WinDLL("user32", use_last_error=False)
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
-            return None, ""
+            return None, "", ""
         pid_val = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
         pid = int(pid_val.value)
         if pid <= 0:
-            return None, ""
+            return None, "", ""
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=False)
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return pid, ""
-        try:
-            buf_len = wintypes.DWORD(512)
-            buf = ctypes.create_unicode_buffer(buf_len.value)
-            ok = kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len))
-            if ok and buf.value:
-                return pid, Path(buf.value).name
-            return pid, ""
-        finally:
-            kernel32.CloseHandle(handle)
+        full_path = query_exe_path_for_pid(pid)
+        if full_path:
+            return pid, Path(full_path).name, full_path
+        return pid, "", ""
     except Exception:
-        return None, ""
+        return None, "", ""
+
+
+def query_foreground_pid_and_exe() -> tuple[int | None, str]:
+    """Query the active foreground window's `(pid, exe_basename)` via Win32 ctypes (fail-soft)."""
+    pid, exe, _path = query_foreground_pid_exe_and_path()
+    return pid, exe
 
 
 # ---------------------------------------------------------------------------
@@ -1537,7 +1583,7 @@ class PassivePresentMonLiveStream:
     ) -> None:
         self._dll_path_resolver = dll_path_resolver
         self._on_update = on_update
-        self._fg_query = foreground_query or query_foreground_pid_and_exe
+        self._fg_query = foreground_query or query_foreground_pid_exe_and_path
         self._sdk_factory = sdk_factory or _PresentMonSDKClient
         self._clock = clock or time.monotonic
         eff_hz = clamp_overlay_graph_hz(update_hz)
@@ -1648,6 +1694,7 @@ class PassivePresentMonLiveStream:
         last_fg_poll = -1e9
         cur_fg_pid: int | None = None
         cur_fg_exe: str = ""
+        cur_fg_path: str = ""
         prev_focused_3d = False
         prev_active_pid: int | None = None
         sc_selector = _SwapchainSelector()
@@ -1665,11 +1712,22 @@ class PassivePresentMonLiveStream:
                 if (now - last_fg_poll) >= self._fg_poll_interval_s:
                     last_fg_poll = now
                     try:
-                        cur_fg_pid, cur_fg_exe = self._fg_query()
+                        raw_fg = self._fg_query()
+                        if isinstance(raw_fg, tuple) and len(raw_fg) >= 3:
+                            cur_fg_pid, cur_fg_exe, cur_fg_path = raw_fg[0], str(raw_fg[1] or ""), str(raw_fg[2] or "")
+                        elif isinstance(raw_fg, tuple) and len(raw_fg) >= 2:
+                            cur_fg_pid, cur_fg_exe, cur_fg_path = raw_fg[0], str(raw_fg[1] or ""), ""
+                        else:
+                            cur_fg_pid, cur_fg_exe, cur_fg_path = None, "", ""
                     except Exception:
-                        cur_fg_pid, cur_fg_exe = None, ""
+                        cur_fg_pid, cur_fg_exe, cur_fg_path = None, "", ""
                     with self._lock:
-                        fg_state = self.tracker.update_foreground(cur_fg_pid, cur_fg_exe, now=now)
+                        fg_state = self.tracker.update_foreground(
+                            cur_fg_pid,
+                            cur_fg_exe,
+                            exe_path=cur_fg_path,
+                            now=now,
+                        )
                         self._last_fg_state = fg_state
                 else:
                     with self._lock:

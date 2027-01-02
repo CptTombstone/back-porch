@@ -78,6 +78,7 @@ def resolve_capture_header_status(
     snap: Any,
     *,
     armed_tc: Any = None,
+    quick_armed_project: Any = None,
     watching: bool = False,
     bridge_snap: Any = None,
     ac_snap: Any = None,
@@ -118,6 +119,8 @@ def resolve_capture_header_status(
         return HEADER_STATUS_DOT_COLORS.get("ok", fallback), "Bridge Ready"
     if state == "ARMED" or b_state in ("STARTING", "WAITING_PROCESS", "WAITING_FRAMES"):
         return HEADER_STATUS_DOT_COLORS.get("armed", fallback), "Live Capture"
+    if quick_armed_project:
+        return "#22D3EE", "Quick Arm"
     if getattr(snap, "connected", False) or armed_tc or watching:
         return HEADER_STATUS_DOT_COLORS.get("ok", fallback), "Live Capture"
     return fallback, "Live Capture"
@@ -131,6 +134,7 @@ class CaptureDrawerHandles:
     refresh_deck: Callable[..., None]
     refresh_live_progress: Callable[[], None]
     smart_arm_case: Callable[[int | None], None]
+    smart_arm_project_root: Callable[[int | None, str], None]
 
 
 @dataclass
@@ -1382,9 +1386,37 @@ def create_capture_drawer(
         else:
             on_workspace_refresh()
 
+    def smart_arm_project_root(project_id: int | None, project_name: str = "") -> None:
+        prev_armed = manager.armed_case_id
+        if project_id is None:
+            manager.disarm()
+            deck_state["last_synced_case_id"] = None
+            ui.notify("Disarmed Quick-Capture target", type="info")
+        else:
+            manager.arm_project_root(int(project_id), str(project_name or ""))
+            deck_state["last_synced_case_id"] = None
+            hk_st = manager.bridge_hotkey_status()
+            if hk_st.active:
+                ui.notify(
+                    f"Quick Armed '{project_name or f'Project #{project_id}'}' — press {hk_st.combo} in any 3D app",
+                    type="positive",
+                )
+            else:
+                ui.notify(
+                    f"Quick Armed '{project_name or f'Project #{project_id}'}' — focus a 3D app and press capture hotkey",
+                    type="positive",
+                )
+        _refresh_all_capture(force_body=True)
+        if on_arm_changed is not None:
+            on_arm_changed(prev_armed, manager.armed_case_id)
+        else:
+            on_workspace_refresh()
+
     @ui.refreshable
     def header_button() -> None:
         armed_tc = _sync_defaults_from_armed_case()
+        arm_t = manager.arm_target
+        quick_armed_proj = arm_t if (arm_t and arm_t.get("kind") == "project_root") else None
         snap = manager.osltt.snapshot()
         b_snap = manager.bridge.snapshot()
         ac_snap = manager.auto_converge.snapshot()
@@ -1395,6 +1427,7 @@ def create_capture_drawer(
         dot_color, label_txt = resolve_capture_header_status(
             snap,
             armed_tc=armed_tc,
+            quick_armed_project=quick_armed_proj,
             watching=watching,
             bridge_snap=b_snap,
             ac_snap=ac_snap,
@@ -1750,11 +1783,32 @@ def create_capture_drawer(
                                 ui.icon("info_outline", size="13px").classes("ll-text-subtle shrink-0")
                                 ui.label(lbl_t).classes("text-[0.6875rem] ll-text-subtle ll-num")
             else:
-                with ui.column().classes("w-full ll-callout gap-0.5"):
-                    ui.label("No Test Case Armed").classes("text-xs font-medium ll-text-muted")
-                    ui.label("Click Arm on any test case in Workbench to bind live captures.").classes(
-                        "text-[0.6875rem] ll-text-subtle"
-                    )
+                arm_t_now = manager.arm_target
+                if arm_t_now and arm_t_now.get("kind") == "project_root":
+                    qp_name = str(arm_t_now.get("project_name") or f"Project #{arm_t_now.get('project_id')}")
+                    with ui.column().classes("w-full ll-callout gap-1").style(
+                        "border-left: 3px solid #22D3EE; background: rgba(6, 182, 212, 0.08);"
+                    ):
+                        with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
+                            with ui.row().classes("items-center gap-1.5 min-w-0 flex-nowrap"):
+                                ui.icon("bolt", size="14px").style("color: #22D3EE;")
+                                ui.label(f"QUICK ARMED · {qp_name}").classes(
+                                    "text-xs font-semibold truncate"
+                                ).style("color: #22D3EE;")
+                            ui.button(
+                                "Disarm",
+                                color=None,
+                                on_click=lambda: smart_arm_project_root(None, ""),
+                            ).props("flat dense no-caps").classes("ll-btn-ghost text-[0.66rem] px-1.5 shrink-0")
+                        ui.label(
+                            f"Press {manager.settings.effective_bridge_hotkey_combo()} in any 3D app to auto-create a new test case."
+                        ).classes("text-[0.6875rem] ll-text-muted leading-snug")
+                else:
+                    with ui.column().classes("w-full ll-callout gap-0.5"):
+                        ui.label("No Capture Target Armed").classes("text-xs font-medium ll-text-muted")
+                        ui.label("Arm a Test Case or the Project Root Node in Workbench to bind live captures.").classes(
+                            "text-[0.6875rem] ll-text-subtle"
+                        )
 
             # 2. Live Progress Strip
             live_progress_strip()
@@ -2378,4 +2432,5 @@ def create_capture_drawer(
         refresh_deck=_refresh_all_capture,
         refresh_live_progress=refresh_progress,
         smart_arm_case=smart_arm_case,
+        smart_arm_project_root=smart_arm_project_root,
     )

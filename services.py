@@ -106,12 +106,18 @@ from analysis.waveform import (
     normalize_waveform,
     parse_waveform_flags,
 )
+from capture.app_metadata import extract_exe_metadata
 from capture.hw_snapshot import (
     build_component_profiles_from_snapshot,
     format_component_profile_badge,
     resolve_effective_profiles,
 )
 from capture.process_identity import CaptureProcessSnapshot, format_start_time_local
+from capture.quick_capture import (
+    CREATED_VIA_QUICK_CAPTURE,
+    build_quick_capture_case_spec,
+    extract_rich_telemetry_for_quick_capture,
+)
 from catalog_sync import (
     DEFAULT_CATALOG_DIR,
     export_all_to_catalog as _export_all_to_catalog_conn,
@@ -505,14 +511,14 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         f"{p}operating_system_id IS ?",
         f"{p}system_profile_id IS ?",
         f"{p}gpu_driver_version IS ?",
-        f"{p}display_id = ?",
+        f"{p}display_id IS ?",
         f"{p}peripheral_id IS ?",
         f"{p}tested_resolution_w IS ?",
         f"{p}tested_resolution_h IS ?",
-        f"{p}tested_refresh_rate_hz = ?",
-        f"{p}tested_v_sync_condition = ?",
+        f"{p}tested_refresh_rate_hz IS ?",
+        f"{p}tested_v_sync_condition IS ?",
         f"{p}tested_v_sync_provider IS ?",
-        f"{p}tested_vrr_condition = ?",
+        f"{p}tested_vrr_condition IS ?",
         f"{p}tested_framerate_cap IS ?",
         f"{p}tested_framerate_cap_provider IS ?",
         f"{p}input_stimulus IS ?",
@@ -530,8 +536,9 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
     raw_scene_id = data.get("scene_id")
     scene_id = int(raw_scene_id) if raw_scene_id not in (None, "") else None
     overrides_str = canonical_overrides_json(data.get("setting_overrides_json"))
-    vsync_cond = data["tested_v_sync_condition"]
-    vsync_prov = None if str(vsync_cond or "OFF") == "OFF" else (data.get("tested_v_sync_provider") or None)
+    raw_vsync = data.get("tested_v_sync_condition")
+    vsync_cond = str(raw_vsync).strip() if raw_vsync not in (None, "") else None
+    vsync_prov = None if (vsync_cond is None or vsync_cond == "OFF") else (data.get("tested_v_sync_provider") or None)
     cap_val, cap_prov = normalize_cap_pair(data.get("tested_framerate_cap"), data.get("tested_framerate_cap_provider"))
     if "input_stimulus" in data:
         raw_stim = data.get("input_stimulus")
@@ -540,6 +547,12 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         stim_norm = "CLICK"
     action_norm = (str(data.get("input_action") or "").strip() or None)
     drv_norm = (str(data.get("gpu_driver_version") or "").strip() or None)
+    raw_disp_id = data.get("display_id")
+    disp_id = int(raw_disp_id) if raw_disp_id not in (None, "") else None
+    raw_hz = data.get("tested_refresh_rate_hz")
+    hz_val = float(raw_hz) if raw_hz not in (None, "") else None
+    raw_vrr = data.get("tested_vrr_condition")
+    vrr_val = int(bool(raw_vrr)) if raw_vrr is not None else None
     params: list[Any] = [
         int(data["application_id"]),
         version_id,
@@ -549,14 +562,14 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         data.get("operating_system_id"),
         data.get("system_profile_id"),
         drv_norm,
-        int(data["display_id"]),
+        disp_id,
         data.get("peripheral_id"),
         data.get("tested_resolution_w"),
         data.get("tested_resolution_h"),
-        float(data["tested_refresh_rate_hz"]),
+        hz_val,
         vsync_cond,
         vsync_prov,
-        int(bool(data["tested_vrr_condition"])),
+        vrr_val,
         cap_val,
         cap_prov,
         stim_norm,
@@ -3999,7 +4012,7 @@ def list_test_cases_with_stats(
             LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             LEFT JOIN operating_system os ON os.id = tc.operating_system_id
-            JOIN display d ON d.id = tc.display_id
+            LEFT JOIN display d ON d.id = tc.display_id
             WHERE tc.project_id = ?
             ORDER BY tc.id ASC;
             """,
@@ -4648,8 +4661,9 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
     profile_id_map = _extract_profile_id_map(data)
     overrides_str = canonical_overrides_json(data.get("setting_overrides_json"))
     app_id = int(data["application_id"])
-    vsync_cond = str(data["tested_v_sync_condition"])
-    vsync_prov = None if vsync_cond == "OFF" else (data.get("tested_v_sync_provider") or None)
+    raw_vsync = data.get("tested_v_sync_condition")
+    vsync_cond = str(raw_vsync).strip() if raw_vsync not in (None, "") else None
+    vsync_prov = None if (vsync_cond is None or vsync_cond == "OFF") else (data.get("tested_v_sync_provider") or None)
     cap_val, cap_prov = normalize_cap_pair(data.get("tested_framerate_cap"), data.get("tested_framerate_cap_provider"))
     if "input_stimulus" in data:
         raw_stim = data.get("input_stimulus")
@@ -4658,6 +4672,12 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         stim_norm = "CLICK"
     action_norm = (str(data.get("input_action") or "").strip() or None)
     drv_norm = (str(data.get("gpu_driver_version") or "").strip() or None)
+    raw_disp_id = data.get("display_id")
+    disp_id = int(raw_disp_id) if raw_disp_id not in (None, "") else None
+    raw_hz = data.get("tested_refresh_rate_hz")
+    hz_val = float(raw_hz) if raw_hz not in (None, "") else None
+    raw_vrr = data.get("tested_vrr_condition")
+    vrr_val = int(bool(raw_vrr)) if raw_vrr is not None else None
 
     payload_for_check = {
         **data,
@@ -4668,8 +4688,11 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         "component_profile_ids": profile_id_map,
         "setting_overrides_json": overrides_str,
         "gpu_driver_version": drv_norm,
+        "display_id": disp_id,
+        "tested_refresh_rate_hz": hz_val,
         "tested_v_sync_condition": vsync_cond,
         "tested_v_sync_provider": vsync_prov,
+        "tested_vrr_condition": vrr_val,
         "tested_framerate_cap": cap_val,
         "tested_framerate_cap_provider": cap_prov,
         "input_stimulus": stim_norm,
@@ -4686,14 +4709,14 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         "operating_system_id": data.get("operating_system_id"),
         "system_profile_id": data.get("system_profile_id"),
         "gpu_driver_version": drv_norm,
-        "display_id": int(data["display_id"]),
+        "display_id": disp_id,
         "peripheral_id": data.get("peripheral_id"),
         "tested_resolution_w": data.get("tested_resolution_w"),
         "tested_resolution_h": data.get("tested_resolution_h"),
-        "tested_refresh_rate_hz": float(data["tested_refresh_rate_hz"]),
+        "tested_refresh_rate_hz": hz_val,
         "tested_v_sync_condition": vsync_cond,
         "tested_v_sync_provider": vsync_prov,
-        "tested_vrr_condition": int(bool(data["tested_vrr_condition"])),
+        "tested_vrr_condition": vrr_val,
         "tested_framerate_cap": cap_val,
         "tested_framerate_cap_provider": cap_prov,
         "input_stimulus": stim_norm,
@@ -7697,6 +7720,62 @@ def attach_raw_osltt_waveforms_to_run(
     return {"run_id": int(test_run_id), "attached": attached, "total_shots": len(lat_rows)}
 
 
+def _ingest_presentmon_parsed_conn(
+    conn: sqlite3.Connection,
+    test_case_id: int,
+    proj_id: int,
+    parsed: dict[str, Any],
+    *,
+    filename: str,
+    title: str = "",
+    note: str = "",
+    run_id: int | None = None,
+    ingest_method: str = "FILE_IMPORT",
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
+    sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
+    run_environment: dict[str, Any] | None = None,
+    hardware_snapshot: Mapping[str, Any] | str | None = None,
+) -> tuple[int, list[int]]:
+    """Persist a parsed PresentMon capture + all satellites and link to a test run inside an open transaction."""
+    file_hash = parsed["file_hash"]
+    capture_id, created = _get_or_create_capture(conn, "PRESENTMON", file_hash, filename, ingest_method)
+    if created:
+        _upsert_row(conn, "sat_pm_hw_telemetry", {"capture_id": capture_id, **parsed["hw_telemetry"]})
+        _upsert_row(conn, "sat_pm_frametime", {"capture_id": capture_id, **parsed["frametime"]})
+        _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
+        if parsed["latency_samples"]:
+            write_pm_latency_rows(conn, capture_id, parsed["latency_samples"])
+        if parsed.get("pso_events"):
+            save_pm_pso_series(
+                conn,
+                capture_id,
+                parsed["pso_events"],
+                summary=parsed.get("pso_summary"),
+            )
+
+    if sc_telemetry is not None:
+        _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
+    if hwinfo_telemetry is not None:
+        _persist_hwinfo_telemetry_conn(conn, capture_id, hwinfo_telemetry)
+    if run_environment is not None:
+        _persist_run_environment_conn(conn, capture_id, run_environment)
+
+    return _finalize_run_capture(
+        conn,
+        test_case_id,
+        proj_id,
+        "PRESENTMON",
+        capture_id,
+        run_id=run_id,
+        filename=filename,
+        title=title,
+        note=note,
+        process_snapshot=process_snapshot,
+        hardware_snapshot=hardware_snapshot,
+    )
+
+
 def import_presentmon_bytes(
     test_case_id: int,
     raw_bytes: bytes,
@@ -7712,47 +7791,342 @@ def import_presentmon_bytes(
     hardware_snapshot: Mapping[str, Any] | str | None = None,
 ) -> int:
     parsed = parse_presentmon_csv(raw_bytes, filename=filename)
-    file_hash = parsed["file_hash"]
 
     with get_connection() as conn:
         test_case_id, proj_id = _resolve_case_and_project(conn, test_case_id, run_id)
-        capture_id, created = _get_or_create_capture(conn, "PRESENTMON", file_hash, filename, ingest_method)
-        if created:
-            _upsert_row(conn, "sat_pm_hw_telemetry", {"capture_id": capture_id, **parsed["hw_telemetry"]})
-            _upsert_row(conn, "sat_pm_frametime", {"capture_id": capture_id, **parsed["frametime"]})
-            _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
-            if parsed["latency_samples"]:
-                write_pm_latency_rows(conn, capture_id, parsed["latency_samples"])
-            if parsed.get("pso_events"):
-                save_pm_pso_series(
-                    conn,
-                    capture_id,
-                    parsed["pso_events"],
-                    summary=parsed.get("pso_summary"),
-                )
-
-        if sc_telemetry is not None:
-            _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
-        if hwinfo_telemetry is not None:
-            _persist_hwinfo_telemetry_conn(conn, capture_id, hwinfo_telemetry)
-        if run_environment is not None:
-            _persist_run_environment_conn(conn, capture_id, run_environment)
-
-        saved_run_id, deleted_caps = _finalize_run_capture(
+        saved_run_id, deleted_caps = _ingest_presentmon_parsed_conn(
             conn,
             test_case_id,
             proj_id,
-            "PRESENTMON",
-            capture_id,
-            run_id=run_id,
+            parsed,
             filename=filename,
             title=title,
             note=note,
+            run_id=run_id,
+            ingest_method=ingest_method,
             process_snapshot=process_snapshot,
+            sc_telemetry=sc_telemetry,
+            hwinfo_telemetry=hwinfo_telemetry,
+            run_environment=run_environment,
             hardware_snapshot=hardware_snapshot,
         )
     _mark_services_mutation(affected_project_ids=[proj_id], evicted_capture_ids=deleted_caps)
     return saved_run_id
+
+
+def _lookup_application_by_exe_conn(conn: sqlite3.Connection, exe_name: str) -> dict[str, Any] | None:
+    """Case-insensitive executable_name lookup against `application` (matching exact `.exe` filename)."""
+    target = Path(str(exe_name or "").strip()).name.lower()
+    if not target:
+        return None
+    row = conn.execute(
+        """
+        SELECT id, title, executable_name
+        FROM application
+        WHERE executable_name IS NOT NULL AND LOWER(TRIM(executable_name)) = ?
+        ORDER BY id ASC
+        LIMIT 1;
+        """,
+        (target,),
+    ).fetchone()
+    if row is not None:
+        return dict(row)
+    # Fallback: match if a legacy row stored a full path whose basename equals target
+    for cand in conn.execute(
+        "SELECT id, title, executable_name FROM application WHERE executable_name IS NOT NULL ORDER BY id ASC;"
+    ).fetchall():
+        if Path(str(cand["executable_name"] or "").strip()).name.lower() == target:
+            return dict(cand)
+    return None
+
+
+def _resolve_default_rig_ids_conn(
+    conn: sqlite3.Connection,
+    run_environment: Mapping[str, Any] | None = None,
+) -> tuple[int | None, int | None, int | None]:
+    """Resolve active/default `(system_profile_id, operating_system_id, display_id)` without fabricating rows."""
+    env = run_environment if isinstance(run_environment, Mapping) else {}
+
+    # 1. System profile (prefer matching observed GPU/CPU, else most recent configured rig)
+    sp_rows = [dict(r) for r in conn.execute("SELECT id, cpu, gpu FROM system_profile ORDER BY id DESC;").fetchall()]
+    sp_id: int | None = None
+    if sp_rows:
+        obs_gpu = str(env.get("gpu_name") or "").strip().lower()
+        obs_cpu = str(env.get("cpu_name") or "").strip().lower()
+        for r in sp_rows:
+            g = str(r.get("gpu") or "").strip().lower()
+            c = str(r.get("cpu") or "").strip().lower()
+            if obs_gpu and g and (obs_gpu in g or g in obs_gpu):
+                if not obs_cpu or not c or obs_cpu in c or c in obs_cpu:
+                    sp_id = int(r["id"])
+                    break
+        if sp_id is None:
+            sp_id = int(sp_rows[0]["id"])
+
+    # 2. Operating system (most recent configured OS if any)
+    os_row = conn.execute("SELECT id FROM operating_system ORDER BY id DESC LIMIT 1;").fetchone()
+    os_id = int(os_row["id"]) if os_row is not None else None
+
+    # 3. Display (match observed display name or fall back to single configured display; never fabricate)
+    disp_rows = [dict(r) for r in conn.execute("SELECT id, model FROM display ORDER BY id DESC;").fetchall()]
+    disp_id: int | None = None
+    if len(disp_rows) == 1:
+        disp_id = int(disp_rows[0]["id"])
+    elif disp_rows:
+        obs_disp = str(env.get("display_name") or "").strip().lower()
+        if obs_disp:
+            for r in disp_rows:
+                m = str(r.get("model") or "").strip().lower()
+                if m and (obs_disp in m or m in obs_disp):
+                    disp_id = int(r["id"])
+                    break
+        if disp_id is None:
+            disp_id = int(disp_rows[0]["id"])
+
+    return sp_id, os_id, disp_id
+
+
+def finalize_quick_capture_run(
+    *,
+    project_id: int,
+    exe_name: str,
+    exe_path: str | None = None,
+    raw_bytes: bytes | None = None,
+    filename: str = "",
+    ingest_method: str = "FOLDER_WATCH",
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
+    sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
+    run_environment: dict[str, Any] | None = None,
+    hardware_snapshot: Mapping[str, Any] | str | None = None,
+    rich_telemetry: Mapping[str, Any] | None = None,
+    vrr_enabled: bool | None = None,
+    title: str = "",
+    note: str = "",
+    version_reader: Callable[[str], Mapping[str, Any]] | None = None,
+    _post_case_hook: Callable[[sqlite3.Connection, int], None] | None = None,
+) -> dict[str, Any] | None:
+    """Atomically finalize a Stage 1 Quick-Capture session inside a single SQLite transaction.
+
+    Zero-orphan guarantee:
+    - If `raw_bytes` is empty or yields 0 valid frames, returns `None` without touching SQLite.
+    - Inside one atomic transaction:
+      1. Looks up `exe_name` case-insensitively in `application`; if absent, auto-registers it
+         with Win32 display metadata (`ProductName` -> `FileDescription` -> stem) and exact `.exe` key.
+      2. Resolves observable metadata only (active rig/HW config, display resolution/refresh/VRR,
+         GPU driver, exe version, rich telemetry scene) via `build_quick_capture_case_spec(...)`,
+         leaving unobservable fields (`preset`, `v_sync`, `pipeline`, `app_settings`) honestly `NULL`/empty.
+      3. Inserts the new `test_case` with `created_via = 'quick_capture'`.
+      4. Ingests and attaches the PresentMon capture (`sat_pm_frame_series`, `sat_pm_pso_series`,
+         HWiNFO, Star Citizen telemetry, host environment) to that newly created case.
+    - Any exception inside the transaction rolls back everything cleanly.
+    """
+    if not raw_bytes:
+        return None
+    clean_exe = Path(str(exe_name or "").strip()).name
+    if not clean_exe:
+        raise ValueError("Executable name is required to finalize a quick capture.")
+
+    eff_filename = filename.strip() or f"quick_{Path(clean_exe).stem}.csv"
+    try:
+        parsed = parse_presentmon_csv(raw_bytes, filename=eff_filename)
+    except ValueError as exc:
+        msg_low = str(exc).lower()
+        if "no valid frame" in msg_low or "is empty" in msg_low:
+            return None
+        raise
+    total_frames = int((parsed.get("frametime") or {}).get("total_frames") or 0)
+    if total_frames <= 0:
+        return None
+
+    meta = extract_exe_metadata(exe_path, clean_exe, version_reader=version_reader)
+    rich_meta = extract_rich_telemetry_for_quick_capture(
+        exe_name=meta["exe_name"],
+        sc_telemetry=sc_telemetry,
+        rich_telemetry=rich_telemetry,
+    )
+
+    pid = int(project_id)
+    app_created = False
+    scene_created = False
+    version_created = False
+    deleted_caps: list[int] = []
+
+    with get_connection() as conn:
+        proj_row = conn.execute("SELECT id, name FROM project WHERE id = ?;", (pid,)).fetchone()
+        if not proj_row:
+            raise ValueError(f"Project #{pid} does not exist.")
+
+        # 1. Lookup or auto-register application (case-insensitive by exact `.exe` filename)
+        existing_app = _lookup_application_by_exe_conn(conn, meta["exe_name"])
+        if existing_app is not None:
+            app_id = int(existing_app["id"])
+            app_title = str(existing_app["title"])
+        else:
+            app_title = str(meta["display_name"] or meta["exe_name"])
+            app_slug = _unique_table_slug(
+                conn,
+                "application",
+                slugify_catalog_key(app_title, fallback="app"),
+            )
+            app_id = _upsert_row(
+                conn,
+                "application",
+                {
+                    "title": app_title,
+                    "executable_name": meta["exe_name"],
+                    "version": None,
+                    "slug": app_slug,
+                },
+                None,
+            )
+            app_created = True
+
+        # 2. Resolve observable metadata & build honest quick-capture case spec
+        sp_id, os_id, disp_id = _resolve_default_rig_ids_conn(conn, run_environment)
+        env = run_environment if isinstance(run_environment, Mapping) else {}
+        spec = build_quick_capture_case_spec(
+            project_id=pid,
+            app_id=app_id,
+            hw_config_id=sp_id,
+            operating_system_id=os_id,
+            display_id=disp_id,
+            resolution=env.get("display_resolution"),
+            refresh_hz=env.get("display_refresh_hz"),
+            vrr_enabled=vrr_enabled,
+            app_version=meta.get("app_version"),
+            gpu_driver_version=env.get("gpu_driver_version"),
+            rich_telemetry=rich_meta,
+        )
+
+        # Optional application_version from observed exe/rich metadata
+        app_version_id: int | None = None
+        if spec.get("app_version"):
+            v_lbl = str(spec["app_version"]).strip()
+            v_row = conn.execute(
+                "SELECT id FROM application_version WHERE application_id = ? AND LOWER(version_label) = LOWER(?) LIMIT 1;",
+                (app_id, v_lbl),
+            ).fetchone()
+            if v_row is not None:
+                app_version_id = int(v_row["id"])
+            else:
+                app_version_id = _upsert_row(
+                    conn,
+                    "application_version",
+                    {"application_id": app_id, "version_label": v_lbl, "release_notes": None},
+                    None,
+                )
+                version_created = True
+
+        # Optional application_scene from rich telemetry (e.g., Star Citizen location)
+        scene_id: int | None = None
+        if spec.get("scene"):
+            sc_name = str(spec["scene"]).strip()
+            sc_row = conn.execute(
+                "SELECT id FROM application_scene WHERE application_id = ? AND LOWER(name) = LOWER(?) LIMIT 1;",
+                (app_id, sc_name),
+            ).fetchone()
+            if sc_row is not None:
+                scene_id = int(sc_row["id"])
+            else:
+                sc_slug = _unique_table_slug(
+                    conn,
+                    "application_scene",
+                    slugify_catalog_key(sc_name, fallback="scene"),
+                    parent_col="application_id",
+                    parent_id=app_id,
+                )
+                scene_id = _upsert_row(
+                    conn,
+                    "application_scene",
+                    {
+                        "application_id": app_id,
+                        "name": sc_name,
+                        "slug": sc_slug,
+                        "load_profile": None,
+                        "route_notes": None,
+                    },
+                    None,
+                )
+                scene_created = True
+
+        # 3. Insert test_case atomically (honest NULLs on unobservable fields, created_via='quick_capture')
+        tc_cols = set(table_columns(conn, "test_case"))
+        case_fields: dict[str, Any] = {
+            "project_id": pid,
+            "application_id": app_id,
+            "application_version_id": app_version_id,
+            "application_preset_id": None,
+            "scene_id": scene_id,
+            "setting_overrides_json": "{}",
+            "operating_system_id": spec["operating_system_id"],
+            "system_profile_id": spec["system_profile_id"],
+            "gpu_driver_version": spec["gpu_driver_version"],
+            "display_id": spec["display_id"],
+            "peripheral_id": None,
+            "tested_resolution_w": spec["tested_resolution_w"],
+            "tested_resolution_h": spec["tested_resolution_h"],
+            "tested_refresh_rate_hz": spec["tested_refresh_rate_hz"],
+            "tested_v_sync_condition": None,
+            "tested_v_sync_provider": None,
+            "tested_vrr_condition": spec["tested_vrr_condition"],
+            "tested_framerate_cap": None,
+            "tested_framerate_cap_provider": None,
+            "input_stimulus": None,
+            "input_action": None,
+            "tech_stack_key": "",
+            "status": "IN-PROGRESS",
+        }
+        if "is_baseline" in tc_cols:
+            case_fields["is_baseline"] = 0
+        if "created_via" in tc_cols:
+            case_fields["created_via"] = CREATED_VIA_QUICK_CAPTURE
+        if "updated_at" in tc_cols:
+            case_fields["updated_at"] = _now_iso()
+
+        case_id = _upsert_row(conn, "test_case", case_fields, None)
+
+        if _post_case_hook is not None:
+            _post_case_hook(conn, case_id)
+
+        # 4. Ingest PresentMon capture + all satellites + attach run in the SAME atomic transaction
+        saved_run_id, deleted_caps = _ingest_presentmon_parsed_conn(
+            conn,
+            case_id,
+            pid,
+            parsed,
+            filename=eff_filename,
+            title=title,
+            note=note,
+            run_id=None,
+            ingest_method=ingest_method,
+            process_snapshot=process_snapshot,
+            sc_telemetry=sc_telemetry,
+            hwinfo_telemetry=hwinfo_telemetry,
+            run_environment=run_environment,
+            hardware_snapshot=hardware_snapshot,
+        )
+
+    _mark_services_mutation(
+        ref_data_changed=(app_created or scene_created or version_created),
+        affected_project_ids=[pid],
+        evicted_capture_ids=deleted_caps,
+    )
+    return {
+        "project_id": pid,
+        "application_id": app_id,
+        "app_created": app_created,
+        "app_title": app_title,
+        "exe_name": meta["exe_name"],
+        "case_id": case_id,
+        "run_id": saved_run_id,
+        "scene_id": scene_id,
+        "scene_name": spec.get("scene"),
+        "app_version_id": app_version_id,
+        "app_version": spec.get("app_version"),
+        "created_via": CREATED_VIA_QUICK_CAPTURE,
+        "total_frames": total_frames,
+    }
 
 
 def import_capframex_bytes(
@@ -8027,7 +8401,7 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
             LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             LEFT JOIN operating_system os ON os.id = tc.operating_system_id
-            JOIN display d ON d.id = tc.display_id
+            LEFT JOIN display d ON d.id = tc.display_id
             JOIN project p ON p.id = tc.project_id
             WHERE tc.id = ?;
             """,
@@ -8095,7 +8469,7 @@ def get_test_case_brief_with_siblings(
             LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             LEFT JOIN operating_system os ON os.id = tc.operating_system_id
-            JOIN display d ON d.id = tc.display_id
+            LEFT JOIN display d ON d.id = tc.display_id
             JOIN project p ON p.id = tc.project_id
             WHERE tc.project_id = ? AND tc.application_id = ?
             ORDER BY tc.id ASC;

@@ -1100,6 +1100,54 @@ body.ll-resizing-col * {
     color: var(--ll-text);
 }
 
+/* Level 0: Project Root Node (always pinned at top of Outliner for Quick-Capture & Overview) */
+.ll-ol-project-root {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 0.42rem 0.55rem;
+    background-color: var(--ll-surface-2);
+    border: 1px solid var(--ll-border);
+    border-left: 3px solid var(--ll-text-subtle);
+    border-radius: 3px;
+    cursor: pointer;
+    width: 100%;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+.ll-ol-project-root:hover {
+    background-color: var(--ll-hover);
+}
+.ll-ol-project-root--selected {
+    background-color: var(--ll-selected) !important;
+    border-color: var(--ll-accent) !important;
+    border-left: 3px solid var(--ll-accent) !important;
+}
+.ll-ol-project-root--quick-armed {
+    border-left: 3px solid #22D3EE !important;
+    box-shadow: inset -2px 0 0 rgba(34, 211, 238, 0.72);
+}
+.ll-btn-quick-arm {
+    background: rgba(6, 182, 212, 0.18) !important;
+    border: 1px solid rgba(34, 211, 238, 0.58) !important;
+    color: #22D3EE !important;
+    font-weight: 600 !important;
+}
+body.body--light .ll-btn-quick-arm {
+    background: rgba(6, 182, 212, 0.12) !important;
+    border: 1px solid rgba(8, 145, 178, 0.50) !important;
+    color: #0E7490 !important;
+}
+.ll-badge-quick-arm {
+    background: rgba(6, 182, 212, 0.16);
+    border: 1px solid rgba(34, 211, 238, 0.52);
+    color: #67E8F9;
+}
+body.body--light .ll-badge-quick-arm {
+    background: rgba(6, 182, 212, 0.12);
+    border: 1px solid rgba(8, 145, 178, 0.45);
+    color: #0E7490;
+}
+
 /* Level 1: Condition Group */
 .ll-ol-group-block {
     display: flex;
