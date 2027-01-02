@@ -834,6 +834,7 @@ def build_overlay_state_payload(
     sibling_cases: Sequence[Mapping[str, Any]] | None = None,
     identity: Mapping[str, Any] | None = None,
     title_override: str | None = None,
+    pills_override: Sequence[Mapping[str, Any]] | None = None,
     run_count: int | None = None,
     target_runs: int | None = None,
     sources: list[dict[str, str]] | None = None,
@@ -873,6 +874,17 @@ def build_overlay_state_payload(
         else build_overlay_case_title(armed_tc, sibling_cases=sibling_cases, identity=eff_identity)
     )
 
+    if pills_override is not None:
+        resolved_pills = [dict(p) for p in pills_override if isinstance(p, Mapping) and str(p.get("text") or "").strip()]
+    else:
+        resolved_pills = build_overlay_case_pills(
+            armed_tc,
+            sibling_cases=sibling_cases,
+            run_count=run_count,
+            target_runs=target_runs,
+            identity=eff_identity,
+        )
+
     out: dict[str, Any] = {
         "type": "state",
         "visible": bool(visible),
@@ -884,13 +896,7 @@ def build_overlay_state_payload(
             "status_fg": st_style["fg"],
             "status_dot": st_style["dot"],
         },
-        "pills": build_overlay_case_pills(
-            armed_tc,
-            sibling_cases=sibling_cases,
-            run_count=run_count,
-            target_runs=target_runs,
-            identity=eff_identity,
-        ),
+        "pills": resolved_pills,
         "sources": list(sources or []),
         "progress": prog_obj,
         "warning": warn_obj,

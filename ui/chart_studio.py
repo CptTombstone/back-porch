@@ -23,11 +23,17 @@ from analysis.pareto import PARETO_AXIS_METRICS, build_pareto_point_tooltip
 from analysis.settings import sort_cases_by_setting_order
 import services
 from ui.chart_renderers import (
+    CUSTOM_HATCH_PATTERN_OPTIONS,
     ChartConfig,
+    DEFAULT_TEXTURE_OPACITY_BY_MODE,
+    MAX_ADDITIONAL_BAR_METRICS,
     METRIC_SPECS,
     OPTIONAL_PILL_GROUPS,
     PILL_GROUPS,
+    SETTINGS_DISPLAY_OPTIONS,
+    SUBBAR_TEXTURE_MODE_OPTIONS,
     TELEMETRY_KEYS,
+    VALUE_LABEL_PLACEMENT_OPTIONS,
     build_grouped_subtitle_pills,
     case_facets,
     case_label_lines,
@@ -37,11 +43,19 @@ from ui.chart_renderers import (
     figure_size,
     format_metric,
     get_combined_common_props,
+    get_compatible_grouped_metrics,
+    get_quick_grouped_combos,
+    is_transparent_chart_theme,
     list_scaling_series,
     pareto_uses_latency,
     pick_waterfall_case,
+    resolve_additional_bar_metrics,
+    resolve_chart_theme,
+    resolve_subbar_textures,
 )
+from ui.theme import CHART_THEME_LABELS, CHART_THEME_LIGHT, CHART_THEME_VIDEO_OVERLAY
 from ui.helpers import bar_color_for_case, current_client, fg_title, is_case_measured, safe_notify
+from ui.workbench_helpers import build_compare_case_labels
 
 
 _FACET_SPECS = [
@@ -72,6 +86,8 @@ def _snapshot_cfg(cfg: ChartConfig) -> ChartConfig:
     return dc_replace(
         cfg,
         pill_groups=set(cfg.pill_groups),
+        additional_bar_metrics=list(cfg.additional_bar_metrics),
+        subbar_custom_patterns=list(cfg.subbar_custom_patterns),
         custom_labels=dict(cfg.custom_labels),
         custom_colors=dict(cfg.custom_colors),
         custom_series_colors=dict(cfg.custom_series_colors),
@@ -92,9 +108,29 @@ def _render_chart_locked(
     include_facecolor: bool = False,
 ) -> str | bytes:
     """Thread-safe shared Matplotlib render helper for both live SVG preview and export downloads."""
+    active_metrics = {
+        cfg_snap.metric,
+        cfg_snap.overlay_metric,
+        *resolve_additional_bar_metrics(cfg_snap.metric, cfg_snap.additional_bar_metrics),
+    }
+    if "p01_low_fps" in active_metrics:
+        try:
+            services.hydrate_cases_p01_low_fps(chosen)
+        except Exception:
+            pass
     with _MPL_RENDER_LOCK:
+        n_bars = (
+            1 + len(resolve_additional_bar_metrics(cfg_snap.metric, cfg_snap.additional_bar_metrics))
+            if cfg_snap.chart_type == "bars"
+            else 1
+        )
         fig_kwargs: dict[str, Any] = {
-            "figsize": figure_size(cfg_snap.chart_type, len(chosen), cfg_snap.waterfall_layout),
+            "figsize": figure_size(
+                cfg_snap.chart_type,
+                len(chosen),
+                cfg_snap.waterfall_layout,
+                n_bars_per_case=n_bars,
+            ),
         }
         if dpi is not None:
             fig_kwargs["dpi"] = dpi
@@ -109,8 +145,12 @@ def _render_chart_locked(
             omnibus_cases=chosen,
         )
         draw_chart(fig, chosen, c_set, auto_pills, cfg_snap)
+        is_trans = is_transparent_chart_theme(cfg_snap)
         save_kwargs: dict[str, Any] = {"format": fmt}
-        if include_facecolor:
+        if is_trans:
+            save_kwargs["transparent"] = True
+            save_kwargs["facecolor"] = "none"
+        elif include_facecolor:
             save_kwargs["facecolor"] = fig.get_facecolor()
         if dpi is not None and fmt == "png":
             save_kwargs["dpi"] = dpi
@@ -192,6 +232,8 @@ def _preview_cache_key(
         v = getattr(cfg_snap, f.name)
         if isinstance(v, set):
             cfg_parts.append(tuple(sorted(v)))
+        elif isinstance(v, list):
+            cfg_parts.append(tuple(v))
         elif isinstance(v, dict):
             cfg_parts.append(tuple(sorted(v.items())))
         else:
@@ -247,9 +289,16 @@ _METRIC_TITLE_NAMES: dict[str, str] = {
     "gpu_work_index_pct": "GPU Work Index",
     "clock_norm_load_pct": "Clock-Normalized GPU Load",
     "mj_per_frame": "Energy per Frame",
+    "fps_per_watt": "FPS / Watt",
     "vram_used_mb": "VRAM Usage",
     "presented_fps": "Presented FPS",
     "displayed_fps": "Displayed FPS",
+    "p1_low_fps": "1% Low FPS",
+    "p01_low_fps": "0.1% Low FPS",
+    "avg_frametime_ms": "Avg Frametime",
+    "p99_frametime_ms": "P99 Frametime",
+    "laft_ms": "LAFT",
+    "latency_p95_ms": "P95 Latency",
 }
 
 _PARETO_TITLE_NAMES: dict[str, str] = {
@@ -325,7 +374,18 @@ def build_default_chart_title(proj_name: str, cfg: ChartConfig) -> str:
             suffix = f"{primary_name} Distribution"
     else:
         primary_name = _metric_title_name(cfg.metric, stage)
-        if cfg.overlay_metric and cfg.overlay_metric != "none":
+        extra_bars = (
+            resolve_additional_bar_metrics(cfg.metric, cfg.additional_bar_metrics)
+            if ct == "bars"
+            else []
+        )
+        if extra_bars:
+            names = [primary_name] + [_metric_title_name(k, stage) for k in extra_bars]
+            if len(names) == 2:
+                suffix = f"{names[0]} & {names[1]}"
+            else:
+                suffix = f"{', '.join(names[:-1])} & {names[-1]}"
+        elif cfg.overlay_metric and cfg.overlay_metric != "none":
             ov_name = _metric_title_name(cfg.overlay_metric, stage)
             suffix = f"{primary_name} & {ov_name}"
         else:
@@ -508,11 +568,20 @@ def render_chart_studio_workspace(
         return sort_cases([c for c in get_filtered_cases() if c["id"] not in state["excluded_ids"]])
 
     def _waterfall_case_options(chosen: list[dict[str, Any]]) -> dict[int, str]:
+        lbl_map = build_compare_case_labels(
+            chosen,
+            context_cases=cases,
+            include_case_id=True,
+            include_app_name=False,
+            ref_data=ref_data,
+        )
         opts: dict[int, str] = {}
         for c in chosen:
+            cid = int(c["id"])
             bd = c.get("pipeline_breakdown")
             tag = _BD_BADGE.get(bd["mode"], "") if bd else "no data"
-            opts[c["id"]] = f"#{c['id']} {fg_title(c)} [{tag}]"
+            short = str((lbl_map.get(cid) or {}).get("short_label") or f"#{cid} {fg_title(c)}")
+            opts[cid] = f"{short} [{tag}]"
         return opts
 
     def _props_cases_for_mode(chosen: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -687,10 +756,10 @@ def render_chart_studio_workspace(
                     ).props("dense outlined")
 
                     ui.select(
-                        {True: "Dark", False: "Light"},
-                        value=cfg.dark_mode,
+                        CHART_THEME_LABELS,
+                        value=resolve_chart_theme(cfg),
                         label="Chart Theme",
-                        on_change=lambda e: _update("dark_mode", bool(e.value)),
+                        on_change=lambda e: _update("chart_theme", str(e.value)),
                     ).props("dense outlined")
 
                     scaling_group_sel = ui.select(
@@ -754,6 +823,58 @@ def render_chart_studio_workspace(
                         on_change=lambda e: _update("metric", e.value),
                     ).props("dense outlined").classes("col-span-2")
 
+                @ui.refreshable
+                def grouped_bars_section() -> None:
+                    if cfg.chart_type != "bars":
+                        return
+                    compat = get_compatible_grouped_metrics(cfg.metric)
+                    if not compat:
+                        return
+                    compat_opts = {m["key"]: m["label"] for m in compat}
+                    cur_extras = resolve_additional_bar_metrics(cfg.metric, cfg.additional_bar_metrics)
+                    cfg.additional_bar_metrics = list(cur_extras)
+                    combos = get_quick_grouped_combos(cfg.metric)
+
+                    def _on_extras_change(e: Any) -> None:
+                        picked = resolve_additional_bar_metrics(cfg.metric, list(e.value or ()))
+                        if len(e.value or ()) > MAX_ADDITIONAL_BAR_METRICS:
+                            safe_notify(
+                                f"Up to {MAX_ADDITIONAL_BAR_METRICS} additional bars allowed (max 4 per case).",
+                                client=studio_client,
+                                type="info",
+                            )
+                        _update("additional_bar_metrics", picked)
+
+                    with ui.column().classes("w-full gap-1.5"):
+                        ui.select(
+                            compat_opts,
+                            value=cur_extras,
+                            multiple=True,
+                            label="Additional Grouped Bars (same unit)",
+                            on_change=_on_extras_change,
+                        ).props("dense outlined use-chips options-dense").classes("w-full text-xs")
+
+                        if combos or cur_extras:
+                            with ui.row().classes("w-full items-center gap-1 flex-wrap"):
+                                for c_lbl, c_keys in combos:
+                                    is_active = tuple(cur_extras) == tuple(c_keys)
+
+                                    def _pick_combo(keys: tuple[str, ...] = c_keys) -> None:
+                                        _update("additional_bar_metrics", list(keys))
+
+                                    ui.button(c_lbl, color=None, on_click=_pick_combo).props(
+                                        "flat dense no-caps"
+                                    ).classes("ll-chip-on" if is_active else "ll-chip-off")
+                                if cur_extras:
+                                    ui.button(
+                                        "Clear",
+                                        color=None,
+                                        on_click=lambda: _update("additional_bar_metrics", []),
+                                    ).props("flat dense no-caps").classes("ll-btn-ghost text-[0.66rem] px-1.5")
+
+                grouped_bars_section()
+
+                with ui.grid(columns=2).classes("w-full gap-2"):
                     stage_sel = ui.select(
                         stage_opts,
                         value=cfg.latency_stage,
@@ -810,6 +931,89 @@ def render_chart_studio_workspace(
                     value=cfg.range_show_ci,
                     on_change=lambda e: _update("range_show_ci", bool(e.value)),
                 ).props("dense").classes("text-xs ll-text")
+
+                @ui.refreshable
+                def bar_texture_and_labels_section() -> None:
+                    if cfg.chart_type != "bars":
+                        return
+                    extras = resolve_additional_bar_metrics(cfg.metric, cfg.additional_bar_metrics)
+                    active_metrics = [cfg.metric, *extras]
+                    has_grouped = len(extras) > 0
+                    tex_mode = str(cfg.subbar_texture_mode or "subtle").strip().lower()
+                    if tex_mode not in SUBBAR_TEXTURE_MODE_OPTIONS:
+                        tex_mode = "subtle"
+
+                    with ui.column().classes("w-full gap-2"):
+                        with ui.grid(columns=2 if has_grouped else 1).classes("w-full gap-2"):
+                            ui.select(
+                                VALUE_LABEL_PLACEMENT_OPTIONS,
+                                value=str(cfg.bar_label_placement or "auto"),
+                                label="Value Labels",
+                                on_change=lambda e: _update("bar_label_placement", str(e.value or "auto")),
+                            ).props("dense outlined")
+
+                            if has_grouped:
+                                ui.select(
+                                    SUBBAR_TEXTURE_MODE_OPTIONS,
+                                    value=tex_mode,
+                                    label="Sub-Bar Texture",
+                                    on_change=lambda e: _update("subbar_texture_mode", str(e.value or "subtle")),
+                                ).props("dense outlined")
+
+                        if has_grouped and tex_mode != "solid":
+                            with ui.column().classes("w-full gap-1.5 p-2 rounded ll-surface-inset ll-border"):
+                                cur_op = max(0.10, min(1.0, float(cfg.subbar_texture_opacity or 0.35)))
+                                op_lbl = ui.label(
+                                    f"Texture Opacity: {int(round(cur_op * 100))}%"
+                                ).classes("text-[0.6875rem] ll-text-subtle ll-num")
+                                op_slider = ui.slider(
+                                    min=0.10,
+                                    max=1.00,
+                                    step=0.05,
+                                    value=cur_op,
+                                ).props("dense color=primary").classes("w-full px-1")
+
+                                def _on_op_move(e: Any) -> None:
+                                    if e.value is not None:
+                                        cfg.subbar_texture_opacity = round(max(0.10, min(1.0, float(e.value))), 2)
+                                        op_lbl.text = f"Texture Opacity: {int(round(cfg.subbar_texture_opacity * 100))}%"
+                                        schedule_preview(debounce=True)
+
+                                def _on_op_release(e: Any) -> None:
+                                    val = e.args if isinstance(e.args, (int, float)) else op_slider.value
+                                    if val is not None:
+                                        cfg.subbar_texture_opacity = round(max(0.10, min(1.0, float(val))), 2)
+                                        op_lbl.text = f"Texture Opacity: {int(round(cfg.subbar_texture_opacity * 100))}%"
+                                        schedule_preview(debounce=False)
+
+                                op_slider.on_value_change(_on_op_move)
+                                op_slider.on("change", _on_op_release)
+
+                                if tex_mode == "custom":
+                                    while len(cfg.subbar_custom_patterns) < len(active_metrics):
+                                        cfg.subbar_custom_patterns.append("none")
+                                    with ui.grid(columns=2).classes("w-full gap-1.5 pt-1 ll-divider-t"):
+                                        for s_idx, m_key in enumerate(active_metrics):
+                                            m_lbl = str(METRIC_SPECS[m_key].get("short_label") or METRIC_SPECS[m_key]["label"])
+                                            cur_pat = str(cfg.subbar_custom_patterns[s_idx] or "none")
+                                            if cur_pat not in CUSTOM_HATCH_PATTERN_OPTIONS:
+                                                cur_pat = "none"
+
+                                            def _on_pat_change(e: Any, idx: int = s_idx) -> None:
+                                                pats = list(cfg.subbar_custom_patterns)
+                                                while len(pats) <= idx:
+                                                    pats.append("none")
+                                                pats[idx] = str(e.value or "none")
+                                                _update("subbar_custom_patterns", pats)
+
+                                            ui.select(
+                                                CUSTOM_HATCH_PATTERN_OPTIONS,
+                                                value=cur_pat,
+                                                label=m_lbl,
+                                                on_change=_on_pat_change,
+                                            ).props("dense outlined options-dense").classes("text-xs")
+
+                bar_texture_and_labels_section()
 
                 @ui.refreshable
                 def color_shift_section() -> None:
@@ -1328,6 +1532,13 @@ def render_chart_studio_workspace(
                                 ui.button(glabel, color=None, on_click=_toggle_grp).props(
                                     "flat dense no-caps"
                                 ).classes("ll-chip-on" if is_on else "ll-chip-off")
+                        if "app_settings" in cfg.pill_groups:
+                            ui.select(
+                                SETTINGS_DISPLAY_OPTIONS,
+                                value=cfg.settings_display,
+                                label="Settings Display",
+                                on_change=lambda e: _update("settings_display", str(e.value)),
+                            ).props("dense outlined options-dense").classes("w-full text-xs mt-1")
 
                 pill_groups_section()
 
@@ -1447,7 +1658,12 @@ def render_chart_studio_workspace(
                 "ll-text-muted py-16 text-sm"
             )
             preview_state["empty_lbl"].set_visibility(False)
-            preview_state["host"] = ui.element("div").classes("ll-chart-preview")
+            preview_host_cls = (
+                "ll-chart-preview ll-chart-preview--checkerboard"
+                if is_transparent_chart_theme(cfg)
+                else "ll-chart-preview"
+            )
+            preview_state["host"] = ui.element("div").classes(preview_host_cls)
 
             # Instant 0-ms restore when returning to Chart Studio with unchanged data & config
             init_chosen = get_ordered_cases()
@@ -1504,6 +1720,13 @@ def render_chart_studio_workspace(
                         ui.label("No test cases match the active filters.").classes("text-xs ll-text-warning py-2")
                         return
 
+                    studio_lbl_map = build_compare_case_labels(
+                        filtered,
+                        context_cases=cases,
+                        include_case_id=True,
+                        include_app_name=False,
+                        ref_data=ref_data,
+                    )
                     with ui.column().classes("w-full gap-0"):
                         for tc in filtered:
                             cid = tc["id"]
@@ -1515,6 +1738,7 @@ def render_chart_studio_workspace(
                             )
                             bd = tc.get("pipeline_breakdown")
                             bd_tag = _BD_BADGE.get(bd["mode"], "") if bd else ""
+                            cb_short = str((studio_lbl_map.get(int(cid)) or {}).get("short_label") or f"#{cid} {fg_title(tc)}")
 
                             with ui.column().classes("w-full py-2 ll-divider-b last:border-b-0 gap-1.5"):
                                 with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
@@ -1523,7 +1747,7 @@ def render_chart_studio_workspace(
                                         _sync()
 
                                     cb_el = ui.checkbox(
-                                        f"#{cid} {fg_title(tc)} ({m_str})", value=included, on_change=on_toggle
+                                        f"{cb_short} ({m_str})", value=included, on_change=on_toggle
                                     ).props("dense").classes("text-xs ll-text min-w-0 truncate")
                                     if cfg.chart_type == "pareto":
                                         pt_tip = build_pareto_point_tooltip(
@@ -1650,26 +1874,62 @@ def render_chart_studio_workspace(
             bar_style_sel.set_visibility(is_bar_mode)
             scaling_color_style_sel.set_visibility(is_scaling)
             is_lat_metric = METRIC_SPECS[cfg.metric]["is_latency"]
-            bar_err_sel.set_visibility(is_bar_mode and is_lat_metric)
-            bar_ci_txt_chk.set_visibility((is_bar_mode or cfg.chart_type == "range") and is_lat_metric)
+            has_grouped_bars = cfg.chart_type == "bars" and bool(
+                resolve_additional_bar_metrics(cfg.metric, cfg.additional_bar_metrics)
+            )
+            bar_err_sel.set_visibility(is_bar_mode and (is_lat_metric or has_grouped_bars))
+            bar_ci_txt_chk.set_visibility((is_bar_mode or cfg.chart_type == "range") and (is_lat_metric or has_grouped_bars))
             range_ci_chk.set_visibility(cfg.chart_type == "range" and is_lat_metric)
-            overlay_sel.set_visibility(is_bar_mode or cfg.chart_type == "range")
+            overlay_sel.set_visibility((is_bar_mode or cfg.chart_type == "range") and not has_grouped_bars)
             stage_sel.set_visibility(
                 (is_pareto and p_uses_lat)
-                or (not is_waterfall and not is_pareto and METRIC_SPECS[cfg.metric]["is_latency"])
+                or (
+                    not is_waterfall
+                    and not is_pareto
+                    and (
+                        METRIC_SPECS[cfg.metric]["is_latency"]
+                        or "laft_ms" in cfg.additional_bar_metrics
+                        or cfg.metric == "laft_ms"
+                    )
+                )
             )
             connect_chk.set_visibility(cfg.chart_type in ("vbars", "range") and cfg.overlay_metric != "none")
             subtitle_in.set_visibility(cfg.subtitle_mode == "custom")
+            host_el = preview_state.get("host")
+            if host_el is not None and not getattr(host_el, "is_deleted", False):
+                if is_transparent_chart_theme(cfg):
+                    host_el.classes(add="ll-chart-preview--checkerboard")
+                else:
+                    host_el.classes(remove="ll-chart-preview--checkerboard")
 
         def _update(key: str, value: Any) -> None:
             if state["suppress_update"]:
                 return
             if key == "sort_order":
                 state["sort_order"] = value
+            elif key == "chart_theme":
+                cfg.chart_theme = str(value)
+                cfg.dark_mode = str(value) != CHART_THEME_LIGHT
             else:
                 setattr(cfg, key, value)
                 if key == "pareto_laft_preset" and isinstance(session_store, dict):
                     session_store["laft_preset"] = normalize_laft_preset(value)
+
+            if key == "subbar_texture_mode":
+                mode_k = str(value or "subtle").strip().lower()
+                if mode_k in DEFAULT_TEXTURE_OPACITY_BY_MODE and mode_k != "solid":
+                    cfg.subbar_texture_opacity = float(DEFAULT_TEXTURE_OPACITY_BY_MODE[mode_k])
+            if key == "metric":
+                cfg.additional_bar_metrics = resolve_additional_bar_metrics(
+                    cfg.metric, cfg.additional_bar_metrics
+                )
+            if key == "additional_bar_metrics" and cfg.additional_bar_metrics:
+                cfg.overlay_metric = "none"
+                state["suppress_update"] = True
+                try:
+                    overlay_sel.value = "none"
+                finally:
+                    state["suppress_update"] = False
 
             if key == "title":
                 auto_title = build_default_chart_title(proj["name"], cfg)
@@ -1677,7 +1937,15 @@ def render_chart_studio_workspace(
                 state["title_is_custom"] = is_custom
                 reset_title_btn.set_visibility(is_custom)
 
-            if key in {"chart_type", "metric", "latency_stage", "pareto_x_metric", "pareto_y_metric", "pareto_laft_preset"}:
+            if key in {
+                "chart_type",
+                "metric",
+                "additional_bar_metrics",
+                "latency_stage",
+                "pareto_x_metric",
+                "pareto_y_metric",
+                "pareto_laft_preset",
+            }:
                 cfg.y_min = None
                 cfg.y_max = None
 
@@ -1696,6 +1964,7 @@ def render_chart_studio_workspace(
             if not state.get("title_is_custom", False) and key in {
                 "chart_type",
                 "metric",
+                "additional_bar_metrics",
                 "latency_stage",
                 "overlay_metric",
                 "waterfall_layout",
@@ -1714,8 +1983,12 @@ def render_chart_studio_workspace(
 
             _apply_control_visibility()
 
-            if key == "subtitle_mode":
+            if key in {"subtitle_mode", "settings_display"}:
                 pill_groups_section.refresh()
+            if key in {"chart_type", "metric", "additional_bar_metrics"}:
+                grouped_bars_section.refresh()
+            if key in {"chart_type", "metric", "additional_bar_metrics", "subbar_texture_mode", "bar_label_placement"}:
+                bar_texture_and_labels_section.refresh()
             if key in {
                 "chart_type",
                 "pareto_x_metric",
@@ -1742,6 +2015,7 @@ def render_chart_studio_workspace(
                 "metric",
                 "latency_stage",
                 "dark_mode",
+                "chart_theme",
             }:
                 scaling_custom_colors_section.refresh()
             if key in {

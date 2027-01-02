@@ -8,6 +8,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -106,12 +107,21 @@ from analysis.waveform import (
     normalize_waveform,
     parse_waveform_flags,
 )
+from capture.app_metadata import extract_exe_metadata
+from capture.display_matcher import match_registered_display
+from capture.graphics_api import classify_graphics_api
 from capture.hw_snapshot import (
     build_component_profiles_from_snapshot,
     format_component_profile_badge,
     resolve_effective_profiles,
 )
 from capture.process_identity import CaptureProcessSnapshot, format_start_time_local
+from capture.quick_capture import (
+    CREATED_VIA_QUICK_CAPTURE,
+    build_quick_capture_case_spec,
+    extract_rich_telemetry_for_quick_capture,
+    parse_resolution,
+)
 from catalog_sync import (
     DEFAULT_CATALOG_DIR,
     export_all_to_catalog as _export_all_to_catalog_conn,
@@ -178,11 +188,17 @@ from db import (
     write_pm_latency_rows,
 )
 from hwinfo_watchlist import aggregate_hwinfo_summaries
+from analysis.duplicate_cases import (
+    DUP_CLUSTER_DISMISS_PREFIX,
+    extract_note_cap_hint,
+    normalize_vsync_suggestion_to_db,
+)
 from analysis.pso import (
     classify_capture_pso_series,
     classify_legacy_pso_summary,
     detect_frametime_spikes,
 )
+from analysis.sync_heuristics import classify_run_sync_and_cap
 from parsers.capframex import parse_capframex_json
 from parsers.osltt import parse_osltt_csv, parse_osltt_raw_csv
 from parsers.presentmon import parse_presentmon_csv
@@ -505,14 +521,14 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         f"{p}operating_system_id IS ?",
         f"{p}system_profile_id IS ?",
         f"{p}gpu_driver_version IS ?",
-        f"{p}display_id = ?",
+        f"{p}display_id IS ?",
         f"{p}peripheral_id IS ?",
         f"{p}tested_resolution_w IS ?",
         f"{p}tested_resolution_h IS ?",
-        f"{p}tested_refresh_rate_hz = ?",
-        f"{p}tested_v_sync_condition = ?",
+        f"{p}tested_refresh_rate_hz IS ?",
+        f"{p}tested_v_sync_condition IS ?",
         f"{p}tested_v_sync_provider IS ?",
-        f"{p}tested_vrr_condition = ?",
+        f"{p}tested_vrr_condition IS ?",
         f"{p}tested_framerate_cap IS ?",
         f"{p}tested_framerate_cap_provider IS ?",
         f"{p}input_stimulus IS ?",
@@ -530,8 +546,9 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
     raw_scene_id = data.get("scene_id")
     scene_id = int(raw_scene_id) if raw_scene_id not in (None, "") else None
     overrides_str = canonical_overrides_json(data.get("setting_overrides_json"))
-    vsync_cond = data["tested_v_sync_condition"]
-    vsync_prov = None if str(vsync_cond or "OFF") == "OFF" else (data.get("tested_v_sync_provider") or None)
+    raw_vsync = data.get("tested_v_sync_condition")
+    vsync_cond = str(raw_vsync).strip() if raw_vsync not in (None, "") else None
+    vsync_prov = None if (vsync_cond is None or vsync_cond == "OFF") else (data.get("tested_v_sync_provider") or None)
     cap_val, cap_prov = normalize_cap_pair(data.get("tested_framerate_cap"), data.get("tested_framerate_cap_provider"))
     if "input_stimulus" in data:
         raw_stim = data.get("input_stimulus")
@@ -540,6 +557,12 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         stim_norm = "CLICK"
     action_norm = (str(data.get("input_action") or "").strip() or None)
     drv_norm = (str(data.get("gpu_driver_version") or "").strip() or None)
+    raw_disp_id = data.get("display_id")
+    disp_id = int(raw_disp_id) if raw_disp_id not in (None, "") else None
+    raw_hz = data.get("tested_refresh_rate_hz")
+    hz_val = float(raw_hz) if raw_hz not in (None, "") else None
+    raw_vrr = data.get("tested_vrr_condition")
+    vrr_val = int(bool(raw_vrr)) if raw_vrr is not None else None
     params: list[Any] = [
         int(data["application_id"]),
         version_id,
@@ -549,14 +572,14 @@ def _case_identity_where(data: dict[str, Any], alias: str = "") -> tuple[str, li
         data.get("operating_system_id"),
         data.get("system_profile_id"),
         drv_norm,
-        int(data["display_id"]),
+        disp_id,
         data.get("peripheral_id"),
         data.get("tested_resolution_w"),
         data.get("tested_resolution_h"),
-        float(data["tested_refresh_rate_hz"]),
+        hz_val,
         vsync_cond,
         vsync_prov,
-        int(bool(data["tested_vrr_condition"])),
+        vrr_val,
         cap_val,
         cap_prov,
         stim_norm,
@@ -1371,8 +1394,10 @@ def _load_hw_and_ft_for_runs(
                 "source_priority": 1,
                 "avg_ms_between_presents": pres,
                 "p99_ms_between_presents": p_ft.get("p99_ms_between_presents"),
+                "p999_ms_between_presents": p_ft.get("p999_ms_between_presents"),
                 "avg_ms_between_display_change": p_ft.get("avg_ms_between_display_change"),
                 "p99_ms_between_display_change": p_ft.get("p99_ms_between_display_change"),
+                "p999_ms_between_display_change": p_ft.get("p999_ms_between_display_change"),
                 "avg_gpu_busy_ms": gpu_b,
                 "avg_gpu_busy_pct": busy_pct,
                 "avg_ms_gpu_wait": p_ft.get("avg_ms_gpu_wait"),
@@ -1400,8 +1425,10 @@ def _load_hw_and_ft_for_runs(
                 "source_priority": 2,
                 "avg_ms_between_presents": pres,
                 "p99_ms_between_presents": c_ft.get("p99_ms_between_presents"),
+                "p999_ms_between_presents": c_ft.get("p999_ms_between_presents"),
                 "avg_ms_between_display_change": c_ft.get("avg_ms_between_display_change"),
                 "p99_ms_between_display_change": c_ft.get("p99_ms_between_display_change"),
+                "p999_ms_between_display_change": c_ft.get("p999_ms_between_display_change"),
                 "avg_gpu_busy_ms": gpu_b,
                 "avg_gpu_busy_pct": busy_pct,
                 "avg_ms_cpu_busy": c_ft.get("avg_ms_cpu_busy"),
@@ -1464,8 +1491,10 @@ _RUN_ENV_COLUMNS: tuple[str, ...] = (
     "cpu_name",
     "os_version",
     "display_name",
+    "display_friendly_name",
     "display_resolution",
     "display_refresh_hz",
+    "graphics_api",
     "capture_source",
     "captured_at",
 )
@@ -1479,10 +1508,13 @@ def _persist_run_environment_conn(
     """Fail-soft, savepoint-isolated upsert into ``sat_run_environment``."""
     if not isinstance(run_environment, dict):
         return False
+    existing_cols = set(table_columns(conn, "sat_run_environment"))
+    if not existing_cols:
+        return False
     row_env: dict[str, Any] = {"capture_id": int(capture_id)}
     has_any = False
     for col in _RUN_ENV_COLUMNS:
-        if col not in run_environment:
+        if col not in run_environment or col not in existing_cols:
             continue
         val = run_environment[col]
         if col == "display_refresh_hz":
@@ -3999,7 +4031,7 @@ def list_test_cases_with_stats(
             LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             LEFT JOIN operating_system os ON os.id = tc.operating_system_id
-            JOIN display d ON d.id = tc.display_id
+            LEFT JOIN display d ON d.id = tc.display_id
             WHERE tc.project_id = ?
             ORDER BY tc.id ASC;
             """,
@@ -4068,6 +4100,8 @@ def list_test_cases_with_stats(
             pres_vals: list[float] = []
             p99_disp_vals: list[float] = []
             p99_pres_vals: list[float] = []
+            p999_disp_vals: list[float] = []
+            p999_pres_vals: list[float] = []
             active_vals: list[float] = []
             busy_pct_vals: list[float] = []
             for rm in c_runs:
@@ -4083,6 +4117,8 @@ def list_test_cases_with_stats(
                 r_pres = ft.get("avg_ms_between_presents") if (ft and ft.get("avg_ms_between_presents") is not None and float(ft["avg_ms_between_presents"]) > 0) else None
                 r_p99_disp = ft.get("p99_ms_between_display_change") if (ft and ft.get("p99_ms_between_display_change") is not None and float(ft["p99_ms_between_display_change"]) > 0) else None
                 r_p99_pres = ft.get("p99_ms_between_presents") if (ft and ft.get("p99_ms_between_presents") is not None and float(ft["p99_ms_between_presents"]) > 0) else None
+                r_p999_disp = ft.get("p999_ms_between_display_change") if (ft and ft.get("p999_ms_between_display_change") is not None and float(ft["p999_ms_between_display_change"]) > 0) else None
+                r_p999_pres = ft.get("p999_ms_between_presents") if (ft and ft.get("p999_ms_between_presents") is not None and float(ft["p999_ms_between_presents"]) > 0) else None
                 r_act = ft.get("avg_gpu_busy_ms") if (ft and ft.get("avg_gpu_busy_ms") is not None and float(ft["avg_gpu_busy_ms"]) > 0) else None
                 r_bpct = ft.get("avg_gpu_busy_pct") if ft else None
 
@@ -4104,6 +4140,10 @@ def list_test_cases_with_stats(
                     p99_disp_vals.append(float(r_p99_disp))
                 if r_p99_pres is not None:
                     p99_pres_vals.append(float(r_p99_pres))
+                if r_p999_disp is not None:
+                    p999_disp_vals.append(float(r_p999_disp))
+                if r_p999_pres is not None:
+                    p999_pres_vals.append(float(r_p999_pres))
                 if r_act is not None:
                     active_vals.append(float(r_act))
                 if r_bpct is not None:
@@ -4124,6 +4164,8 @@ def list_test_cases_with_stats(
                         "avg_present_ms": r_pres,
                         "p99_disp_ms": r_p99_disp,
                         "p99_present_ms": r_p99_pres,
+                        "p999_disp_ms": r_p999_disp,
+                        "p999_present_ms": r_p999_pres,
                         "avg_gpu_active_ms": r_act,
                         "avg_gpu_busy_pct": r_bpct,
                     }
@@ -4132,10 +4174,14 @@ def list_test_cases_with_stats(
             avg_pres_case = (sum(pres_vals) / len(pres_vals)) if pres_vals else None
             p99_disp_case = (sum(p99_disp_vals) / len(p99_disp_vals)) if p99_disp_vals else None
             p99_pres_case = (sum(p99_pres_vals) / len(p99_pres_vals)) if p99_pres_vals else None
+            p999_disp_case = (sum(p999_disp_vals) / len(p999_disp_vals)) if p999_disp_vals else None
+            p999_pres_case = (sum(p999_pres_vals) / len(p999_pres_vals)) if p999_pres_vals else None
             eff_ft_case = avg_disp_case if avg_disp_case is not None else avg_pres_case
             eff_p99_case = p99_disp_case if p99_disp_case is not None else p99_pres_case
+            eff_p999_case = p999_disp_case if p999_disp_case is not None else p999_pres_case
             avg_fps_case = (1000.0 / eff_ft_case) if (eff_ft_case is not None and eff_ft_case > 0.0) else None
             p1_low_case = (1000.0 / eff_p99_case) if (eff_p99_case is not None and eff_p99_case > 0.0) else None
+            p01_low_case = (1000.0 / eff_p999_case) if (eff_p999_case is not None and eff_p999_case > 0.0) else None
             avg_pwr_case = (sum(pwr_vals) / len(pwr_vals)) if pwr_vals else None
             fps_per_w_case = (
                 (avg_fps_case / avg_pwr_case)
@@ -4153,10 +4199,14 @@ def list_test_cases_with_stats(
                 "avg_present_ms": avg_pres_case,
                 "p99_disp_ms": p99_disp_case,
                 "p99_present_ms": p99_pres_case,
+                "p999_disp_ms": p999_disp_case,
+                "p999_present_ms": p999_pres_case,
                 "avg_ft_ms": eff_ft_case,
                 "p99_ft_ms": eff_p99_case,
+                "p999_ft_ms": eff_p999_case,
                 "avg_fps": avg_fps_case,
                 "p1_low_fps": p1_low_case,
+                "p01_low_fps": p01_low_case,
                 "fps_per_watt": fps_per_w_case,
                 "avg_gpu_active_ms": (sum(active_vals) / len(active_vals)) if active_vals else None,
                 "avg_gpu_busy_pct": (sum(busy_pct_vals) / len(busy_pct_vals)) if busy_pct_vals else None,
@@ -4245,10 +4295,16 @@ def list_test_cases_with_stats(
             r_p99_disp = float(r_p99_disp) if (r_p99_disp is not None and float(r_p99_disp) > 0) else None
             r_p99_pres = r_ft_d.get("p99_ms_between_presents")
             r_p99_pres = float(r_p99_pres) if (r_p99_pres is not None and float(r_p99_pres) > 0) else None
+            r_p999_disp = r_ft_d.get("p999_ms_between_display_change")
+            r_p999_disp = float(r_p999_disp) if (r_p999_disp is not None and float(r_p999_disp) > 0) else None
+            r_p999_pres = r_ft_d.get("p999_ms_between_presents")
+            r_p999_pres = float(r_p999_pres) if (r_p999_pres is not None and float(r_p999_pres) > 0) else None
             r_eff_ft = r_disp_ms if r_disp_ms is not None else r_pres_ms
             r_eff_p99 = r_p99_disp if r_p99_disp is not None else r_p99_pres
+            r_eff_p999 = r_p999_disp if r_p999_disp is not None else r_p999_pres
             r_avg_fps = (1000.0 / r_eff_ft) if (r_eff_ft is not None and r_eff_ft > 0) else None
             r_p1_low = (1000.0 / r_eff_p99) if (r_eff_p99 is not None and r_eff_p99 > 0) else None
+            r_p01_low = (1000.0 / r_eff_p999) if (r_eff_p999 is not None and r_eff_p999 > 0) else None
             r_gpu_w = r_hw_d.get("avg_gpu_power_w")
             r_gpu_w = float(r_gpu_w) if (r_gpu_w is not None and float(r_gpu_w) > 0) else None
             r_fps_per_w = (r_avg_fps / r_gpu_w) if (r_avg_fps is not None and r_gpu_w is not None) else None
@@ -4284,10 +4340,14 @@ def list_test_cases_with_stats(
                     "avg_present_ms": r_pres_ms,
                     "p99_disp_ms": r_p99_disp,
                     "p99_present_ms": r_p99_pres,
+                    "p999_disp_ms": r_p999_disp,
+                    "p999_present_ms": r_p999_pres,
                     "avg_ft_ms": r_eff_ft,
                     "p99_ft_ms": r_eff_p99,
+                    "p999_ft_ms": r_eff_p999,
                     "avg_fps": r_avg_fps,
                     "p1_low_fps": r_p1_low,
+                    "p01_low_fps": r_p01_low,
                     "avg_gpu_power_w": r_gpu_w,
                     "fps_per_watt": r_fps_per_w,
                     "mj_per_frame": r_mj_frame,
@@ -4648,8 +4708,9 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
     profile_id_map = _extract_profile_id_map(data)
     overrides_str = canonical_overrides_json(data.get("setting_overrides_json"))
     app_id = int(data["application_id"])
-    vsync_cond = str(data["tested_v_sync_condition"])
-    vsync_prov = None if vsync_cond == "OFF" else (data.get("tested_v_sync_provider") or None)
+    raw_vsync = data.get("tested_v_sync_condition")
+    vsync_cond = str(raw_vsync).strip() if raw_vsync not in (None, "") else None
+    vsync_prov = None if (vsync_cond is None or vsync_cond == "OFF") else (data.get("tested_v_sync_provider") or None)
     cap_val, cap_prov = normalize_cap_pair(data.get("tested_framerate_cap"), data.get("tested_framerate_cap_provider"))
     if "input_stimulus" in data:
         raw_stim = data.get("input_stimulus")
@@ -4658,6 +4719,12 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         stim_norm = "CLICK"
     action_norm = (str(data.get("input_action") or "").strip() or None)
     drv_norm = (str(data.get("gpu_driver_version") or "").strip() or None)
+    raw_disp_id = data.get("display_id")
+    disp_id = int(raw_disp_id) if raw_disp_id not in (None, "") else None
+    raw_hz = data.get("tested_refresh_rate_hz")
+    hz_val = float(raw_hz) if raw_hz not in (None, "") else None
+    raw_vrr = data.get("tested_vrr_condition")
+    vrr_val = int(bool(raw_vrr)) if raw_vrr is not None else None
 
     payload_for_check = {
         **data,
@@ -4668,8 +4735,11 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         "component_profile_ids": profile_id_map,
         "setting_overrides_json": overrides_str,
         "gpu_driver_version": drv_norm,
+        "display_id": disp_id,
+        "tested_refresh_rate_hz": hz_val,
         "tested_v_sync_condition": vsync_cond,
         "tested_v_sync_provider": vsync_prov,
+        "tested_vrr_condition": vrr_val,
         "tested_framerate_cap": cap_val,
         "tested_framerate_cap_provider": cap_prov,
         "input_stimulus": stim_norm,
@@ -4686,14 +4756,14 @@ def save_test_case(data: dict[str, Any], test_case_id: int | None = None) -> int
         "operating_system_id": data.get("operating_system_id"),
         "system_profile_id": data.get("system_profile_id"),
         "gpu_driver_version": drv_norm,
-        "display_id": int(data["display_id"]),
+        "display_id": disp_id,
         "peripheral_id": data.get("peripheral_id"),
         "tested_resolution_w": data.get("tested_resolution_w"),
         "tested_resolution_h": data.get("tested_resolution_h"),
-        "tested_refresh_rate_hz": float(data["tested_refresh_rate_hz"]),
+        "tested_refresh_rate_hz": hz_val,
         "tested_v_sync_condition": vsync_cond,
         "tested_v_sync_provider": vsync_prov,
-        "tested_vrr_condition": int(bool(data["tested_vrr_condition"])),
+        "tested_vrr_condition": vrr_val,
         "tested_framerate_cap": cap_val,
         "tested_framerate_cap_provider": cap_prov,
         "input_stimulus": stim_norm,
@@ -5414,6 +5484,168 @@ def _persist_frametime_series_conn(
     return True
 
 
+def _p999_from_blob(blob: bytes | None, encoding: str | None) -> float | None:
+    if not blob:
+        return None
+    arr = decode_float32_series(blob, str(encoding or FRAMETIME_SERIES_ENCODING))
+    if arr.size == 0:
+        return None
+    valid = arr[np.isfinite(arr) & (arr > 0.0) & (arr < 10_000.0)]
+    if valid.size == 0:
+        return None
+    p999 = float(np.percentile(valid, 99.9))
+    return p999 if (math.isfinite(p999) and p999 > 0.0) else None
+
+
+def hydrate_cases_p01_low_fps(cases: Sequence[dict[str, Any]]) -> bool:
+    """Lazily compute and backfill 0.1% Low FPS (P99.9 frametime) for cases missing summary P99.9.
+
+    Intended to be called from worker threads (e.g. Chart Studio inside ``run.io_bound``),
+    never from hot-path listing queries. Backfills ``p999_ms_between_display_change`` and
+    ``p999_ms_between_presents`` onto ``sat_pm_frametime`` / ``sat_cfx_frametime`` once so
+    subsequent hot-path loads have ``p01_low_fps`` immediately with zero BLOB decoding.
+    """
+    missing_cases: dict[int, dict[str, Any]] = {}
+    for tc in cases:
+        if not isinstance(tc, dict):
+            continue
+        if (
+            tc.get("p01_low_fps") is not None
+            or tc.get("p999_disp_ms") is not None
+            or tc.get("p999_ft_ms") is not None
+            or tc.get("p999_present_ms") is not None
+        ):
+            continue
+        cid = tc.get("id")
+        if cid is None:
+            continue
+        try:
+            missing_cases[int(cid)] = tc
+        except (TypeError, ValueError):
+            continue
+    if not missing_cases:
+        return False
+
+    case_ids = sorted(missing_cases.keys())
+    updated_any = False
+    with get_connection() as conn:
+        pm_cols = set(table_columns(conn, "sat_pm_frametime"))
+        cfx_cols = set(table_columns(conn, "sat_cfx_frametime"))
+        has_pm_p999 = "p999_ms_between_display_change" in pm_cols
+        has_cfx_p999 = "p999_ms_between_display_change" in cfx_cols
+        pm_sel = (
+            "pm.p999_ms_between_display_change AS pm_p999_disp, pm.p999_ms_between_presents AS pm_p999_pres"
+            if has_pm_p999
+            else "NULL AS pm_p999_disp, NULL AS pm_p999_pres"
+        )
+        cfx_sel = (
+            "cfx.p999_ms_between_display_change AS cfx_p999_disp, cfx.p999_ms_between_presents AS cfx_p999_pres"
+            if has_cfx_p999
+            else "NULL AS cfx_p999_disp, NULL AS cfx_p999_pres"
+        )
+
+        ph = ", ".join("?" for _ in case_ids)
+        rows = conn.execute(
+            f"""
+            SELECT
+                tr.test_case_id,
+                tr.id AS test_run_id,
+                hc.id AS capture_id,
+                hc.source_system,
+                s.encoding,
+                s.presents_blob,
+                s.display_blob,
+                {pm_sel},
+                {cfx_sel}
+            FROM test_run tr
+            JOIN lnk_run_capture lrc ON lrc.test_run_id = tr.id
+            JOIN hub_capture hc ON hc.id = lrc.capture_id
+            LEFT JOIN sat_frametime_series s ON s.capture_id = hc.id
+            LEFT JOIN sat_pm_frametime pm ON pm.capture_id = hc.id AND hc.source_system = 'PRESENTMON'
+            LEFT JOIN sat_cfx_frametime cfx ON cfx.capture_id = hc.id AND hc.source_system = 'CAPFRAMEX'
+            WHERE tr.test_case_id IN ({ph})
+              AND hc.source_system IN ('PRESENTMON', 'CAPFRAMEX')
+            ORDER BY tr.test_case_id ASC, tr.id ASC,
+                     CASE WHEN hc.source_system = 'PRESENTMON' THEN 0 ELSE 1 END ASC,
+                     hc.id DESC;
+            """,
+            case_ids,
+        ).fetchall()
+
+        per_case_disp: dict[int, list[float]] = defaultdict(list)
+        per_case_pres: dict[int, list[float]] = defaultdict(list)
+        seen_runs: set[int] = set()
+        pm_backfills: list[tuple[float | None, float | None, int]] = []
+        cfx_backfills: list[tuple[float | None, float | None, int]] = []
+
+        for r in rows:
+            rid = int(r["test_run_id"])
+            if rid in seen_runs:
+                continue
+            src = str(r["source_system"] or "").upper()
+            cap_id = int(r["capture_id"])
+            p999_disp = r["pm_p999_disp"] if src == "PRESENTMON" else r["cfx_p999_disp"]
+            p999_pres = r["pm_p999_pres"] if src == "PRESENTMON" else r["cfx_p999_pres"]
+
+            computed = False
+            if p999_disp is None and r["display_blob"]:
+                p999_disp = _p999_from_blob(r["display_blob"], r["encoding"])
+                computed = computed or (p999_disp is not None)
+            if p999_pres is None and r["presents_blob"]:
+                p999_pres = _p999_from_blob(r["presents_blob"], r["encoding"])
+                computed = computed or (p999_pres is not None)
+
+            if p999_disp is None and p999_pres is None:
+                continue
+            seen_runs.add(rid)
+            cid = int(r["test_case_id"])
+            if p999_disp is not None and float(p999_disp) > 0:
+                per_case_disp[cid].append(float(p999_disp))
+            if p999_pres is not None and float(p999_pres) > 0:
+                per_case_pres[cid].append(float(p999_pres))
+            if computed:
+                if src == "PRESENTMON" and has_pm_p999:
+                    pm_backfills.append((p999_pres, p999_disp, cap_id))
+                elif src == "CAPFRAMEX" and has_cfx_p999:
+                    cfx_backfills.append((p999_pres, p999_disp, cap_id))
+
+        if pm_backfills:
+            conn.executemany(
+                """
+                UPDATE sat_pm_frametime
+                SET p999_ms_between_presents = COALESCE(p999_ms_between_presents, ?),
+                    p999_ms_between_display_change = COALESCE(p999_ms_between_display_change, ?)
+                WHERE capture_id = ?;
+                """,
+                pm_backfills,
+            )
+        if cfx_backfills:
+            conn.executemany(
+                """
+                UPDATE sat_cfx_frametime
+                SET p999_ms_between_presents = COALESCE(p999_ms_between_presents, ?),
+                    p999_ms_between_display_change = COALESCE(p999_ms_between_display_change, ?)
+                WHERE capture_id = ?;
+                """,
+                cfx_backfills,
+            )
+
+        for cid, tc in missing_cases.items():
+            d_vals = per_case_disp.get(cid) or []
+            p_vals = per_case_pres.get(cid) or []
+            p999_disp_case = (sum(d_vals) / len(d_vals)) if d_vals else None
+            p999_pres_case = (sum(p_vals) / len(p_vals)) if p_vals else None
+            eff_p999 = p999_disp_case if p999_disp_case is not None else p999_pres_case
+            if eff_p999 is not None and eff_p999 > 0.0:
+                tc["p999_disp_ms"] = p999_disp_case
+                tc["p999_present_ms"] = p999_pres_case
+                tc["p999_ft_ms"] = eff_p999
+                tc["p01_low_fps"] = 1000.0 / eff_p999
+                updated_any = True
+
+    return updated_any
+
+
 def _load_framerate_series_for_runs(
     conn: sqlite3.Connection,
     run_ids: Sequence[int],
@@ -6111,25 +6343,7 @@ def list_test_runs(
         run["run_environment"] = run_env_by_run.get(rid)
         hw_h = str(run.get("hw_snapshot_hash") or "").strip()
         run["hardware_snapshot"] = hw_snaps_by_hash.get(hw_h) if hw_h else None
-        r_ft_d = run["frame_time"] or {}
         r_pm_d = run["pm_frametime"] or {}
-        r_sc_d = run["sc_telemetry"] or {}
-        r_ft_ms = (
-            r_ft_d.get("avg_ms_between_display_change")
-            or r_ft_d.get("avg_ms_between_presents")
-            or r_sc_d.get("sc_frame_time_ms_avg")
-        )
-        run["bottleneck"] = classify_bottleneck(
-            r_ft_ms,
-            gpu_busy_ms=r_ft_d.get("avg_gpu_busy_ms") or r_pm_d.get("avg_ms_gpu_busy"),
-            cpu_busy_ms=r_ft_d.get("avg_ms_cpu_busy") or r_pm_d.get("avg_ms_cpu_busy"),
-            cpu_wait_ms=r_ft_d.get("avg_ms_cpu_wait") if r_ft_d.get("avg_ms_cpu_wait") is not None else r_pm_d.get("avg_ms_cpu_wait"),
-            gpu_wait_ms=r_ft_d.get("avg_ms_gpu_wait") if r_ft_d.get("avg_ms_gpu_wait") is not None else r_pm_d.get("avg_ms_gpu_wait"),
-            engine_gpu_ms=r_sc_d.get("sc_gpu_ms_avg"),
-            render_thread_ms=r_sc_d.get("sc_render_thread_ms_avg"),
-            main_thread_ms=r_sc_d.get("sc_main_thread_ms_avg"),
-            fps_cap=tc_dict.get("tested_framerate_cap") if tc_dict else None,
-        )
         run_pso_analysis: dict[str, Any] | None = None
         if r_pm_d and r_pm_d.get("pso_compile_count") is not None and int(r_pm_d.get("pso_compile_count") or 0) > 0:
             p_cid_r = int(r_pm_d["capture_id"]) if r_pm_d.get("capture_id") is not None else None
@@ -6576,11 +6790,86 @@ def list_test_runs(
 
     p_ft_d = pooled_frame_time or {}
     p_eng_d = pooled_engine_telemetry or {}
+    case_explicit_cap = tc_dict.get("tested_framerate_cap") if tc_dict else None
+    case_explicit_vsync = tc_dict.get("tested_v_sync_condition") if tc_dict else None
+
+    for run in runs:
+        r_env_d = run.get("run_environment") if isinstance(run.get("run_environment"), dict) else {}
+        r_hz = (
+            r_env_d.get("display_refresh_hz")
+            or effective_refresh_hz
+            or (tc_dict.get("tested_refresh_rate_hz") if tc_dict else None)
+        )
+        r_sync_cap = classify_run_sync_and_cap(run, refresh_hz=r_hz)
+        run["sync_cap"] = r_sync_cap
+        r_ft_d = run.get("frame_time") or {}
+        r_pm_d = run.get("pm_frametime") or {}
+        r_sc_d = run.get("sc_telemetry") or {}
+        r_gw_d = run.get("gpu_work_metrics") or {}
+        r_hw_d = run.get("hw_telemetry") or {}
+        r_dfps = run.get("display_framerate_stats") or run.get("framerate_stats") or {}
+        r_ft_ms = (
+            r_ft_d.get("avg_ms_between_display_change")
+            or r_ft_d.get("avg_ms_between_presents")
+            or r_sc_d.get("sc_frame_time_ms_avg")
+        )
+        run["bottleneck"] = classify_bottleneck(
+            r_ft_ms,
+            gpu_busy_ms=r_ft_d.get("avg_gpu_busy_ms") or r_pm_d.get("avg_ms_gpu_busy"),
+            cpu_busy_ms=r_ft_d.get("avg_ms_cpu_busy") or r_pm_d.get("avg_ms_cpu_busy"),
+            cpu_wait_ms=r_ft_d.get("avg_ms_cpu_wait") if r_ft_d.get("avg_ms_cpu_wait") is not None else r_pm_d.get("avg_ms_cpu_wait"),
+            gpu_wait_ms=r_ft_d.get("avg_ms_gpu_wait") if r_ft_d.get("avg_ms_gpu_wait") is not None else r_pm_d.get("avg_ms_gpu_wait"),
+            engine_gpu_ms=r_sc_d.get("sc_gpu_ms_avg"),
+            render_thread_ms=r_sc_d.get("sc_render_thread_ms_avg"),
+            main_thread_ms=r_sc_d.get("sc_main_thread_ms_avg"),
+            explicit_fps_cap=case_explicit_cap,
+            explicit_vsync_mode=case_explicit_vsync,
+            display_fps_med=r_dfps.get("median") or r_dfps.get("avg_fps"),
+            refresh_hz=r_hz,
+            gpu_busy_pct=r_gw_d.get("gpu_work_index_pct") if r_gw_d.get("gpu_work_index_pct") is not None else r_hw_d.get("avg_gpu_load_pct"),
+            sync_cap_result=r_sync_cap,
+        )
+
+    pooled_disp_chunks = [
+        r["display_frametime_array"]
+        for r in (agg_runs or runs)
+        if r.get("display_frametime_array") is not None and len(r["display_frametime_array"]) > 0
+    ]
+    pooled_pres_chunks = [
+        r["present_frametime_array"]
+        for r in (agg_runs or runs)
+        if r.get("present_frametime_array") is not None and len(r["present_frametime_array"]) > 0
+    ]
+    pooled_disp_arr = np.concatenate(pooled_disp_chunks) if pooled_disp_chunks else (pooled_ft_all if pooled_ft_all.size > 0 else None)
+    pooled_pres_arr = np.concatenate(pooled_pres_chunks) if pooled_pres_chunks else None
+    sample_pm_ft = next(
+        (rr.get("pm_frametime") for rr in (agg_runs or runs) if isinstance(rr.get("pm_frametime"), dict)),
+        {},
+    )
+    pooled_hz = (
+        effective_refresh_hz
+        or (tc_dict.get("tested_refresh_rate_hz") if tc_dict else None)
+    )
+    pooled_sync_cap = classify_run_sync_and_cap(
+        {
+            "frame_time": pooled_frame_time or {},
+            "pm_frametime": sample_pm_ft or {},
+            "display_framerate_stats": agg_display_fps_stats or agg_fps_stats or {},
+            "present_framerate_stats": agg_present_fps_stats or {},
+            "hw_telemetry": pooled_hw_telemetry or {},
+            "gpu_work_metrics": pooled_gpu_work or {},
+            "effective_refresh_hz": pooled_hz,
+        },
+        refresh_hz=pooled_hz,
+        display_ft_ms=pooled_disp_arr,
+        present_ft_ms=pooled_pres_arr,
+    )
     p_ft_ms = (
         p_ft_d.get("avg_ms_between_display_change")
         or p_ft_d.get("avg_ms_between_presents")
         or p_eng_d.get("frame_time_ms")
     )
+    p_dfps = agg_display_fps_stats or agg_fps_stats or {}
     pooled_bottleneck = classify_bottleneck(
         p_ft_ms,
         gpu_busy_ms=p_ft_d.get("avg_gpu_busy_ms"),
@@ -6590,7 +6879,16 @@ def list_test_runs(
         engine_gpu_ms=p_eng_d.get("gpu_ms"),
         render_thread_ms=p_eng_d.get("render_thread_ms"),
         main_thread_ms=p_eng_d.get("main_thread_ms"),
-        fps_cap=tc_dict.get("tested_framerate_cap") if tc_dict else None,
+        explicit_fps_cap=case_explicit_cap,
+        explicit_vsync_mode=case_explicit_vsync,
+        display_fps_med=p_dfps.get("median") or p_dfps.get("avg_fps"),
+        refresh_hz=pooled_hz,
+        gpu_busy_pct=(
+            (pooled_gpu_work or {}).get("gpu_work_index_pct")
+            if (pooled_gpu_work or {}).get("gpu_work_index_pct") is not None
+            else (pooled_hw_telemetry or {}).get("avg_gpu_load_pct")
+        ),
+        sync_cap_result=pooled_sync_cap,
     )
 
     log_slow_operation(
@@ -6610,6 +6908,7 @@ def list_test_runs(
         "excluded_sw_run_count": excluded_sw_runs,
         "aggregate_stats": agg_stats,
         "pooled_engine_telemetry": pooled_engine_telemetry,
+        "pooled_sync_cap": pooled_sync_cap,
         "pooled_bottleneck": pooled_bottleneck,
         "aggregate_framerate_stats": agg_fps_stats,
         "aggregate_display_framerate_stats": agg_display_fps_stats,
@@ -7697,6 +7996,77 @@ def attach_raw_osltt_waveforms_to_run(
     return {"run_id": int(test_run_id), "attached": attached, "total_shots": len(lat_rows)}
 
 
+def _ingest_presentmon_parsed_conn(
+    conn: sqlite3.Connection,
+    test_case_id: int,
+    proj_id: int,
+    parsed: dict[str, Any],
+    *,
+    filename: str,
+    title: str = "",
+    note: str = "",
+    run_id: int | None = None,
+    ingest_method: str = "FILE_IMPORT",
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
+    sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
+    run_environment: dict[str, Any] | None = None,
+    hardware_snapshot: Mapping[str, Any] | str | None = None,
+) -> tuple[int, list[int]]:
+    """Persist a parsed PresentMon capture + all satellites and link to a test run inside an open transaction."""
+    file_hash = parsed["file_hash"]
+    capture_id, created = _get_or_create_capture(conn, "PRESENTMON", file_hash, filename, ingest_method)
+    if created:
+        _upsert_row(conn, "sat_pm_hw_telemetry", {"capture_id": capture_id, **parsed["hw_telemetry"]})
+        pm_ft_cols = set(table_columns(conn, "sat_pm_frametime"))
+        pm_ft_row = {
+            "capture_id": capture_id,
+            **{k: v for k, v in parsed["frametime"].items() if (not pm_ft_cols or k in pm_ft_cols)},
+        }
+        _upsert_row(conn, "sat_pm_frametime", pm_ft_row)
+        _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
+        if parsed["latency_samples"]:
+            write_pm_latency_rows(conn, capture_id, parsed["latency_samples"])
+        if parsed.get("pso_events"):
+            save_pm_pso_series(
+                conn,
+                capture_id,
+                parsed["pso_events"],
+                summary=parsed.get("pso_summary"),
+            )
+
+    if sc_telemetry is not None:
+        _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
+    if hwinfo_telemetry is not None:
+        _persist_hwinfo_telemetry_conn(conn, capture_id, hwinfo_telemetry)
+    eff_run_env = dict(run_environment) if isinstance(run_environment, dict) else None
+    pm_runtime = str((parsed.get("frametime") or {}).get("present_runtime") or "").strip() or None
+    if eff_run_env is not None and not str(eff_run_env.get("graphics_api") or "").strip() and pm_runtime:
+        fb_api = classify_graphics_api([], pm_runtime=pm_runtime).get("graphics_api")
+        if fb_api:
+            eff_run_env["graphics_api"] = fb_api
+    elif eff_run_env is None and pm_runtime:
+        fb_api = classify_graphics_api([], pm_runtime=pm_runtime).get("graphics_api")
+        if fb_api:
+            eff_run_env = {"graphics_api": fb_api, "capture_source": "presentmon"}
+    if eff_run_env is not None:
+        _persist_run_environment_conn(conn, capture_id, eff_run_env)
+
+    return _finalize_run_capture(
+        conn,
+        test_case_id,
+        proj_id,
+        "PRESENTMON",
+        capture_id,
+        run_id=run_id,
+        filename=filename,
+        title=title,
+        note=note,
+        process_snapshot=process_snapshot,
+        hardware_snapshot=hardware_snapshot,
+    )
+
+
 def import_presentmon_bytes(
     test_case_id: int,
     raw_bytes: bytes,
@@ -7712,47 +8082,352 @@ def import_presentmon_bytes(
     hardware_snapshot: Mapping[str, Any] | str | None = None,
 ) -> int:
     parsed = parse_presentmon_csv(raw_bytes, filename=filename)
-    file_hash = parsed["file_hash"]
 
     with get_connection() as conn:
         test_case_id, proj_id = _resolve_case_and_project(conn, test_case_id, run_id)
-        capture_id, created = _get_or_create_capture(conn, "PRESENTMON", file_hash, filename, ingest_method)
-        if created:
-            _upsert_row(conn, "sat_pm_hw_telemetry", {"capture_id": capture_id, **parsed["hw_telemetry"]})
-            _upsert_row(conn, "sat_pm_frametime", {"capture_id": capture_id, **parsed["frametime"]})
-            _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
-            if parsed["latency_samples"]:
-                write_pm_latency_rows(conn, capture_id, parsed["latency_samples"])
-            if parsed.get("pso_events"):
-                save_pm_pso_series(
-                    conn,
-                    capture_id,
-                    parsed["pso_events"],
-                    summary=parsed.get("pso_summary"),
-                )
-
-        if sc_telemetry is not None:
-            _persist_sc_telemetry_conn(conn, capture_id, sc_telemetry)
-        if hwinfo_telemetry is not None:
-            _persist_hwinfo_telemetry_conn(conn, capture_id, hwinfo_telemetry)
-        if run_environment is not None:
-            _persist_run_environment_conn(conn, capture_id, run_environment)
-
-        saved_run_id, deleted_caps = _finalize_run_capture(
+        saved_run_id, deleted_caps = _ingest_presentmon_parsed_conn(
             conn,
             test_case_id,
             proj_id,
-            "PRESENTMON",
-            capture_id,
-            run_id=run_id,
+            parsed,
             filename=filename,
             title=title,
             note=note,
+            run_id=run_id,
+            ingest_method=ingest_method,
             process_snapshot=process_snapshot,
+            sc_telemetry=sc_telemetry,
+            hwinfo_telemetry=hwinfo_telemetry,
+            run_environment=run_environment,
             hardware_snapshot=hardware_snapshot,
         )
     _mark_services_mutation(affected_project_ids=[proj_id], evicted_capture_ids=deleted_caps)
     return saved_run_id
+
+
+def _lookup_application_by_exe_conn(conn: sqlite3.Connection, exe_name: str) -> dict[str, Any] | None:
+    """Case-insensitive executable_name lookup against `application` (matching exact `.exe` filename)."""
+    target = Path(str(exe_name or "").strip()).name.lower()
+    if not target:
+        return None
+    row = conn.execute(
+        """
+        SELECT id, title, executable_name
+        FROM application
+        WHERE executable_name IS NOT NULL AND LOWER(TRIM(executable_name)) = ?
+        ORDER BY id ASC
+        LIMIT 1;
+        """,
+        (target,),
+    ).fetchone()
+    if row is not None:
+        return dict(row)
+    # Fallback: match if a legacy row stored a full path whose basename equals target
+    for cand in conn.execute(
+        "SELECT id, title, executable_name FROM application WHERE executable_name IS NOT NULL ORDER BY id ASC;"
+    ).fetchall():
+        if Path(str(cand["executable_name"] or "").strip()).name.lower() == target:
+            return dict(cand)
+    return None
+
+
+def _resolve_default_rig_ids_conn(
+    conn: sqlite3.Connection,
+    run_environment: Mapping[str, Any] | None = None,
+) -> tuple[int | None, int | None, int | None]:
+    """Resolve active/default `(system_profile_id, operating_system_id, display_id)` without fabricating rows."""
+    env = run_environment if isinstance(run_environment, Mapping) else {}
+
+    # 1. System profile (prefer matching observed GPU/CPU, else most recent configured rig)
+    sp_rows = [dict(r) for r in conn.execute("SELECT id, cpu, gpu FROM system_profile ORDER BY id DESC;").fetchall()]
+    sp_id: int | None = None
+    if sp_rows:
+        obs_gpu = str(env.get("gpu_name") or "").strip().lower()
+        obs_cpu = str(env.get("cpu_name") or "").strip().lower()
+        for r in sp_rows:
+            g = str(r.get("gpu") or "").strip().lower()
+            c = str(r.get("cpu") or "").strip().lower()
+            if obs_gpu and g and (obs_gpu in g or g in obs_gpu):
+                if not obs_cpu or not c or obs_cpu in c or c in obs_cpu:
+                    sp_id = int(r["id"])
+                    break
+        if sp_id is None:
+            sp_id = int(sp_rows[0]["id"])
+
+    # 2. Operating system (most recent configured OS if any)
+    os_row = conn.execute("SELECT id FROM operating_system ORDER BY id DESC LIMIT 1;").fetchone()
+    os_id = int(os_row["id"]) if os_row is not None else None
+
+    # 3. Display: deterministic two-tier physical capability + EDID friendly name matcher (never assigns incompatible monitor)
+    disp_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT id, model, max_resolution_w, max_resolution_h, max_refresh_rate FROM display ORDER BY id ASC;"
+        ).fetchall()
+    ]
+    obs_w, obs_h = parse_resolution(env.get("display_resolution"))
+    obs_hz_raw = env.get("display_refresh_hz")
+    try:
+        obs_hz = float(obs_hz_raw) if obs_hz_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        obs_hz = None
+    friendly_disp = (
+        str(env.get("display_friendly_name") or "").strip()
+        or str(env.get("display_name") or "").strip()
+        or None
+    )
+    disp_id = match_registered_display(
+        disp_rows,
+        obs_width=obs_w,
+        obs_height=obs_h,
+        obs_hz=obs_hz,
+        friendly_device_name=friendly_disp,
+    )
+
+    return sp_id, os_id, disp_id
+
+
+def finalize_quick_capture_run(
+    *,
+    project_id: int,
+    exe_name: str,
+    exe_path: str | None = None,
+    raw_bytes: bytes | None = None,
+    filename: str = "",
+    ingest_method: str = "FOLDER_WATCH",
+    process_snapshot: CaptureProcessSnapshot | dict[str, Any] | None = None,
+    sc_telemetry: Any = None,
+    hwinfo_telemetry: Any = None,
+    run_environment: dict[str, Any] | None = None,
+    hardware_snapshot: Mapping[str, Any] | str | None = None,
+    rich_telemetry: Mapping[str, Any] | None = None,
+    vrr_enabled: bool | None = None,
+    title: str = "",
+    note: str = "",
+    version_reader: Callable[[str], Mapping[str, Any]] | None = None,
+    _post_case_hook: Callable[[sqlite3.Connection, int], None] | None = None,
+) -> dict[str, Any] | None:
+    """Atomically finalize a Stage 1 Quick-Capture session inside a single SQLite transaction.
+
+    Zero-orphan guarantee:
+    - If `raw_bytes` is empty or yields 0 valid frames, returns `None` without touching SQLite.
+    - Inside one atomic transaction:
+      1. Looks up `exe_name` case-insensitively in `application`; if absent, auto-registers it
+         with Win32 display metadata (`ProductName` -> `FileDescription` -> stem) and exact `.exe` key.
+      2. Resolves observable metadata only (active rig/HW config, display resolution/refresh/VRR,
+         GPU driver, exe version, rich telemetry scene) via `build_quick_capture_case_spec(...)`,
+         leaving unobservable fields (`preset`, `v_sync`, `pipeline`, `app_settings`) honestly `NULL`/empty.
+      3. Inserts the new `test_case` with `created_via = 'quick_capture'`.
+      4. Ingests and attaches the PresentMon capture (`sat_pm_frame_series`, `sat_pm_pso_series`,
+         HWiNFO, Star Citizen telemetry, host environment) to that newly created case.
+    - Any exception inside the transaction rolls back everything cleanly.
+    """
+    if not raw_bytes:
+        return None
+    clean_exe = Path(str(exe_name or "").strip()).name
+    if not clean_exe:
+        raise ValueError("Executable name is required to finalize a quick capture.")
+
+    eff_filename = filename.strip() or f"quick_{Path(clean_exe).stem}.csv"
+    try:
+        parsed = parse_presentmon_csv(raw_bytes, filename=eff_filename)
+    except ValueError as exc:
+        msg_low = str(exc).lower()
+        if "no valid frame" in msg_low or "is empty" in msg_low:
+            return None
+        raise
+    total_frames = int((parsed.get("frametime") or {}).get("total_frames") or 0)
+    if total_frames <= 0:
+        return None
+
+    meta = extract_exe_metadata(exe_path, clean_exe, version_reader=version_reader)
+    rich_meta = extract_rich_telemetry_for_quick_capture(
+        exe_name=meta["exe_name"],
+        sc_telemetry=sc_telemetry,
+        rich_telemetry=rich_telemetry,
+    )
+
+    pid = int(project_id)
+    app_created = False
+    scene_created = False
+    version_created = False
+    deleted_caps: list[int] = []
+
+    with get_connection() as conn:
+        proj_row = conn.execute("SELECT id, name FROM project WHERE id = ?;", (pid,)).fetchone()
+        if not proj_row:
+            raise ValueError(f"Project #{pid} does not exist.")
+
+        # 1. Lookup or auto-register application (case-insensitive by exact `.exe` filename)
+        existing_app = _lookup_application_by_exe_conn(conn, meta["exe_name"])
+        if existing_app is not None:
+            app_id = int(existing_app["id"])
+            app_title = str(existing_app["title"])
+        else:
+            app_title = str(meta["display_name"] or meta["exe_name"])
+            app_slug = _unique_table_slug(
+                conn,
+                "application",
+                slugify_catalog_key(app_title, fallback="app"),
+            )
+            app_id = _upsert_row(
+                conn,
+                "application",
+                {
+                    "title": app_title,
+                    "executable_name": meta["exe_name"],
+                    "version": None,
+                    "slug": app_slug,
+                },
+                None,
+            )
+            app_created = True
+
+        # 2. Resolve observable metadata & build honest quick-capture case spec
+        sp_id, os_id, disp_id = _resolve_default_rig_ids_conn(conn, run_environment)
+        env = run_environment if isinstance(run_environment, Mapping) else {}
+        spec = build_quick_capture_case_spec(
+            project_id=pid,
+            app_id=app_id,
+            hw_config_id=sp_id,
+            operating_system_id=os_id,
+            display_id=disp_id,
+            resolution=env.get("display_resolution"),
+            refresh_hz=env.get("display_refresh_hz"),
+            vrr_enabled=vrr_enabled,
+            app_version=meta.get("app_version"),
+            gpu_driver_version=env.get("gpu_driver_version"),
+            rich_telemetry=rich_meta,
+        )
+
+        # Optional application_version from observed exe/rich metadata
+        app_version_id: int | None = None
+        if spec.get("app_version"):
+            v_lbl = str(spec["app_version"]).strip()
+            v_row = conn.execute(
+                "SELECT id FROM application_version WHERE application_id = ? AND LOWER(version_label) = LOWER(?) LIMIT 1;",
+                (app_id, v_lbl),
+            ).fetchone()
+            if v_row is not None:
+                app_version_id = int(v_row["id"])
+            else:
+                app_version_id = _upsert_row(
+                    conn,
+                    "application_version",
+                    {"application_id": app_id, "version_label": v_lbl, "release_notes": None},
+                    None,
+                )
+                version_created = True
+
+        # Optional application_scene from rich telemetry (e.g., Star Citizen location)
+        scene_id: int | None = None
+        if spec.get("scene"):
+            sc_name = str(spec["scene"]).strip()
+            sc_row = conn.execute(
+                "SELECT id FROM application_scene WHERE application_id = ? AND LOWER(name) = LOWER(?) LIMIT 1;",
+                (app_id, sc_name),
+            ).fetchone()
+            if sc_row is not None:
+                scene_id = int(sc_row["id"])
+            else:
+                sc_slug = _unique_table_slug(
+                    conn,
+                    "application_scene",
+                    slugify_catalog_key(sc_name, fallback="scene"),
+                    parent_col="application_id",
+                    parent_id=app_id,
+                )
+                scene_id = _upsert_row(
+                    conn,
+                    "application_scene",
+                    {
+                        "application_id": app_id,
+                        "name": sc_name,
+                        "slug": sc_slug,
+                        "load_profile": None,
+                        "route_notes": None,
+                    },
+                    None,
+                )
+                scene_created = True
+
+        # 3. Insert test_case atomically (honest NULLs on unobservable fields, created_via='quick_capture')
+        tc_cols = set(table_columns(conn, "test_case"))
+        case_fields: dict[str, Any] = {
+            "project_id": pid,
+            "application_id": app_id,
+            "application_version_id": app_version_id,
+            "application_preset_id": None,
+            "scene_id": scene_id,
+            "setting_overrides_json": "{}",
+            "operating_system_id": spec["operating_system_id"],
+            "system_profile_id": spec["system_profile_id"],
+            "gpu_driver_version": spec["gpu_driver_version"],
+            "display_id": spec["display_id"],
+            "peripheral_id": None,
+            "tested_resolution_w": spec["tested_resolution_w"],
+            "tested_resolution_h": spec["tested_resolution_h"],
+            "tested_refresh_rate_hz": spec["tested_refresh_rate_hz"],
+            "tested_v_sync_condition": None,
+            "tested_v_sync_provider": None,
+            "tested_vrr_condition": spec["tested_vrr_condition"],
+            "tested_framerate_cap": None,
+            "tested_framerate_cap_provider": None,
+            "input_stimulus": None,
+            "input_action": None,
+            "tech_stack_key": "",
+            "status": "IN-PROGRESS",
+        }
+        if "is_baseline" in tc_cols:
+            case_fields["is_baseline"] = 0
+        if "created_via" in tc_cols:
+            case_fields["created_via"] = CREATED_VIA_QUICK_CAPTURE
+        if "updated_at" in tc_cols:
+            case_fields["updated_at"] = _now_iso()
+
+        case_id = _upsert_row(conn, "test_case", case_fields, None)
+
+        if _post_case_hook is not None:
+            _post_case_hook(conn, case_id)
+
+        # 4. Ingest PresentMon capture + all satellites + attach run in the SAME atomic transaction
+        saved_run_id, deleted_caps = _ingest_presentmon_parsed_conn(
+            conn,
+            case_id,
+            pid,
+            parsed,
+            filename=eff_filename,
+            title=title,
+            note=note,
+            run_id=None,
+            ingest_method=ingest_method,
+            process_snapshot=process_snapshot,
+            sc_telemetry=sc_telemetry,
+            hwinfo_telemetry=hwinfo_telemetry,
+            run_environment=run_environment,
+            hardware_snapshot=hardware_snapshot,
+        )
+
+    _mark_services_mutation(
+        ref_data_changed=(app_created or scene_created or version_created),
+        affected_project_ids=[pid],
+        evicted_capture_ids=deleted_caps,
+    )
+    return {
+        "project_id": pid,
+        "application_id": app_id,
+        "app_created": app_created,
+        "app_title": app_title,
+        "exe_name": meta["exe_name"],
+        "case_id": case_id,
+        "run_id": saved_run_id,
+        "scene_id": scene_id,
+        "scene_name": spec.get("scene"),
+        "app_version_id": app_version_id,
+        "app_version": spec.get("app_version"),
+        "created_via": CREATED_VIA_QUICK_CAPTURE,
+        "total_frames": total_frames,
+    }
 
 
 def import_capframex_bytes(
@@ -7775,7 +8450,12 @@ def import_capframex_bytes(
         if created:
             hw_row = {k: v for k, v in parsed["hw_telemetry"].items() if k != "avg_vram_used_gb"}
             _upsert_row(conn, "sat_cfx_hw_telemetry", {"capture_id": capture_id, **hw_row})
-            _upsert_row(conn, "sat_cfx_frametime", {"capture_id": capture_id, **parsed["frametime"]})
+            cfx_ft_cols = set(table_columns(conn, "sat_cfx_frametime"))
+            cfx_ft_row = {
+                "capture_id": capture_id,
+                **{k: v for k, v in parsed["frametime"].items() if (not cfx_ft_cols or k in cfx_ft_cols)},
+            }
+            _upsert_row(conn, "sat_cfx_frametime", cfx_ft_row)
             _persist_frametime_series_conn(conn, capture_id, parsed.get("frametime_series"))
             lat_rows = parsed.get("latency_samples")
             if lat_rows:
@@ -8027,7 +8707,7 @@ def get_test_case_brief(test_case_id: int) -> dict[str, Any] | None:
             LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             LEFT JOIN operating_system os ON os.id = tc.operating_system_id
-            JOIN display d ON d.id = tc.display_id
+            LEFT JOIN display d ON d.id = tc.display_id
             JOIN project p ON p.id = tc.project_id
             WHERE tc.id = ?;
             """,
@@ -8095,7 +8775,7 @@ def get_test_case_brief_with_siblings(
             LEFT JOIN application_scene sc ON sc.id = tc.scene_id
             LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
             LEFT JOIN operating_system os ON os.id = tc.operating_system_id
-            JOIN display d ON d.id = tc.display_id
+            LEFT JOIN display d ON d.id = tc.display_id
             JOIN project p ON p.id = tc.project_id
             WHERE tc.project_id = ? AND tc.application_id = ?
             ORDER BY tc.id ASC;
@@ -8149,3 +8829,610 @@ def compact_database() -> dict[str, Any]:
     res = compact_database_file()
     invalidate_summary_cache()
     return res
+
+
+# ============================================================================
+# Stage 2: Quick-Capture Duplicate Cluster Triage (Merge / Differentiate / Dismiss)
+# ============================================================================
+
+_GENERIC_RUN_TITLE_RX = re.compile(r"^run\s+\d+$", re.IGNORECASE)
+
+
+def get_dismissed_duplicate_clusters(
+    project_id: int,
+    author_id: str | None = None,
+) -> set[str]:
+    """Return dismissed duplicate-cluster keys for `(project_id, author_id)` (prefix stripped)."""
+    with get_connection() as conn:
+        sup = _get_suppressed_warnings_conn(conn, int(project_id), author_id)
+    return {
+        code[len(DUP_CLUSTER_DISMISS_PREFIX):]
+        for code in sup
+        if code.startswith(DUP_CLUSTER_DISMISS_PREFIX) and len(code) > len(DUP_CLUSTER_DISMISS_PREFIX)
+    }
+
+
+def dismiss_duplicate_cluster(
+    project_id: int,
+    cluster_key: str,
+    *,
+    author_id: str | None = None,
+) -> set[str]:
+    """Persistently dismiss a specific duplicate-case cluster key for `(project_id, author_id)`."""
+    clean_key = str(cluster_key or "").strip().removeprefix(DUP_CLUSTER_DISMISS_PREFIX)
+    if not clean_key:
+        return get_dismissed_duplicate_clusters(project_id, author_id)
+    with get_connection() as conn:
+        _set_warning_suppressed_conn(
+            conn,
+            int(project_id),
+            author_id,
+            f"{DUP_CLUSTER_DISMISS_PREFIX}{clean_key}",
+            True,
+        )
+        sup = _get_suppressed_warnings_conn(conn, int(project_id), author_id)
+    return {
+        code[len(DUP_CLUSTER_DISMISS_PREFIX):]
+        for code in sup
+        if code.startswith(DUP_CLUSTER_DISMISS_PREFIX) and len(code) > len(DUP_CLUSTER_DISMISS_PREFIX)
+    }
+
+
+def restore_duplicate_cluster(
+    project_id: int,
+    cluster_key: str,
+    *,
+    author_id: str | None = None,
+) -> set[str]:
+    """Clear dismissal for a specific duplicate-case cluster key."""
+    clean_key = str(cluster_key or "").strip().removeprefix(DUP_CLUSTER_DISMISS_PREFIX)
+    if not clean_key:
+        return get_dismissed_duplicate_clusters(project_id, author_id)
+    with get_connection() as conn:
+        _set_warning_suppressed_conn(
+            conn,
+            int(project_id),
+            author_id,
+            f"{DUP_CLUSTER_DISMISS_PREFIX}{clean_key}",
+            False,
+        )
+        sup = _get_suppressed_warnings_conn(conn, int(project_id), author_id)
+    return {
+        code[len(DUP_CLUSTER_DISMISS_PREFIX):]
+        for code in sup
+        if code.startswith(DUP_CLUSTER_DISMISS_PREFIX) and len(code) > len(DUP_CLUSTER_DISMISS_PREFIX)
+    }
+
+
+def merge_cases_atomic(
+    conn: sqlite3.Connection,
+    target_case_id: int,
+    source_case_ids: Sequence[int],
+) -> dict[str, Any]:
+    """Atomically merge `source_case_ids` into `target_case_id` inside one SQLite savepoint.
+
+    - Validates every case exists and shares `(project_id, application_id)`.
+    - Chronologically reparents all runs onto `target_case_id` (renumbering generic `Run N` titles
+      and any optional `run_number` column cleanly without unique-constraint collisions).
+    - Preserves all linked `hub_capture` artifacts, `sat_pm_frame_series`, `sat_pm_pso_series`,
+      `sat_hwinfo_series`, `sat_run_environment`, run notes, timestamps, and exclusions untouched.
+    - Deletes emptied `source_case_ids` after all runs are reparented (zero cascade loss).
+    """
+    tid = int(target_case_id)
+    src_ids: list[int] = []
+    seen: set[int] = set()
+    for raw_sid in (source_case_ids or ()):
+        sid = int(raw_sid)
+        if sid == tid:
+            raise ValueError(f"target_case_id (#{tid}) cannot also appear in source_case_ids.")
+        if sid not in seen:
+            seen.add(sid)
+            src_ids.append(sid)
+    if not src_ids:
+        raise ValueError("At least one source case ID is required to merge.")
+
+    all_ids = [tid, *src_ids]
+    ph_all = ", ".join("?" for _ in all_ids)
+    now = _now_iso()
+
+    conn.execute("SAVEPOINT bp_merge_cases;")
+    try:
+        rows = conn.execute(
+            f"SELECT id, project_id, application_id, status FROM test_case WHERE id IN ({ph_all});",
+            all_ids,
+        ).fetchall()
+        by_id = {int(r["id"]): dict(r) for r in rows}
+        missing = [cid for cid in all_ids if cid not in by_id]
+        if missing:
+            raise ValueError(f"Test case(s) not found: {missing}")
+
+        tgt = by_id[tid]
+        proj_id = int(tgt["project_id"])
+        app_id = int(tgt["application_id"])
+        for sid in src_ids:
+            if int(by_id[sid]["project_id"]) != proj_id:
+                raise ValueError(f"Case #{sid} belongs to a different project than target Case #{tid}.")
+            if int(by_id[sid]["application_id"]) != app_id:
+                raise ValueError(f"Case #{sid} belongs to a different application than target Case #{tid}.")
+
+        tr_cols = set(table_columns(conn, "test_run"))
+        has_tr_updated = "updated_at" in tr_cols
+        has_run_number = "run_number" in tr_cols
+        tc_cols = set(table_columns(conn, "test_case"))
+        has_tc_updated = "updated_at" in tc_cols
+
+        run_rows = conn.execute(
+            f"""
+            SELECT id, test_case_id, title, run_timestamp
+            FROM test_run
+            WHERE test_case_id IN ({ph_all})
+            ORDER BY run_timestamp ASC, id ASC;
+            """,
+            all_ids,
+        ).fetchall()
+
+        moved_count = sum(1 for rr in run_rows if int(rr["test_case_id"]) != tid)
+
+        # Safe temporary offset pass if a schema includes a UNIQUE(test_case_id, run_number) column
+        if has_run_number and run_rows:
+            for offset_idx, rr in enumerate(run_rows, start=1):
+                conn.execute(
+                    "UPDATE test_run SET run_number = ? WHERE id = ?;",
+                    (1_000_000 + offset_idx, int(rr["id"])),
+                )
+
+        run_ids_ordered: list[int] = []
+        for seq_idx, rr in enumerate(run_rows, start=1):
+            rid = int(rr["id"])
+            run_ids_ordered.append(rid)
+            cur_title = str(rr["title"] or "").strip()
+            new_title = f"Run {seq_idx}" if (not cur_title or _GENERIC_RUN_TITLE_RX.match(cur_title)) else cur_title
+            sets = ["test_case_id = ?", "title = ?"]
+            params: list[Any] = [tid, new_title]
+            if has_run_number:
+                sets.append("run_number = ?")
+                params.append(seq_idx)
+            if has_tr_updated:
+                sets.append("updated_at = ?")
+                params.append(now)
+            params.append(rid)
+            conn.execute(f"UPDATE test_run SET {', '.join(sets)} WHERE id = ?;", params)
+
+        # Update target status lifecycle (keep COMPLETED-PRIVATE if already set)
+        cur_status = str(tgt.get("status") or "PLANNED")
+        new_status = cur_status
+        if len(run_rows) > 0 and cur_status == "PLANNED":
+            new_status = "COMPLETED"
+        if has_tc_updated:
+            conn.execute(
+                "UPDATE test_case SET status = ?, updated_at = ? WHERE id = ?;",
+                (new_status, now, tid),
+            )
+        else:
+            conn.execute("UPDATE test_case SET status = ? WHERE id = ?;", (new_status, tid))
+
+        # Delete emptied source cases (all runs were already reparented, so zero cascade data loss)
+        ph_src = ", ".join("?" for _ in src_ids)
+        remaining_on_src = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM test_run WHERE test_case_id IN ({ph_src});",
+                src_ids,
+            ).fetchone()[0]
+        )
+        if remaining_on_src > 0:
+            raise RuntimeError(f"Refusing to delete source case(s) with {remaining_on_src} unmoved run(s).")
+        conn.execute(f"DELETE FROM test_case WHERE id IN ({ph_src});", src_ids)
+
+        _sync_existing_queue_if_present(conn, proj_id)
+        _touch_project(conn, proj_id)
+
+        conn.execute("RELEASE SAVEPOINT bp_merge_cases;")
+        return {
+            "target_case_id": tid,
+            "merged_source_ids": src_ids,
+            "total_runs": len(run_rows),
+            "moved_run_count": moved_count,
+            "project_id": proj_id,
+            "run_ids": run_ids_ordered,
+        }
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT bp_merge_cases;")
+        conn.execute("RELEASE SAVEPOINT bp_merge_cases;")
+        raise
+
+
+def merge_cases(target_case_id: int, source_case_ids: Sequence[int]) -> dict[str, Any]:
+    """Transactionally merge `source_case_ids` into `target_case_id` and invalidate caches."""
+    t0 = time.perf_counter()
+    with get_connection() as conn:
+        res = merge_cases_atomic(conn, int(target_case_id), [int(x) for x in source_case_ids])
+    proj_id = res.get("project_id")
+    _mark_services_mutation(
+        affected_project_ids=[int(proj_id)] if proj_id is not None else [],
+        ref_data_changed=True,
+    )
+    log_slow_operation(
+        "merge_cases",
+        (time.perf_counter() - t0) * 1000.0,
+        detail=f"target={target_case_id} sources={list(source_case_ids)} total_runs={res['total_runs']}",
+    )
+    return res
+
+
+def differentiate_cases_atomic(
+    conn: sqlite3.Connection,
+    updates_by_case_id: Mapping[int, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Atomically apply sparse factor-field updates across multiple test cases in one SQLite savepoint.
+
+    Only explicitly included keys per case are modified; untouched observed metadata
+    (`display_id`, resolution, refresh rate, `system_profile_id`, etc.) is left intact.
+    """
+    if not updates_by_case_id:
+        return {"updated_case_ids": [], "project_ids": []}
+
+    now = _now_iso()
+    tc_cols = set(table_columns(conn, "test_case"))
+    has_tc_updated = "updated_at" in tc_cols
+
+    conn.execute("SAVEPOINT bp_differentiate_cases;")
+    try:
+        updated_ids: list[int] = []
+        touched_projects: set[int] = set()
+
+        for raw_cid, raw_upd in updates_by_case_id.items():
+            cid = int(raw_cid)
+            if not isinstance(raw_upd, Mapping):
+                continue
+            row = conn.execute(
+                """
+                SELECT id, project_id, application_id, tested_v_sync_condition, tested_v_sync_provider,
+                       tested_framerate_cap, tested_framerate_cap_provider
+                FROM test_case
+                WHERE id = ?;
+                """,
+                (cid,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Test case #{cid} not found.")
+            proj_id = int(row["project_id"])
+            app_id = int(row["application_id"])
+            touched_projects.add(proj_id)
+
+            col_updates: dict[str, Any] = {}
+
+            # 1. V-Sync Condition & Provider
+            has_vs_cond = "tested_v_sync_condition" in raw_upd or "v_sync_condition" in raw_upd
+            has_vs_prov = "tested_v_sync_provider" in raw_upd or "v_sync_provider" in raw_upd
+            if has_vs_cond:
+                v_raw = (
+                    raw_upd["tested_v_sync_condition"]
+                    if "tested_v_sync_condition" in raw_upd
+                    else raw_upd["v_sync_condition"]
+                )
+                if v_raw in (None, ""):
+                    vs_cond: str | None = None
+                else:
+                    v_up = str(v_raw).strip().upper()
+                    vs_cond = normalize_vsync_suggestion_to_db(v_up) if v_up in ("ON", "FIFO") else v_up
+                    if vs_cond not in ("OFF", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX"):
+                        raise ValueError(f"Invalid V-Sync condition '{v_raw}' for Case #{cid}.")
+                col_updates["tested_v_sync_condition"] = vs_cond
+                if vs_cond in (None, "OFF"):
+                    col_updates["tested_v_sync_provider"] = None
+                elif has_vs_prov:
+                    vp_raw = (
+                        raw_upd["tested_v_sync_provider"]
+                        if "tested_v_sync_provider" in raw_upd
+                        else raw_upd["v_sync_provider"]
+                    )
+                    vp = str(vp_raw).strip().upper() if vp_raw not in (None, "") else None
+                    if vp is not None and vp not in ("APP", "DRIVER"):
+                        raise ValueError(f"Invalid V-Sync provider '{vp_raw}' for Case #{cid}.")
+                    col_updates["tested_v_sync_provider"] = vp
+            elif has_vs_prov:
+                cur_vs = row["tested_v_sync_condition"]
+                vp_raw = (
+                    raw_upd["tested_v_sync_provider"]
+                    if "tested_v_sync_provider" in raw_upd
+                    else raw_upd["v_sync_provider"]
+                )
+                vp = str(vp_raw).strip().upper() if vp_raw not in (None, "") else None
+                if cur_vs in (None, "OFF"):
+                    col_updates["tested_v_sync_provider"] = None
+                else:
+                    if vp is not None and vp not in ("APP", "DRIVER"):
+                        raise ValueError(f"Invalid V-Sync provider '{vp_raw}' for Case #{cid}.")
+                    col_updates["tested_v_sync_provider"] = vp
+
+            # 2. Framerate Cap (strictly preserving None / 0 / int > 0) & Cap Provider
+            has_cap = "tested_framerate_cap" in raw_upd or "fps_cap" in raw_upd
+            has_cap_prov = "tested_framerate_cap_provider" in raw_upd or "cap_provider" in raw_upd
+            if has_cap:
+                c_raw = (
+                    raw_upd["tested_framerate_cap"]
+                    if "tested_framerate_cap" in raw_upd
+                    else raw_upd["fps_cap"]
+                )
+                cp_raw = (
+                    raw_upd.get("tested_framerate_cap_provider", raw_upd.get("cap_provider"))
+                    if has_cap_prov
+                    else row["tested_framerate_cap_provider"]
+                )
+                cap_val, cap_prov = normalize_cap_pair(c_raw, cp_raw)
+                col_updates["tested_framerate_cap"] = cap_val
+                col_updates["tested_framerate_cap_provider"] = cap_prov
+            elif has_cap_prov:
+                cp_raw = (
+                    raw_upd["tested_framerate_cap_provider"]
+                    if "tested_framerate_cap_provider" in raw_upd
+                    else raw_upd["cap_provider"]
+                )
+                _cv, cap_prov = normalize_cap_pair(row["tested_framerate_cap"], cp_raw)
+                col_updates["tested_framerate_cap_provider"] = cap_prov
+
+            # 3. VRR
+            if "tested_vrr_condition" in raw_upd or "vrr" in raw_upd:
+                vrr_raw = (
+                    raw_upd["tested_vrr_condition"]
+                    if "tested_vrr_condition" in raw_upd
+                    else raw_upd["vrr"]
+                )
+                col_updates["tested_vrr_condition"] = (int(bool(vrr_raw)) if vrr_raw is not None else None)
+
+            # 4. Preset
+            if "application_preset_id" in raw_upd or "preset_id" in raw_upd:
+                pr_raw = (
+                    raw_upd["application_preset_id"]
+                    if "application_preset_id" in raw_upd
+                    else raw_upd["preset_id"]
+                )
+                pr_id = int(pr_raw) if pr_raw not in (None, "") else None
+                if pr_id is not None:
+                    p_row = conn.execute(
+                        "SELECT application_id FROM application_presets WHERE id = ?;", (pr_id,)
+                    ).fetchone()
+                    if not p_row or int(p_row["application_id"]) != app_id:
+                        raise ValueError(f"Settings preset #{pr_id} is invalid for Case #{cid}'s application.")
+                col_updates["application_preset_id"] = pr_id
+
+            # 5. Benchmark Scene
+            if "scene_id" in raw_upd:
+                sc_raw = raw_upd["scene_id"]
+                sc_id = int(sc_raw) if sc_raw not in (None, "") else None
+                if sc_id is not None:
+                    sc_row = conn.execute(
+                        "SELECT application_id FROM application_scene WHERE id = ?;", (sc_id,)
+                    ).fetchone()
+                    if not sc_row or int(sc_row["application_id"]) != app_id:
+                        raise ValueError(f"Benchmark scene #{sc_id} is invalid for Case #{cid}'s application.")
+                col_updates["scene_id"] = sc_id
+
+            # 6. Application Version
+            if "application_version_id" in raw_upd:
+                av_raw = raw_upd["application_version_id"]
+                av_id = int(av_raw) if av_raw not in (None, "") else None
+                if av_id is not None:
+                    av_row = conn.execute(
+                        "SELECT application_id FROM application_version WHERE id = ?;", (av_id,)
+                    ).fetchone()
+                    if not av_row or int(av_row["application_id"]) != app_id:
+                        raise ValueError(f"Application version #{av_id} is invalid for Case #{cid}'s application.")
+                col_updates["application_version_id"] = av_id
+
+            # 7. GPU Driver Version
+            if "gpu_driver_version" in raw_upd:
+                drv_raw = raw_upd["gpu_driver_version"]
+                col_updates["gpu_driver_version"] = (str(drv_raw).strip() or None) if drv_raw is not None else None
+
+            # 8. Setting Overrides
+            if "setting_overrides_json" in raw_upd or "setting_overrides" in raw_upd:
+                ov_raw = (
+                    raw_upd["setting_overrides_json"]
+                    if "setting_overrides_json" in raw_upd
+                    else raw_upd["setting_overrides"]
+                )
+                col_updates["setting_overrides_json"] = canonical_overrides_json(ov_raw)
+
+            # 9. Pipeline Tech Stack
+            tech_ids_to_set: list[int] | None = None
+            if "tech_config_ids" in raw_upd or "pipeline_stages" in raw_upd:
+                raw_t = (
+                    raw_upd["tech_config_ids"]
+                    if "tech_config_ids" in raw_upd
+                    else raw_upd["pipeline_stages"]
+                )
+                tech_ids_to_set = _normalize_tech_ids(list(raw_t or ()))
+                if tech_ids_to_set:
+                    ph_t = ", ".join("?" for _ in tech_ids_to_set)
+                    rec_rows = conn.execute(
+                        f"""
+                        SELECT cfg.id, t.name, t.stage_category, t.upscales_frames, t.denoises_frames
+                        FROM pipeline_tech_config cfg
+                        JOIN pipeline_technology t ON t.id = cfg.technology_id
+                        WHERE cfg.id IN ({ph_t});
+                        """,
+                        tech_ids_to_set,
+                    ).fetchall()
+                    recon_hits = [dict(r) for r in rec_rows if is_reconstruction_tech(dict(r))]
+                    if len(recon_hits) > 1:
+                        names = ", ".join(str(r["name"]) for r in recon_hits)
+                        raise ValueError(
+                            f"Case #{cid}: at most one Reconstruction stage is allowed (got: {names})."
+                        )
+                col_updates["tech_stack_key"] = _tech_stack_key(tech_ids_to_set)
+
+            # 10. Component Profiles (only touch explicitly passed domains)
+            domain_updates: dict[str, int | None] = {}
+            if isinstance(raw_upd.get("component_profile_ids"), Mapping):
+                for dom, pval in raw_upd["component_profile_ids"].items():
+                    dl = str(dom).strip().lower()
+                    if dl in COMPONENT_PROFILE_DOMAINS:
+                        domain_updates[dl] = int(pval) if pval not in (None, "") else None
+            for dom, keys in (
+                ("motherboard", ("mb_profile_id", "motherboard_id")),
+                ("ram", ("ram_profile_id", "ram_id")),
+                ("cpu", ("cpu_profile_id", "cpu_id")),
+                ("gpu", ("gpu_profile_id", "gpu_id")),
+            ):
+                for k in keys:
+                    if k in raw_upd:
+                        pval = raw_upd[k]
+                        domain_updates[dom] = int(pval) if pval not in (None, "") else None
+                        break
+
+            did_mutate = bool(col_updates or tech_ids_to_set is not None or domain_updates)
+
+            if col_updates:
+                if has_tc_updated:
+                    col_updates["updated_at"] = now
+                set_sql = ", ".join(f"{k} = ?" for k in col_updates.keys())
+                conn.execute(
+                    f"UPDATE test_case SET {set_sql} WHERE id = ?;",
+                    [*col_updates.values(), cid],
+                )
+
+            if tech_ids_to_set is not None:
+                conn.execute("DELETE FROM lnk_case_tech_config WHERE test_case_id = ?;", (cid,))
+                if tech_ids_to_set:
+                    conn.executemany(
+                        "INSERT INTO lnk_case_tech_config (test_case_id, tech_config_id, pipeline_order) VALUES (?, ?, ?);",
+                        [(cid, cfg_id, idx) for idx, cfg_id in enumerate(tech_ids_to_set, start=1)],
+                    )
+
+            if domain_updates:
+                _set_test_case_profiles_conn(conn, cid, domain_updates, replace_all=False)
+                if has_tc_updated and not col_updates:
+                    conn.execute("UPDATE test_case SET updated_at = ? WHERE id = ?;", (now, cid))
+
+            # 11. Optional Run Note update (attaches to earliest/primary run on this case)
+            if "note" in raw_upd or "run_note" in raw_upd:
+                n_raw = raw_upd["note"] if "note" in raw_upd else raw_upd["run_note"]
+                target_run = conn.execute(
+                    "SELECT id FROM test_run WHERE test_case_id = ? ORDER BY run_timestamp ASC, id ASC LIMIT 1;",
+                    (cid,),
+                ).fetchone()
+                if target_run is not None:
+                    _update_run_note_conn(conn, int(target_run["id"]), n_raw, updated_at=now)
+                    did_mutate = True
+
+            if did_mutate:
+                updated_ids.append(cid)
+
+        for pid in sorted(touched_projects):
+            _sync_existing_queue_if_present(conn, pid)
+            _touch_project(conn, pid)
+
+        conn.execute("RELEASE SAVEPOINT bp_differentiate_cases;")
+        return {
+            "updated_case_ids": updated_ids,
+            "project_ids": sorted(touched_projects),
+        }
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT bp_differentiate_cases;")
+        conn.execute("RELEASE SAVEPOINT bp_differentiate_cases;")
+        raise
+
+
+def differentiate_cases(updates_by_case_id: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
+    """Transactionally apply sparse factor-field edits across cases and invalidate caches."""
+    t0 = time.perf_counter()
+    with get_connection() as conn:
+        res = differentiate_cases_atomic(conn, updates_by_case_id)
+    proj_ids = res.get("project_ids") or []
+    if proj_ids:
+        _mark_services_mutation(affected_project_ids=proj_ids, ref_data_changed=True)
+    log_slow_operation(
+        "differentiate_cases",
+        (time.perf_counter() - t0) * 1000.0,
+        detail=f"updated={res['updated_case_ids']}",
+    )
+    return res
+
+
+def get_duplicate_cluster_triage_rows(
+    case_ids: Sequence[int],
+    *,
+    cases_by_id: Mapping[int, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Lazily assemble per-case telemetry + `classify_sync_and_cap` snapshots for Triage Wizard Step 1–3."""
+    out: list[dict[str, Any]] = []
+    for raw_cid in case_ids:
+        cid = int(raw_cid)
+        tc = dict(cases_by_id[cid]) if (cases_by_id and cid in cases_by_id) else {}
+        run_data = list_test_runs(cid)
+        runs = run_data.get("runs") or []
+        sync_cap = run_data.get("pooled_sync_cap") or {}
+        d_stats = run_data.get("aggregate_display_framerate_stats") or run_data.get("aggregate_framerate_stats") or {}
+        p_stats = run_data.get("aggregate_present_framerate_stats") or {}
+        p_ft = run_data.get("pooled_frame_time") or {}
+        p_hw = run_data.get("pooled_hw_telemetry") or {}
+
+        disp_fps = d_stats.get("avg_fps") or d_stats.get("median") or tc.get("avg_fps")
+        pres_fps = p_stats.get("avg_fps") or p_stats.get("median")
+        if pres_fps is None and p_ft.get("avg_ms_between_presents"):
+            try:
+                pm_ms = float(p_ft["avg_ms_between_presents"])
+                if pm_ms > 0.0:
+                    pres_fps = 1000.0 / pm_ms
+            except (TypeError, ValueError):
+                pass
+        p99_ft = d_stats.get("p99_ft_ms") or p_ft.get("p99_ms_between_display_change") or tc.get("p99_ft_ms")
+        gpu_w = p_hw.get("avg_gpu_power_w") or tc.get("avg_gpu_power_w")
+
+        run_notes = [
+            str(r.get("note") or "").strip()
+            for r in runs
+            if str(r.get("note") or "").strip()
+        ]
+        primary_note = run_notes[0] if run_notes else ""
+        note_cap_hint = extract_note_cap_hint(primary_note)
+
+        first_ts = str(runs[0].get("run_timestamp") or "") if runs else ""
+        captured_str = ""
+        if first_ts:
+            if "T" in first_ts:
+                captured_str = first_ts.split("T", 1)[1][:5]
+            elif " " in first_ts:
+                captured_str = first_ts.split(" ", 1)[1][:5]
+            else:
+                captured_str = first_ts[:16]
+
+        compact_runs = [
+            {
+                "id": int(r["id"]),
+                "title": str(r.get("title") or f"Run #{r['id']}"),
+                "run_timestamp": str(r.get("run_timestamp") or ""),
+                "note": str(r.get("note") or "").strip(),
+                "avg_fps": (
+                    (r.get("display_framerate_stats") or r.get("framerate_stats") or {}).get("avg_fps")
+                ),
+            }
+            for r in runs
+        ]
+
+        out.append(
+            {
+                "case_id": cid,
+                "case": tc,
+                "created_via": tc.get("created_via"),
+                "run_count": len(runs),
+                "captured_str": captured_str,
+                "display_fps": float(disp_fps) if disp_fps is not None else None,
+                "present_fps": float(pres_fps) if pres_fps is not None else None,
+                "p99_ft_ms": float(p99_ft) if p99_ft is not None else None,
+                "gpu_power_w": float(gpu_w) if gpu_w is not None else None,
+                "detected_regime": sync_cap.get("regime"),
+                "detected_label": sync_cap.get("label"),
+                "detected_confidence": sync_cap.get("confidence"),
+                "detected_evidence": list(sync_cap.get("evidence") or ()),
+                "suggested_vsync": sync_cap.get("suggested_vsync"),
+                "suggested_vsync_db": normalize_vsync_suggestion_to_db(sync_cap.get("suggested_vsync")),
+                "suggested_cap_fps": sync_cap.get("suggested_cap_fps"),
+                "run_note": primary_note,
+                "all_run_notes": run_notes,
+                "note_cap_hint": note_cap_hint,
+                "runs": compact_runs,
+            }
+        )
+    return out

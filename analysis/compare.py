@@ -15,6 +15,7 @@ from analysis.frametime_series import (
     cumulative_seconds,
     decode_float32_series,
 )
+from analysis.invariants import format_cap, format_vsync_label
 from analysis.metrics import (
     classify_delta,
     compute_energy_per_frame_mj,
@@ -298,7 +299,11 @@ def list_compare_candidates(
                        sc.name AS scene_name,
                        sc.load_profile AS scene_load_profile,
                        sc.route_notes AS scene_route_notes,
-                       d.model AS display_model
+                       d.model AS display_model,
+                       sp.cpu AS system_cpu,
+                       sp.gpu AS system_gpu,
+                       os.type AS os_type,
+                       os.version AS os_version
                 FROM test_case tc
                 {tc_author_join}
                 JOIN project p ON p.id = tc.project_id
@@ -306,7 +311,9 @@ def list_compare_candidates(
                 LEFT JOIN application_version av ON av.id = tc.application_version_id
                 LEFT JOIN application_presets ap ON ap.id = tc.application_preset_id
                 LEFT JOIN application_scene sc ON sc.id = tc.scene_id
-                JOIN display d ON d.id = tc.display_id
+                LEFT JOIN display d ON d.id = tc.display_id
+                LEFT JOIN system_profile sp ON sp.id = tc.system_profile_id
+                LEFT JOIN operating_system os ON os.id = tc.operating_system_id
                 {where_sql}
                 ORDER BY p.ts_last_modified DESC, p.id DESC, tc.id ASC;
                 """,
@@ -336,7 +343,7 @@ def list_compare_candidates(
                     ph = ", ".join("?" for _ in chunk)
                     for rr in conn.execute(
                         f"""
-                        SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp,
+                        SELECT tr.id, tr.test_case_id, tr.title, tr.run_timestamp, tr.note,
                                {run_author_sel}
                         FROM test_run tr
                         {run_author_join}
@@ -478,6 +485,7 @@ def list_compare_candidates(
                                 "project_name": str(tc.get("project_name") or f"Project #{tc['project_id']}"),
                                 "index": idx,
                                 "title": str(rm.get("title") or f"Run {idx}"),
+                                "note": rm.get("note"),
                                 "author_id": rm.get("author_id"),
                                 "author_name": rm.get("author_name"),
                                 "time_str": _format_run_time_short(rm.get("run_timestamp")),
@@ -503,15 +511,45 @@ def list_compare_candidates(
                             "author_name": tc.get("author_name"),
                             "project_id": int(tc["project_id"]),
                             "project_name": str(tc.get("project_name") or f"Project #{tc['project_id']}"),
+                            "application_id": tc.get("application_id"),
+                            "app_title": tc.get("app_title"),
+                            "app_executable": tc.get("app_executable"),
+                            "app_version": tc.get("app_version"),
+                            "app_version_label": tc.get("app_version_label"),
+                            "application_version_id": tc.get("application_version_id"),
+                            "application_preset_id": tc.get("application_preset_id"),
+                            "app_preset_name": tc.get("app_preset_name"),
+                            "app_settings_json": tc.get("app_settings_json"),
+                            "setting_overrides_json": tc.get("setting_overrides_json"),
                             "tested_app": tc["tested_app"],
+                            "scene_id": tc.get("scene_id"),
                             "scene_name": tc.get("scene_name"),
+                            "scene_load_profile": tc.get("scene_load_profile"),
+                            "scene_route_notes": tc.get("scene_route_notes"),
+                            "system_profile_id": tc.get("system_profile_id"),
+                            "system_cpu": tc.get("system_cpu"),
+                            "system_gpu": tc.get("system_gpu"),
+                            "operating_system_id": tc.get("operating_system_id"),
+                            "os_type": tc.get("os_type"),
+                            "os_version": tc.get("os_version"),
+                            "gpu_driver_version": tc.get("gpu_driver_version"),
                             "component_profiles": tc.get("component_profiles") or {},
                             "component_profile_ids": tc.get("component_profile_ids") or {},
                             "component_profile_badges": tc.get("component_profile_badges") or {},
                             "component_profiles_summary": tc.get("component_profiles_summary") or "",
                             "resolved_profiles": tc.get("resolved_profiles") or {},
                             "profile_interactions": tc.get("profile_interactions") or [],
+                            "display_id": tc.get("display_id"),
                             "display_model": tc.get("display_model"),
+                            "tested_resolution_w": tc.get("tested_resolution_w"),
+                            "tested_resolution_h": tc.get("tested_resolution_h"),
+                            "tested_v_sync_condition": tc.get("tested_v_sync_condition"),
+                            "tested_v_sync_provider": tc.get("tested_v_sync_provider"),
+                            "input_stimulus": tc.get("input_stimulus"),
+                            "input_action": tc.get("input_action"),
+                            "created_via": tc.get("created_via"),
+                            "is_baseline": bool(tc.get("is_baseline")),
+                            "updated_at": tc.get("updated_at"),
                             "fg_technology": tc.get("fg_technology"),
                             "fg_mode": tc.get("fg_mode"),
                             "fg_multiplier": tc.get("fg_multiplier"),
@@ -520,7 +558,11 @@ def list_compare_candidates(
                             "fg_model_version": tc.get("fg_model_version"),
                             "fg_quality_preset": tc.get("fg_quality_preset"),
                             "fg_extra_params": tc.get("fg_extra_params"),
+                            "tech_config_ids": tc.get("tech_config_ids") or [],
+                            "tech_stack_key": tc.get("tech_stack_key") or "",
                             "tech_stack": tc.get("tech_stack") or [],
+                            "upscaling_stages": tc.get("upscaling_stages") or [],
+                            "denoiser_stages": tc.get("denoiser_stages") or [],
                             "tested_latency_reduction_tech": tc.get("tested_latency_reduction_tech"),
                             "tested_framerate_cap": tc.get("tested_framerate_cap"),
                             "tested_framerate_cap_provider": tc.get("tested_framerate_cap_provider"),
@@ -534,6 +576,7 @@ def list_compare_candidates(
                             "stats": {"geomean": case_gm, "n": tot_osltt},
                             "stage_stats": {},
                             "runs": runs_out,
+                            "run_summaries": runs_out,
                         }
                     )
                 base_list = built
@@ -557,20 +600,36 @@ def list_compare_candidates(
     filtered: list[dict[str, Any]] = []
     for tc in base_list:
         tech_names = [str(s.get("technology_name") or "") for s in (tc.get("tech_stack") or [])]
+        cap_tok = format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+        vs_tok = format_vsync_label(tc.get("tested_v_sync_condition"), tc.get("tested_v_sync_provider"))
+        vrr_raw = tc.get("tested_vrr_condition")
+        vrr_tok = "" if vrr_raw is None else ("VRR ON" if bool(vrr_raw) else "VRR OFF")
+        hz_raw = tc.get("tested_refresh_rate_hz")
+        hz_tok = f"{float(hz_raw):g}Hz" if hz_raw not in (None, "") else ""
         haystack = " ".join(
             [
                 f"#{tc['id']}",
+                str(tc["id"]),
                 str(tc.get("project_name") or ""),
+                str(tc.get("app_title") or ""),
                 str(tc.get("tested_app") or ""),
-                str(tc.get("fg_technology") or "baseline"),
+                str(tc.get("app_preset_name") or ""),
+                str(tc.get("app_version_label") or tc.get("app_version") or ""),
+                str(tc.get("gpu_driver_version") or ""),
+                str(tc.get("fg_technology") or ""),
                 " ".join(tech_names),
                 str(tc.get("tested_latency_reduction_tech") or ""),
+                cap_tok,
+                vs_tok,
+                vrr_tok,
+                hz_tok,
                 str(tc.get("scene_name") or ""),
                 str(tc.get("component_profiles_summary") or ""),
                 " ".join(str(v) for v in (tc.get("component_profile_badges") or {}).values()),
                 str(tc.get("display_model") or ""),
                 str(tc.get("author_name") or ""),
-                " ".join(r["title"] for r in (tc.get("runs") or [])),
+                " ".join(r.get("title") or "" for r in (tc.get("runs") or [])),
+                " ".join(str(r.get("note") or "") for r in (tc.get("runs") or [])),
             ]
         ).lower()
         if q in haystack:

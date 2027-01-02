@@ -121,6 +121,17 @@ def mean_and_p99(
     return float(np.mean(arr)), float(np.percentile(arr, 99))
 
 
+def mean_p99_and_p999(
+    values: Iterable[Any] | None,
+    *,
+    positive_only: bool = False,
+) -> tuple[float | None, float | None, float | None]:
+    arr = to_finite_array(values, positive_only=positive_only)
+    if arr.size == 0:
+        return None, None, None
+    return float(np.mean(arr)), float(np.percentile(arr, 99)), float(np.percentile(arr, 99.9))
+
+
 def normalize_present_mode(raw: Any) -> str | None:
     """Normalize a PresentMon integer enum or string PresentMode into Back Porch's canonical label."""
     if raw is None or isinstance(raw, bool):

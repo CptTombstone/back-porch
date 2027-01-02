@@ -98,6 +98,11 @@ struct Palette {
     static D2D1_COLOR_F ArmedText()      { return FromHex(0xFCD34D, 1.00f); }
     static D2D1_COLOR_F DotArmed()       { return FromHex(0xFFD54F, 1.00f); }
 
+    static D2D1_COLOR_F QuickArmBg()     { return FromHex(0x06B6D4, 0.16f); }
+    static D2D1_COLOR_F QuickArmBorder() { return FromHex(0x22D3EE, 0.54f); }
+    static D2D1_COLOR_F QuickArmText()   { return FromHex(0x67E8F9, 1.00f); }
+    static D2D1_COLOR_F DotQuickArm()    { return FromHex(0x22D3EE, 1.00f); }
+
     static D2D1_COLOR_F CapturingBg()     { return FromHex(0xEF5350, 0.16f); }
     static D2D1_COLOR_F CapturingBorder() { return FromHex(0xEF5350, 0.50f); }
     static D2D1_COLOR_F CapturingText()   { return FromHex(0xFF8A80, 1.00f); }
@@ -738,7 +743,30 @@ HudPayload ParseStateJson(const json& j) {
             p.title = Utf8ToWide(h["title"].get<std::string>());
         }
         if (h.contains("status") && h["status"].is_string()) {
-            p.status = Utf8ToWide(h["status"].get<std::string>());
+            const std::string stRaw = h["status"].get<std::string>();
+            const std::string stLow = LowerAscii(TrimAscii(stRaw));
+            p.status = Utf8ToWide(stRaw);
+            if (stLow == "quick arm") {
+                p.statusBg = Palette::QuickArmBg();
+                p.statusBorder = Palette::QuickArmBorder();
+                p.statusFg = Palette::QuickArmText();
+                p.statusDot = Palette::DotQuickArm();
+            } else if (stLow == "armed") {
+                p.statusBg = Palette::ArmedBg();
+                p.statusBorder = Palette::ArmedBorder();
+                p.statusFg = Palette::ArmedText();
+                p.statusDot = Palette::DotArmed();
+            } else if (stLow == "capturing") {
+                p.statusBg = Palette::CapturingBg();
+                p.statusBorder = Palette::CapturingBorder();
+                p.statusFg = Palette::CapturingText();
+                p.statusDot = Palette::CapturingText();
+            } else if (stLow == "saved" || stLow == "live") {
+                p.statusBg = Palette::PositiveBg();
+                p.statusBorder = Palette::PositiveBorder();
+                p.statusFg = Palette::PositiveText();
+                p.statusDot = Palette::DotOk();
+            }
         }
         if (h.contains("status_bg") && h["status_bg"].is_string()) {
             p.statusBg = ParseColor(h["status_bg"].get<std::string>(), p.statusBg);

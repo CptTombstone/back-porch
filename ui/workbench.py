@@ -46,9 +46,12 @@ from analysis.metrics import (
     normalize_project_domain,
     resolve_workbench_metric_id,
 )
+from analysis.duplicate_cases import DUP_CLUSTER_DISMISS_PREFIX, find_duplicate_case_clusters
 from analysis.pareto import extract_effective_fps
+from analysis.sync_heuristics import classify_run_sync_and_cap
 from capture.hw_snapshot import COMPONENT_DOMAIN_LABELS
 from capture.process_identity import list_candidate_game_processes
+from capture.quick_capture import resolve_default_arm_target
 from analysis.sc_telemetry import leaf_location as _sc_leaf_location, short_shard_id as _sc_short_shard
 from capture.watcher import CaptureManager
 from hwinfo_watchlist import (
@@ -78,6 +81,7 @@ from stats import compute_project_omnibus
 from ui.case_dialog import open_case_dialog
 from ui.case_matrix_dialogs import open_bulk_edit_group_dialog
 from ui.components import AdaptiveSplit
+from ui.duplicate_triage_wizard import open_duplicate_triage_wizard
 from ui.matrix_planner import open_matrix_planner_dialog
 from ui.colors import (
     INK_ON_DARK,
@@ -373,8 +377,78 @@ _BOTTLENECK_BADGE_CLS: dict[str, str] = {
     "warning": "ll-badge-warn",
     "info": "ll-badge-info",
     "danger": "ll-badge-danger",
+    "slate": "ll-badge-slate",
     "neutral": "ll-badge-neutral",
 }
+
+
+def _format_sync_heuristic_tooltip(
+    sync_heur: Mapping[str, Any] | None,
+    *,
+    case_vsync_condition: str | None = None,
+) -> tuple[str, bool]:
+    """Build hover tooltip text for read-only Detected Sync / Cap pill, plus mismatch flag."""
+    if not isinstance(sync_heur, Mapping):
+        return "", False
+    ev_lines = [str(x) for x in (sync_heur.get("evidence") or ()) if str(x).strip()]
+    conf = str(sync_heur.get("confidence") or "").strip().lower()
+    regime = str(sync_heur.get("regime") or "").strip().lower()
+    header = "Read-only heuristic observation" + (f" ({conf} confidence)" if conf else "")
+    lines = [header]
+    if ev_lines:
+        lines.append(" · ".join(ev_lines))
+
+    vs_case = str(case_vsync_condition or "").strip().upper()
+    mismatch = False
+    if conf == "high" and vs_case == "OFF" and regime in ("vsync_fifo", "vsync_mailbox"):
+        lines.append("Note: case metadata says V-Sync OFF")
+        mismatch = True
+    return "\n".join(lines), mismatch
+
+
+def _render_observed_telemetry_strip(
+    *,
+    graphics_api: str | None = None,
+    sync_heuristic: Mapping[str, Any] | None = None,
+    case_meta: Mapping[str, Any] | None = None,
+    observed_display_label: str | None = None,
+) -> None:
+    """Render compact read-only Graphics API, Detected Sync / Cap, and unmatched-display hints."""
+    g_api = str(graphics_api or "").strip()
+    heur = sync_heuristic if isinstance(sync_heuristic, Mapping) else {}
+    heur_regime = str(heur.get("regime") or "")
+    heur_label = str(heur.get("label") or "").strip() if heur_regime in ("vsync_fifo", "vsync_mailbox", "fps_cap") else ""
+    unmatched_disp = (
+        isinstance(case_meta, Mapping)
+        and case_meta.get("display_id") is None
+        and str(case_meta.get("created_via") or "").strip().lower() == "quick_capture"
+        and bool(str(observed_display_label or "").strip())
+    )
+    if not g_api and not heur_label and not unmatched_disp:
+        return
+
+    with ui.column().classes("w-full px-3 py-2 ll-border-b gap-1 shrink-0"):
+        if g_api:
+            with ui.row().classes("w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap"):
+                ui.label("Graphics API").classes("ll-text-muted shrink-0")
+                ui.label(g_api).classes("ll-tag ll-tag-mono ll-tag-neutral text-[0.66rem] truncate").tooltip(
+                    f"Detected Graphics API (read-only): {g_api}"
+                )
+        if heur_label:
+            tip_txt, is_mismatch = _format_sync_heuristic_tooltip(
+                heur,
+                case_vsync_condition=(case_meta.get("tested_v_sync_condition") if isinstance(case_meta, Mapping) else None),
+            )
+            badge_cls = "ll-badge-warn" if is_mismatch else "ll-badge-info"
+            with ui.row().classes("w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap"):
+                ui.label("Detected Sync / Cap").classes("ll-text-muted shrink-0")
+                ui.label(heur_label).classes(
+                    f"ll-badge {badge_cls} ll-num text-[0.66rem] truncate"
+                ).tooltip(tip_txt)
+        if unmatched_disp:
+            ui.label(
+                f"Unmatched display ({observed_display_label}) — assign in Edit Case or add in Library"
+            ).classes("text-[0.66rem] ll-text-subtle leading-snug")
 
 
 def _render_bottleneck_banner(
@@ -1585,7 +1659,8 @@ def _group_cases(
         if group_by == "app-scene-tech":
             sc_name = str(tc.get("scene_name") or "").strip()
             cap_str = format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
-            hz = f"{tc['tested_refresh_rate_hz']:g}Hz"
+            hz_raw = tc.get("tested_refresh_rate_hz")
+            hz = f"{float(hz_raw):g}Hz" if hz_raw not in (None, "") else ""
             key = f"app-scene:{tc['tested_app']}|{sc_name}|{cap_str}|{hz}"
             label = f"{tc['tested_app']} · {sc_name}" if sc_name else f"{tc['tested_app']}"
         elif group_by == "tech-version":
@@ -1598,10 +1673,13 @@ def _group_cases(
             label = CASE_STATUS_LABELS.get(st, st)
         else:
             cap_str = format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
-            vrr_str = "VRR ON" if tc.get("tested_vrr_condition") else "VRR OFF"
-            hz = f"{tc['tested_refresh_rate_hz']:g}Hz"
+            vrr_raw = tc.get("tested_vrr_condition")
+            vrr_str = "" if vrr_raw is None else ("VRR ON" if vrr_raw else "VRR OFF")
+            hz_raw = tc.get("tested_refresh_rate_hz")
+            hz = f"{float(hz_raw):g}Hz" if hz_raw not in (None, "") else ""
             key = f"{tc['tested_app']}|{cap_str}|{hz}|{vrr_str}"
-            label = f"{tc['tested_app']} · {cap_str} · {hz} {vrr_str}"
+            tail = " ".join(p for p in (hz, vrr_str) if p)
+            label = " · ".join(p for p in (str(tc["tested_app"]), cap_str, tail) if p)
 
         if key not in groups:
             groups[key] = {"key": key, "label": label, "cases": []}
@@ -2066,6 +2144,7 @@ def render_workbench(
     *,
     on_data_changed: Callable[[], None],
     on_smart_arm: Callable[[int | None], None],
+    on_smart_arm_project_root: Callable[[int | None, str], None] | None = None,
     on_send_to_studio: Callable[[list[int]], None],
     on_case_mutated: Callable[[set[int], bool], None] | None = None,
     on_add_to_compare: Callable[..., None] | None = None,
@@ -2082,6 +2161,44 @@ def render_workbench(
     if not ui_state.get("last_template") and init_cases:
         ui_state["last_template"] = dict(init_cases[-1])
 
+    # Auto-arm Project Root ONLY for empty projects (0 cases) unless user explicitly disarmed it
+    disarmed_quick_projects: set[int] = ui_state.setdefault("quick_arm_disarmed_projects", set())
+    default_arm = resolve_default_arm_target(
+        pid_int,
+        str(proj.get("name") or f"Project #{pid_int}"),
+        len(init_cases),
+        user_explicitly_disarmed=(pid_int in disarmed_quick_projects),
+    )
+    if (
+        default_arm is not None
+        and not capture_mgr.is_project_root_armed(pid_int)
+        and not capture_mgr.bridge.is_active()
+        and capture_mgr.osltt.snapshot().state not in ("ARMED", "RUNNING")
+    ):
+        capture_mgr.arm_project_root(int(default_arm["project_id"]), str(default_arm["project_name"]))
+
+    def _compute_dup_clusters_state(
+        cases_list: Sequence[Mapping[str, Any]],
+        suppressed_codes: set[str],
+    ) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+        dismissed_keys = {
+            code[len(DUP_CLUSTER_DISMISS_PREFIX):]
+            for code in (suppressed_codes or ())
+            if code.startswith(DUP_CLUSTER_DISMISS_PREFIX)
+        }
+        clusters = find_duplicate_case_clusters(
+            cases_list,
+            dismissed_keys=dismissed_keys,
+            require_quick_capture=True,
+        )
+        by_cid: dict[int, dict[str, Any]] = {}
+        for cl in clusters:
+            for cid_i in cl["case_ids"]:
+                by_cid[int(cid_i)] = cl
+        return clusters, by_cid
+
+    init_dup_clusters, init_dup_by_cid = _compute_dup_clusters_state(init_cases, set(init_suppressed_warnings))
+
     wb_data: dict[str, Any] = {
         "proj": dict(proj),
         "ref_data": init_ref_data,
@@ -2091,6 +2208,8 @@ def render_workbench(
         "cases_by_id": {int(c["id"]): c for c in init_cases},
         "facet_catalog": _build_facet_catalog(init_cases, init_ref_data),
         "suppressed_warnings": set(init_suppressed_warnings),
+        "dup_clusters": init_dup_clusters,
+        "dup_cluster_by_case_id": init_dup_by_cid,
         "group_invariants": {},
         "node_hoisted": {},
         "node_effective_hoisted": {},
@@ -2184,6 +2303,9 @@ def render_workbench(
         wb_data["queue"] = services.get_or_init_project_queue(pid_int)
         wb_data["cases_by_id"] = {int(c["id"]): c for c in fresh_cases}
         wb_data["facet_catalog"] = _build_facet_catalog(fresh_cases, wb_data["ref_data"])
+        d_cls, d_by_cid = _compute_dup_clusters_state(fresh_cases, wb_data["suppressed_warnings"])
+        wb_data["dup_clusters"] = d_cls
+        wb_data["dup_cluster_by_case_id"] = d_by_cid
         if not ui_state.get("last_template") and fresh_cases:
             ui_state["last_template"] = dict(fresh_cases[-1])
 
@@ -2289,6 +2411,17 @@ def render_workbench(
         sel = wb["sel"]
         lvl = sel.get("level", 1)
         cases_by_id = wb_data["cases_by_id"]
+        if not wb_data["cases"]:
+            sel["level"] = 0
+            sel["group_key"] = None
+            sel["case_id"] = None
+            sel["run_id"] = None
+            return
+        if lvl == 0:
+            sel["group_key"] = None
+            sel["case_id"] = None
+            sel["run_id"] = None
+            return
         if lvl == 3:
             tc = cases_by_id.get(sel.get("case_id"))
             if not tc:
@@ -2313,6 +2446,7 @@ def render_workbench(
 
     normalize_selection()
 
+    project_root_refresher: dict[str, Callable[[], None]] = {}
     group_header_refreshers: dict[str, Callable[[], None]] = {}
     case_row_refreshers: dict[int, Callable[[], None]] = {}
     safe_tree_ref: dict[str, Callable[[], None]] = {}
@@ -2353,6 +2487,7 @@ def render_workbench(
 
     def _refresh_selection_visuals(prev_sel: dict[str, Any], new_sel: dict[str, Any]) -> None:
         """Update ONLY the previously-selected and newly-selected outliner rows instead of rebuilding all cases."""
+        touched_root = prev_sel.get("level") == 0 or new_sel.get("level") == 0
         touched_groups: set[str] = set()
         touched_cases: set[int] = set()
         for s in (prev_sel, new_sel):
@@ -2361,12 +2496,16 @@ def render_workbench(
             if s.get("case_id") is not None:
                 touched_cases.add(int(s["case_id"]))
 
-        missing = any(gk not in group_header_refreshers for gk in touched_groups) or any(
-            cid not in case_row_refreshers for cid in touched_cases
+        missing = (
+            (touched_root and "fn" not in project_root_refresher)
+            or any(gk not in group_header_refreshers for gk in touched_groups)
+            or any(cid not in case_row_refreshers for cid in touched_cases)
         )
         if missing:
             _refresh_outliner_full()
             return
+        if touched_root and "fn" in project_root_refresher:
+            project_root_refresher["fn"]()
         for gk in touched_groups:
             group_header_refreshers[gk]()
         for cid in touched_cases:
@@ -2377,6 +2516,32 @@ def render_workbench(
         if capture_mgr.armed_case_id is not None:
             capture_mgr.sync_overlay_state(refresh_case=True)
         on_data_changed()
+
+    def select_level0() -> None:
+        prev_sel = dict(wb["sel"])
+        wb["sel"] = {"level": 0, "group_key": None, "case_id": None, "run_id": None}
+        _refresh_selection_visuals(prev_sel, wb["sel"])
+        _refresh_protocol_safe()
+        _refresh_detail_safe()
+
+    def _toggle_quick_arm_project_root() -> None:
+        cur_proj = wb_data["proj"]
+        p_name = str(cur_proj.get("name") or f"Project #{pid_int}")
+        disarmed_set: set[int] = ui_state.setdefault("quick_arm_disarmed_projects", set())
+        if capture_mgr.is_project_root_armed(pid_int):
+            disarmed_set.add(pid_int)
+            if on_smart_arm_project_root is not None:
+                on_smart_arm_project_root(None, "")
+            else:
+                capture_mgr.disarm()
+                _refresh_arm_state(None, None)
+        else:
+            disarmed_set.discard(pid_int)
+            if on_smart_arm_project_root is not None:
+                on_smart_arm_project_root(pid_int, p_name)
+            else:
+                capture_mgr.arm_project_root(pid_int, p_name)
+                _refresh_arm_state(None, None)
 
     def select_level1(group_key: str) -> None:
         prev_sel = dict(wb["sel"])
@@ -3666,8 +3831,189 @@ def render_workbench(
                         wb_data["last_synced_depth"] = max_depth_now
 
                     with ui.element("div").classes("flex flex-col gap-1.5 w-full"):
+                        # Pinned Level 0 Project Root Node (always rendered for both empty and non-empty projects)
+                        @ui.refreshable
+                        def _project_root_row() -> None:
+                            cur_proj = wb_data["proj"]
+                            p_name = str(cur_proj.get("name") or f"Project #{pid_int}")
+                            all_c = wb_data["cases"]
+                            total_cases = len(all_c)
+                            total_runs = sum(int(c.get("run_count") or 0) for c in all_c)
+                            root_selected = wb["sel"].get("level") == 0
+                            root_quick_armed = capture_mgr.is_project_root_armed(pid_int)
+                            r_cls = "ll-ol-project-root"
+                            if root_quick_armed:
+                                r_cls += " ll-ol-project-root--quick-armed"
+                            if root_selected:
+                                r_cls += " ll-ol-project-root--selected"
+                            count_txt = (
+                                "0 cases"
+                                if total_cases == 0
+                                else f"{total_cases} {'case' if total_cases == 1 else 'cases'} · {total_runs} {'run' if total_runs == 1 else 'runs'}"
+                            )
+
+                            with ui.element("div").classes(r_cls).on("click", lambda _e: select_level0()):
+                                with ui.row().classes("w-full items-center justify-between gap-1.5 flex-nowrap"):
+                                    with ui.row().classes("items-center gap-1.5 min-w-0 flex-1 flex-nowrap"):
+                                        ui.icon(
+                                            "folder_special" if root_quick_armed else "folder_open",
+                                            size="15px",
+                                        ).classes("shrink-0" + (" ll-text-muted" if not root_quick_armed else "")).style(
+                                            "color: #22D3EE;" if root_quick_armed else ""
+                                        )
+                                        ui.label(p_name).classes("text-[0.75rem] font-semibold ll-text truncate")
+                                    with ui.row().classes("items-center gap-1 shrink-0 flex-nowrap").on(
+                                        "click.stop", lambda: None
+                                    ):
+                                        arm_btn_cls = (
+                                            "ll-btn-quick-arm text-[0.65rem] px-1.5 py-0 min-h-0"
+                                            if root_quick_armed
+                                            else "ll-btn-secondary text-[0.65rem] px-1.5 py-0 min-h-0"
+                                        )
+                                        ui.button(
+                                            "Quick Armed" if root_quick_armed else "Arm",
+                                            icon="bolt" if root_quick_armed else None,
+                                            color=None,
+                                            on_click=_toggle_quick_arm_project_root,
+                                        ).props("dense no-caps").classes(arm_btn_cls).tooltip(
+                                            "Quick Armed: press capture hotkey in any 3D app to create a new case (click to disarm)"
+                                            if root_quick_armed
+                                            else "Arm Project Root for Quick-Capture (each hotkey capture creates a fresh test case)"
+                                        )
+                                with ui.row().classes("w-full items-center justify-between gap-1 pl-5 flex-nowrap"):
+                                    ui.label(count_txt).classes("ll-num text-[0.66rem] ll-text-muted truncate")
+                                    if root_quick_armed:
+                                        ui.label("New case per capture").classes("text-[0.62rem] truncate").style(
+                                            "color: #22D3EE; opacity: 0.88;"
+                                        )
+
+                        _project_root_row()
+                        project_root_refresher["fn"] = guard_refreshable(_project_root_row)
+
+                        # Stage 2: Non-blocking Outliner Duplicate-Cluster Banner(s) (never auto-pops during capture)
+                        dup_clusters_now = wb_data.get("dup_clusters") or []
+                        if dup_clusters_now:
+                            def _open_cluster_wizard(cl_obj: Mapping[str, Any]) -> None:
+                                def _handle_resolved(receipt: dict[str, Any]) -> None:
+                                    del_ids = {int(x) for x in (receipt.get("deleted_case_ids") or ())}
+                                    upd_ids = {int(x) for x in (receipt.get("updated_case_ids") or ())}
+                                    tgt_cid = receipt.get("target_case_id")
+
+                                    # Safely redirect selection if a merged/deleted source case was selected
+                                    if del_ids and wb["sel"].get("case_id") in del_ids:
+                                        if tgt_cid is not None:
+                                            wb["sel"]["level"] = 2
+                                            wb["sel"]["case_id"] = int(tgt_cid)
+                                            wb["sel"]["run_id"] = None
+                                        else:
+                                            wb["sel"]["level"] = 0
+                                            wb["sel"]["case_id"] = None
+                                            wb["sel"]["run_id"] = None
+
+                                    # Safely redirect case-arming if a deleted source case was armed (leave Project Root quick-arm intact!)
+                                    if del_ids and capture_mgr.armed_case_id in del_ids:
+                                        if tgt_cid is not None:
+                                            on_smart_arm(int(tgt_cid))
+                                        else:
+                                            on_smart_arm(None)
+                                    else:
+                                        capture_mgr.sync_overlay_state(refresh_case=True)
+
+                                    _reload_wb_data(reload_refs=True)
+                                    normalize_selection()
+                                    _refresh_outliner_full()
+                                    if "fn" in safe_detail_ref:
+                                        safe_detail_ref["fn"]()
+                                    _notify_case_mutated(del_ids | upd_ids, structural=True)
+
+                                def _handle_dismissed(_ckey: str) -> None:
+                                    _reload_wb_data(reload_refs=False)
+                                    _refresh_outliner_full()
+
+                                open_duplicate_triage_wizard(
+                                    project_id=pid_int,
+                                    cluster=cl_obj,
+                                    project_cases=wb_data["cases"],
+                                    ref_data=wb_data["ref_data"],
+                                    dark_mode=dark_mode,
+                                    on_resolved=_handle_resolved,
+                                    on_dismissed=_handle_dismissed,
+                                )
+
+                            def _dismiss_cluster_inline(ckey: str) -> None:
+                                local_aid_d = str(wb_data["ref_data"].get("local_author_id") or "")
+                                services.dismiss_duplicate_cluster(pid_int, ckey, author_id=local_aid_d)
+                                _reload_wb_data(reload_refs=False)
+                                _refresh_outliner_full()
+                                ui.notify("Duplicate cluster dismissed.", type="info")
+
+                            show_multi_app = len({cl.get("app_id") for cl in dup_clusters_now}) > 1
+                            with ui.column().classes("w-full gap-1"):
+                                for cl_item in dup_clusters_now[:2]:
+                                    cl_cnt = len(cl_item["case_ids"])
+                                    cl_ids_txt = ", ".join(f"#{x}" for x in cl_item["case_ids"])
+                                    cl_lbl = (
+                                        f"≡ {cl_cnt} identical quick-captured ({cl_item['app_name']})"
+                                        if show_multi_app
+                                        else f"≡ {cl_cnt} identical quick-captured cases"
+                                    )
+                                    with ui.row().classes(
+                                        "w-full items-center justify-between gap-1 px-2 py-1 ll-badge ll-badge-warn flex-nowrap"
+                                    ).style("border-radius: 3px;"):
+                                        ui.label(cl_lbl).classes("text-[0.67rem] font-medium truncate").tooltip(
+                                            f"Identical structured metadata: {cl_ids_txt}"
+                                        )
+                                        with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap"):
+                                            ui.button(
+                                                "Resolve",
+                                                color=None,
+                                                on_click=lambda c_obj=cl_item: _open_cluster_wizard(c_obj),
+                                            ).props("dense no-caps").classes(
+                                                "ll-btn-secondary text-[0.64rem] px-1.5 py-0 min-h-0"
+                                            )
+                                            ui.button(
+                                                icon="close",
+                                                color=None,
+                                                on_click=lambda ck=str(cl_item["cluster_key"]): _dismiss_cluster_inline(ck),
+                                            ).props("flat round dense size=xs").classes("ll-btn-ghost").tooltip(
+                                                "Keep separate / dismiss banner"
+                                            )
+                                if len(dup_clusters_now) > 2:
+                                    extra_cls = dup_clusters_now[2:]
+                                    with ui.expansion(
+                                        f"+{len(extra_cls)} more duplicate cluster{'s' if len(extra_cls) != 1 else ''}",
+                                        dense=True,
+                                    ).classes("w-full text-[0.66rem] ll-text-muted"):
+                                        for cl_item in extra_cls:
+                                            cl_cnt = len(cl_item["case_ids"])
+                                            with ui.row().classes(
+                                                "w-full items-center justify-between gap-1 px-1.5 py-0.5 flex-nowrap"
+                                            ):
+                                                ui.label(
+                                                    f"≡ {cl_cnt} · {cl_item['app_name']}"
+                                                ).classes("text-[0.65rem] truncate")
+                                                with ui.row().classes("items-center gap-0.5 shrink-0"):
+                                                    ui.button(
+                                                        "Resolve",
+                                                        color=None,
+                                                        on_click=lambda c_obj=cl_item: _open_cluster_wizard(c_obj),
+                                                    ).props("dense no-caps").classes(
+                                                        "ll-btn-secondary text-[0.62rem] px-1.5 py-0 min-h-0"
+                                                    )
+                                                    ui.button(
+                                                        icon="close",
+                                                        color=None,
+                                                        on_click=lambda ck=str(cl_item["cluster_key"]): _dismiss_cluster_inline(ck),
+                                                    ).props("flat round dense size=xs").classes("ll-btn-ghost")
+
+                        if not wb_data["cases"]:
+                            ui.label(
+                                "Press capture hotkey in any 3D app to auto-create cases, or use + Case / + Plan Matrix."
+                            ).classes("text-[0.7rem] ll-text-subtle leading-snug px-1.5 pt-1")
+                            return
+
                         if not roots:
-                            with ui.column().classes("w-full items-center py-8 gap-2"):
+                            with ui.column().classes("w-full items-center py-6 gap-2"):
                                 ui.label("No matching cases or runs.").classes("text-xs ll-text-muted")
                                 if active_facet_count() > 0 or wb["search"].strip():
                                     ui.button("Clear Filters", color=None, on_click=reset_filters).props(
@@ -3735,6 +4081,14 @@ def render_workbench(
 
                                             ui.label(f"#{cid}").classes("ll-num text-[0.6875rem] ll-text-muted shrink-0")
                                             _render_baseline_badge(is_explicit_base, is_auto_base)
+                                            dup_cl_for_card = (wb_data.get("dup_cluster_by_case_id") or {}).get(cid)
+                                            if dup_cl_for_card is not None:
+                                                sib_ids_str = ", ".join(f"#{x}" for x in dup_cl_for_card["case_ids"])
+                                                ui.label("≡ Dup").classes(
+                                                    "ll-badge ll-badge-warn text-[0.58rem] px-1 py-0 shrink-0"
+                                                ).tooltip(
+                                                    f"Identical structured metadata to {sib_ids_str} — click Resolve in Outliner banner"
+                                                )
                                             with ui.element("div").classes("flex-1 min-w-0 overflow-hidden"):
                                                 if cur_card_pills is not None:
                                                     render_pill_list(cur_card_pills)
@@ -5056,23 +5410,12 @@ def render_workbench(
             cases_now = wb_data["cases"]
             cases_by_id = wb_data["cases_by_id"]
             with ui.element("div").classes("ll-detail-pane"):
-                if not cases_now:
-                    with ui.column().classes("w-full h-full items-center justify-center gap-3"):
-                        ui.icon("analytics", size="40px").classes("ll-text-subtle")
-                        ui.label("No test cases in this project yet.").classes("text-sm ll-text-muted")
-                        ui.button(
-                            "Add Test Case",
-                            icon="add",
-                            on_click=lambda: open_case_dialog(
-                                pid_int,
-                                wb_data["ref_data"],
-                                on_saved=on_case_saved,
-                                primary_domain=wb_data["proj"].get("primary_domain"),
-                            ),
-                        ).props("dense no-caps").classes("ll-btn-primary text-xs px-3.5")
+                sel = wb["sel"]
+                if not cases_now or sel.get("level") == 0:
+                    _set_sys_drawer_context(None, None)
+                    _render_level0_project_root()
                     return
 
-                sel = wb["sel"]
                 if sel["level"] == 1:
                     _set_sys_drawer_context(None, None)
                     _render_level1_group()
@@ -5092,6 +5435,166 @@ def render_workbench(
                         _render_level2_case(tc)
                     else:
                         _render_level1_group()
+
+        # =====================================================================
+        # LEVEL 0: PROJECT ROOT QUICK-CAPTURE OVERVIEW
+        # =====================================================================
+        def _render_level0_project_root() -> None:
+            cur_proj = wb_data["proj"]
+            p_name = str(cur_proj.get("name") or f"Project #{pid_int}")
+            p_desc = str(cur_proj.get("description") or "").strip()
+            cases_now = wb_data["cases"]
+            total_cases = len(cases_now)
+            total_runs = sum(int(c.get("run_count") or 0) for c in cases_now)
+            is_quick_armed = capture_mgr.is_project_root_armed(pid_int)
+            hk_combo = capture_mgr.settings.effective_bridge_hotkey_combo()
+            hk_st = capture_mgr.bridge_hotkey_status()
+            focused_3d = capture_mgr.resolve_focused_3d_target()
+            quick_cases = [
+                c for c in cases_now if str(c.get("created_via") or "").strip().lower() == "quick_capture"
+            ]
+
+            with ui.column().classes("w-full max-w-4xl gap-4 p-4"):
+                # Header card
+                with ui.column().classes("w-full ll-panel p-4 gap-3"):
+                    with ui.row().classes("w-full items-start justify-between gap-3 flex-wrap"):
+                        with ui.column().classes("gap-1 min-w-0 flex-1"):
+                            with ui.row().classes("items-center gap-2 flex-wrap"):
+                                ui.icon("folder_special" if is_quick_armed else "folder_open", size="20px").style(
+                                    "color: #22D3EE;" if is_quick_armed else ""
+                                ).classes("" if is_quick_armed else "ll-text-muted")
+                                ui.label(p_name).classes("text-base font-semibold ll-text")
+                                if is_quick_armed:
+                                    ui.label("QUICK ARMED").classes(
+                                        "ll-badge ll-badge-quick-arm text-[0.65rem] font-semibold tracking-wide"
+                                    )
+                                else:
+                                    ui.label("STANDBY").classes(
+                                        "ll-badge ll-badge-neutral text-[0.65rem] font-semibold tracking-wide"
+                                    )
+                            if p_desc:
+                                ui.label(p_desc).classes("text-xs ll-text-muted")
+                            ui.label(
+                                f"{total_cases} {'case' if total_cases == 1 else 'cases'} · "
+                                f"{total_runs} {'run' if total_runs == 1 else 'runs'} · "
+                                f"Primary domain: {normalize_project_domain(cur_proj.get('primary_domain')).title()}"
+                            ).classes("text-xs ll-num ll-text-subtle")
+
+                        with ui.row().classes("items-center gap-2 flex-wrap shrink-0"):
+                            ui.button(
+                                "Quick Armed" if is_quick_armed else "Arm Project Root",
+                                icon="bolt",
+                                color=None,
+                                on_click=_toggle_quick_arm_project_root,
+                            ).props("dense no-caps").classes(
+                                ("ll-btn-quick-arm" if is_quick_armed else "ll-btn-secondary") + " text-xs px-3"
+                            )
+                            ui.button(
+                                "+ Case",
+                                icon="add",
+                                color=None,
+                                on_click=lambda: open_case_dialog(
+                                    pid_int,
+                                    wb_data["ref_data"],
+                                    on_saved=on_case_saved,
+                                    template_case=ui_state.get("last_template"),
+                                    primary_domain=cur_proj.get("primary_domain"),
+                                ),
+                            ).props("dense no-caps").classes("ll-btn-primary text-xs px-3")
+                            ui.button(
+                                "+ Plan Matrix",
+                                icon="grid_on",
+                                color=None,
+                                on_click=lambda: open_matrix_planner_dialog(
+                                    pid_int,
+                                    on_created=on_data_changed,
+                                    primary_domain=cur_proj.get("primary_domain"),
+                                ),
+                            ).props("dense no-caps").classes("ll-btn-secondary text-xs px-3")
+
+                    # Readiness telemetry strip
+                    with ui.grid(columns=3).classes("w-full gap-2.5 pt-2 ll-divider-t"):
+                        with ui.column().classes("ll-surface-inset ll-border p-2.5 gap-0.5").style("border-radius: 3px;"):
+                            ui.label("CAPTURE HOTKEY").classes("text-[0.625rem] font-semibold tracking-wider ll-text-subtle")
+                            ui.label(hk_combo).classes("text-xs font-semibold ll-num ll-text")
+                            hk_detail = (
+                                "Global listener active"
+                                if hk_st.active
+                                else (
+                                    "Switch source to PresentMon Bridge for hotkey"
+                                    if capture_mgr.settings.capture_source != "PRESENTMON_BRIDGE"
+                                    else "Listener paused / inactive"
+                                )
+                            )
+                            ui.label(hk_detail).classes("text-[0.68rem] ll-text-muted")
+
+                        with ui.column().classes("ll-surface-inset ll-border p-2.5 gap-0.5").style("border-radius: 3px;"):
+                            ui.label("DETECTED 3D TARGET").classes("text-[0.625rem] font-semibold tracking-wider ll-text-subtle")
+                            if focused_3d is not None:
+                                ui.label(str(focused_3d.get("exe_name") or "")).classes(
+                                    "text-xs font-semibold ll-num ll-text-positive truncate w-full"
+                                )
+                                ui.label(f"PID {focused_3d.get('pid')} · ready to capture").classes(
+                                    "text-[0.68rem] ll-text-muted"
+                                )
+                            else:
+                                ui.label("None focused").classes("text-xs font-semibold ll-text-muted")
+                                ui.label("Focus any 3D application to quick-capture").classes(
+                                    "text-[0.68rem] ll-text-subtle"
+                                )
+
+                        with ui.column().classes("ll-surface-inset ll-border p-2.5 gap-0.5").style("border-radius: 3px;"):
+                            ui.label("QUICK-CAPTURE MODE").classes("text-[0.625rem] font-semibold tracking-wider ll-text-subtle")
+                            ui.label("New case per capture").classes("text-xs font-semibold ll-text")
+                            ui.label(
+                                "Stays armed across captures · zero orphan cases on abort"
+                            ).classes("text-[0.68rem] ll-text-muted")
+
+                # Recent Quick-Captured Cases / Runs
+                with ui.column().classes("w-full ll-panel p-4 gap-2.5"):
+                    with ui.row().classes("w-full items-center justify-between gap-2"):
+                        ui.label("RECENT QUICK-CAPTURED CASES").classes("ll-section-label")
+                        ui.label(f"{len(quick_cases)} quick-captured").classes("text-[0.6875rem] ll-num ll-text-subtle")
+
+                    if not quick_cases:
+                        ui.label(
+                            "No quick-captured cases yet. Focus a 3D app and press "
+                            f"{hk_combo} while Quick Armed — Back Porch will auto-register the app, "
+                            "record observable telemetry, and create a fresh test case on completion."
+                        ).classes("text-xs ll-text-muted leading-relaxed")
+                    else:
+                        with ui.column().classes("w-full gap-1.5"):
+                            for qc in reversed(quick_cases[-12:]):
+                                qid = int(qc["id"])
+                                q_app = str(qc.get("app_title") or qc.get("tested_app") or f"Case #{qid}")
+                                q_scene = str(qc.get("scene_name") or "").strip()
+                                q_kpi = format_outliner_case_kpi(qc, cur_proj.get("primary_domain"))
+                                q_runs = qc.get("run_summaries") or []
+                                q_note = ""
+                                q_time = ""
+                                if q_runs:
+                                    q_time = str(q_runs[0].get("time_str") or "")
+                                    for r_item in q_runs:
+                                        nt = " ".join(str(r_item.get("note") or "").split())
+                                        if nt:
+                                            q_note = nt
+                                            break
+                                with ui.row().classes(
+                                    "w-full items-center justify-between gap-2 px-3 py-2 ll-surface-inset ll-border cursor-pointer flex-nowrap"
+                                ).style("border-radius: 3px;").on("click", lambda _e, xid=qid: select_level2(xid)):
+                                    with ui.row().classes("items-center gap-2 min-w-0 flex-1 flex-nowrap"):
+                                        ui.label(f"#{qid}").classes("ll-num text-xs font-semibold ll-text-muted shrink-0")
+                                        ui.label(q_app).classes("text-xs font-semibold ll-text truncate")
+                                        if q_scene:
+                                            ui.label(q_scene).classes("ll-badge ll-badge-info text-[0.625rem] shrink-0")
+                                        if q_note:
+                                            ui.label(q_note).classes("text-[0.6875rem] ll-text-muted italic truncate")
+                                        elif q_time:
+                                            ui.label(f"Quick · {q_time}").classes("text-[0.66rem] ll-num ll-text-subtle shrink-0")
+                                    with ui.row().classes("items-center gap-2 shrink-0 flex-nowrap ll-num text-xs"):
+                                        if q_kpi["primary"]:
+                                            ui.label(q_kpi["primary"]).classes("font-semibold ll-text")
+                                        ui.icon("chevron_right", size="16px").classes("ll-text-subtle")
 
         # =====================================================================
         # LEVEL 1: CONDITION GROUP COMPARISON (ECharts Horizontal Bars + Table)
@@ -7809,6 +8312,40 @@ def render_workbench(
                     pooled_hw = cur_data.get("pooled_hw_telemetry")
                     pooled_ft = cur_data.get("pooled_frame_time")
                     pooled_wm = cur_data.get("pooled_gpu_work")
+                    env_cf_l2_pre = cur_data.get("env_confounds") if isinstance(cur_data.get("env_confounds"), dict) else None
+                    l2_obs_hz = (
+                        env_cf_l2_pre.get("dominant_display_refresh_hz")
+                        if env_cf_l2_pre
+                        else cur_tc.get("tested_refresh_rate_hz")
+                    )
+                    l2_obs_res = env_cf_l2_pre.get("dominant_display_resolution") if env_cf_l2_pre else None
+                    l2_disp_bits = [str(l2_obs_res)] if l2_obs_res else []
+                    if l2_obs_hz is not None:
+                        l2_disp_bits.append(f"{float(l2_obs_hz):g} Hz")
+                    l2_obs_disp_lbl = " @ ".join(l2_disp_bits) if l2_disp_bits else None
+                    l2_graphics_api = (
+                        (env_cf_l2_pre.get("dominant_graphics_api") if env_cf_l2_pre else None)
+                        or ((pooled_ft or {}).get("present_runtime") if isinstance(pooled_ft, dict) else None)
+                    )
+                    # Prefer first run's raw pm_frametime flags (sync_interval / allows_tearing_pct / dropped_pct) when pooled_ft omits them
+                    l2_pm_ft_sample = next(
+                        (rr.get("pm_frametime") for rr in runs if isinstance(rr.get("pm_frametime"), dict)),
+                        None,
+                    )
+                    l2_sync_heur = (
+                        cur_data.get("pooled_sync_cap")
+                        if isinstance(cur_data.get("pooled_sync_cap"), Mapping)
+                        else classify_run_sync_and_cap(
+                            {
+                                **cur_data,
+                                "frame_time": pooled_ft,
+                                "pm_frametime": l2_pm_ft_sample or {},
+                                "hw_telemetry": pooled_hw,
+                                "gpu_work_metrics": pooled_wm,
+                            },
+                            refresh_hz=l2_obs_hz,
+                        )
+                    )
                     _set_sys_drawer_context(
                         (
                             "L2",
@@ -7832,6 +8369,9 @@ def render_workbench(
                             "hw_telemetry": pooled_hw,
                             "hwinfo_summary": l2_hwinfo_summary,
                             "run_timestamp": None,
+                            "graphics_api": l2_graphics_api,
+                            "sync_heuristic": l2_sync_heur,
+                            "case_meta": cur_tc,
                         },
                     )
                     with ui.element("div").classes("ll-lower-col min-w-0"):
@@ -7843,6 +8383,12 @@ def render_workbench(
 
                         with ui.element("div").classes("ll-col-scroll"):
                             _render_bottleneck_banner(cur_data.get("pooled_bottleneck"))
+                            _render_observed_telemetry_strip(
+                                graphics_api=l2_graphics_api,
+                                sync_heuristic=l2_sync_heur,
+                                case_meta=cur_tc,
+                                observed_display_label=l2_obs_disp_lbl,
+                            )
                             pipe_dec = cur_data.get("pooled_pipeline_decomposition")
                             if pipe_dec:
                                 pooled_sw = float(pipe_dec["pc_latency_median_ms"])
@@ -8758,6 +9304,23 @@ def render_workbench(
 
                     l3_hwinfo_summary = services.get_hwinfo_summaries_for_captures(l3_cap_ids)
                     l3_hw_snap = r.get("hardware_snapshot") if isinstance(r.get("hardware_snapshot"), dict) else None
+                    l3_run_env = r.get("run_environment") if isinstance(r.get("run_environment"), dict) else {}
+                    l3_ft = r.get("frame_time") or r.get("pm_frametime")
+                    l3_obs_hz = l3_run_env.get("display_refresh_hz") or tc.get("tested_refresh_rate_hz")
+                    l3_obs_res = l3_run_env.get("display_resolution")
+                    l3_disp_bits = [str(l3_obs_res)] if l3_obs_res else []
+                    if l3_obs_hz is not None:
+                        l3_disp_bits.append(f"{float(l3_obs_hz):g} Hz")
+                    l3_obs_disp_lbl = " @ ".join(l3_disp_bits) if l3_disp_bits else None
+                    l3_graphics_api = (
+                        l3_run_env.get("graphics_api")
+                        or ((l3_ft or {}).get("present_runtime") if isinstance(l3_ft, dict) else None)
+                    )
+                    l3_sync_heur = (
+                        r.get("sync_cap")
+                        if isinstance(r.get("sync_cap"), Mapping)
+                        else classify_run_sync_and_cap(r, refresh_hz=l3_obs_hz)
+                    )
                     _set_sys_drawer_context(
                         ("L3", run_id, tuple(sorted(set(l3_cap_ids))), r.get("hw_snapshot_hash") or ""),
                         {
@@ -8767,14 +9330,23 @@ def render_workbench(
                             "env_confounds": None,
                             "run_environment": r.get("run_environment"),
                             "hardware_snapshots": [l3_hw_snap] if l3_hw_snap else [],
-                            "frame_time": r.get("frame_time") or r.get("pm_frametime"),
+                            "frame_time": l3_ft,
                             "hw_telemetry": r.get("hw_telemetry"),
                             "hwinfo_summary": l3_hwinfo_summary,
                             "run_timestamp": r.get("run_timestamp"),
+                            "graphics_api": l3_graphics_api,
+                            "sync_heuristic": l3_sync_heur,
+                            "case_meta": tc,
                         },
                     )
                     with ui.element("div").classes("ll-col-scroll"):
                         _render_bottleneck_banner(r.get("bottleneck"))
+                        _render_observed_telemetry_strip(
+                            graphics_api=l3_graphics_api,
+                            sync_heuristic=l3_sync_heur,
+                            case_meta=tc,
+                            observed_display_label=l3_obs_disp_lbl,
+                        )
                         if r.get("note"):
                             ui.label(f"Note: {r['note']}").classes("text-xs ll-text-muted px-3 py-1.5 ll-divider-b")
                         cells = _telemetry_cells_from_run(r, hwinfo_summary=l3_hwinfo_summary)
@@ -9037,7 +9609,15 @@ def render_workbench(
                     if d_hz is not None:
                         d_parts.append(f"{float(d_hz):g} Hz")
                     obs_disp = " @ ".join(d_parts) if d_parts else None
+                    obs_graphics_api = (
+                        ctx.get("graphics_api")
+                        or (env_cf.get("dominant_graphics_api") if env_cf else None)
+                        or (run_env.get("graphics_api") if run_env else None)
+                        or ft_d.get("present_runtime")
+                    )
                     pres_mode = ft_d.get("present_mode")
+                    ctx_sync_heur = ctx.get("sync_heuristic") if isinstance(ctx.get("sync_heuristic"), Mapping) else None
+                    ctx_case_meta = ctx.get("case_meta") if isinstance(ctx.get("case_meta"), Mapping) else None
 
                     if obs_gpu:
                         sys_rows.append(("Observed GPU", str(obs_gpu)))
@@ -9051,6 +9631,8 @@ def render_workbench(
                         sys_rows.append(("Observed OS", str(obs_os)))
                     if obs_disp:
                         sys_rows.append(("Observed Display", str(obs_disp)))
+                    if obs_graphics_api:
+                        sys_rows.append(("Graphics API", str(obs_graphics_api)))
                     if pres_mode:
                         sys_rows.append(("Present Mode", str(pres_mode)))
                     if ctx.get("run_timestamp"):
@@ -9074,6 +9656,37 @@ def render_workbench(
                             ui.label("No observed host environment recorded for this selection.").classes(
                                 "text-[0.6875rem] ll-text-subtle"
                             )
+
+                        if (
+                            ctx_sync_heur is not None
+                            and str(ctx_sync_heur.get("regime") or "") in ("vsync_fifo", "vsync_mailbox", "fps_cap")
+                            and str(ctx_sync_heur.get("label") or "").strip()
+                        ):
+                            sh_lbl = str(ctx_sync_heur["label"]).strip()
+                            sh_tip, sh_mis = _format_sync_heuristic_tooltip(
+                                ctx_sync_heur,
+                                case_vsync_condition=(
+                                    ctx_case_meta.get("tested_v_sync_condition") if ctx_case_meta else None
+                                ),
+                            )
+                            sh_cls = "ll-badge-warn" if sh_mis else "ll-badge-info"
+                            with ui.row().classes(
+                                "w-full items-center justify-between gap-2 text-[0.6875rem] flex-nowrap pt-0.5"
+                            ):
+                                ui.label("Detected Sync / Cap").classes("ll-text-muted shrink-0")
+                                ui.label(sh_lbl).classes(
+                                    f"ll-badge {sh_cls} ll-num text-[0.64rem] truncate"
+                                ).tooltip(sh_tip)
+
+                        if (
+                            ctx_case_meta is not None
+                            and ctx_case_meta.get("display_id") is None
+                            and str(ctx_case_meta.get("created_via") or "").strip().lower() == "quick_capture"
+                            and obs_disp
+                        ):
+                            ui.label(
+                                f"Unmatched display ({obs_disp}) — assign in Edit Case or add in Library"
+                            ).classes("text-[0.65rem] ll-text-subtle leading-snug pt-0.5")
 
                     # --- Section 1B: IMMUTABLE HARDWARE SNAPSHOT (SMBIOS + HWiNFO TUNING) ---
                     if hw_snaps:
@@ -9488,6 +10101,8 @@ def render_workbench(
         )
 
     def _refresh_arm_state(prev_armed: int | None, new_armed: int | None) -> None:
+        if "fn" in project_root_refresher:
+            project_root_refresher["fn"]()
         touched = {int(x) for x in (prev_armed, new_armed) if x is not None}
         if touched and all(cid in case_row_refreshers for cid in touched):
             for cid in sorted(touched):
@@ -9495,7 +10110,7 @@ def render_workbench(
         elif touched:
             _refresh_outliner_full()
         sel = wb["sel"]
-        if sel.get("level") == 2 and sel.get("case_id") in touched:
+        if sel.get("level") == 0 or (sel.get("level") == 2 and sel.get("case_id") in touched):
             _refresh_detail_safe()
         _refresh_protocol_safe()
 

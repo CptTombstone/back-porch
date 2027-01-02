@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import colorsys
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
@@ -13,7 +14,8 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.collections import LineCollection, PatchCollection
 from matplotlib.colors import LinearSegmentedColormap, to_rgba
 from matplotlib.figure import Figure
-from matplotlib.legend_handler import HandlerBase
+from matplotlib.image import AxesImage
+from matplotlib.legend_handler import HandlerBase, HandlerTuple
 from matplotlib.lines import Line2D
 from matplotlib.offsetbox import AnnotationBbox, HPacker, TextArea
 from matplotlib.patches import FancyBboxPatch, Rectangle
@@ -25,6 +27,7 @@ from analysis.invariants import (
     denoiser_stages_for_case,
     fg_stages_or_fallback,
     format_upscaling_stage_label,
+    format_vsync_label,
     short_tech_pill_name,
     upscaling_stages_for_case,
 )
@@ -82,7 +85,16 @@ from ui.helpers import (
     parse_extra,
     stimulus_label,
 )
-from ui.theme import BUNDLED_FONTS_DIR, FONT_FAMILY_NAME, get_chart_palette
+from ui.theme import (
+    BUNDLED_FONTS_DIR,
+    CHART_THEME_DARK,
+    CHART_THEME_LABELS,
+    CHART_THEME_LIGHT,
+    CHART_THEME_VIDEO_OVERLAY,
+    FONT_FAMILY_NAME,
+    get_chart_palette,
+    normalize_chart_theme,
+)
 
 
 def _register_bundled_fonts(fonts_dir: Path | None = None) -> list[Path]:
@@ -116,6 +128,8 @@ def _studio_metric_entry(
     label: str,
     suffix: str,
     fmt: str,
+    unit_family: str,
+    short_label: str | None = None,
     metric_id: str | None = None,
     higher_is_better: bool | None = None,
     include_direction: bool = True,
@@ -131,6 +145,8 @@ def _studio_metric_entry(
     entry: dict[str, Any] = {
         "metric_id": spec.id if spec is not None else None,
         "label": label,
+        "short_label": short_label or label,
+        "unit_family": unit_family,
         "axis": axis,
         "v_axis": v_axis,
         "fmt": fmt,
@@ -148,107 +164,386 @@ def _studio_metric_entry(
 METRIC_SPECS: dict[str, dict[str, Any]] = {
     "geomean": _studio_metric_entry(
         label="Latency · Geomean (ms)",
+        short_label="Latency Geomean",
         suffix=" ms",
         fmt="{:.2f}",
+        unit_family="time_ms",
         metric_id="osltt_stock_ms",
     ),
     "mean": _studio_metric_entry(
         label="Latency · Mean (ms)",
+        short_label="Latency Mean",
         suffix=" ms",
         fmt="{:.2f}",
+        unit_family="time_ms",
         metric_id="osltt_stock_ms",
     ),
     "median": _studio_metric_entry(
         label="Latency · Median (ms)",
+        short_label="Latency Median",
         suffix=" ms",
         fmt="{:.2f}",
+        unit_family="time_ms",
         metric_id="osltt_stock_ms",
+    ),
+    "latency_p95_ms": _studio_metric_entry(
+        label="Latency · P95 (ms)",
+        short_label="Latency P95",
+        suffix=" ms",
+        fmt="{:.2f}",
+        unit_family="time_ms",
+        metric_id="osltt_stock_ms",
+        is_latency=True,
+    ),
+    "avg_frametime_ms": _studio_metric_entry(
+        label="Frametime · Avg (ms)",
+        short_label="Avg FT",
+        suffix=" ms",
+        fmt="{:.2f}",
+        unit_family="time_ms",
+        metric_id="pm_frametime_display_ms",
+        is_latency=False,
+    ),
+    "p99_frametime_ms": _studio_metric_entry(
+        label="Frametime · P99 (ms)",
+        short_label="P99 FT",
+        suffix=" ms",
+        fmt="{:.2f}",
+        unit_family="time_ms",
+        higher_is_better=False,
+        is_latency=False,
+    ),
+    "laft_ms": _studio_metric_entry(
+        label="LAFT (ms)",
+        short_label="LAFT",
+        suffix=" ms",
+        fmt="{:.2f}",
+        unit_family="time_ms",
+        higher_is_better=False,
+        is_latency=False,
+    ),
+    "displayed_fps": _studio_metric_entry(
+        label="Displayed FPS",
+        short_label="Avg FPS",
+        suffix=" FPS",
+        fmt="{:.1f}",
+        unit_family="fps",
+        metric_id="pm_fps_display",
+    ),
+    "p1_low_fps": _studio_metric_entry(
+        label="1% Low FPS",
+        short_label="1% Low FPS",
+        suffix=" FPS",
+        fmt="{:.1f}",
+        unit_family="fps",
+        metric_id="pm_fps_1pct_low_display",
+    ),
+    "p01_low_fps": _studio_metric_entry(
+        label="0.1% Low FPS",
+        short_label="0.1% Low FPS",
+        suffix=" FPS",
+        fmt="{:.1f}",
+        unit_family="fps",
+        metric_id="pm_fps_01pct_low_display",
+    ),
+    "presented_fps": _studio_metric_entry(
+        label="Presented FPS",
+        short_label="Presented FPS",
+        suffix=" FPS",
+        fmt="{:.1f}",
+        unit_family="fps",
+        metric_id="pm_fps_present",
     ),
     "gpu_power_w": _studio_metric_entry(
         label="GPU Power (W)",
+        short_label="GPU Power",
         suffix=" W",
         fmt="{:.0f}",
+        unit_family="power_w",
         metric_id="pm_gpu_power_w",
+    ),
+    "fps_per_watt": _studio_metric_entry(
+        label="Efficiency (FPS/W)",
+        short_label="FPS/W",
+        suffix=" FPS/W",
+        fmt="{:.2f}",
+        unit_family="efficiency_fps_w",
+        higher_is_better=True,
+        is_latency=False,
+    ),
+    "mj_per_frame": _studio_metric_entry(
+        label="Energy / Frame (mJ)",
+        short_label="Energy/Frame",
+        suffix=" mJ",
+        fmt="{:.0f}",
+        unit_family="energy_mj",
+        metric_id="pm_energy_per_frame_mj",
     ),
     "gpu_load_pct": _studio_metric_entry(
         label="GPU Load (%)",
+        short_label="GPU Load",
         suffix="%",
         fmt="{:.1f}",
+        unit_family="pct",
         higher_is_better=False,
         is_latency=False,
         pct_scale=True,
     ),
     "gpu_busy_pct": _studio_metric_entry(
         label="GPU Busy (%)",
+        short_label="GPU Busy",
         suffix="%",
         fmt="{:.1f}",
+        unit_family="pct",
         higher_is_better=False,
         is_latency=False,
         pct_scale=True,
     ),
-    "gpu_clock_mhz": _studio_metric_entry(
-        label="GPU Clock (MHz)",
-        suffix=" MHz",
-        fmt="{:.0f}",
-        higher_is_better=True,
-        include_direction=False,
-        is_latency=False,
-    ),
     "gpu_work_index_pct": _studio_metric_entry(
         label="GPU Work Index (%)",
+        short_label="GPU Work Index",
         suffix="%",
         fmt="{:.1f}",
+        unit_family="pct",
         higher_is_better=False,
         is_latency=False,
         pct_scale=True,
     ),
     "clock_norm_load_pct": _studio_metric_entry(
         label="Clock-Normalized Load (%)",
+        short_label="Clock-Norm Load",
         suffix="%",
         fmt="{:.1f}",
+        unit_family="pct",
         higher_is_better=False,
         is_latency=False,
         pct_scale=True,
     ),
-    "mj_per_frame": _studio_metric_entry(
-        label="Energy / Frame (mJ)",
-        suffix=" mJ",
+    "gpu_clock_mhz": _studio_metric_entry(
+        label="GPU Clock (MHz)",
+        short_label="GPU Clock",
+        suffix=" MHz",
         fmt="{:.0f}",
-        metric_id="pm_energy_per_frame_mj",
+        unit_family="clock_mhz",
+        higher_is_better=True,
+        include_direction=False,
+        is_latency=False,
     ),
     "vram_used_mb": _studio_metric_entry(
         label="VRAM Used (MB)",
+        short_label="VRAM Used",
         suffix=" MB",
         fmt="{:.0f}",
+        unit_family="memory_mb",
         higher_is_better=False,
         is_latency=False,
-    ),
-    "presented_fps": _studio_metric_entry(
-        label="Presented FPS",
-        suffix=" FPS",
-        fmt="{:.1f}",
-        metric_id="pm_fps_present",
-    ),
-    "displayed_fps": _studio_metric_entry(
-        label="Displayed FPS",
-        suffix=" FPS",
-        fmt="{:.1f}",
-        metric_id="pm_fps_display",
     ),
 }
 
 TELEMETRY_KEYS = (
+    "displayed_fps",
+    "p1_low_fps",
+    "p01_low_fps",
+    "presented_fps",
+    "avg_frametime_ms",
+    "p99_frametime_ms",
+    "laft_ms",
     "gpu_power_w",
+    "fps_per_watt",
+    "mj_per_frame",
     "gpu_load_pct",
     "gpu_busy_pct",
     "gpu_clock_mhz",
     "gpu_work_index_pct",
     "clock_norm_load_pct",
-    "mj_per_frame",
     "vram_used_mb",
-    "presented_fps",
-    "displayed_fps",
 )
+
+SETTINGS_DISPLAY_OPTIONS: dict[str, str] = {
+    "preset_overrides": "Preset + Overrides",
+    "preset_only": "Preset Only",
+    "all_settings": "All Settings",
+}
+
+SUBBAR_TEXTURE_MODE_OPTIONS: dict[str, str] = {
+    "solid": "Solid (No Texture)",
+    "subtle": "Subtle Hatch",
+    "bold": "Bold Hatch",
+    "custom": "Custom",
+}
+
+CUSTOM_HATCH_PATTERN_OPTIONS: dict[str, str] = {
+    "none": "None",
+    "diag": "Diagonal (//)",
+    "rdiag": "Reverse (\\\\)",
+    "cross": "Crosshatch (xx)",
+    "dots": "Dots (..)",
+    "vert": "Vertical (||)",
+}
+
+_CUSTOM_HATCH_TOKEN_TO_MPL: dict[str, str] = {
+    "none": "",
+    "": "",
+    "diag": "//",
+    "//": "//",
+    "///": "///",
+    "rdiag": "\\\\",
+    "\\\\": "\\\\",
+    "cross": "xx",
+    "xx": "xx",
+    "xxx": "xxx",
+    "dots": "..",
+    "..": "..",
+    "...": "...",
+    "vert": "||",
+    "||": "||",
+}
+
+DEFAULT_TEXTURE_OPACITY_BY_MODE: dict[str, float] = {
+    "solid": 0.0,
+    "subtle": 0.35,
+    "bold": 0.75,
+    "custom": 0.45,
+}
+
+VALUE_LABEL_PLACEMENT_OPTIONS: dict[str, str] = {
+    "auto": "Auto (Inside)",
+    "outside": "Outside Right",
+    "inside": "Inside Bar",
+}
+
+_SUBTLE_HATCH_CYCLE: tuple[str, ...] = ("", "//", "xx", "..")
+_BOLD_HATCH_CYCLE: tuple[str, ...] = ("", "///", "xxx", "...")
+_DEFAULT_CUSTOM_TOKENS: tuple[str, ...] = ("none", "diag", "cross", "dots")
+
+MAX_ADDITIONAL_BAR_METRICS = 3
+
+
+def resolve_subbar_textures(
+    series_count: int,
+    texture_mode: str = "subtle",
+    texture_opacity: float | None = None,
+    custom_patterns: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve per-series hatch pattern, stroke opacity, and hairline width for grouped bars."""
+    n = max(0, int(series_count))
+    if n == 0:
+        return []
+    mode = str(texture_mode or "subtle").strip().lower()
+    if mode not in SUBBAR_TEXTURE_MODE_OPTIONS:
+        mode = "subtle"
+
+    if mode == "solid":
+        return [{"pattern": "", "opacity": 0.0, "linewidth": 0.0} for _ in range(n)]
+
+    raw_op = DEFAULT_TEXTURE_OPACITY_BY_MODE[mode] if texture_opacity is None else float(texture_opacity)
+    opacity = max(0.10, min(1.0, raw_op))
+
+    out: list[dict[str, Any]] = []
+    if mode == "subtle":
+        for idx in range(n):
+            pat = _SUBTLE_HATCH_CYCLE[idx] if idx < len(_SUBTLE_HATCH_CYCLE) else _SUBTLE_HATCH_CYCLE[1 + (idx - 1) % 3]
+            out.append({"pattern": pat, "opacity": opacity if pat else 0.0, "linewidth": 0.65 if pat else 0.0})
+        return out
+
+    if mode == "bold":
+        for idx in range(n):
+            pat = _BOLD_HATCH_CYCLE[idx] if idx < len(_BOLD_HATCH_CYCLE) else _BOLD_HATCH_CYCLE[1 + (idx - 1) % 3]
+            out.append({"pattern": pat, "opacity": opacity if pat else 0.0, "linewidth": 0.95 if pat else 0.0})
+        return out
+
+    # Custom per-series patterns (bounds-safe if series are added/removed)
+    raw_list = list(custom_patterns or ())
+    for idx in range(n):
+        if idx < len(raw_list):
+            tok = str(raw_list[idx] or "none").strip().lower()
+        else:
+            tok = _DEFAULT_CUSTOM_TOKENS[idx % len(_DEFAULT_CUSTOM_TOKENS)]
+        pat = _CUSTOM_HATCH_TOKEN_TO_MPL.get(tok, "")
+        out.append({"pattern": pat, "opacity": opacity if pat else 0.0, "linewidth": 0.75 if pat else 0.0})
+    return out
+
+
+def _hatch_stroke_rgba(bar_hex: str, opacity: float) -> tuple[float, float, float, float]:
+    """Choose a subtle adaptive hatch stroke RGBA that complements bright or dark bar fills."""
+    op = max(0.0, min(1.0, float(opacity)))
+    try:
+        r, g, b, _ = to_rgba(bar_hex)
+        lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    except Exception:
+        lum = 0.5
+    if lum >= 0.30:
+        return (12.0 / 255.0, 18.0 / 255.0, 28.0 / 255.0, op)
+    return (240.0 / 255.0, 245.0 / 255.0, 252.0 / 255.0, min(1.0, op * 0.92))
+
+
+def get_compatible_grouped_metrics(primary_metric_key: str) -> list[dict[str, Any]]:
+    """Return valid additional bar metrics sharing the same unit family as `primary_metric_key`."""
+    prim = METRIC_SPECS.get(primary_metric_key)
+    if not prim:
+        return []
+    fam = str(prim.get("unit_family") or "")
+    if not fam:
+        return []
+    out: list[dict[str, Any]] = []
+    for k, spec in METRIC_SPECS.items():
+        if k == primary_metric_key:
+            continue
+        if str(spec.get("unit_family") or "") == fam:
+            out.append(
+                {
+                    "key": k,
+                    "label": str(spec["label"]),
+                    "short_label": str(spec.get("short_label") or spec["label"]),
+                    "unit_family": fam,
+                }
+            )
+    return out
+
+
+def get_quick_grouped_combos(primary_metric_key: str) -> list[tuple[str, tuple[str, ...]]]:
+    """Return contextual 1-click grouped-bar combo chips for `primary_metric_key`."""
+    prim = METRIC_SPECS.get(primary_metric_key)
+    if not prim:
+        return []
+    fam = str(prim.get("unit_family") or "")
+    compat_keys = {m["key"] for m in get_compatible_grouped_metrics(primary_metric_key)}
+
+    candidates: list[tuple[str, tuple[str, ...]]] = []
+    if fam == "fps":
+        candidates = [
+            ("+ 1% Low", ("p1_low_fps",)),
+            ("+ 1% & 0.1% Low", ("p1_low_fps", "p01_low_fps")),
+        ]
+    elif fam == "time_ms":
+        if primary_metric_key in ("avg_frametime_ms", "p99_frametime_ms", "laft_ms"):
+            candidates = [
+                ("+ P99 & LAFT", ("p99_frametime_ms", "laft_ms")),
+                ("+ P99", ("p99_frametime_ms",)),
+            ]
+        else:
+            candidates = [
+                ("+ P95", ("latency_p95_ms",)),
+                ("+ Median & P95", ("median", "latency_p95_ms")),
+            ]
+    return [
+        (lbl, tuple(k for k in keys if k in compat_keys))
+        for lbl, keys in candidates
+        if all(k in compat_keys for k in keys) and keys
+    ]
+
+
+def resolve_additional_bar_metrics(primary_metric_key: str, raw_extras: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Filter, deduplicate, and cap additional grouped bar metrics to the primary metric's unit family."""
+    compat = {m["key"] for m in get_compatible_grouped_metrics(primary_metric_key)}
+    out: list[str] = []
+    for k in (raw_extras or ()):
+        ks = str(k or "").strip()
+        if ks in compat and ks not in out:
+            out.append(ks)
+        if len(out) >= MAX_ADDITIONAL_BAR_METRICS:
+            break
+    return out
 
 PillItem = str | tuple[str, dict[str, str]]
 
@@ -284,7 +579,13 @@ class ChartConfig:
     title: str = ""
     subtitle: str = ""
     subtitle_mode: str = "auto"
+    settings_display: str = "preset_overrides"  # 'preset_overrides' | 'preset_only' | 'all_settings'
     pill_groups: set[str] = field(default_factory=lambda: set(DEFAULT_PILL_GROUPS))
+    additional_bar_metrics: list[str] = field(default_factory=list)
+    subbar_texture_mode: str = "subtle"  # 'solid' | 'subtle' | 'bold' | 'custom'
+    subbar_texture_opacity: float = 0.35  # 0.10..1.00
+    subbar_custom_patterns: list[str] = field(default_factory=lambda: list(_DEFAULT_CUSTOM_TOKENS))
+    bar_label_placement: str = "auto"  # 'auto' | 'outside' | 'inside'
     waterfall_layout: str = "stepped"  # 'stepped' | 'stacked'
     waterfall_case_id: int | None = None
     scaling_group_by: str = "auto"  # 'auto' | 'model_version' | 'app_version' | 'quality_preset' | 'capture_api' | 'queue_target'
@@ -312,9 +613,27 @@ class ChartConfig:
     y_min: float | None = None
     y_max: float | None = None
     dark_mode: bool = True
+    chart_theme: str = ""  # '' (infer from dark_mode) | 'dark' | 'light' | 'video_overlay'
     custom_labels: dict[int, str] = field(default_factory=dict)
     custom_colors: dict[int, str] = field(default_factory=dict)
     custom_series_colors: dict[str, str] = field(default_factory=dict)
+
+
+def resolve_chart_theme(cfg: ChartConfig) -> str:
+    """Resolve effective chart theme id ('dark' | 'light' | 'video_overlay') from ChartConfig."""
+    return normalize_chart_theme(cfg.chart_theme or None, dark_mode=bool(cfg.dark_mode))
+
+
+def is_transparent_chart_theme(cfg: ChartConfig) -> bool:
+    return resolve_chart_theme(cfg) == CHART_THEME_VIDEO_OVERLAY
+
+
+def _palette_for_cfg(cfg: ChartConfig) -> dict[str, Any]:
+    return get_chart_palette(
+        dark=bool(cfg.dark_mode),
+        density=cfg.ui_density,
+        theme=resolve_chart_theme(cfg),
+    )
 
 
 # --- Metric, Facet & Label Helpers ---
@@ -509,6 +828,48 @@ def extract_metric(tc: dict[str, Any], metric: str, latency_stage: str = "AUTO")
         if val is None:
             val = st.get("geomean") or st.get("median")
         return float(val) if val is not None else None
+    if metric == "latency_p95_ms":
+        st = active_latency_stats(tc, latency_stage)
+        if not st:
+            return None
+        val = st.get("p95")
+        return float(val) if val is not None and float(val) > 0 else None
+    if metric == "avg_frametime_ms":
+        for k in ("avg_disp_ms", "avg_ft_ms", "avg_present_ms"):
+            v = tc.get(k)
+            if v is not None and float(v) > 0:
+                return float(v)
+        return None
+    if metric == "p99_frametime_ms":
+        for k in ("p99_disp_ms", "p99_ft_ms", "p99_present_ms"):
+            v = tc.get(k)
+            if v is not None and float(v) > 0:
+                return float(v)
+        p1 = tc.get("p1_low_fps")
+        return (1000.0 / float(p1)) if (p1 is not None and float(p1) > 0) else None
+    if metric == "laft_ms":
+        pm = extract_case_pareto_metrics(tc, latency_stage=latency_stage)
+        v = pm.get("laft_ms")
+        return float(v) if v is not None and float(v) > 0 else None
+    if metric == "p1_low_fps":
+        v = tc.get("p1_low_fps")
+        if v is not None and float(v) > 0:
+            return float(v)
+        p99 = tc.get("p99_disp_ms") or tc.get("p99_ft_ms") or tc.get("p99_present_ms")
+        return (1000.0 / float(p99)) if (p99 is not None and float(p99) > 0) else None
+    if metric == "p01_low_fps":
+        v = tc.get("p01_low_fps")
+        if v is not None and float(v) > 0:
+            return float(v)
+        p999 = tc.get("p999_disp_ms") or tc.get("p999_ft_ms") or tc.get("p999_present_ms")
+        return (1000.0 / float(p999)) if (p999 is not None and float(p999) > 0) else None
+    if metric == "fps_per_watt":
+        v = tc.get("fps_per_watt")
+        if v is not None and float(v) > 0:
+            return float(v)
+        fps = extract_effective_fps(tc)
+        pwr = tc.get("avg_gpu_power_w")
+        return (fps / float(pwr)) if (fps is not None and pwr is not None and float(pwr) > 0) else None
     if metric == "gpu_power_w":
         v = tc.get("avg_gpu_power_w")
         return float(v) if v is not None and float(v) > 0 else None
@@ -552,7 +913,10 @@ def extract_metric(tc: dict[str, Any], metric: str, latency_stage: str = "AUTO")
         return (1000.0 / float(ms)) if ms and float(ms) > 0 else None
     if metric == "displayed_fps":
         ms = tc.get("avg_disp_ms")
-        return (1000.0 / float(ms)) if ms and float(ms) > 0 else None
+        if ms and float(ms) > 0:
+            return 1000.0 / float(ms)
+        v = tc.get("avg_fps")
+        return float(v) if v is not None and float(v) > 0 else None
     return None
 
 
@@ -645,8 +1009,21 @@ def case_label_lines(
                 setting_tokens.append(format_setting_token(sk, sv))
 
     base_fg = fg_title(tc)
+    cap_varies_txt = (
+        format_cap(tc.get("tested_framerate_cap"), tc.get("tested_framerate_cap_provider"))
+        if ("cap" not in common_set and tc.get("tested_framerate_cap") is not None)
+        else ""
+    )
+    vsync_varies_txt = (
+        format_vsync_label(tc.get("tested_v_sync_condition"), tc.get("tested_v_sync_provider"))
+        if ("vsync" not in common_set and tc.get("tested_v_sync_condition"))
+        else ""
+    )
+    has_other_distinguishing = bool(
+        ups_txt or den_txt or setting_tokens or cap_varies_txt or vsync_varies_txt
+    )
     lines: list[str] = []
-    if base_fg != "Baseline" or (not ups_txt and not setting_tokens):
+    if base_fg != "Baseline" or bool(tc.get("is_baseline")) or not has_other_distinguishing:
         lines.append(base_fg)
     if ups_txt:
         lines.append(ups_txt)
@@ -721,8 +1098,10 @@ def case_label_lines(
         lines.append(str(tc["tested_latency_reduction_tech"]))
     if "input_stimulus" not in common_set:
         lines.append(stimulus_label(tc.get("input_stimulus"), tc.get("input_action")))
-    if "cap" not in common_set and tc.get("tested_framerate_cap") and tc["tested_framerate_cap"] > 0:
-        lines.append(format_cap(tc["tested_framerate_cap"], tc.get("tested_framerate_cap_provider")))
+    if cap_varies_txt:
+        lines.append(cap_varies_txt)
+    if vsync_varies_txt:
+        lines.append(vsync_varies_txt)
     if "tested_app" not in common_set:
         lines.append(str(tc["tested_app"]))
     author_nm = str(tc.get("author_name") or "").strip()
@@ -738,6 +1117,98 @@ def _vendor_pill_style(family: str, *, dark_mode: bool) -> dict[str, str]:
 def _fmt_p_clause(p: float | None) -> str:
     s = fmt_p(p)
     return f"p {s}" if s.startswith("<") else f"p = {s}"
+
+
+def build_settings_pill_text(
+    cases: list[dict[str, Any]],
+    inv: dict[str, Any],
+    settings_display: str = "preset_overrides",
+    *,
+    ref_data: dict[str, list[dict[str, Any]]] | None = None,
+) -> tuple[str | None, bool]:
+    """Build preset-aware `App Settings` header pill text and whether to strip `(Preset)` from `App:`.
+
+    Modes:
+      - ``preset_overrides`` (default):
+          * Single shared assigned preset -> ``Preset: <Name>`` (+ shared explicit delta overrides only).
+          * Multiple presets across cases -> omit inherited baseline settings dump; show only shared explicit overrides.
+          * No assigned preset -> fall back to listing shared settings.
+      - ``preset_only``:
+          * Single shared assigned preset -> ``Preset: <Name>``; otherwise omit completely.
+      - ``all_settings``:
+          * List all shared resolved settings cleanly separated with `` · `` for bounded wrapping.
+    """
+    mode = str(settings_display or "preset_overrides").strip().lower()
+    if mode not in SETTINGS_DISPLAY_OPTIONS:
+        mode = "preset_overrides"
+
+    preset_names = [
+        str(tc.get("app_preset_name") or tc.get("preset_name") or "").strip()
+        for tc in cases
+    ]
+    non_empty_presets = [p for p in preset_names if p]
+    all_have_same_preset = bool(cases) and len(non_empty_presets) == len(cases) and len(set(non_empty_presets)) == 1
+    common_preset = non_empty_presets[0] if all_have_same_preset else None
+    any_has_preset = bool(non_empty_presets)
+
+    defs_by_key: dict[str, dict[str, Any]] = {}
+    if isinstance(ref_data, dict):
+        for sd in (ref_data.get("application_setting_defs") or ()):
+            sk = str(sd.get("setting_key") or "").strip()
+            if sk and sk not in defs_by_key:
+                defs_by_key[sk] = sd
+
+    def _shared_explicit_override_tokens() -> list[str]:
+        if not cases:
+            return []
+        ov_dicts = [
+            parse_json_dict(tc.get("setting_overrides_json") if tc.get("setting_overrides_json") is not None else tc.get("setting_overrides"))
+            for tc in cases
+        ]
+        if not all(ov_dicts):
+            return []
+        shared_keys = set(ov_dicts[0].keys())
+        for d in ov_dicts[1:]:
+            shared_keys &= set(d.keys())
+        tokens: list[str] = []
+        for k in sorted(shared_keys):
+            v0 = ov_dicts[0][k]
+            if all(str(d[k]).strip().lower() == str(v0).strip().lower() for d in ov_dicts[1:]):
+                tok = format_setting_token(k, v0, setting_def=defs_by_key.get(k))
+                if tok:
+                    tokens.append(f"+{tok}")
+        return tokens
+
+    setting_tokens = [str(t).strip() for t in ((inv.get("group_header") or {}).get("app_settings") or ()) if str(t).strip()]
+
+    if mode == "preset_only":
+        if common_preset:
+            return f"Preset: {common_preset}", True
+        return None, False
+
+    if mode == "all_settings":
+        if setting_tokens:
+            return "Settings: " + " · ".join(setting_tokens), False
+        if common_preset:
+            return f"Preset: {common_preset}", True
+        return None, False
+
+    # Default: preset_overrides
+    if common_preset:
+        shared_ov = _shared_explicit_override_tokens()
+        if shared_ov:
+            return " · ".join([f"Preset: {common_preset}", *shared_ov]), True
+        return f"Preset: {common_preset}", True
+
+    if any_has_preset:
+        shared_ov = _shared_explicit_override_tokens()
+        if shared_ov:
+            return "Overrides: " + " · ".join(shared_ov), False
+        return None, False
+
+    if setting_tokens:
+        return "Settings: " + " · ".join(setting_tokens), False
+    return None, False
 
 
 def build_grouped_subtitle_pills(
@@ -763,17 +1234,36 @@ def build_grouped_subtitle_pills(
     fg_pills = inv["fg_pills"]
     common_set = inv["common_set"]
     enabled = cfg.pill_groups
+    eff_theme = resolve_chart_theme(cfg)
+    pal_cur = _palette_for_cfg(cfg)
 
     first = cases[0]
     sys_by_id = {s["id"]: s for s in ref_data.get("system_profiles", [])}
     os_by_id = {o["id"]: o for o in ref_data.get("operating_systems", [])}
     pills: list[PillItem] = []
 
-    # 1. workload: App title + version + preset + Scene + Input stimulus
+    settings_pill_txt: str | None = None
+    suppress_app_preset = False
+    if "app_settings" in enabled:
+        settings_pill_txt, suppress_app_preset = build_settings_pill_text(
+            cases,
+            inv,
+            settings_display=cfg.settings_display,
+            ref_data=ref_data,
+        )
+
+    # 1. workload: App title + version + Scene + Input stimulus (avoiding duplicate `(Preset)` when Preset pill is shown)
     if "workload" in enabled:
         parts: list[str] = []
         if "tested_app" in proj_set and first.get("tested_app"):
-            app_part = f"App: {first['tested_app']}"
+            app_disp = str(first["tested_app"])
+            if suppress_app_preset:
+                preset_nm = str(first.get("app_preset_name") or first.get("preset_name") or "").strip()
+                if preset_nm and app_disp.endswith(f" ({preset_nm})"):
+                    app_disp = app_disp[: -(len(preset_nm) + 3)].strip() or app_disp
+                elif first.get("app_title"):
+                    app_disp = str(first["app_title"]).strip()
+            app_part = f"App: {app_disp}"
             if "app_version" in proj_set and inv.get("common_app_version"):
                 app_part += f" (v{inv['common_app_version']})"
             parts.append(app_part)
@@ -795,30 +1285,34 @@ def build_grouped_subtitle_pills(
                 if first.get("tested_resolution_w") and first.get("tested_resolution_h")
                 else ""
             )
-            parts.append(f"Display: {first['display_model']} {res}{first['tested_refresh_rate_hz']:g}Hz")
-        if "vrr" in proj_set:
+            hz_raw = first.get("tested_refresh_rate_hz")
+            hz_s = f"{float(hz_raw):g}Hz" if hz_raw not in (None, "") else ""
+            disp_m = str(first.get("display_model") or "").strip()
+            disp_bits = " ".join(p for p in (disp_m, res.strip(), hz_s) if p)
+            if disp_bits:
+                parts.append(f"Display: {disp_bits}")
+        if "vrr" in proj_set and first.get("tested_vrr_condition") is not None:
             parts.append(f"VRR {'ON' if first.get('tested_vrr_condition') else 'OFF'}")
-        if "vsync" in proj_set:
+        if "vsync" in proj_set and first.get("tested_v_sync_condition"):
             cond = first["tested_v_sync_condition"]
             prov = first.get("tested_v_sync_provider")
             vs_txt = f"{cond} ({prov})" if (prov and cond != "OFF") else cond
             parts.append(f"V-Sync: {vs_txt}")
-        if "cap" in proj_set:
+        if "cap" in proj_set and first.get("tested_framerate_cap") is not None:
             cap_txt = format_cap(
                 first.get("tested_framerate_cap"),
                 first.get("tested_framerate_cap_provider"),
                 prefix="",
                 suffix=" FPS",
             )
-            parts.append(f"Cap: {cap_txt}")
+            if cap_txt:
+                parts.append(f"Cap: {cap_txt}")
         if parts:
             pills.append(" ".join(parts))
 
-    # 3. app_settings: Flattened shared Application.settings_json entries (from shared invariant engine)
-    if "app_settings" in enabled:
-        setting_tokens = inv["group_header"]["app_settings"]
-        if setting_tokens:
-            pills.append("Settings: " + " ".join(setting_tokens))
+    # 3. app_settings: Preset-aware Settings / Overrides pill
+    if "app_settings" in enabled and settings_pill_txt:
+        pills.append(settings_pill_txt)
 
     # 4. system_os: System Profile + OS
     if "system_os" in enabled:
@@ -899,12 +1393,17 @@ def build_grouped_subtitle_pills(
             families = list(dict.fromkeys(fam for fam, _ in ordered_tokens))
             pill_text = "Tech: " + " ".join(tok for _, tok in ordered_tokens)
             if len(families) == 1:
-                style = _vendor_pill_style(families[0], dark_mode=cfg.dark_mode)
+                style = _vendor_pill_style(families[0], dark_mode=bool(pal_cur["is_dark"]))
+                if pal_cur.get("is_transparent"):
+                    style = {
+                        **style,
+                        "fc": pal_cur["chip_bg"],
+                        "color": pal_cur["text"],
+                    }
             else:
-                pal_cur = get_chart_palette(cfg.dark_mode)
-                v_styles = [_vendor_pill_style(fam, dark_mode=cfg.dark_mode) for fam in families]
+                v_styles = [_vendor_pill_style(fam, dark_mode=bool(pal_cur["is_dark"])) for fam in families]
                 style = {
-                    "fc": v_styles[0]["fc"],
+                    "fc": pal_cur["chip_bg"] if pal_cur.get("is_transparent") else v_styles[0]["fc"],
                     "ec": v_styles[0]["ec"],
                     "color": pal_cur["text"],
                     "grad_fc": [s["fc"] for s in v_styles],
@@ -932,14 +1431,13 @@ def build_grouped_subtitle_pills(
             _laft_pill_txt = f"LAFT {_p_short} · {_src_lbl}"
         else:
             _laft_pill_txt = f"Effective Latency · {_src_lbl}"
-        _pal_laft = get_chart_palette(cfg.dark_mode)
         pills.append(
             (
                 _laft_pill_txt,
                 {
-                    "fc": _pal_laft["chip_bg"],
-                    "ec": _pal_laft["chip_ec"],
-                    "color": _pal_laft["chip_text"],
+                    "fc": pal_cur["chip_bg"],
+                    "ec": pal_cur["chip_ec"],
+                    "color": pal_cur["chip_text"],
                 },
             )
         )
@@ -972,6 +1470,7 @@ def build_grouped_subtitle_pills(
                         fallback_omnibus=fallback_omnibus,
                         metric=p_lat_metric,
                         dark_mode=cfg.dark_mode,
+                        theme=eff_theme,
                     )
                 )
             else:
@@ -981,6 +1480,7 @@ def build_grouped_subtitle_pills(
                         cfg.pareto_y_metric,
                         total_measured=tot_m,
                         dark_mode=cfg.dark_mode,
+                        theme=eff_theme,
                     )
                 )
         elif METRIC_SPECS[cfg.metric]["is_latency"]:
@@ -993,6 +1493,7 @@ def build_grouped_subtitle_pills(
                     fallback_omnibus=fallback_omnibus,
                     metric=cfg.metric,
                     dark_mode=cfg.dark_mode,
+                    theme=eff_theme,
                 )
             )
         else:
@@ -1002,6 +1503,7 @@ def build_grouped_subtitle_pills(
                     cfg.metric,
                     total_measured=tot_m,
                     dark_mode=cfg.dark_mode,
+                    theme=eff_theme,
                 )
             )
 
@@ -1014,9 +1516,10 @@ def build_telemetry_omnibus_pills(
     total_measured: int,
     *,
     dark_mode: bool = True,
+    theme: str | None = None,
 ) -> list[PillItem]:
     """Build telemetry source provenance + run-level Kruskal-Wallis significance pills for non-latency metrics."""
-    pal = get_chart_palette(dark_mode)
+    pal = get_chart_palette(dark_mode, theme=theme)
     ok_style = {"fc": pal["ok_bg"], "ec": pal["ok_ec"], "color": pal["ok_text"]}
     info_style = {"fc": pal["info_bg"], "ec": pal["info_ec"], "color": pal["info_text"]}
     warn_style = {"fc": pal["warn_bg"], "ec": pal["warn_ec"], "color": pal["warn_text"]}
@@ -1101,8 +1604,9 @@ def build_omnibus_pills(
     *,
     metric: str = "geomean",
     dark_mode: bool = True,
+    theme: str | None = None,
 ) -> list[PillItem]:
-    pal = get_chart_palette(dark_mode)
+    pal = get_chart_palette(dark_mode, theme=theme)
     ok_style = {"fc": pal["ok_bg"], "ec": pal["ok_ec"], "color": pal["ok_text"]}
     info_style = {"fc": pal["info_bg"], "ec": pal["info_ec"], "color": pal["info_text"]}
     warn_style = {"fc": pal["warn_bg"], "ec": pal["warn_ec"], "color": pal["warn_text"]}
@@ -1249,7 +1753,13 @@ def build_omnibus_pills(
     return pills
 
 
-def figure_size(chart_type: str, n_cases: int, waterfall_layout: str = "stepped") -> tuple[float, float]:
+def figure_size(
+    chart_type: str,
+    n_cases: int,
+    waterfall_layout: str = "stepped",
+    *,
+    n_bars_per_case: int = 1,
+) -> tuple[float, float]:
     if chart_type == "pareto":
         return (12.2, 7.2)
     if chart_type in ("scaling", "scaling_bands"):
@@ -1260,6 +1770,9 @@ def figure_size(chart_type: str, n_cases: int, waterfall_layout: str = "stepped"
         return (11.8, max(5.4, n_cases * 0.85 + 2.4))
     if chart_type in ("range", "vbars"):
         return (max(10.5, n_cases * 1.75), 6.8)
+    k = max(1, int(n_bars_per_case or 1))
+    if k > 1:
+        return (11.5, max(5.4, n_cases * (k * 0.30 + 0.34) + 2.2))
     return (11.5, max(5.2, n_cases * 0.78 + 2.0))
 
 
@@ -1287,32 +1800,67 @@ def resolve_vendor_colors(cases: list[dict[str, Any]], cfg: ChartConfig) -> list
 def _bar_colors(
     cases: list[dict[str, Any]],
     cfg: ChartConfig,
-    pal: dict[str, str],
+    pal: dict[str, Any],
 ) -> tuple[list[str], list[str], list[float]]:
+    edge_lw = float(pal.get("bar_edge_lw") or 0.7)
     if cfg.bar_style == "gray_fg_border":
         return (
             [pal["baseline_bar"] for _ in cases],
             [pal["warning"] if tc.get("fg_technology") else pal["spine"] for tc in cases],
-            [2.0 if tc.get("fg_technology") else 0.9 for tc in cases],
+            [2.0 if tc.get("fg_technology") else max(0.9, edge_lw) for tc in cases],
         )
     if cfg.bar_style == "custom":
         face_colors = [cfg.custom_colors.get(tc["id"], bar_color_for_case(tc)) for tc in cases]
     else:
         face_colors = resolve_vendor_colors(cases, cfg)
-    return face_colors, [pal["bar_edge"] for _ in cases], [0.7 for _ in cases]
+    return face_colors, [pal["bar_edge"] for _ in cases], [edge_lw for _ in cases]
 
 
-def _setup_canvas(fig: Figure, pal: dict[str, str]) -> Axes:
+def _video_text_effects(pal: dict[str, Any], *, is_title: bool = False, subtle: bool = False) -> list[Any]:
+    if not pal.get("is_transparent"):
+        return []
+    lw = (
+        float(pal.get("title_stroke_lw") or 3.2)
+        if is_title
+        else (1.5 if subtle else float(pal.get("text_stroke_lw") or 2.6))
+    )
+    fg = str(pal.get("text_stroke_color") or "#000000")
+    alpha = float(pal.get("text_stroke_alpha") or 0.88)
+    return [pe.withStroke(linewidth=lw, foreground=fg, alpha=alpha), pe.Normal()]
+
+
+def _apply_video_text_halo(artist: Any, pal: dict[str, Any], *, is_title: bool = False, subtle: bool = False) -> None:
+    fx = _video_text_effects(pal, is_title=is_title, subtle=subtle)
+    if fx and artist is not None and hasattr(artist, "set_path_effects"):
+        artist.set_path_effects(fx)
+
+
+def _setup_canvas(fig: Figure, pal: dict[str, Any]) -> Axes:
     fig.clear()
-    fig.patch.set_facecolor(pal["bg"])
+    is_trans = bool(pal.get("is_transparent"))
+    if is_trans:
+        fig.patch.set_facecolor("none")
+        fig.patch.set_alpha(0.0)
+        fig.patch.set_visible(False)
+    else:
+        fig.patch.set_visible(True)
+        fig.patch.set_alpha(1.0)
+        fig.patch.set_facecolor(pal["bg"])
     ax = fig.add_subplot(111)
-    ax.set_facecolor(pal["ax_bg"])
+    if is_trans:
+        ax.patch.set_facecolor("none")
+        ax.patch.set_alpha(0.0)
+        ax.patch.set_visible(False)
+    else:
+        ax.patch.set_visible(True)
+        ax.patch.set_alpha(1.0)
+        ax.patch.set_facecolor(pal["ax_bg"])
     return ax
 
 
 def _style_axes(
     ax: Axes,
-    pal: dict[str, str],
+    pal: dict[str, Any],
     *,
     horizontal: bool,
     xlabel: str = "",
@@ -1320,26 +1868,33 @@ def _style_axes(
     labelpad: float = 8.0,
     x_fontsize: float = 9.5,
 ) -> None:
+    grid_ls = str(pal.get("grid_linestyle") or "-")
+    grid_alpha = float(pal.get("grid_alpha") or 1.0)
     if horizontal:
         ax.invert_yaxis()
-        ax.xaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
+        ax.xaxis.grid(True, color=pal["grid"], linestyle=grid_ls, linewidth=0.75, alpha=grid_alpha, zorder=0)
         ax.tick_params(axis="x", colors=pal["text_muted"], labelsize=9)
         ax.tick_params(axis="y", length=0, pad=8)
         for spine in ("top", "right", "bottom"):
             ax.spines[spine].set_visible(False)
         ax.spines["left"].set_color(pal["spine"])
         if xlabel:
-            ax.set_xlabel(xlabel, color=pal["text_muted"], fontsize=x_fontsize, labelpad=labelpad)
+            xl = ax.set_xlabel(xlabel, color=pal["text_muted"], fontsize=x_fontsize, labelpad=labelpad)
+            _apply_video_text_halo(xl, pal)
     else:
-        ax.yaxis.grid(True, color=pal["grid"], linestyle="-", linewidth=0.7, zorder=0)
+        ax.yaxis.grid(True, color=pal["grid"], linestyle=grid_ls, linewidth=0.75, alpha=grid_alpha, zorder=0)
         ax.tick_params(axis="x", length=0, pad=8)
         ax.tick_params(axis="y", colors=pal["text_muted"], labelsize=9)
         for spine in ("top", "right", "left"):
             ax.spines[spine].set_visible(False)
         ax.spines["bottom"].set_color(pal["spine"])
         if ylabel:
-            ax.set_ylabel(ylabel, color=pal["text_muted"], fontsize=x_fontsize, labelpad=labelpad)
+            yl = ax.set_ylabel(ylabel, color=pal["text_muted"], fontsize=x_fontsize, labelpad=labelpad)
+            _apply_video_text_halo(yl, pal)
     ax.set_axisbelow(True)
+    if pal.get("is_transparent"):
+        for lbl in (*ax.get_xticklabels(), *ax.get_yticklabels()):
+            _apply_video_text_halo(lbl, pal)
 
 
 def _draw_empty_message(fig: Figure, title: str, message: str, pal: dict[str, str]) -> None:
@@ -1434,8 +1989,8 @@ def _add_gradient_pill_artists(
         fig.add_artist(lc)
 
 
-def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]) -> float:
-    """Render subtitle pills using proportional sans-serif font and greedy First-Fit row packing."""
+def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, Any]) -> float:
+    """Render subtitle pills with guaranteed bounded width wrapping and dynamic header clearance."""
     if not pills:
         return 0.92
     if not hasattr(fig.canvas, "get_renderer"):
@@ -1472,18 +2027,24 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
         bb = t.get_window_extent(renderer=renderer)
         return t, (bb.width / fig.dpi) + bbox_pad_in, (bb.height / fig.dpi) + bbox_pad_in
 
-    # Measure each pill; only wrap onto multiple lines if actual rendered width exceeds avail_w_in
+    # Measure each pill; iteratively wrap ANY oversized pill (whether ' · ' or space-separated)
+    # until its rendered width fits cleanly inside `avail_w_in` (zero right-edge clipping).
     measured_pills: list[tuple[Any, float, float, dict[str, Any]]] = []
     for item in pills:
         raw_text, style = item if isinstance(item, tuple) else (item, default_style)
         t, w_in, h_in = _measure(raw_text, style)
-        if w_in > avail_w_in and " · " in raw_text:
-            scale = avail_w_in / max(w_in, 1e-6)
-            target_chars = max(40, int(len(raw_text) * scale * 0.94))
-            wrapped = _wrap_pill_text(raw_text, target_chars)
-            if wrapped != raw_text:
-                t.remove()
-                t, w_in, h_in = _measure(wrapped, style)
+        if w_in > avail_w_in:
+            target_chars = max(28, int(len(raw_text) * (avail_w_in / max(w_in, 1e-6)) * 0.90))
+            for _attempt in range(5):
+                wrapped = _wrap_pill_text(raw_text, target_chars)
+                if wrapped == raw_text and " " in raw_text:
+                    wrapped = textwrap.fill(raw_text, width=target_chars, break_long_words=False)
+                if wrapped != t.get_text():
+                    t.remove()
+                    t, w_in, h_in = _measure(wrapped, style)
+                if w_in <= avail_w_in or target_chars <= 24:
+                    break
+                target_chars = max(24, int(target_chars * (avail_w_in / max(w_in, 1e-6)) * 0.92))
         measured_pills.append((t, w_in, h_in, style))
 
     # Greedy First-Fit bin-packing across rows
@@ -1503,9 +2064,19 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
             rows.append([entry])
             row_used_w.append(w_in)
 
-    # Position packed rows tightly from top down
     row_gap_in = 0.055
-    row_top_in = fig_h * 0.926
+    total_pills_h_in = sum(max(h for _, _, h, _ in row) for row in rows) + row_gap_in * max(0, len(rows) - 1)
+
+    # Expand figure height cleanly if wrapped header rows exceed standard ~0.68 in header budget
+    header_budget_in = max(0.55, fig_h * 0.14)
+    if total_pills_h_in > header_budget_in:
+        extra_h_in = total_pills_h_in - header_budget_in + 0.10
+        fig_h = fig_h + extra_h_in
+        fig.set_size_inches(fig_w, fig_h, forward=False)
+
+    # Position packed rows tightly beneath the title (leaving ~0.44 in top title band)
+    title_band_in = max(0.38, min(0.48, fig_h * 0.074))
+    row_top_in = fig_h - title_band_in
     for row in rows:
         x_in = left_in
         row_h = max(h for _, _, h, _ in row)
@@ -1513,7 +2084,6 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
             t.set_position((x_in / fig_w, row_top_in / fig_h))
             if style.get("grad_fc") and style.get("grad_ec"):
                 t.set_bbox(None)
-                # Shift gradient pill box by pad_in so text sits centered inside it (matching FancyBboxPatch pad)
                 _add_gradient_pill_artists(
                     fig,
                     x_in - pad_in,
@@ -1526,9 +2096,8 @@ def _draw_subtitle_pills(fig: Figure, pills: list[PillItem], pal: dict[str, str]
             x_in += w_in + gap_in
         row_top_in -= row_h + row_gap_in
 
-    # Tighten vertical gap between final pill row and top of plot axes (tight_layout adds its own outer pad)
-    bottom_in = row_top_in + row_gap_in + 0.06
-    return max(0.68, min(0.93, bottom_in / fig_h))
+    bottom_in = row_top_in + row_gap_in - 0.04
+    return max(0.55, min(0.92, bottom_in / fig_h))
 
 
 def _finalize_figure(
@@ -1536,18 +2105,35 @@ def _finalize_figure(
     ax: Axes,
     cfg: ChartConfig,
     auto_pills: list[PillItem],
-    pal: dict[str, str],
+    pal: dict[str, Any],
     footer_note: str | None = None,
-    footer_style: dict[str, str] | None = None,
+    footer_style: dict[str, Any] | None = None,
 ) -> None:
-    fig.suptitle(cfg.title, color=pal["text"], fontsize=13.5, fontweight="bold", y=0.97)
     if cfg.subtitle_mode == "auto":
         top_rect = _draw_subtitle_pills(fig, auto_pills, pal)
     else:
         if cfg.subtitle:
             wrapped = "\n".join(textwrap.fill(line, width=92) for line in cfg.subtitle.splitlines())
-            ax.set_title(wrapped, color=pal["text_muted"], fontsize=9.2, pad=12)
+            t_sub = ax.set_title(wrapped, color=pal["text_muted"], fontsize=9.2, pad=12)
+            _apply_video_text_halo(t_sub, pal)
         top_rect = 0.92
+
+    _fig_w, fig_h = fig.get_size_inches()
+    title_y = min(0.985, max(0.955, 1.0 - (0.18 / max(fig_h, 3.0))))
+    sup = fig.suptitle(cfg.title, color=pal["text"], fontsize=13.5, fontweight="bold", y=title_y)
+    _apply_video_text_halo(sup, pal, is_title=True)
+
+    if pal.get("is_transparent"):
+        for leg_ax in fig.axes:
+            leg = leg_ax.get_legend()
+            if leg is not None:
+                for lt in leg.get_texts():
+                    _apply_video_text_halo(lt, pal)
+            for lbl in (*leg_ax.get_xticklabels(), *leg_ax.get_yticklabels()):
+                _apply_video_text_halo(lbl, pal)
+            _apply_video_text_halo(leg_ax.xaxis.label, pal)
+            _apply_video_text_halo(leg_ax.yaxis.label, pal)
+
     bottom_rect = 0.0
     if footer_note:
         st = footer_style or {"fc": pal["warn_bg"], "ec": pal["warn_ec"], "color": pal["warn_text"]}
@@ -1864,6 +2450,231 @@ def _draw_bar_error_bars(
             txt_item.set_color(pal["text_muted"])
 
 
+def _derive_subbar_color(hex_color: str, series_idx: int, *, is_dark: bool = True) -> str:
+    """Derive a cohesive, visually distinct tone for grouped sub-bar series `series_idx >= 1`."""
+    if series_idx <= 0:
+        return hex_color
+    try:
+        r, g, b, _ = to_rgba(hex_color)
+        h, l, s = colorsys.rgb_to_hls(r, g, b)
+        if series_idx == 1:
+            # Secondary metric (e.g. 1% Low or P99 FT): deeper, richer tone + subtle hue step
+            h_new = (h + 0.06) % 1.0
+            l_new = max(0.24, l * 0.68) if is_dark else max(0.22, l * 0.72)
+            s_new = min(0.92, max(0.35, s * 0.92))
+        elif series_idx == 2:
+            # Tertiary metric (e.g. 0.1% Low or LAFT): warm contrasting companion shift
+            h_new = (h - 0.14) % 1.0
+            l_new = min(0.72, max(0.36, l * 0.88))
+            s_new = min(0.90, max(0.45, s * 0.95))
+        else:
+            h_new = (h + 0.18) % 1.0
+            l_new = min(0.68, max(0.30, l * 0.56))
+            s_new = min(0.85, max(0.35, s * 0.85))
+        nr, ng, nb = colorsys.hls_to_rgb(h_new, l_new, s_new)
+        return f"#{int(round(nr * 255)):02x}{int(round(ng * 255)):02x}{int(round(nb * 255)):02x}"
+    except Exception:
+        fallback = ("#0EA5E9", "#F59E0B", "#A855F7")
+        return fallback[(series_idx - 1) % len(fallback)]
+
+
+def _grouped_bars_axis_label(metric_keys: list[str]) -> str:
+    """Build a clean shared X-axis label when multiple same-unit metrics are grouped."""
+    if len(metric_keys) <= 1:
+        return METRIC_SPECS[metric_keys[0]]["axis"]
+    prim = METRIC_SPECS[metric_keys[0]]
+    fam = str(prim.get("unit_family") or "")
+    dir_hint = str(prim.get("direction_hint") or "")
+    if fam == "fps":
+        base = "Framerate (FPS)"
+    elif fam == "time_ms":
+        has_laft = "laft_ms" in metric_keys
+        has_ft = any(k in ("avg_frametime_ms", "p99_frametime_ms") for k in metric_keys)
+        has_lat = any(METRIC_SPECS[k].get("is_latency") for k in metric_keys)
+        if has_ft and has_laft:
+            base = "Frametime / LAFT (ms)"
+        elif has_ft and not has_lat:
+            base = "Frametime (ms)"
+        elif has_lat and not has_ft:
+            base = "Latency (ms)"
+        else:
+            base = "Time (ms)"
+    else:
+        base = " / ".join(str(METRIC_SPECS[k].get("short_label") or k) for k in metric_keys)
+    return f"{base} — {dir_hint}" if dir_hint else base
+
+
+def _add_hatch_fade_veil(
+    ax: Axes,
+    *,
+    bar_art: Rectangle,
+    val: float,
+    inside_x: float,
+    max_x: float,
+    val_txt: str,
+    bar_fc: str,
+    bar_ec: Any,
+    bar_lw: float,
+    bar_alpha: float,
+) -> AxesImage | None:
+    """Smoothly dissolve sub-bar hatching into solid bar color behind inside-bar value labels."""
+    if val <= 0.0:
+        return None
+    y0 = float(bar_art.get_y())
+    h = float(bar_art.get_height())
+    if h <= 0.0:
+        return None
+
+    # Solid clear zone behind the digits all the way to the bar tip + gentle cosine feather to the left
+    text_w = max(max_x * 0.045, len(val_txt) * max_x * 0.0108)
+    solid_x0 = max(val * 0.35, inside_x - text_w - max_x * 0.008)
+    solid_x0 = min(solid_x0, max(0.0, inside_x - text_w * 0.65))
+    fade_w = max(max_x * 0.085, text_w * 1.65)
+    fade_x0 = max(val * 0.18, solid_x0 - fade_w)
+    if fade_x0 >= val:
+        return None
+
+    r, g, b, _ = to_rgba(bar_fc)
+    n_steps = 96
+    xs = np.linspace(fade_x0, val, n_steps)
+    denom = max(1e-6, solid_x0 - fade_x0)
+    t = np.clip((xs - fade_x0) / denom, 0.0, 1.0)
+    # Cosine ease-in-out gives a seamless zero-slope transition from texture to solid
+    alpha_ramp = (0.5 - 0.5 * np.cos(np.pi * t)) * max(0.0, min(1.0, float(bar_alpha)))
+
+    grad = np.empty((1, n_steps, 4), dtype=float)
+    grad[0, :, 0] = r
+    grad[0, :, 1] = g
+    grad[0, :, 2] = b
+    grad[0, :, 3] = alpha_ramp
+
+    veil = AxesImage(ax, interpolation="bilinear", origin="lower", zorder=3.6)
+    veil.set_data(grad)
+    veil.set_extent((fade_x0, val, y0, y0 + h))
+    veil.set_clip_on(True)
+    veil.set_clip_path(bar_art)
+    veil.set_gid("subbar_hatch_fade_veil")
+    ax.add_image(veil)
+
+    # Re-stroke crisp outer border above the hatch and fade veil so edges stay razor-sharp
+    if bar_lw and float(bar_lw) > 0.0:
+        border = Rectangle(
+            (0.0, y0),
+            float(val),
+            h,
+            facecolor="none",
+            edgecolor=bar_ec,
+            linewidth=float(bar_lw),
+            zorder=3.8,
+        )
+        border.set_gid("subbar_border_overlay")
+        ax.add_patch(border)
+    return veil
+
+
+def _place_horizontal_bar_label(
+    ax: Axes,
+    *,
+    bar_y_center: float,
+    val: float,
+    ext: tuple[float, float],
+    max_x: float,
+    val_txt: str,
+    bar_fc: str,
+    has_hatch: bool,
+    placement: str,
+    inside_min_frac: float,
+    fontsize: float,
+    pal: dict[str, Any],
+    bar_art: Rectangle | None = None,
+    bar_ec: Any = None,
+    bar_lw: float = 0.0,
+    bar_alpha: float = 1.0,
+) -> Any:
+    """Render a horizontal bar's value label with placement control and smooth hatch-fade legibility."""
+    mode = str(placement or "auto").strip().lower()
+    inside_x = val - ext[0] - max_x * 0.013
+    if mode == "outside":
+        is_inside = False
+    elif mode == "inside":
+        # Honor inside unless bar is physically narrower than minimum readable text span
+        is_inside = inside_x >= max_x * 0.08
+    else:
+        is_inside = inside_x >= max_x * inside_min_frac
+
+    if is_inside:
+        tx = inside_x
+        ha = "right"
+        tclr = contrasting_ink(bar_fc)
+    else:
+        tx = val + ext[1] + max_x * 0.014
+        ha = "left"
+        tclr = pal["text"]
+
+    if is_inside and has_hatch and bar_art is not None:
+        _add_hatch_fade_veil(
+            ax,
+            bar_art=bar_art,
+            val=val,
+            inside_x=inside_x,
+            max_x=max_x,
+            val_txt=val_txt,
+            bar_fc=bar_fc,
+            bar_ec=bar_ec,
+            bar_lw=bar_lw,
+            bar_alpha=bar_alpha,
+        )
+
+    t_lbl = ax.text(
+        tx,
+        bar_y_center,
+        val_txt,
+        va="center",
+        ha=ha,
+        color=tclr,
+        fontsize=fontsize,
+        fontweight="bold",
+        zorder=6.0,
+    )
+    if not is_inside:
+        _apply_video_text_halo(t_lbl, pal)
+    elif tclr.lower() in ("#ffffff", "#f8fafc", "white"):
+        _apply_video_text_halo(t_lbl, pal, subtle=True)
+    return t_lbl
+
+
+def _add_hatch_overlay(
+    ax: Axes,
+    *,
+    y_bottom: float,
+    width: float,
+    height: float,
+    bar_fc: str,
+    tex: dict[str, Any],
+) -> Rectangle | None:
+    """Add a lightweight zero-fill translucent hatch overlay patch on top of a solid bar."""
+    pat = str(tex.get("pattern") or "")
+    if not pat or width <= 0.0:
+        return None
+    hatch_rgba = _hatch_stroke_rgba(bar_fc, float(tex.get("opacity") or 0.35))
+    overlay = Rectangle(
+        (0.0, float(y_bottom)),
+        float(width),
+        float(height),
+        facecolor="none",
+        edgecolor=hatch_rgba,
+        linewidth=0.0,
+        hatch=pat,
+        zorder=3.3,
+    )
+    lw = float(tex.get("linewidth") or 0.65)
+    if hasattr(overlay, "set_hatch_linewidth"):
+        overlay.set_hatch_linewidth(lw)
+    overlay.set_gid("subbar_hatch_overlay")
+    ax.add_patch(overlay)
+    return overlay
+
+
 def _draw_horizontal_bars(
     fig: Figure,
     cases: list[dict[str, Any]],
@@ -1871,63 +2682,351 @@ def _draw_horizontal_bars(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
-    pal = get_chart_palette(cfg.dark_mode)
+    pal = _palette_for_cfg(cfg)
     spec = METRIC_SPECS[cfg.metric]
-    plot_cases, vals, sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
+    extra_metrics = resolve_additional_bar_metrics(cfg.metric, cfg.additional_bar_metrics)
+    active_metrics = [cfg.metric, *extra_metrics]
+    k_bars = len(active_metrics)
+    bar_alpha = float(pal.get("bar_alpha") or 1.0)
+    placement = str(cfg.bar_label_placement or "auto").strip().lower()
+
+    plot_cases, primary_vals, primary_sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
     if not plot_cases:
         _draw_empty_message(fig, cfg.title, f"No selected cases have {spec['label']} data for this stage.", pal)
         return
 
-    is_lat = bool(spec["is_latency"])
-    cis = [active_latency_ci95(tc, cfg.metric, cfg.latency_stage) if is_lat else None for tc in plot_cases]
-    extents = [
-        _bar_whisker_extents(sd, ci, cfg.bar_error_bars) if is_lat else (0.0, 0.0)
-        for sd, ci in zip(sds, cis)
-    ]
+    # Single-metric fast path (preserves exact existing layout + value placement & video overlay polish)
+    if k_bars == 1:
+        is_lat = bool(spec["is_latency"])
+        cis = [active_latency_ci95(tc, cfg.metric, cfg.latency_stage) if is_lat else None for tc in plot_cases]
+        extents = [
+            _bar_whisker_extents(sd, ci, cfg.bar_error_bars) if is_lat else (0.0, 0.0)
+            for sd, ci in zip(primary_sds, cis)
+        ]
 
+        ax = _setup_canvas(fig, pal)
+        y_pos = np.arange(len(plot_cases))
+        labels = [_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases]
+        face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg, pal)
+
+        bars = ax.barh(
+            y_pos,
+            primary_vals,
+            height=0.58,
+            color=face_colors,
+            edgecolor=edge_colors,
+            linewidth=line_widths,
+            alpha=bar_alpha,
+            zorder=3.0,
+        )
+        if is_lat:
+            _draw_bar_error_bars(ax, y_pos, primary_vals, primary_sds, cis, cfg.bar_error_bars, horizontal=True, pal=pal)
+
+        if placement == "outside":
+            right_pad = 1.28 if (is_lat and cfg.show_bar_ci_text) else 1.18
+        else:
+            right_pad = 1.22 if (is_lat and cfg.show_bar_ci_text) else 1.15
+        max_x = max(1.0, max((v + ext[1] for v, ext in zip(primary_vals, extents)), default=10.0) * right_pad)
+        if spec.get("pct_scale"):
+            max_x = max(105.0, max_x)
+        ax.set_xlim(0, max_x)
+
+        inside_min_frac = 0.22 if (is_lat and cfg.show_bar_ci_text) else 0.12
+        for bar, val, ext, ci, fc in zip(bars, primary_vals, extents, cis, face_colors):
+            val_txt = format_metric(val, cfg.metric, with_suffix=not is_lat)
+            if is_lat and cfg.show_bar_ci_text and ci is not None:
+                val_txt = f"{val_txt} ± {ci[2]:.2f}"
+            _place_horizontal_bar_label(
+                ax,
+                bar_y_center=bar.get_y() + bar.get_height() / 2.0,
+                val=val,
+                ext=ext,
+                max_x=max_x,
+                val_txt=val_txt,
+                bar_fc=fc,
+                has_hatch=False,
+                placement=placement,
+                inside_min_frac=inside_min_frac,
+                fontsize=9.5 if (is_lat and cfg.show_bar_ci_text) else 10.0,
+                pal=pal,
+            )
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(labels, color=pal["text"], fontsize=9)
+        _style_axes(ax, pal, horizontal=True, xlabel=spec["axis"])
+        _finalize_figure(fig, ax, cfg, auto_pills, pal)
+        return
+
+    # Grouped Multi-Metric Horizontal Bars (`k_bars >= 2`)
     ax = _setup_canvas(fig, pal)
-    y_pos = np.arange(len(plot_cases))
+    n_cases = len(plot_cases)
+    y_centers = np.arange(n_cases, dtype=float)
     labels = [_resolve_label(tc, common_set, cfg.custom_labels) for tc in plot_cases]
-    face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg, pal)
+    base_face_colors, edge_colors, line_widths = _bar_colors(plot_cases, cfg, pal)
 
-    bars = ax.barh(
-        y_pos, vals, height=0.58, color=face_colors, edgecolor=edge_colors, linewidth=line_widths, zorder=3
+    group_band = 0.78
+    sub_gap = 0.035
+    bar_h = max(0.14, (group_band - sub_gap * (k_bars - 1)) / k_bars)
+    textures = resolve_subbar_textures(
+        k_bars,
+        texture_mode=cfg.subbar_texture_mode,
+        texture_opacity=cfg.subbar_texture_opacity,
+        custom_patterns=cfg.subbar_custom_patterns,
     )
-    if is_lat:
-        _draw_bar_error_bars(ax, y_pos, vals, sds, cis, cfg.bar_error_bars, horizontal=True, pal=pal)
 
-    right_pad = 1.22 if (is_lat and cfg.show_bar_ci_text) else 1.15
-    max_x = max(1.0, max((v + ext[1] for v, ext in zip(vals, extents)), default=10.0) * right_pad)
+    # Collect values, SDs, and CIs safely per series (never crashing if a sub-metric lacks CI/data)
+    series_vals: list[list[float | None]] = []
+    series_sds: list[list[float]] = []
+    series_cis: list[list[tuple[float, float, float] | None]] = []
+    series_exts: list[list[tuple[float, float]]] = []
+    all_max_right: list[float] = []
+
+    for m_key in active_metrics:
+        m_spec = METRIC_SPECS[m_key]
+        m_is_lat = bool(m_spec["is_latency"])
+        vals_j: list[float | None] = []
+        sds_j: list[float] = []
+        cis_j: list[tuple[float, float, float] | None] = []
+        exts_j: list[tuple[float, float]] = []
+        for tc in plot_cases:
+            v = extract_metric(tc, m_key, cfg.latency_stage)
+            vals_j.append(float(v) if v is not None else None)
+            if v is None:
+                sds_j.append(0.0)
+                cis_j.append(None)
+                exts_j.append((0.0, 0.0))
+                continue
+            ci_v: tuple[float, float, float] | None = None
+            sd_v = 0.0
+            if m_is_lat and m_key in ("geomean", "mean", "median"):
+                st = active_latency_stats(tc, cfg.latency_stage) or {}
+                sd_v = float(st.get("stddev") or 0.0)
+                ci_v = active_latency_ci95(tc, m_key, cfg.latency_stage)
+            elif not m_is_lat:
+                t_st = (tc.get("telemetry_stats") or {}).get(m_key) or {}
+                if int(t_st.get("count") or 0) >= 2:
+                    sd_v = float(t_st.get("stddev") or 0.0)
+                    ci_v = active_metric_ci95(tc, m_key, cfg.latency_stage)
+            ext_v = _bar_whisker_extents(sd_v, ci_v, cfg.bar_error_bars) if (ci_v is not None or sd_v > 0.0) else (0.0, 0.0)
+            sds_j.append(sd_v)
+            cis_j.append(ci_v)
+            exts_j.append(ext_v)
+            all_max_right.append(float(v) + ext_v[1])
+        series_vals.append(vals_j)
+        series_sds.append(sds_j)
+        series_cis.append(cis_j)
+        series_exts.append(exts_j)
+
+    if placement == "outside":
+        right_mult = 1.26 if cfg.show_bar_ci_text else 1.20
+    else:
+        right_mult = 1.22 if cfg.show_bar_ci_text else 1.18
+    max_x = max(1.0, max(all_max_right, default=10.0) * right_mult)
     if spec.get("pct_scale"):
         max_x = max(105.0, max_x)
     ax.set_xlim(0, max_x)
 
-    inside_min_frac = 0.22 if (is_lat and cfg.show_bar_ci_text) else 0.12
-    for bar, val, ext, ci, fc in zip(bars, vals, extents, cis, face_colors):
-        val_txt = format_metric(val, cfg.metric, with_suffix=not is_lat)
-        if is_lat and cfg.show_bar_ci_text and ci is not None:
-            val_txt = f"{val_txt} ± {ci[2]:.2f}"
-        inside_x = val - ext[0] - max_x * 0.015
-        if inside_x >= max_x * inside_min_frac:
-            text_x, ha, text_color = inside_x, "right", contrasting_ink(fc)
+    # Subtle inter-group dividers so each case cluster reads unambiguously
+    div_alpha = 0.22 if pal.get("is_transparent") else 0.35
+    for idx_sep in range(n_cases - 1):
+        ax.axhline(idx_sep + 0.5, color=pal["spine"], linestyle="-", linewidth=0.65, alpha=div_alpha, zorder=1)
+
+    legend_handles: list[Any] = []
+    legend_labels: list[str] = []
+    any_ci_drawn = False
+    any_sd_drawn = False
+    val_fontsize = 8.4 if k_bars >= 3 else 9.0
+    inside_min_frac = 0.16
+    texture_only_legend = cfg.bar_style == "custom"
+    any_texture_active = any(bool(t.get("pattern")) for t in textures)
+    _neutral_solid_swatches = (
+        ("#CBD5E1", "#94A3B8", "#64748B", "#475569")
+        if pal["is_dark"]
+        else ("#94A3B8", "#64748B", "#475569", "#334155")
+    )
+
+    for j, m_key in enumerate(active_metrics):
+        m_spec = METRIC_SPECS[m_key]
+        m_short = str(m_spec.get("short_label") or m_spec["label"])
+        y_offsets = y_centers + (j - (k_bars - 1) / 2.0) * (bar_h + sub_gap)
+        sub_colors = [
+            _derive_subbar_color(bc, j, is_dark=bool(pal["is_dark"]))
+            for bc in base_face_colors
+        ]
+        tex = textures[j] if j < len(textures) else {"pattern": "", "opacity": 0.0, "linewidth": 0.0}
+        has_hatch = bool(tex["pattern"])
+
+        # Legend swatch: when Custom Colors are used, show texture-only neutral swatches (never Case #1's colors)
+        if texture_only_legend:
+            if any_texture_active:
+                swatch_fc: Any = (11.0 / 255.0, 16.0 / 255.0, 26.0 / 255.0, 0.55) if pal.get("is_transparent") else "none"
+                swatch_ec: Any = "#E2E8F0" if pal["is_dark"] else "#334155"
+                swatch_alpha = 1.0
+                swatch_lw = 0.95
+            else:
+                swatch_fc = _neutral_solid_swatches[j % len(_neutral_solid_swatches)]
+                swatch_ec = "#090D16" if pal.get("is_transparent") else pal["bar_edge"]
+                swatch_alpha = bar_alpha
+                swatch_lw = 0.8
         else:
-            text_x, ha, text_color = val + ext[1] + max_x * 0.015, "left", pal["text"]
-        ax.text(
-            text_x,
-            bar.get_y() + bar.get_height() / 2.0,
-            val_txt,
-            va="center",
-            ha=ha,
-            color=text_color,
-            fontsize=9.5 if (is_lat and cfg.show_bar_ci_text) else 10,
-            fontweight="bold",
-            zorder=5,
+            swatch_fc = sub_colors[0] if sub_colors else pal["accent"]
+            swatch_ec = edge_colors[0] if edge_colors else pal["bar_edge"]
+            swatch_alpha = bar_alpha
+            swatch_lw = 0.8
+
+        base_swatch = Rectangle(
+            (0, 0),
+            1,
+            1,
+            facecolor=swatch_fc,
+            edgecolor=swatch_ec,
+            linewidth=swatch_lw,
+            alpha=swatch_alpha,
         )
+        if has_hatch:
+            raw_pat = str(tex["pattern"])
+            # Increase hatch density & subtle contrast inside the compact legend swatch so texture reads clearly
+            unit_ch = raw_pat[0] if raw_pat else ""
+            leg_pat = (unit_ch * min(6, max(4, len(raw_pat) * 2))) if (unit_ch and set(raw_pat) == {unit_ch}) else raw_pat
+            if texture_only_legend:
+                leg_op = min(0.95, float(tex["opacity"]) * 1.15 + 0.30)
+                leg_stroke_rgba = (
+                    (248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, leg_op)
+                    if pal["is_dark"]
+                    else (30.0 / 255.0, 41.0 / 255.0, 59.0 / 255.0, leg_op)
+                )
+            else:
+                leg_op = min(0.95, float(tex["opacity"]) * 1.35 + 0.14)
+                leg_stroke_rgba = _hatch_stroke_rgba(str(swatch_fc), leg_op)
+            hatch_swatch = Rectangle(
+                (0, 0),
+                1,
+                1,
+                facecolor="none",
+                edgecolor=leg_stroke_rgba,
+                linewidth=0.0,
+                hatch=leg_pat,
+            )
+            if hasattr(hatch_swatch, "set_hatch_linewidth"):
+                hatch_swatch.set_hatch_linewidth(max(0.85, float(tex["linewidth"]) * 1.15))
+            legend_handles.append((base_swatch, hatch_swatch))
+        else:
+            legend_handles.append(base_swatch)
+        legend_labels.append(m_short)
 
-    ax.set_yticks(y_pos)
+        for i in range(n_cases):
+            val = series_vals[j][i]
+            if val is None:
+                continue
+            yi = float(y_offsets[i])
+            fc = sub_colors[i]
+            ec = edge_colors[i]
+            lw = line_widths[i]
+            bar_art = ax.barh(
+                [yi],
+                [val],
+                height=bar_h,
+                color=[fc],
+                edgecolor=[ec],
+                linewidth=[lw],
+                alpha=bar_alpha,
+                zorder=3.0,
+            )[0]
+            if has_hatch:
+                _add_hatch_overlay(
+                    ax,
+                    y_bottom=bar_art.get_y(),
+                    width=val,
+                    height=bar_art.get_height(),
+                    bar_fc=fc,
+                    tex=tex,
+                )
+
+            ext = series_exts[j][i]
+            ci_v = series_cis[j][i]
+            sd_v = series_sds[j][i]
+            if cfg.bar_error_bars in ("sd", "both") and sd_v > 0.0:
+                ax.errorbar(
+                    [val],
+                    [yi],
+                    xerr=[sd_v],
+                    fmt="none",
+                    ecolor=pal["err_bar"],
+                    elinewidth=1.3,
+                    capsize=2.8,
+                    capthick=1.2,
+                    alpha=0.85,
+                    zorder=4.0,
+                )
+                any_sd_drawn = True
+            if cfg.bar_error_bars in ("ci95", "both") and ci_v is not None and (ci_v[0] > 0.0 or ci_v[1] > 0.0):
+                ax.errorbar(
+                    [val],
+                    [yi],
+                    xerr=np.array([[ci_v[0]], [ci_v[1]]], dtype=float),
+                    fmt="none",
+                    ecolor=pal["ci_bar"],
+                    elinewidth=1.6,
+                    capsize=3.2,
+                    capthick=1.4,
+                    zorder=4.6,
+                )
+                any_ci_drawn = True
+
+            val_txt = format_metric(val, m_key, with_suffix=False)
+            if cfg.show_bar_ci_text and ci_v is not None:
+                val_txt = f"{val_txt} ± {ci_v[2]:.2f}"
+            _place_horizontal_bar_label(
+                ax,
+                bar_y_center=bar_art.get_y() + bar_art.get_height() / 2.0,
+                val=val,
+                ext=ext,
+                max_x=max_x,
+                val_txt=val_txt,
+                bar_fc=fc,
+                has_hatch=has_hatch,
+                placement=placement,
+                inside_min_frac=inside_min_frac,
+                fontsize=val_fontsize,
+                pal=pal,
+                bar_art=bar_art,
+                bar_ec=ec,
+                bar_lw=lw,
+                bar_alpha=bar_alpha,
+            )
+
+    if any_ci_drawn:
+        legend_handles.append(Line2D([0], [0], color=pal["ci_bar"], lw=1.6))
+        legend_labels.append("95% CI")
+    if any_sd_drawn:
+        legend_handles.append(Line2D([0], [0], color=pal["err_bar"], lw=1.3))
+        legend_labels.append("±1 SD")
+
+    if legend_handles:
+        leg = ax.legend(
+            handles=legend_handles,
+            labels=legend_labels,
+            handler_map={tuple: HandlerTuple(ndivide=1, pad=0.0)},
+            loc="lower right",
+            bbox_to_anchor=(1.0, 1.015),
+            ncol=min(5, len(legend_handles)),
+            frameon=False,
+            fontsize=8.5,
+            handlelength=2.3,
+            handleheight=1.15,
+            handletextpad=0.6,
+            columnspacing=1.25,
+            borderaxespad=0.0,
+        )
+        for lt in leg.get_texts():
+            lt.set_color(pal["text"] if pal.get("is_transparent") else pal["text_muted"])
+            _apply_video_text_halo(lt, pal)
+
+    ax.set_yticks(y_centers)
     ax.set_yticklabels(labels, color=pal["text"], fontsize=9)
-    _style_axes(ax, pal, horizontal=True, xlabel=spec["axis"])
-
+    # Lock explicit Y limits so AxesImage fade veils never trigger sticky-edge autoscaling
+    ax.set_ylim(-0.56, n_cases - 0.44)
+    _style_axes(ax, pal, horizontal=True, xlabel=_grouped_bars_axis_label(active_metrics))
     _finalize_figure(fig, ax, cfg, auto_pills, pal)
 
 
@@ -1938,7 +3037,7 @@ def _draw_vertical_bars(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
-    pal = get_chart_palette(cfg.dark_mode)
+    pal = _palette_for_cfg(cfg)
     spec = METRIC_SPECS[cfg.metric]
     raw_cases, raw_vals, raw_sds = _prepare_bar_series(cases, cfg.metric, cfg.latency_stage)
     if not raw_cases:
@@ -2025,7 +3124,7 @@ def _draw_range_plot(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
-    pal = get_chart_palette(cfg.dark_mode)
+    pal = _palette_for_cfg(cfg)
     spec = METRIC_SPECS[cfg.metric]
     is_lat = bool(spec.get("is_latency"))
     lat_metric = cfg.metric if cfg.metric in ("geomean", "mean", "median") else "geomean"
@@ -2422,7 +3521,7 @@ def _draw_waterfall_stepped(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
-    pal = get_chart_palette(cfg.dark_mode)
+    pal = _palette_for_cfg(cfg)
     tc = pick_waterfall_case(cases, cfg.waterfall_case_id)
     if not tc or not tc.get("pipeline_breakdown"):
         _draw_empty_message(fig, cfg.title, "No selected cases have OSLTT or PresentMon pipeline breakdown data.", pal)
@@ -2571,7 +3670,7 @@ def _draw_waterfall_stacked(
     auto_pills: list[PillItem],
     cfg: ChartConfig,
 ) -> None:
-    pal = get_chart_palette(cfg.dark_mode)
+    pal = _palette_for_cfg(cfg)
     plot_cases = [c for c in cases if c.get("pipeline_breakdown")]
     if not plot_cases:
         _draw_empty_message(fig, cfg.title, "No selected cases have pipeline breakdown data.", pal)
@@ -3343,7 +4442,7 @@ def _draw_scaling_curves(
     cfg: ChartConfig,
 ) -> None:
     """Plot a selectable Y-axis metric across Frame Gen multipliers as smooth/linear comparison curves."""
-    pal = get_chart_palette(cfg.dark_mode)
+    pal = _palette_for_cfg(cfg)
     spec = METRIC_SPECS[cfg.metric]
     prep = _prepare_scaling_data(cases, common_set, cfg, include_ci=False)
     if prep is None:
@@ -3623,7 +4722,7 @@ def _draw_scaling_bands(
 ) -> None:
     """Plot a selectable Y-axis metric across Frame Gen multipliers with primary center curves,
     soft 95% CI ribbons, fixed haloed markers, and crisp vertical CI whiskers."""
-    pal = get_chart_palette(cfg.dark_mode)
+    pal = _palette_for_cfg(cfg)
     spec = METRIC_SPECS[cfg.metric]
     prep = _prepare_scaling_data(cases, common_set, cfg, include_ci=True)
     if prep is None:
@@ -4261,7 +5360,7 @@ def _draw_pareto_frontier(
     cfg: ChartConfig,
 ) -> None:
     """Publication-grade 2D Pareto Frontier trade-off plot with optional 3rd-dim encoding & callouts."""
-    pal = get_chart_palette(cfg.dark_mode)
+    pal = _palette_for_cfg(cfg)
     x_key = cfg.pareto_x_metric if cfg.pareto_x_metric in PARETO_AXIS_METRICS else "effective_fps"
     y_key = cfg.pareto_y_metric if cfg.pareto_y_metric in PARETO_AXIS_METRICS else "latency_geomean_ms"
     x_spec = PARETO_AXIS_METRICS[x_key]

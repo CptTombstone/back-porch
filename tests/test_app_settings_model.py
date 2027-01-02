@@ -404,6 +404,8 @@ class TestAppSettingsModel(unittest.TestCase):
         )
 
         # Chart Studio case labels surface ONLY Textures: <val> (no redundant Shadows/Fog/Upscaling)
+        # Default settings_display="preset_overrides" emits concise Preset pill;
+        # settings_display="all_settings" lists the invariant Shadows/Volumetric Fog settings.
         c_set, pills = build_grouped_subtitle_pills(
             ordered,
             {"application_setting_defs": setting_defs},
@@ -412,7 +414,14 @@ class TestAppSettingsModel(unittest.TestCase):
         pill_texts = [p[0] if isinstance(p, tuple) else p for p in pills]
         self.assertTrue(any("v2.5.1" in t for t in pill_texts))
         self.assertTrue(any("DLSS-SR Quality" in t for t in pill_texts))
-        self.assertTrue(any("Shadows: Ultra" in t for t in pill_texts))
+        self.assertTrue(any("Preset: Ultra" in t for t in pill_texts))
+        _, all_pills = build_grouped_subtitle_pills(
+            ordered,
+            {"application_setting_defs": setting_defs},
+            ChartConfig(settings_display="all_settings"),
+        )
+        all_pill_texts = [p[0] if isinstance(p, tuple) else p for p in all_pills]
+        self.assertTrue(any("Shadows: Ultra" in t for t in all_pill_texts))
         lbl_low = case_label_lines(ordered[0], c_set, invariants=inv)
         self.assertIn("Textures: Low", lbl_low)
         self.assertFalse(any("Shadows" in line for line in lbl_low))

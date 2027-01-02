@@ -590,6 +590,7 @@ OVERLAY_STATUS_STYLES: dict[str, dict[str, str]] = {
     "IDLE":      {"bg": "#2D2D30EB", "border": "#45454AF2", "fg": "#A0A0A8", "dot": "#76767F"},
     "LIVE":      {"bg": "#20C99724", "border": "#20C99770", "fg": "#5EEAD4", "dot": "#69F0AE"},
     "ARMED":     {"bg": "#F5A62326", "border": "#F5A6237A", "fg": "#FCD34D", "dot": "#FFD54F"},
+    "QUICK ARM": {"bg": "#06B6D429", "border": "#22D3EE88", "fg": "#67E8F9", "dot": "#22D3EE"},
     "CAPTURING": {"bg": "#EF535029", "border": "#EF535080", "fg": "#FF8A80", "dot": "#EF5350"},
     "COOLDOWN":  {"bg": "#29B6F624", "border": "#29B6F670", "fg": "#7DD3FC", "dot": "#29B6F6"},
     "SAVED":     {"bg": "#20C99724", "border": "#20C99770", "fg": "#5EEAD4", "dot": "#69F0AE"},

@@ -366,14 +366,18 @@ def align_telemetry_to_frames(
 @dataclass(frozen=True)
 class BottleneckResult:
     label: str
-    severity: str  # "positive" | "info" | "warning" | "danger" | "neutral"
+    severity: str  # "positive" | "info" | "warning" | "danger" | "neutral" | "slate"
     severity_color: str  # CSS token (never hardcoded hex inside logic)
     primary_ratio_pct: float | None
     detail_text: str
     stage_breakdown: dict[str, float] = field(default_factory=dict)
+    category: str = "indeterminate"
+    badge_override: str | None = None
 
     @property
     def badge_text(self) -> str:
+        if self.badge_override:
+            return self.badge_override
         if self.primary_ratio_pct is not None and self.label not in ("Indeterminate",):
             return f"{self.label} · {self.primary_ratio_pct:.0f}%"
         return self.label
@@ -410,11 +414,25 @@ def classify_bottleneck(
     render_thread_ms: float | None = None,
     main_thread_ms: float | None = None,
     fps_cap: float | int | None = None,
+    explicit_fps_cap: float | int | None = None,
+    explicit_vsync_mode: str | None = None,
+    display_fps_med: float | None = None,
+    refresh_hz: float | None = None,
+    gpu_busy_pct: float | None = None,
+    cpu_busy_pct: float | None = None,
+    cpu_wait_pct: float | None = None,
+    sync_cap_result: Mapping[str, Any] | None = None,
 ) -> BottleneckResult:
-    """Classify the primary frame-pacing bottleneck using backpressure-aware precedence.
+    """Classify the primary frame-pacing bottleneck using limiter- and backpressure-aware precedence.
 
-    Never uses naive `max(main, render, gpu)` because GPU-bound workloads stall Main Thread
-    on swapchain backpressure, making Main Thread report time equal to total frametime.
+    Deterministic priority:
+      1. GPU-Bound (GPU saturated >= 88%, always wins even if cap/V-Sync configured)
+      2. V-Sync Limited (high/medium sync_cap vsync_fifo/vsync_mailbox OR explicit V-Sync @ refresh or refresh/2)
+      3. Cap Limited (high/medium sync_cap fps_cap OR explicit fps_cap > 0 match)
+      4. Render-Thread-Bound / Main-Thread-Bound (when engine thread counters are saturated)
+      5. Wait / Limiter-Bound (CPU Wait >= 50% while CPU Busy < 60% with GPU headroom)
+      6. CPU-Bound (active CPU saturation with GPU headroom)
+      7. Mixed / Balanced or Indeterminate
     """
     ft = _pos(frametime_ms)
     gb = _pos(gpu_busy_ms)
@@ -424,7 +442,15 @@ def classify_bottleneck(
     eg = _pos(engine_gpu_ms)
     rt = _pos(render_thread_ms)
     mt = _pos(main_thread_ms)
-    cap = _pos(fps_cap)
+    raw_cap = explicit_fps_cap if explicit_fps_cap is not None else fps_cap
+    cap = _pos(raw_cap)
+    hz = _pos(refresh_hz)
+
+    eff_fps = _pos(display_fps_med)
+    if eff_fps is None and ft is not None:
+        eff_fps = 1000.0 / ft
+    if ft is None and eff_fps is not None:
+        ft = 1000.0 / eff_fps
 
     breakdown: dict[str, float] = {}
     if ft is not None:
@@ -444,7 +470,43 @@ def classify_bottleneck(
     if eg is not None:
         breakdown["Engine GPU"] = round(eg, 2)
 
-    if ft is None:
+    eff_gpu = gb if gb is not None else eg
+    gpu_pct_in = _nonneg(gpu_busy_pct)
+    cpu_busy_pct_in = _nonneg(cpu_busy_pct)
+    cpu_wait_pct_in = _nonneg(cpu_wait_pct)
+
+    gpu_ratio = (eff_gpu / ft) if (eff_gpu is not None and ft is not None) else (
+        (gpu_pct_in / 100.0) if gpu_pct_in is not None else None
+    )
+    eff_gpu_pct = (
+        round(min(100.0, gpu_ratio * 100.0), 1)
+        if gpu_ratio is not None
+        else (round(min(100.0, gpu_pct_in), 1) if gpu_pct_in is not None else None)
+    )
+    if gpu_pct_in is not None and eff_gpu_pct is not None:
+        # Respect explicit gpu_busy_pct saturation if GPU Work Index / load is passed directly
+        eff_gpu_pct = max(eff_gpu_pct, round(min(100.0, gpu_pct_in), 1)) if gpu_pct_in >= 88.0 else eff_gpu_pct
+
+    render_ratio = (rt / ft) if (rt is not None and ft is not None) else None
+    main_ratio = (mt / ft) if (mt is not None and ft is not None) else None
+    cpu_busy_ratio = (cb / ft) if (cb is not None and ft is not None) else (
+        (cpu_busy_pct_in / 100.0) if cpu_busy_pct_in is not None else None
+    )
+    cpu_wait_ratio = (cw / ft) if (cw is not None and ft is not None) else (
+        (cpu_wait_pct_in / 100.0) if cpu_wait_pct_in is not None else None
+    )
+    eff_cpu_busy_pct = round(min(100.0, cpu_busy_ratio * 100.0), 1) if cpu_busy_ratio is not None else None
+    eff_cpu_wait_pct = round(min(100.0, cpu_wait_ratio * 100.0), 1) if cpu_wait_ratio is not None else None
+
+    sc_regime = str(sync_cap_result.get("regime") or "").strip().lower() if isinstance(sync_cap_result, Mapping) else ""
+    sc_conf = str(sync_cap_result.get("confidence") or "").strip().lower() if isinstance(sync_cap_result, Mapping) else ""
+    sc_evidence = [
+        str(x).strip()
+        for x in (sync_cap_result.get("evidence") or ())
+        if str(x).strip()
+    ] if isinstance(sync_cap_result, Mapping) else []
+
+    if ft is None and eff_gpu_pct is None and eff_cpu_busy_pct is None and eff_cpu_wait_pct is None and not sc_regime:
         return BottleneckResult(
             label="Indeterminate",
             severity="neutral",
@@ -452,10 +514,14 @@ def classify_bottleneck(
             primary_ratio_pct=None,
             detail_text="Insufficient frametime data to classify bottleneck.",
             stage_breakdown=breakdown,
+            category="indeterminate",
         )
 
-    eff_gpu = gb if gb is not None else eg
-    if eff_gpu is None and rt is None and mt is None and cb is None and cw is None:
+    has_any_signal = any(
+        x is not None
+        for x in (eff_gpu, rt, mt, cb, cw, gpu_pct_in, cpu_busy_pct_in, cpu_wait_pct_in)
+    ) or sc_regime in ("vsync_fifo", "vsync_mailbox", "fps_cap")
+    if not has_any_signal:
         return BottleneckResult(
             label="Indeterminate",
             severity="neutral",
@@ -463,23 +529,31 @@ def classify_bottleneck(
             primary_ratio_pct=None,
             detail_text="Only total frametime is recorded; attach GPU/CPU or engine thread metrics to classify.",
             stage_breakdown=breakdown,
+            category="indeterminate",
         )
 
-    gpu_ratio = (eff_gpu / ft) if eff_gpu is not None else None
-    render_ratio = (rt / ft) if rt is not None else None
-    main_ratio = (mt / ft) if mt is not None else None
-    cpu_busy_ratio = (cb / ft) if cb is not None else None
-    cpu_wait_ratio = (cw / ft) if cw is not None else None
+    def _telemetry_summary_str() -> str:
+        bits: list[str] = []
+        if eff_gpu_pct is not None:
+            bits.append(f"GPU Busy {eff_gpu_pct:.1f}%")
+        if eff_cpu_busy_pct is not None:
+            bits.append(f"CPU Busy {eff_cpu_busy_pct:.1f}%")
+        if eff_cpu_wait_pct is not None:
+            bits.append(f"CPU Wait {eff_cpu_wait_pct:.1f}%")
+        stage_s = " · ".join(f"{k} {v:.2f} ms" for k, v in breakdown.items())
+        if stage_s:
+            bits.append(stage_s)
+        if sc_evidence:
+            bits.append("Limiter: " + " · ".join(sc_evidence))
+        return " | ".join(bits)
 
-    actual_fps = 1000.0 / ft
-    matches_cap = cap is not None and abs(actual_fps - cap) / cap <= 0.03
-
-    def _stage_summary_str() -> str:
-        return " · ".join(f"{k} {v:.2f} ms" for k, v in breakdown.items())
-
-    # 1. GPU-Bound (highest precedence — overrides swapchain-blocked Main Thread backpressure)
-    if gpu_ratio is not None and gpu_ratio >= 0.88:
-        pct = round(min(100.0, gpu_ratio * 100.0), 1)
+    # 1. GPU-Bound (highest precedence — overrides swapchain-blocked Main Thread backpressure and any configured cap/V-Sync)
+    gpu_saturated = (
+        (gpu_ratio is not None and gpu_ratio >= 0.88)
+        or (gpu_pct_in is not None and gpu_pct_in >= 88.0)
+    )
+    if gpu_saturated:
+        pct = eff_gpu_pct if eff_gpu_pct is not None else 100.0
         bp_note = (
             " (Main Thread is elevated due to GPU swapchain backpressure.)"
             if (main_ratio is not None and main_ratio >= 0.85)
@@ -490,11 +564,60 @@ def classify_bottleneck(
             severity="positive",
             severity_color="var(--ll-positive)",
             primary_ratio_pct=pct,
-            detail_text=f"GPU active time accounts for {pct:.1f}% of frametime.{bp_note} {_stage_summary_str()}",
+            detail_text=f"GPU active time accounts for {pct:.1f}% of frametime.{bp_note} {_telemetry_summary_str()}",
             stage_breakdown=breakdown,
+            category="gpu_bound",
         )
 
-    # 2. Render-Thread-Bound (engine render thread saturated while GPU has headroom)
+    # 2. V-Sync Limited (not GPU-saturated; heuristic or explicit V-Sync matched to refresh or half-refresh)
+    vs_norm = str(explicit_vsync_mode or "").strip().upper()
+    explicit_vsync_on = vs_norm in ("ON", "DOUBLE_BUFFER", "TRIPLE_BUFFER", "MAILBOX", "FIFO")
+    near_vsync_hz = (
+        explicit_vsync_on
+        and hz is not None
+        and eff_fps is not None
+        and (
+            abs(eff_fps - hz) / hz <= 0.03
+            or abs(eff_fps - (hz * 0.5)) / (hz * 0.5) <= 0.03
+        )
+    )
+    heur_vsync = sc_regime in ("vsync_fifo", "vsync_mailbox") and sc_conf in ("high", "medium")
+    if heur_vsync or near_vsync_hz:
+        hz_lbl = f"{int(round(hz))} Hz" if hz is not None else (f"~{int(round(eff_fps))} FPS" if eff_fps is not None else "")
+        badge = f"V-Sync Limited · {hz_lbl}" if hz_lbl else "V-Sync Limited"
+        return BottleneckResult(
+            label="V-Sync Limited",
+            severity="info",
+            severity_color="var(--ll-info)",
+            primary_ratio_pct=eff_gpu_pct,
+            detail_text=f"Framerate is paced by display V-Sync with GPU headroom. {_telemetry_summary_str()}",
+            stage_breakdown=breakdown,
+            category="vsync_limited",
+            badge_override=badge,
+        )
+
+    # 3. Cap Limited (not GPU-saturated; heuristic fps_cap or explicit fps_cap > 0 matched)
+    matches_explicit_cap = (
+        cap is not None
+        and eff_fps is not None
+        and abs(eff_fps - cap) / cap <= 0.03
+    )
+    heur_cap = sc_regime == "fps_cap" and sc_conf in ("high", "medium")
+    if heur_cap or matches_explicit_cap:
+        cap_disp = int(round(eff_fps)) if eff_fps is not None else (int(round(cap)) if cap is not None else None)
+        badge = f"Cap Limited · ~{cap_disp} FPS" if cap_disp is not None else "Cap Limited"
+        return BottleneckResult(
+            label="Cap Limited",
+            severity="info",
+            severity_color="var(--ll-info)",
+            primary_ratio_pct=eff_gpu_pct,
+            detail_text=f"Framerate is limited by an active framerate cap with GPU headroom. {_telemetry_summary_str()}",
+            stage_breakdown=breakdown,
+            category="cap_limited",
+            badge_override=badge,
+        )
+
+    # 4. Render-Thread-Bound (engine render thread saturated while GPU has headroom)
     if render_ratio is not None and render_ratio >= 0.85:
         pct = round(min(100.0, render_ratio * 100.0), 1)
         return BottleneckResult(
@@ -502,11 +625,12 @@ def classify_bottleneck(
             severity="warning",
             severity_color="var(--ll-warning)",
             primary_ratio_pct=pct,
-            detail_text=f"Engine Render Thread accounts for {pct:.1f}% of frametime while GPU has headroom. {_stage_summary_str()}",
+            detail_text=f"Engine Render Thread accounts for {pct:.1f}% of frametime while GPU has headroom. {_telemetry_summary_str()}",
             stage_breakdown=breakdown,
+            category="render_thread_bound",
         )
 
-    # 3. Main-Thread-Bound (simulation/game thread saturated while GPU & Render Thread have headroom)
+    # 5. Main-Thread-Bound (simulation/game thread saturated while GPU & Render Thread have headroom)
     if main_ratio is not None and main_ratio >= 0.85:
         pct = round(min(100.0, main_ratio * 100.0), 1)
         return BottleneckResult(
@@ -514,66 +638,65 @@ def classify_bottleneck(
             severity="warning",
             severity_color="var(--ll-warning)",
             primary_ratio_pct=pct,
-            detail_text=f"Engine Main Thread accounts for {pct:.1f}% of frametime while GPU and Render Thread have headroom. {_stage_summary_str()}",
+            detail_text=f"Engine Main Thread accounts for {pct:.1f}% of frametime while GPU and Render Thread have headroom. {_telemetry_summary_str()}",
             stage_breakdown=breakdown,
+            category="main_thread_bound",
         )
 
-    # 4. Generic CPU-Bound (PresentMon CPU Busy fallback when engine thread counters aren't present/saturated)
-    if cpu_busy_ratio is not None and cpu_busy_ratio >= 0.82:
-        pct = round(min(100.0, cpu_busy_ratio * 100.0), 1)
+    # 6. Wait / Limiter-Bound (CPU primarily sleeping/waiting rather than compute/memory-saturated)
+    if (
+        eff_cpu_wait_pct is not None
+        and eff_cpu_wait_pct >= 50.0
+        and (eff_cpu_busy_pct is None or eff_cpu_busy_pct < 60.0)
+    ):
+        pct = round(min(100.0, eff_cpu_wait_pct), 1)
+        return BottleneckResult(
+            label="Wait / Limiter-Bound",
+            severity="slate",
+            severity_color="var(--ll-text-muted)",
+            primary_ratio_pct=pct,
+            detail_text=(
+                f"CPU spent {pct:.1f}% of frame time waiting/sleeping rather than compute- or memory-saturated "
+                f"(likely an unrecognized frame limiter, engine throttle, or external sync). {_telemetry_summary_str()}"
+            ),
+            stage_breakdown=breakdown,
+            category="wait_limited",
+            badge_override=f"Wait / Limiter-Bound · {int(round(pct))}%",
+        )
+
+    # 7. CPU-Bound (active CPU work driving the frame while GPU has headroom)
+    if eff_cpu_busy_pct is not None and eff_cpu_busy_pct >= 82.0:
+        pct = round(min(100.0, eff_cpu_busy_pct), 1)
         return BottleneckResult(
             label="CPU-Bound",
             severity="warning",
             severity_color="var(--ll-warning)",
             primary_ratio_pct=pct,
-            detail_text=f"PresentMon CPU Busy accounts for {pct:.1f}% of frametime while GPU has headroom. {_stage_summary_str()}",
+            detail_text=f"PresentMon CPU Busy accounts for {pct:.1f}% of frametime while GPU has headroom. {_telemetry_summary_str()}",
             stage_breakdown=breakdown,
+            category="cpu_bound",
         )
 
-    # 5. Cap / Sync-Limited (headroom on GPU and CPU/threads, or high CPU Wait / matching FPS cap)
-    gpu_low = gpu_ratio is None or gpu_ratio < 0.85
+    # 8. Mixed / Balanced fallback (only when active GPU/CPU stage timings exist)
     stage_ratios = [r for r in (render_ratio, main_ratio, cpu_busy_ratio) if r is not None]
-    threads_low = all(r < 0.80 for r in stage_ratios)
     has_any_active = (gpu_ratio is not None) or bool(stage_ratios)
-    if gpu_low and (
-        matches_cap
-        or (cpu_wait_ratio is not None and cpu_wait_ratio >= 0.20)
-        or (has_any_active and threads_low)
-    ):
-        if matches_cap and cap is not None:
-            reason = f"Framerate ({actual_fps:.1f} FPS) matches configured {cap:g} FPS cap with GPU/CPU headroom."
-            pct = round(min(100.0, gpu_ratio * 100.0), 1) if gpu_ratio is not None else None
-        elif cpu_wait_ratio is not None and cpu_wait_ratio >= 0.20:
-            pct = round(min(100.0, cpu_wait_ratio * 100.0), 1)
-            reason = f"CPU Wait is {pct:.1f}% of frametime with GPU headroom (FPS cap or V-Sync pacing)."
-        else:
-            pct = round(min(100.0, gpu_ratio * 100.0), 1) if gpu_ratio is not None else None
-            reason = "Both GPU and CPU/engine threads have substantial headroom (likely FPS cap, V-Sync, or external pacing)."
-        return BottleneckResult(
-            label="Cap / Sync-Limited",
-            severity="info",
-            severity_color="var(--ll-info)",
-            primary_ratio_pct=pct,
-            detail_text=f"{reason} {_stage_summary_str()}",
-            stage_breakdown=breakdown,
-        )
-
-    # 6. Mixed / Balanced fallback (only when active GPU/CPU stage timings exist)
     if not has_any_active:
         return BottleneckResult(
             label="Indeterminate",
             severity="neutral",
             severity_color="var(--ll-text-subtle)",
             primary_ratio_pct=None,
-            detail_text=f"Insufficient active GPU/CPU stage timings to classify bottleneck. {_stage_summary_str()}",
+            detail_text=f"Insufficient active GPU/CPU stage timings to classify bottleneck. {_telemetry_summary_str()}",
             stage_breakdown=breakdown,
+            category="indeterminate",
         )
-    pct = round(min(100.0, gpu_ratio * 100.0), 1) if gpu_ratio is not None else None
+    pct = eff_gpu_pct
     return BottleneckResult(
         label="Mixed / Balanced",
         severity="neutral",
         severity_color="var(--ll-text-muted)",
         primary_ratio_pct=pct,
-        detail_text=f"Workload sits near a balanced GPU/CPU boundary. {_stage_summary_str()}",
+        detail_text=f"Workload sits near a balanced GPU/CPU boundary. {_telemetry_summary_str()}",
         stage_breakdown=breakdown,
+        category="mixed",
     )

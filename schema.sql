@@ -322,19 +322,20 @@ CREATE TABLE IF NOT EXISTS test_case (
     operating_system_id           INTEGER REFERENCES operating_system(id) ON DELETE RESTRICT,
     system_profile_id             INTEGER REFERENCES system_profile(id) ON DELETE RESTRICT,
     gpu_driver_version            TEXT,  -- Optional pinned GPU driver version for intentional driver A/B sweeps
-    display_id                    INTEGER NOT NULL REFERENCES display(id) ON DELETE RESTRICT,
+    display_id                    INTEGER REFERENCES display(id) ON DELETE RESTRICT,
     peripheral_id                 INTEGER REFERENCES peripheral(id) ON DELETE RESTRICT,
     tested_resolution_w           INTEGER CHECK (tested_resolution_w IS NULL OR tested_resolution_w > 0),
     tested_resolution_h           INTEGER CHECK (tested_resolution_h IS NULL OR tested_resolution_h > 0),
-    tested_refresh_rate_hz        REAL NOT NULL CHECK (tested_refresh_rate_hz > 0),
-    tested_v_sync_condition       TEXT NOT NULL CHECK (
-        tested_v_sync_condition IN ('OFF', 'DOUBLE_BUFFER', 'TRIPLE_BUFFER', 'MAILBOX')
+    tested_refresh_rate_hz        REAL CHECK (tested_refresh_rate_hz IS NULL OR tested_refresh_rate_hz > 0),
+    tested_v_sync_condition       TEXT CHECK (
+        tested_v_sync_condition IS NULL
+        OR tested_v_sync_condition IN ('OFF', 'DOUBLE_BUFFER', 'TRIPLE_BUFFER', 'MAILBOX')
     ),
     tested_v_sync_provider        TEXT CHECK (
         tested_v_sync_provider IS NULL OR tested_v_sync_provider IN ('APP', 'DRIVER')
     ),
-    tested_vrr_condition          INTEGER NOT NULL DEFAULT 1 CHECK (tested_vrr_condition IN (0, 1)),
-    tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap > 0),
+    tested_vrr_condition          INTEGER CHECK (tested_vrr_condition IS NULL OR tested_vrr_condition IN (0, 1)),
+    tested_framerate_cap          INTEGER CHECK (tested_framerate_cap IS NULL OR tested_framerate_cap >= 0),
     tested_framerate_cap_provider TEXT CHECK (
         tested_framerate_cap_provider IS NULL OR tested_framerate_cap_provider IN ('APP', 'DRIVER', 'RTSS', 'SPECIALK')
     ),
@@ -347,6 +348,7 @@ CREATE TABLE IF NOT EXISTS test_case (
         status IN ('PLANNED', 'IN-PROGRESS', 'COMPLETED', 'COMPLETED-PRIVATE')
     ),
     is_baseline                   INTEGER NOT NULL DEFAULT 0 CHECK (is_baseline IN (0, 1)),
+    created_via                   TEXT DEFAULT NULL,
     updated_at                    TEXT
 );
 
@@ -556,13 +558,17 @@ CREATE TABLE IF NOT EXISTS sat_pm_frametime (
     present_mode                  TEXT,
     sync_interval                 INTEGER,
     allows_tearing                INTEGER,
+    allows_tearing_pct            REAL,
+    dropped_pct                   REAL,
     duration_s                    REAL,
     total_frames                  INTEGER,
     generated_frame_pct           REAL,
     avg_ms_between_presents       REAL,
     p99_ms_between_presents       REAL,
+    p999_ms_between_presents      REAL,
     avg_ms_between_display_change REAL,
     p99_ms_between_display_change REAL,
+    p999_ms_between_display_change REAL,
     avg_ms_until_displayed        REAL,
     avg_ms_render_present_latency REAL,
     avg_ms_gpu_latency            REAL,
@@ -624,8 +630,10 @@ CREATE TABLE IF NOT EXISTS sat_cfx_frametime (
     avg_abs_animation_error_ms    REAL,
     avg_ms_between_presents       REAL,
     p99_ms_between_presents       REAL,
+    p999_ms_between_presents      REAL,
     avg_ms_between_display_change REAL,
     p99_ms_between_display_change REAL,
+    p999_ms_between_display_change REAL,
     avg_pc_latency_ms             REAL  -- Retained for legacy v1 captures lacking per-frame PcLatency
 );
 
@@ -714,8 +722,10 @@ CREATE TABLE IF NOT EXISTS sat_run_environment (
     cpu_name           TEXT,
     os_version         TEXT,
     display_name       TEXT,
+    display_friendly_name TEXT,
     display_resolution TEXT,
     display_refresh_hz REAL,
+    graphics_api       TEXT,
     capture_source     TEXT,
     captured_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -823,8 +833,10 @@ SELECT
     2 AS source_priority,
     s.avg_ms_between_presents,
     s.p99_ms_between_presents,
+    s.p999_ms_between_presents,
     s.avg_ms_between_display_change,
     s.p99_ms_between_display_change,
+    s.p999_ms_between_display_change,
     s.avg_gpu_active_ms AS avg_gpu_busy_ms,
     CASE
         WHEN s.avg_gpu_active_ms > 0 AND s.avg_ms_between_presents > 0
@@ -852,8 +864,10 @@ SELECT
     1 AS source_priority,  -- Prefer PresentMon 2.6 for native ETW frame pacing & PresentMode
     s.avg_ms_between_presents,
     s.p99_ms_between_presents,
+    s.p999_ms_between_presents,
     s.avg_ms_between_display_change,
     s.p99_ms_between_display_change,
+    s.p999_ms_between_display_change,
     s.avg_ms_gpu_busy AS avg_gpu_busy_ms,
     CASE
         WHEN s.avg_ms_gpu_busy > 0 AND s.avg_ms_between_presents > 0
